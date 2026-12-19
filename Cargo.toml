@@ -32,6 +32,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 unicode-width = "0.2"
 unicode-segmentation = "1.14"
+arboard = { version = "3.7", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

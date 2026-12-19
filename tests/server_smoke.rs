@@ -108,16 +108,22 @@ fn short_name(message: &ServerMsg) -> String {
 }
 
 /// Client-side mirror of the pane screen built from `Pane` deltas.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Screen {
     cols: u16,
     rows: u16,
     lines: Vec<Vec<String>>,
+    display_offset: u32,
+    has_selection: bool,
+    modes: PaneModes,
 }
 
 impl Screen {
     fn apply(&mut self, delta: &PaneDelta) {
         let cols = delta.cols as usize;
+        self.display_offset = delta.display_offset;
+        self.has_selection = delta.has_selection;
+        self.modes = delta.modes.clone();
         match &delta.body {
             DeltaBody::Full { lines } => {
                 self.cols = delta.cols;
@@ -623,6 +629,7 @@ struct TestClient {
     view: SessionView,
     screens: BTreeMap<PaneId, Screen>,
     toasts: Vec<Toast>,
+    clipboards: Vec<String>,
 }
 
 impl TestClient {
@@ -640,6 +647,7 @@ impl TestClient {
             view,
             screens,
             toasts: Vec::new(),
+            clipboards: Vec::new(),
         }
     }
 
@@ -656,12 +664,23 @@ impl TestClient {
     }
 
     fn mouse(&self, kind: MouseKindDto, button: Option<MouseButtonDto>, col: u16, row: u16) {
+        self.mouse_mods(kind, button, col, row, Mods::default());
+    }
+
+    fn mouse_mods(
+        &self,
+        kind: MouseKindDto,
+        button: Option<MouseButtonDto>,
+        col: u16,
+        row: u16,
+        mods: Mods,
+    ) {
         self.input(InputEvent::Mouse(MouseInput {
             kind,
             button,
             col,
             row,
-            mods: Mods::default(),
+            mods,
         }));
     }
 
@@ -680,7 +699,7 @@ impl TestClient {
                 screen.apply(&delta);
             }
             ServerMsg::Toast(toast) => self.toasts.push(toast),
-            ServerMsg::ClipboardSet { .. } => {}
+            ServerMsg::ClipboardSet { text } => self.clipboards.push(text),
             ServerMsg::Welcome { .. } | ServerMsg::Snapshot(_) | ServerMsg::Status(_) => {
                 panic!("unexpected post-attach message: {message:?}");
             }
@@ -767,6 +786,68 @@ impl TestClient {
         self.wait_screen(pane, FRAME_TIMEOUT, &what, |screen| {
             screen.contains_wrapped(needle)
         });
+    }
+
+    fn wait_clipboard(
+        &mut self,
+        timeout: Duration,
+        what: &str,
+        mut predicate: impl FnMut(&str) -> bool,
+    ) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(text) = self.clipboards.iter().find(|text| predicate(text)).cloned() {
+                return text;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for {what}; clipboards: {:?}; toasts: {:?}",
+                self.clipboards,
+                self.toasts
+            );
+            let message = self
+                .conn
+                .recv(remaining)
+                .unwrap_or_else(|| panic!("timed out waiting for {what}"));
+            self.process(message);
+        }
+    }
+
+    fn wait_clipboard_count(&mut self, timeout: Duration, count: usize, what: &str) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.clipboards.len() >= count {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for {what}; clipboards: {:?}; toasts: {:?}",
+                self.clipboards,
+                self.toasts
+            );
+            let message = self
+                .conn
+                .recv(remaining)
+                .unwrap_or_else(|| panic!("timed out waiting for {what}"));
+            self.process(message);
+        }
+    }
+
+    /// Processes all pending messages until the connection has been idle for `duration`.
+    fn drain(&mut self, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match self.conn.recv(remaining) {
+                Some(message) => self.process(message),
+                None => break,
+            }
+        }
     }
 
     fn wait_toast(
@@ -1313,10 +1394,11 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
     client.paste(None, "echo beta_ok\n");
     client.wait_screen_row(beta_pane, "beta_ok");
 
-    // Clipboard commands are accepted but answered with a localized warning until M4.
+    // CopySelection without a selection answers with a localized warning.
     client.command(Command::CopySelection { pane: beta_pane });
-    client.wait_toast(FRAME_TIMEOUT, "clipboard not supported toast", |toast| {
-        toast.level == ToastLevel::Warn && toast.message == i18n::t(Lang::En, "error.not_supported")
+    client.wait_toast(FRAME_TIMEOUT, "nothing selected toast", |toast| {
+        toast.level == ToastLevel::Warn
+            && toast.message == i18n::t(Lang::En, "toast.nothing_selected")
     });
     assert_eq!(client.view.state.workspaces.len(), 3);
 
@@ -2958,4 +3040,563 @@ fn m2_corrupt_old_and_repaired_state_start_safely() {
     );
     drop(client);
     server.kill_hard();
+}
+
+/// Finds the first viewport cell of `needle` (ASCII) in the client's mirror of `pane`.
+fn find_text_cell(screen: &Screen, needle: &str) -> Option<(u16, u16)> {
+    for (row_index, row) in screen.lines.iter().enumerate() {
+        let mut text = String::new();
+        let mut starts = Vec::with_capacity(row.len());
+        for cell in row {
+            starts.push(text.len());
+            text.push_str(cell);
+        }
+        if let Some(byte_index) = text.find(needle) {
+            let col = starts.iter().position(|start| *start == byte_index)?;
+            return Some((u16::try_from(row_index).ok()?, u16::try_from(col).ok()?));
+        }
+    }
+    None
+}
+
+fn content_center(client: &TestClient, pane: PaneId) -> (u16, u16) {
+    let content = client
+        .view
+        .layout
+        .panes
+        .iter()
+        .find(|layout| layout.pane == pane)
+        .expect("pane layout")
+        .content;
+    (content.x + content.w / 2, content.y + content.h / 2)
+}
+
+fn ctrl_c(client: &TestClient) {
+    client.input(InputEvent::Key(KeyChord {
+        code: KeyCodeDto::Char('c'),
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    }));
+}
+
+fn type_keys(client: &TestClient, text: &str) {
+    for ch in text.chars() {
+        let code = if ch == '\n' {
+            KeyCodeDto::Enter
+        } else {
+            KeyCodeDto::Char(ch)
+        };
+        client.input(InputEvent::Key(KeyChord {
+            code,
+            mods: Mods::default(),
+        }));
+    }
+}
+
+#[test]
+fn m4_wheel_scrolls_primary_screen_scrollback() {
+    let server = TestServer::start();
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 80, 24);
+    let pane = client.view.focused.expect("focused pane");
+    let (col, row) = content_center(&client, pane);
+
+    client.paste(Some(pane), "seq 1 100; echo scroll_done\n");
+    client.wait_screen_row(pane, "scroll_done");
+    // Wait for the shell prompt so no further output arrives while scrolling.
+    client.wait_screen(pane, FRAME_TIMEOUT, "shell prompt", |screen| {
+        screen
+            .lines
+            .iter()
+            .rev()
+            .map(|row| row.concat().trim_end().to_string())
+            .find(|line| !line.is_empty())
+            .is_some_and(|line| line.ends_with('$'))
+    });
+    let screen_before = client.screens[&pane].clone();
+    assert_eq!(screen_before.display_offset, 0);
+    let top_before = screen_before
+        .lines
+        .iter()
+        .map(|row| row.concat().trim().to_string())
+        .find(|line| !line.is_empty())
+        .expect("non-empty top line");
+    let top_number: u32 = top_before.parse().expect("numeric line at the top");
+
+    client.mouse(MouseKindDto::WheelUp, None, col, row);
+    client.wait_screen(pane, FRAME_TIMEOUT, "scrollback offset 3", |screen| {
+        screen.display_offset == 3
+    });
+    let screen_up = client.screens[&pane].clone();
+    let top_up = screen_up
+        .lines
+        .iter()
+        .map(|row| row.concat().trim().to_string())
+        .find(|line| !line.is_empty())
+        .expect("non-empty top line after scrolling");
+    let top_up_number: u32 = top_up
+        .parse()
+        .expect("numeric line at the top after scroll");
+    assert!(
+        top_up_number < top_number,
+        "scrolling up must reveal earlier lines (before {top_before}, after {top_up})"
+    );
+    // Wheel up must produce full deltas (the whole viewport changes).
+    assert_ne!(screen_before.text(), screen_up.text());
+
+    client.mouse(MouseKindDto::WheelDown, None, col, row);
+    client.wait_screen(
+        pane,
+        FRAME_TIMEOUT,
+        "scrollback back to the bottom",
+        |screen| screen.display_offset == 0,
+    );
+    let trimmed = |screen: &Screen| -> Vec<String> {
+        screen
+            .lines
+            .iter()
+            .map(|row| row.concat().trim_end().to_string())
+            .collect()
+    };
+    assert_eq!(
+        trimmed(&client.screens[&pane]),
+        trimmed(&screen_before),
+        "scrolling back to offset 0 restores the same viewport"
+    );
+}
+
+#[test]
+fn m4_selection_auto_copy_replaces_and_clears_on_typing() {
+    let server = TestServer::start();
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 80, 24);
+    let pane = client.view.focused.expect("focused pane");
+    let content = client.view.layout.panes[0].content;
+
+    client.paste(Some(pane), "echo select_me_123; echo sel_done\n");
+    client.wait_screen_row(pane, "sel_done");
+    // Wait until the selection flag cache sees the final viewport without a selection.
+    client.wait_screen(
+        pane,
+        FRAME_TIMEOUT,
+        "initial has_selection false",
+        |screen| !screen.has_selection,
+    );
+
+    // Drag over "select_me_123".
+    let (row, col) = find_text_cell(&client.screens[&pane], "select_me_123").expect("token");
+    let start_col = content.x + col;
+    let start_row = content.y + row;
+    let end_col = start_col + u16::try_from("select_me_123".len() - 1).expect("len");
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        start_col,
+        start_row,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        end_col,
+        start_row,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        end_col,
+        start_row,
+    );
+    let copied = client.wait_clipboard(FRAME_TIMEOUT, "auto-copied selection", |text| {
+        text.contains("select_me_123")
+    });
+    assert_eq!(copied, "select_me_123");
+    client.wait_screen(pane, FRAME_TIMEOUT, "has_selection true", |screen| {
+        screen.has_selection
+    });
+    // The selected cells are highlighted by swapped colors (cell colors are verified in
+    // unit tests; the flag above confirms the server-side selection).
+
+    // A second drag replaces the selection; dragging right-to-left selects in reading order.
+    let (row2, col2) = find_text_cell(&client.screens[&pane], "sel_done").expect("second token");
+    let first_col = content.x + col2;
+    let last_col = first_col + u16::try_from("sel_done".len() - 1).expect("len");
+    let row2 = content.y + row2;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        last_col,
+        row2,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        first_col,
+        row2,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        first_col,
+        row2,
+    );
+    client.wait_clipboard_count(FRAME_TIMEOUT, 2, "second auto copy");
+    assert_eq!(client.clipboards[1], "sel_done");
+    client.wait_screen(pane, FRAME_TIMEOUT, "selection still active", |screen| {
+        screen.has_selection
+    });
+
+    // CopySelection copies the active selection again.
+    client.command(Command::CopySelection { pane });
+    client.wait_clipboard_count(FRAME_TIMEOUT, 3, "CopySelection copy");
+    assert_eq!(client.clipboards[2], "sel_done");
+    assert!(client.toasts.is_empty(), "toasts: {:?}", client.toasts);
+
+    // A plain click (press and release without dragging) clears the selection but copies nothing.
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        content.x + 5,
+        content.y + 10,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        content.x + 5,
+        content.y + 10,
+    );
+    client.wait_screen(pane, FRAME_TIMEOUT, "click clears selection", |screen| {
+        !screen.has_selection
+    });
+    client.drain(Duration::from_millis(150));
+    assert_eq!(
+        client.clipboards.len(),
+        3,
+        "a plain click must not copy anything"
+    );
+
+    // Typing works and keeps the selection cleared.
+    type_keys(&client, "echo typed_ok\n");
+    client.wait_screen_row(pane, "typed_ok");
+    client.wait_screen(pane, FRAME_TIMEOUT, "typing clears selection", |screen| {
+        !screen.has_selection
+    });
+    // CopySelection without a selection answers with a localized warning toast.
+    client.command(Command::CopySelection { pane });
+    client.wait_toast(FRAME_TIMEOUT, "nothing selected toast", |toast| {
+        toast.level == ToastLevel::Warn
+            && toast.message == i18n::t(Lang::En, "toast.nothing_selected")
+    });
+    assert_eq!(
+        client.clipboards.len(),
+        3,
+        "no clipboard update without selection"
+    );
+}
+
+#[test]
+fn m4_mouse_reporting_passthrough_and_alt_override() {
+    let server = TestServer::start();
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 80, 24);
+    let pane = client.view.focused.expect("focused pane");
+    let content = client.view.layout.panes[0].content;
+
+    client.paste(Some(pane), "echo alt_sel_token\n");
+    client.wait_screen_row(pane, "alt_sel_token");
+
+    // Enable mouse reporting (1000 + SGR 1006) and echo every input byte with `cat -v`.
+    client.paste(Some(pane), "printf '\\033[?1000h\\033[?1006h'; cat -v\n");
+    client.wait_screen(pane, FRAME_TIMEOUT, "mouse reporting enabled", |screen| {
+        screen.modes.mouse_reporting == MouseReporting::Click && screen.modes.mouse_sgr
+    });
+
+    // Left click at content-local (3, 5): press is `ESC [ < 0 ; 4 ; 6 M`, release ends with 'm'.
+    let click_col = content.x + 3;
+    let click_row = content.y + 5;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        click_col,
+        click_row,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        click_col,
+        click_row,
+    );
+    client.wait_screen_text(pane, "^[[<0;4;6M");
+    client.wait_screen_text(pane, "^[[<0;4;6m");
+
+    // Right click is forwarded to the application (button code 2) while reporting is on.
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Right),
+        content.x + 2,
+        content.y + 8,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Right),
+        content.x + 2,
+        content.y + 8,
+    );
+    client.wait_screen_text(pane, "^[[<2;3;9M");
+    client.wait_screen_text(pane, "^[[<2;3;9m");
+
+    // Wheel events are forwarded as buttons 64 (up) and 65 (down).
+    client.mouse(MouseKindDto::WheelUp, None, content.x + 1, content.y + 1);
+    client.mouse(MouseKindDto::WheelDown, None, content.x + 1, content.y + 1);
+    client.wait_screen_text(pane, "^[[<64;2;2M");
+    client.wait_screen_text(pane, "^[[<65;2;2M");
+
+    // Alt override: Alt + left drag selects in fram and never reaches the application.
+    client.drain(Duration::from_millis(150));
+    let screen_before_alt = client.screens[&pane].text();
+    let (row, col) = find_text_cell(&client.screens[&pane], "alt_sel_token").expect("token");
+    let start_col = content.x + col;
+    let start_row = content.y + row;
+    let end_col = start_col + u16::try_from("alt_sel_token".len() - 1).expect("len");
+    let alt_mods = Mods {
+        alt: true,
+        ..Mods::default()
+    };
+    client.mouse_mods(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        start_col,
+        start_row,
+        alt_mods,
+    );
+    client.mouse_mods(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        end_col,
+        start_row,
+        alt_mods,
+    );
+    client.mouse_mods(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        end_col,
+        start_row,
+        alt_mods,
+    );
+    let copied = client.wait_clipboard(FRAME_TIMEOUT, "alt selection copy", |text| {
+        text == "alt_sel_token"
+    });
+    assert_eq!(copied, "alt_sel_token");
+    client.wait_screen(pane, FRAME_TIMEOUT, "alt selection active", |screen| {
+        screen.has_selection
+    });
+    client.drain(Duration::from_millis(150));
+    let screen_after_alt = client.screens[&pane].text();
+    assert_eq!(
+        screen_after_alt, screen_before_alt,
+        "Alt-held drag must not be forwarded to the inner application"
+    );
+    assert!(
+        !screen_after_alt.contains("^[[<32;") && !screen_after_alt.contains("^[[<8;"),
+        "no drag/motion or Alt-modified mouse sequence should reach the application"
+    );
+
+    // Alt-held right click is also local: it opens no server change and sends nothing.
+    let clipboard_before = client.clipboards.len();
+    client.mouse_mods(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Right),
+        content.x + 1,
+        content.y + 1,
+        alt_mods,
+    );
+    client.mouse_mods(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Right),
+        content.x + 1,
+        content.y + 1,
+        alt_mods,
+    );
+    client.drain(Duration::from_millis(150));
+    assert_eq!(client.clipboards.len(), clipboard_before);
+    assert_eq!(
+        client.screens[&pane].text(),
+        screen_before_alt,
+        "Alt-held right click must not reach the application"
+    );
+}
+
+#[test]
+fn m4_alt_screen_wheel_sends_arrow_keys_and_returns_to_primary() {
+    let server = TestServer::start();
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 80, 24);
+    let pane = client.view.focused.expect("focused pane");
+    let (col, row) = content_center(&client, pane);
+
+    client.paste(Some(pane), "printf '\\033[?1049h\\033[?1007h'; cat -v\n");
+    client.wait_screen(
+        pane,
+        FRAME_TIMEOUT,
+        "alt screen + alternate scroll",
+        |screen| {
+            screen.modes.alt_screen
+                && screen.modes.alternate_scroll
+                && screen.modes.mouse_reporting == MouseReporting::Off
+        },
+    );
+    client.drain(Duration::from_millis(100));
+
+    // With reporting off, Alt-screen wheel scroll becomes application arrow keys (3 per notch).
+    client.mouse(MouseKindDto::WheelUp, None, col, row);
+    client.wait_screen_text(pane, "^[[A^[[A^[[A");
+    client.mouse(MouseKindDto::WheelDown, None, col, row);
+    client.wait_screen_text(pane, "^[[A^[[A^[[A^[[B^[[B^[[B");
+
+    // Leave the alternate screen and continue on the primary screen.
+    ctrl_c(&client);
+    client.drain(Duration::from_millis(100));
+    client.paste(Some(pane), "printf '\\033[?1049l'; echo back_primary\n");
+    client.wait_screen_row(pane, "back_primary");
+    client.wait_screen(pane, FRAME_TIMEOUT, "alt screen left", |screen| {
+        !screen.modes.alt_screen
+    });
+}
+
+#[test]
+fn m4_bracketed_paste_wraps_and_unwraps() {
+    let server = TestServer::start();
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 80, 24);
+    let pane = client.view.focused.expect("focused pane");
+
+    // Paste a command that enables bracketed paste (2004) in the emulator, switches the tty to
+    // raw-ish input without echo so a fixed number of bytes can be captured verbatim, prints them
+    // with `cat -v`, restores the tty and disables 2004 again.
+    let bracketed_text = "bracket_test\n";
+    let bracketed_bytes = 6 + bracketed_text.len() + 6;
+    client.paste(
+        Some(pane),
+        &format!(
+            "printf '\\033[?2004h'; stty -icanon min 1 time 0 -echo; head -c {bracketed_bytes} | cat -v; stty icanon echo; printf '\\033[?2004l'; echo first_done\n"
+        ),
+    );
+    client.wait_screen(pane, FRAME_TIMEOUT, "bracketed paste enabled", |screen| {
+        screen.modes.bracketed_paste
+    });
+    client.drain(Duration::from_millis(200));
+
+    // The server wraps the paste in ESC[200~ ... ESC[201~ when 2004 is active.
+    client.paste(Some(pane), "bracket_test\n");
+    client.wait_screen_text(pane, "^[[200~bracket_test");
+    client.wait_screen_text(pane, "^[[201~");
+    client.wait_screen_text(pane, "first_done");
+    client.wait_screen(pane, FRAME_TIMEOUT, "bracketed paste disabled", |screen| {
+        !screen.modes.bracketed_paste
+    });
+
+    // With 2004 off the same capture receives the plain text without any wrappers.
+    let plain_text = "plain_paste_ok\n";
+    let plain_bytes = plain_text.len();
+    let markers_before = client.screens[&pane].text().matches("200~").count();
+    client.paste(
+        Some(pane),
+        &format!(
+            "stty -icanon min 1 time 0 -echo; head -c {plain_bytes} | cat -v; stty icanon echo; echo second_done\n"
+        ),
+    );
+    client.drain(Duration::from_millis(200));
+    client.paste(Some(pane), plain_text);
+    client.wait_screen_row(pane, "second_done");
+    let screen_after = client.screens[&pane].text();
+    assert_eq!(
+        screen_after.matches("200~").count(),
+        markers_before,
+        "plain paste must not add bracketed-paste markers"
+    );
+    assert!(
+        screen_after.contains("plain_paste_ok"),
+        "plain paste text was not delivered: {screen_after}"
+    );
+}
+
+#[test]
+fn m4_osc52_clipboard_store_reaches_the_client_even_from_an_unfocused_pane() {
+    let server = TestServer::start();
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 80, 24);
+    let pane = client.view.focused.expect("focused pane");
+
+    client.paste(
+        Some(pane),
+        "printf '\\033]52;c;b3NjNTJfb2s=\\a'; echo osc52_sent\n",
+    );
+    let copied = client.wait_clipboard(FRAME_TIMEOUT, "OSC 52 clipboard store", |text| {
+        text == "osc52_ok"
+    });
+    assert_eq!(copied, "osc52_ok");
+    client.wait_screen_row(pane, "osc52_sent");
+    assert!(client.toasts.is_empty(), "toasts: {:?}", client.toasts);
+
+    // Split the pane so the original pane is no longer focused; OSC 52 from it still arrives.
+    client.command(Command::SplitPane {
+        pane: Some(pane),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "split creates a focused second pane",
+        |view| view.focused.is_some_and(|focused| focused != pane) && view.layout.panes.len() == 2,
+    );
+    paste_osc52_to_unfocused(&mut client, pane);
+    let copied = client.wait_clipboard(FRAME_TIMEOUT, "OSC 52 from unfocused pane", |text| {
+        text == "osc52_again"
+    });
+    assert_eq!(copied, "osc52_again");
+}
+
+fn paste_osc52_to_unfocused(client: &mut TestClient, pane: PaneId) {
+    // Wait until the unfocused pane has a runtime and processes pasted input at its prompt.
+    client.paste(
+        Some(pane),
+        "printf '\\033]52;c;b3NjNTJfYWdhaW4=\\a'; echo osc52_again_sent\n",
+    );
+    client.wait_screen_text(pane, "osc52_again_sent");
+}
+
+#[test]
+fn m4_paste_targets_floating_and_focused_panes() {
+    let server = TestServer::start();
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 80, 24);
+    let tiled = client.view.focused.expect("focused pane");
+
+    client.command(Command::NewFloating {
+        workspace: None,
+        at: None,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "floating pane created", |view| {
+        view.focused.is_some_and(|focused| focused != tiled)
+            && view.layout.panes.iter().any(|pane| pane.floating)
+    });
+    let floating = client.view.focused.expect("floating pane focused");
+    client.wait_screen(floating, FRAME_TIMEOUT, "floating pane screen", |screen| {
+        screen.cols > 0 && screen.rows > 0
+    });
+
+    // Focus the tiled pane; an explicit paste for the floating pane still reaches it.
+    client.command(Command::FocusPane { pane: Some(tiled) });
+    client.wait_view(FRAME_TIMEOUT, "tiled pane focused", |view| {
+        view.focused == Some(tiled)
+    });
+    client.paste(Some(floating), "echo floating_paste_ok\n");
+    client.wait_screen_row(floating, "floating_paste_ok");
+
+    // A paste without an explicit pane follows the focus (the tiled pane).
+    client.paste(None, "echo tiled_paste_ok\n");
+    client.wait_screen_row(tiled, "tiled_paste_ok");
+    assert!(client.toasts.is_empty(), "toasts: {:?}", client.toasts);
 }

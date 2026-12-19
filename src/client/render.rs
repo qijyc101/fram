@@ -391,6 +391,7 @@ mod tests {
             cursor: CursorView::default(),
             modes: PaneModes::default(),
             display_offset: 0,
+            has_selection: false,
         }
     }
 
@@ -679,6 +680,57 @@ mod tests {
             "menu row: {first_item_row:?}"
         );
         // Content is still rendered outside the menu.
+        let left_content_row = row_string(&buf, layout.panes[0].content.y, size.0);
+        assert!(left_content_row.contains("one"));
+    }
+
+    #[test]
+    fn open_content_menu_is_drawn_inside_the_screen_and_off_all_content() {
+        let size = (90, 24);
+        let (view, panes) = sample_view(size);
+        let layout = view.layout.clone();
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let content = layout.panes[0].content;
+        app.open_menu(
+            MenuKind::PaneContent {
+                pane: layout.panes[0].pane,
+            },
+            crate::model::Pos {
+                x: content.x + 1,
+                y: content.y + 1,
+            },
+        );
+        let menu = app.menu.as_ref().expect("content menu");
+        let rect = menu.rect;
+        assert!(rect.x + rect.width <= size.0 && rect.y + rect.height <= size.1);
+        for pane in &layout.panes {
+            let content = Rect::new(
+                pane.content.x,
+                pane.content.y,
+                pane.content.w,
+                pane.content.h,
+            );
+            assert!(
+                !(rect.x < content.x + content.width
+                    && content.x < rect.x + rect.width
+                    && rect.y < content.y + content.height
+                    && content.y < rect.y + rect.height),
+                "content menu {rect:?} overlaps pane content {content:?}"
+            );
+        }
+        let buf = render(&app, size);
+        let first_item_row: String = (0..rect.width)
+            .map(|x| buf[(rect.x + x, rect.y + 1)].symbol().to_string())
+            .collect();
+        let second_item_row: String = (0..rect.width)
+            .map(|x| buf[(rect.x + x, rect.y + 2)].symbol().to_string())
+            .collect();
+        assert!(first_item_row.contains("Copy"), "row: {first_item_row:?}");
+        assert!(
+            second_item_row.contains("Paste"),
+            "row: {second_item_row:?}"
+        );
+        // Pane content outside the menu is still rendered.
         let left_content_row = row_string(&buf, layout.panes[0].content.y, size.0);
         assert!(left_content_row.contains("one"));
     }

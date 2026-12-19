@@ -24,6 +24,8 @@ pub enum PrefixAction {
     NextTab,
     /// Select a tab by zero-based index (`prefix 1` selects index 0).
     SelectTabIndex(usize),
+    /// Copy the focused pane's current text selection to the clipboard.
+    CopySelection,
     Detach,
     /// Send the prefix chord literally to the terminal.
     Literal,
@@ -51,6 +53,7 @@ pub fn action_for(chord: &KeyChord) -> PrefixAction {
             '[' => PrefixAction::PrevTab,
             ']' => PrefixAction::NextTab,
             '1'..='9' => PrefixAction::SelectTabIndex(usize::from(*c as u8 - b'1')),
+            'y' => PrefixAction::CopySelection,
             'd' => PrefixAction::Detach,
             _ => PrefixAction::Unknown,
         },
@@ -193,6 +196,7 @@ mod tests {
             (KeyCodeDto::Char(']'), PrefixAction::NextTab),
             (KeyCodeDto::Char('1'), PrefixAction::SelectTabIndex(0)),
             (KeyCodeDto::Char('9'), PrefixAction::SelectTabIndex(8)),
+            (KeyCodeDto::Char('y'), PrefixAction::CopySelection),
             (KeyCodeDto::Char('d'), PrefixAction::Detach),
         ];
         for (code, expected) in cases {

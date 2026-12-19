@@ -84,6 +84,7 @@ fn sample_snapshot() -> Snapshot {
             focus_events: true,
         },
         display_offset: 0,
+        has_selection: true,
     };
     Snapshot {
         view,
@@ -257,6 +258,7 @@ fn sample_server_messages() -> Vec<ServerMsg> {
             cursor: CursorView::default(),
             modes: PaneModes::default(),
             display_offset: 0,
+            has_selection: false,
         })),
         ServerMsg::Toast(Toast {
             level: ToastLevel::Warn,
@@ -497,6 +499,7 @@ fn json_keys_are_stable_for_external_tools() {
     assert_eq!(value["panes"][0]["body"]["kind"], "full");
     assert_eq!(value["panes"][0]["cursor"]["shape"], "beam");
     assert_eq!(value["panes"][0]["modes"]["mouse_reporting"], "drag");
+    assert_eq!(value["panes"][0]["has_selection"], true);
     assert_eq!(value["panes"][0]["body"]["lines"][0]["cells"][2][0], "中");
     // fg/bg/attrs are positional in CellWire: [symbol, fg, bg, attrs].
     assert_eq!(
@@ -517,6 +520,7 @@ fn json_keys_are_stable_for_external_tools() {
         cursor: CursorView::default(),
         modes: PaneModes::default(),
         display_offset: 0,
+        has_selection: false,
     }));
     let value = serde_json::to_value(&partial).expect("json");
     assert_eq!(value["t"], "pane");

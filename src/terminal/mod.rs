@@ -17,6 +17,8 @@ use std::time::Instant;
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, Rgb};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -257,6 +259,7 @@ pub struct PaneRuntime {
     pub last_cursor: CursorView,
     pub last_modes: PaneModes,
     pub last_offset: u32,
+    pub last_has_selection: bool,
     pub osc_title: Option<String>,
     pub cwd: PathBuf,
     /// Portable OSC 7 working-directory sniffer fed with every PTY output chunk.
@@ -377,6 +380,50 @@ impl PaneRuntime {
     pub fn scroll_display(&mut self, delta: i32) {
         self.term
             .scroll_display(alacritty_terminal::grid::Scroll::Delta(delta));
+    }
+
+    /// Converts zero-based content-local viewport coordinates into a clamped grid point.
+    ///
+    /// The grid point accounts for the current scrollback display offset so selections made while
+    /// scrolled back refer to the visible history lines.
+    pub fn grid_point(&self, col: u16, row: u16) -> Point {
+        let last_col = usize::from(self.size.0.max(1)) - 1;
+        let last_row = i32::from(self.size.1.max(1)) - 1;
+        let column = Column(usize::from(col).min(last_col));
+        let screen_row = i32::from(row).clamp(0, last_row);
+        let display_offset = self.term.grid().display_offset() as i32;
+        Point::new(Line(screen_row - display_offset), column)
+    }
+
+    /// Sets a simple linear selection between two content-local viewport points.
+    pub fn set_selection(&mut self, anchor: (u16, u16), end: (u16, u16)) {
+        let a = self.grid_point(anchor.0, anchor.1);
+        let b = self.grid_point(end.0, end.1);
+        let (start, finish) = if a <= b { (a, b) } else { (b, a) };
+        let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+        selection.update(finish, Side::Right);
+        self.term.selection = Some(selection);
+    }
+
+    /// Clears any active text selection. Returns `true` when one was present.
+    pub fn clear_selection(&mut self) -> bool {
+        self.term.selection.take().is_some()
+    }
+
+    /// Text of the active selection, or `None` when the selection is missing or empty.
+    pub fn selection_text(&self) -> Option<String> {
+        self.term
+            .selection_to_string()
+            .filter(|text| !text.is_empty())
+    }
+
+    /// Whether a non-empty text selection is active.
+    pub fn has_selection(&self) -> bool {
+        self.term.selection.is_some()
+            && self
+                .term
+                .selection_to_string()
+                .is_some_and(|text| !text.is_empty())
     }
 }
 
@@ -547,6 +594,7 @@ pub fn spawn_pane(
         last_cursor: CursorView::default(),
         last_modes: PaneModes::default(),
         last_offset: 0,
+        last_has_selection: false,
         osc_title: None,
         cwd: spec.cwd,
         osc7: osc7::Osc7Sniffer::new(),

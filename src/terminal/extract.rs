@@ -5,7 +5,8 @@
 
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::selection::SelectionRange;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{Term, TermDamage, TermMode};
@@ -115,10 +116,19 @@ pub fn resolve_color(color: VteColor, colors: &Colors) -> u32 {
 
 /// Converts an alacritty cell into its wire representation.
 pub fn cell_to_wire(cell: &Cell, colors: &Colors) -> CellWire {
+    cell_to_wire_selected(cell, colors, false)
+}
+
+/// Converts an alacritty cell into its wire representation, swapping foreground and background
+/// when `selected` is `true` (applied after `INVERSE` handling so selection is always visible).
+pub fn cell_to_wire_selected(cell: &Cell, colors: &Colors, selected: bool) -> CellWire {
     let flags = cell.flags;
     let mut fg = resolve_color(cell.fg, colors);
     let mut bg = resolve_color(cell.bg, colors);
     if flags.contains(Flags::INVERSE) {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    if selected {
         std::mem::swap(&mut fg, &mut bg);
     }
 
@@ -247,10 +257,26 @@ pub fn blank_line(cols: u16) -> LineView {
     }
 }
 
+/// Returns the active selection range of `term`, if any.
+pub fn selection_range<T: EventListener>(term: &Term<T>) -> Option<SelectionRange> {
+    term.selection
+        .as_ref()
+        .and_then(|selection| selection.to_range(term))
+}
+
+/// Returns `true` when `term` has a non-empty text selection.
+pub fn has_selection<T: EventListener>(term: &Term<T>) -> bool {
+    term.selection.is_some()
+        && term
+            .selection_to_string()
+            .is_some_and(|text| !text.is_empty())
+}
+
 /// Extracts one viewport row. `row` is relative to the displayed viewport.
 ///
 /// The result always has exactly `cols` cells; lines or columns that fall outside the grid are
-/// filled with blank cells so that a transient size mismatch can never panic.
+/// filled with blank cells so that a transient size mismatch can never panic. Cells inside the
+/// active selection have their foreground and background swapped.
 pub fn extract_row<T: EventListener>(
     term: &Term<T>,
     row: u16,
@@ -267,11 +293,22 @@ pub fn extract_row<T: EventListener>(
     }
 
     let colors = term.colors();
+    let selection = selection_range(term);
     let grid_row = &grid[Line(line_index)];
     let available = grid_row.len().min(target_cols);
     let mut cells = Vec::with_capacity(target_cols);
     for col in 0..available {
-        cells.push(cell_to_wire(&grid_row[Column(col)], colors));
+        let cell = &grid_row[Column(col)];
+        let selected = selection.as_ref().is_some_and(|range| {
+            let point = Point::new(Line(line_index), Column(col));
+            range.contains(point)
+                || (cell.flags.contains(Flags::WIDE_CHAR)
+                    && range.contains(Point::new(Line(line_index), Column(col + 1))))
+                || (cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    && col > 0
+                    && range.contains(Point::new(Line(line_index), Column(col - 1))))
+        });
+        cells.push(cell_to_wire_selected(cell, colors, selected));
     }
     while cells.len() < target_cols {
         cells.push(blank_wire_cell());
@@ -298,6 +335,7 @@ pub struct DeltaCaches {
     pub last_cursor: CursorView,
     pub last_modes: PaneModes,
     pub last_offset: u32,
+    pub last_has_selection: bool,
 }
 
 /// Builds a full delta and updates the caches; resets terminal damage.
@@ -311,11 +349,13 @@ pub fn full_delta_for<T: EventListener>(
     let display_offset = term.grid().display_offset() as u32;
     let (cursor, modes) = cursor_and_modes(term, cols, rows, display_offset);
     let lines = full_lines(term, cols, rows, display_offset);
+    let has_selection = has_selection(term);
 
     caches.sent_rev += 1;
     caches.last_cursor = cursor.clone();
     caches.last_modes = modes.clone();
     caches.last_offset = display_offset;
+    caches.last_has_selection = has_selection;
     term.reset_damage();
 
     PaneDelta {
@@ -327,6 +367,7 @@ pub fn full_delta_for<T: EventListener>(
         cursor,
         modes,
         display_offset,
+        has_selection,
     }
 }
 
@@ -350,6 +391,7 @@ pub fn pending_delta_for<T: EventListener>(
     let (cols, rows) = size;
     let display_offset = term.grid().display_offset() as u32;
     let (cursor, modes) = cursor_and_modes(term, cols, rows, display_offset);
+    let has_selection = has_selection(term);
 
     let mut damaged_rows: Vec<u16> = Vec::new();
     let mut full_damage = false;
@@ -372,7 +414,8 @@ pub fn pending_delta_for<T: EventListener>(
         }
     }
 
-    if full_damage || display_offset != caches.last_offset {
+    let selection_changed = has_selection != caches.last_has_selection;
+    if full_damage || display_offset != caches.last_offset || selection_changed {
         return Some(full_delta_for(term, pane, size, caches));
     }
     // Damage outside the viewport is unexpected (the iterator filters invisible damage); fall
@@ -400,6 +443,7 @@ pub fn pending_delta_for<T: EventListener>(
     caches.last_cursor = cursor.clone();
     caches.last_modes = modes.clone();
     caches.last_offset = display_offset;
+    caches.last_has_selection = has_selection;
     term.reset_damage();
 
     Some(PaneDelta {
@@ -411,6 +455,7 @@ pub fn pending_delta_for<T: EventListener>(
         cursor,
         modes,
         display_offset,
+        has_selection,
     })
 }
 
@@ -421,12 +466,14 @@ pub fn full_delta(rt: &mut PaneRuntime) -> PaneDelta {
         last_cursor: rt.last_cursor.clone(),
         last_modes: rt.last_modes.clone(),
         last_offset: rt.last_offset,
+        last_has_selection: rt.last_has_selection,
     };
     let delta = full_delta_for(&mut rt.term, rt.pane, rt.size, &mut caches);
     rt.sent_rev = caches.sent_rev;
     rt.last_cursor = caches.last_cursor;
     rt.last_modes = caches.last_modes;
     rt.last_offset = caches.last_offset;
+    rt.last_has_selection = caches.last_has_selection;
     rt.force_full = false;
     delta
 }
@@ -438,12 +485,14 @@ pub fn pending_delta(rt: &mut PaneRuntime, force_full: bool) -> Option<PaneDelta
         last_cursor: rt.last_cursor.clone(),
         last_modes: rt.last_modes.clone(),
         last_offset: rt.last_offset,
+        last_has_selection: rt.last_has_selection,
     };
     let delta = pending_delta_for(&mut rt.term, rt.pane, rt.size, &mut caches, force_full)?;
     rt.sent_rev = caches.sent_rev;
     rt.last_cursor = caches.last_cursor;
     rt.last_modes = caches.last_modes;
     rt.last_offset = caches.last_offset;
+    rt.last_has_selection = caches.last_has_selection;
     if force_full {
         rt.force_full = false;
     }
@@ -1001,5 +1050,133 @@ mod tests {
         let (cursor, _modes) = cursor_and_modes(&term, TEST_COLS, TEST_ROWS, 1);
 
         assert!(!cursor.visible);
+    }
+
+    use alacritty_terminal::index::Side;
+    use alacritty_terminal::selection::{Selection, SelectionType};
+
+    fn select_cells(term: &mut Term<VoidListener>, start: (usize, usize), end: (usize, usize)) {
+        let start = Point::new(Line(start.0 as i32), Column(start.1));
+        let end = Point::new(Line(end.0 as i32), Column(end.1));
+        let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+        selection.update(end, Side::Right);
+        term.selection = Some(selection);
+    }
+
+    #[test]
+    fn selection_swaps_colors_and_sets_has_selection() {
+        let (mut term, mut parser) = test_term();
+        let mut caches = DeltaCaches::default();
+        let _ = pending_delta_for(&mut term, 1, (TEST_COLS, TEST_ROWS), &mut caches, false)
+            .expect("initial full delta");
+        // TEST_COLS is 10: "hello world" wraps as "hello worl" / "d".
+        feed(&mut term, &mut parser, b"hello world");
+        let _ = pending_delta_for(&mut term, 1, (TEST_COLS, TEST_ROWS), &mut caches, false);
+        assert!(!caches.last_has_selection);
+
+        select_cells(&mut term, (0, 0), (0, 4));
+        assert_eq!(term.selection_to_string().as_deref(), Some("hello"));
+        let delta = pending_delta_for(&mut term, 1, (TEST_COLS, TEST_ROWS), &mut caches, false)
+            .expect("delta after setting selection");
+        assert!(
+            matches!(delta.body, DeltaBody::Full { .. }),
+            "selection change forces a full delta"
+        );
+        assert!(delta.has_selection);
+        let DeltaBody::Full { lines } = &delta.body else {
+            unreachable!();
+        };
+        let row0 = &lines[0].cells;
+        assert_eq!(row0[0].0, "h");
+        assert_eq!((row0[0].1, row0[0].2), (DEFAULT_BG, DEFAULT_FG));
+        assert_eq!((row0[4].1, row0[4].2), (DEFAULT_BG, DEFAULT_FG));
+        // The next cell is outside the selection.
+        assert_eq!((row0[5].1, row0[5].2), (DEFAULT_FG, DEFAULT_BG));
+        // Unselected rows stay untouched.
+        assert_eq!(
+            (lines[1].cells[0].1, lines[1].cells[0].2),
+            (DEFAULT_FG, DEFAULT_BG)
+        );
+        assert!(has_selection(&term));
+
+        // Clearing the selection emits a full delta with normal colors and has_selection false.
+        term.selection = None;
+        let delta = pending_delta_for(&mut term, 1, (TEST_COLS, TEST_ROWS), &mut caches, false)
+            .expect("delta after clearing selection");
+        assert!(
+            matches!(delta.body, DeltaBody::Full { .. }),
+            "clearing selection forces a full delta"
+        );
+        assert!(!delta.has_selection);
+        let DeltaBody::Full { lines } = &delta.body else {
+            unreachable!();
+        };
+        assert_eq!(
+            (lines[0].cells[0].1, lines[0].cells[0].2),
+            (DEFAULT_FG, DEFAULT_BG)
+        );
+        assert!(!has_selection(&term));
+        assert!(selection_range(&term).is_none());
+    }
+
+    #[test]
+    fn empty_selection_is_not_reported_as_has_selection() {
+        let (mut term, mut parser) = test_term();
+        let mut caches = DeltaCaches::default();
+        let _ = pending_delta_for(&mut term, 1, (TEST_COLS, TEST_ROWS), &mut caches, false)
+            .expect("initial full delta");
+        feed(&mut term, &mut parser, b"hello");
+
+        // A selection that was never extended (start anchor equals end anchor with the same
+        // side) is empty.
+        term.selection = Some(Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(0)),
+            Side::Left,
+        ));
+        assert!(term.selection.is_some());
+        assert_eq!(term.selection_to_string(), None);
+        assert!(!has_selection(&term));
+        assert!(selection_range(&term).is_none());
+        let delta = pending_delta_for(&mut term, 1, (TEST_COLS, TEST_ROWS), &mut caches, false);
+        assert!(
+            delta.is_none_or(|delta| !delta.has_selection),
+            "an empty selection must not be flagged"
+        );
+
+        // Extending it turns it into a real selection.
+        if let Some(selection) = term.selection.as_mut() {
+            selection.update(Point::new(Line(0), Column(0)), Side::Right);
+        }
+        assert_eq!(term.selection_to_string().as_deref(), Some("h"));
+        assert!(has_selection(&term));
+    }
+
+    #[test]
+    fn selection_highlight_overrides_inverse_and_wide_spacers() {
+        let colors = Colors::default();
+        let cell = Cell {
+            c: 'q',
+            fg: VteColor::Named(NamedColor::Red),
+            bg: VteColor::Named(NamedColor::Blue),
+            flags: Flags::INVERSE,
+            ..Cell::default()
+        };
+        let selected = cell_to_wire_selected(&cell, &colors, true);
+        // INVERSE swaps red/blue, the selection swap restores them so the highlight is visible.
+        assert_eq!((selected.1, selected.2), (ANSI16[1], ANSI16[4]));
+        let unselected = cell_to_wire_selected(&cell, &colors, false);
+        assert_eq!((unselected.1, unselected.2), (ANSI16[4], ANSI16[1]));
+
+        // Selecting the first half of a wide character also highlights its trailing spacer.
+        let (mut term, mut parser) = test_term();
+        feed(&mut term, &mut parser, "中a".as_bytes());
+        select_cells(&mut term, (0, 0), (0, 0));
+        let row = extract_row(&term, 0, TEST_COLS, 0);
+        assert_eq!(row.cells[0].0, "中");
+        assert_eq!(row.cells[1].0, "");
+        assert_eq!((row.cells[0].1, row.cells[0].2), (DEFAULT_BG, DEFAULT_FG));
+        assert_eq!((row.cells[1].1, row.cells[1].2), (DEFAULT_BG, DEFAULT_FG));
+        assert_eq!((row.cells[2].1, row.cells[2].2), (DEFAULT_FG, DEFAULT_BG));
     }
 }

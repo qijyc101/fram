@@ -1,338 +1,522 @@
 # fram
 
-**fram** is a cross-platform (macOS + Windows) terminal multiplexer written in Rust: a single
-binary that starts a background server (owning PTYs, shells, terminal emulators and state) and
-attaches to it with a ratatui TUI client. It is designed for working with several project folders
-at once — each folder becomes a workspace with tabs and split/floating terminal panes — with
-mouse-first controls, keyboard basics, English/Russian UI, and fully unified file paths on every
-OS.
+**fram** is a cross-platform (macOS + Windows) terminal multiplexer written in Rust: one binary
+that starts a background server owning PTYs, shells, terminal emulators, layout and persisted
+state, and attaches to it with a ratatui TUI client. It is built for working with several project
+folders at once — each folder becomes a workspace with tabs, a split-pane tree and floating
+panes — with mouse-first controls, keyboard basics, English/Russian UI and identical file paths
+on every OS.
 
-> Status: **M3** (floating panes: all three creation paths, make-floating / tile-back with the
-> shell and its content preserved, drag, resize, z-order on click, title-bar buttons, context
-> menus and persisted geometry/z-order). See [Status](#status) below for what is and is not
-> implemented yet.
+## Features
 
-## Build
+* **Workspaces** — one per project folder, with sidebar add/rename/remove/select.
+* **Tabs** — per workspace, renameable, close button / middle click, drag to reorder, `+` menu.
+* **Split tree** — panes split horizontally or vertically with draggable dividers, per-mille
+  ratios and configurable minimum pane size; each pane has an application-owned 1-cell frame
+  around the terminal content.
+* **Floating panes** — per tab, created from a pane menu / prefix binding, the tab `+` menu, or
+  the empty-workspace context menu; draggable title bar, edge/corner resize, z-order on click,
+  tile-back / close buttons, and "drop on edge" tiling.
+* **Full terminal emulation** — `alacritty_terminal` 0.26 grid per pane: alternate screen,
+  10,000 lines of scrollback, wide characters, cursor shapes, OSC title and OSC 7 cwd tracking,
+  OSC 52 clipboard store, synchronized updates (DEC 2026), bracketed paste, focus events.
+* **Mouse-first terminal handling** — generated mouse events are forwarded to applications that
+  enable mouse reporting (`DECSET 1000`/`1002`/`1003`, with SGR `1006`, UTF-8 `1005` or
+  legacy X10 encoding), with an **Alt override** that always keeps mouse input local; wheel
+  scrollback in the primary screen and alternate-scroll arrow keys in the alternate screen;
+  drag selection with highlight, auto-copy and paste.
+* **Clipboard** — selection auto-copies on release; Copy via the content menu or `prefix y`; Paste
+  via the terminal's own paste (bracketed when the application enabled it) and via the content
+  menu; OSC 52 from applications copies to the OS clipboard.
+* **Context menus everywhere** — panes, floating panes, tabs, sidebar, empty workspace, and
+  terminal content; application menus are placed so they never cover pane content.
+* **Settings screen + TOML config** — language (English / Русский), default shell, prefix key,
+  minimum pane size, sidebar width, path visibility, active/inactive border colors and close
+  behavior; saving from the UI writes `config.toml` preserving comments and applies immediately.
+* **Persistence & recovery** — debounced atomic `state.json`; detaching or losing the client
+  keeps the server and shells alive; after a crash or reboot the layout, floating geometry,
+  z-order, titles, active workspace/tab/pane and pane working directories are restored with
+  fresh shells.
+* **Localization** — all UI strings go through one small `i18n` module with complete English and
+  Russian dictionaries; switching language is live and never needs a restart.
+* Deliberately **not** included: plugins, WASM, built-in web client, themes, marketplaces,
+  network/remote sessions, agent detection, built-in editor, extra languages beyond en/ru, and
+  Linux support.
+
+## Status
+
+All milestones **M0–M4** are implemented:
+
+| Milestone | Delivered |
+| --- | --- |
+| **M0** | Cargo project, clap CLI, background server + TUI client over a local socket, PTY + emulator in one pane, full input/output, resize (SIGWINCH / ConPTY), logging, unified `~/.config/fram` paths, attach/detach. |
+| **M1** | Split tree with frames, focus/highlight, mouse resize, tabs, workspace sidebar, input routing (frame → app, content → terminal), context menus, base prefix bindings, layout engine. |
+| **M2** | Persistence (`state.json`, OSC 7 cwd, crash recovery, corrupt/old state → `.bak` + clean start), settings screen, `config.toml` comment-preserving saves, en/ru localization with live switching. |
+| **M3** | Floating panes: three creation paths, make-floating / tile-back preserving the shell and content, drag, resize, z-order, title buttons, context menus, persisted geometry/z-order. |
+| **M4** | Mouse reporting passthrough (1000/1002/1003; SGR 1006 / UTF-8 1005 / X10 fallback), Alt override, scrollback and alternate-screen wheel handling, text selection with highlight + auto-copy, Copy/Paste via content menu and `prefix y`, OSC 52 → OS clipboard, bracketed paste, focus in/out, error toasts and this README. |
+
+## Requirements
+
+* **Rust 1.88+** (edition 2024).
+* **macOS** (primary development platform) — uses Unix domain sockets, `setsid`, `/bin/zsh` or
+  `$SHELL`.
+* **Windows 10 1809+** with ConPTY — Windows Terminal is strongly recommended. Legacy `conhost`
+  may degrade (see [Platform differences and limitations](#platform-differences-and-limitations)).
+* A modern terminal emulator with SGR mouse reporting, bracketed paste and focus events
+  (macOS Terminal/iTerm2/Ghostty/Kitty/WezTerm, Windows Terminal).
+
+## Build and run
 
 ```sh
 cargo build --release
+./target/release/fram          # attach; starts the detached server on first use
+# or, for a debug build:
+cargo run
 ```
 
-Requirements: Rust 1.88+ (edition 2024). The build produces one binary, `target/release/fram`
-(`fram.exe` on Windows).
-
-## Run
-
-```sh
-cargo run                 # build (debug) and attach; starts the server on first use
-./target/release/fram     # attach (starts a detached server if none is running)
-```
-
-Inside the TUI (M3). Keys without a focused pane are dropped; prefix commands still work.
-
-| Keys | Action |
-| --- | --- |
-| *(anything else)* | sent to the shell in the focused pane (no keys are intercepted except the prefix and the settings keys) |
-| `Ctrl+b` | prefix key; press `Esc` after it to cancel |
-| `Ctrl+b` `c` | new tab |
-| `Ctrl+b` `w` | new workspace dialog (path + optional name) |
-| `Ctrl+b` `%` | split focused pane to the right |
-| `Ctrl+b` `"` | split focused pane downward |
-| `Ctrl+b` `f` | make the focused tiled pane floating; tile the focused floating pane back; create a new floating pane when no pane is focused |
-| `Ctrl+b` `x` | close focused pane |
-| `Ctrl+b` `←` `→` `↑` `↓` | focus the pane in that direction |
-| `Ctrl+b` `[` / `]` | previous / next tab (wraps around) |
-| `Ctrl+b` `1`..`9` | select a tab of the active workspace by index |
-| `Ctrl+b` `d` | detach (the server and shells keep running when `on_close = "detach"`) |
-| `Ctrl+b` `Ctrl+b` | send a literal `Ctrl+b` to the shell |
-| `F2` / `Ctrl+,` | open the settings screen |
-
-Settings screen keys: `↑`/`↓` or `Tab`/`Shift+Tab` move between fields (wrapping around),
-`←`/`→` switch toggle fields or move the text cursor, `Space` switches toggles (and inserts a
-space in text fields), and text fields support typing, paste, `Backspace`/`Delete`, `Home`/`End`
-and `Ctrl+U` to clear. `Enter` or **Save** validates the form and sends it to the server; `Esc`
-or **Cancel** closes the dialog without changing anything. A validation error stays inside the
-dialog on the offending field; a server-side save error shows an error toast and keeps the dialog
-open. After a successful save the dialog closes as soon as the server confirms the new
-configuration, and the UI language, colors, minimum sizes, sidebar width and prefix key switch
-immediately without restarting.
-
-Mouse:
-
-| Action | Effect |
-| --- | --- |
-| left click pane border or content | focus that pane; clicking content of an unfocused pane focuses it instead of reaching the shell |
-| left click floating pane header, border, content or button | focus it and raise it to the top of the floating z-order |
-| left drag floating title bar | move the pane inside the workspace (clamped to its bounds); release inside an edge band (1/8 of the shorter workspace side, at least one cell) to tile it at that edge |
-| left drag floating border / corners (bottom, left, right, top corners) | resize the pane, respecting `min_pane_width` / `min_pane_height` and the workspace bounds |
-| left click floating `[⇱]` button | tile the pane back into the split tree (beside the last tiled pane, or as the root when the tree is empty) |
-| left click floating `[×]` button | close the pane (closing the last pane of a tab replaces the tab) |
-| left click tab / workspace in the sidebar | select it and clear pane focus |
-| left click empty workspace, tab bar or sidebar | clear pane focus |
-| left drag split divider | resize the two panes (per-mille ratio, clamped by the minimum pane size) |
-| left drag a tab | reorder tabs of the active workspace |
-| middle click tab | close that tab |
-| left click `+` on the tab bar | open the menu: new tab, new floating pane |
-| right click tiled pane border | pane menu: split right, split down, make floating, rename, close |
-| right click floating pane header or border | floating pane menu: tile back, rename, close |
-| right click tab, sidebar workspace/empty area, empty workspace | open the context menu for that region; the empty-workspace menu creates a split pane or a floating pane at the click point; menus are placed so they never cover pane content (tiled or floating) |
-| right click pane content, floating button or split divider | no application menu |
-| click a toast | dismiss it |
-| left click a settings row | focus that row; toggle rows also switch their value |
-| left click **Save** / **Cancel** in a dialog | submit / cancel the dialog |
-| mouse wheel inside pane content | scroll the primary screen's scrollback by 3 lines per notch (alternate screen is forwarded only in M4) |
-
-Floating panes are created in three ways: from a tiled pane's menu (**Make floating**) or the
-`Ctrl+b` `f` prefix binding (the pane leaves the split tree and keeps its shell process and
-content), from the `+` menu or empty tab-bar menu (**New floating pane**, cascaded), and from the
-empty-workspace context menu (**New floating pane**, placed at the click point). New floating
-panes use a default size (70% of the workspace along each axis, at least the configured minimum
-pane size plus borders) and start a fresh shell. A floating pane with at least 9×2 cells shows its
-title and the `[⇱]` / `[×]` buttons on the top border; the rightmost corner cell stays a resize
-handle. Clicking anywhere on a floating pane raises it above the other floating panes; click
-ordering, position, size and the active pane are persisted.
-
-Workspace, tab and pane rename dialogs are opened from the context menus (and the workspace "New…"
-dialog from `Ctrl+b` `w`); fields support typing, paste, cursor movement, `Tab` between fields,
-`Enter` to submit and `Esc` to cancel. The settings screen is opened with `F2` or `Ctrl+,`.
+The build produces one binary (`target/release/fram`, `fram.exe` on Windows). `fram` with no
+subcommand (or `fram attach`) connects to the server for the current user, starting a detached
+server if none is running, and opens the TUI.
 
 ## CLI
 
-```sh
-fram                 # attach to the running server, starting one if needed (default command)
-fram attach          # same as above
-fram ls              # show server status: pid, version, uptime, attached client, workspaces, panes
-fram kill            # stop the server and its shells
-fram --version       # print the version
-```
-
-## Files
-
-All user files live under the same relative layout on macOS and Windows:
-`~/.config/fram/` (`%USERPROFILE%\.config\fram\` on Windows). No `~/Library/Application Support`,
-no `%APPDATA%`.
-
-| Path | Purpose |
+| Command | Description |
 | --- | --- |
-| `~/.config/fram/config.toml` | configuration (optional; read at server start, written atomically by the settings screen preserving comments) |
-| `~/.config/fram/state.json` | persisted layout, panes and active selection (atomic debounced writes; restored at server start) |
-| `~/.config/fram/state.json.bak` | previous `state.json` saved aside when it was corrupt, unreadable or had an unsupported schema version |
-| `~/.config/fram/logs/fram-server.log` | server log |
-| `~/.config/fram/logs/fram-client.log` | client log |
-| `~/.config/fram/fram.sock` | Unix socket (macOS), permissions `0600` |
-| `\\.\pipe\fram-<user>` | named pipe (Windows) |
+| `fram` | Attach to the running server, starting one if needed (same as `fram attach`). |
+| `fram attach` | Attach explicitly. |
+| `fram ls` | Print server status: pid, version, protocol, uptime, attached client, workspaces, tabs and panes. Exits with status 1 when no server is running. |
+| `fram kill` | Stop the server and terminate its shells. |
+| `fram --version` | Print the version. |
+| `fram __server` | Hidden: run the server in the foreground (used internally and by tests). |
 
-Environment variables:
+## Using fram
 
-* `FRAM_CONFIG_DIR` — overrides the config directory (used by tests and portable setups);
-* `FRAM_LOG` — tracing filter for both logs (for example `FRAM_LOG=debug`), default `info`.
+### Keyboard
 
-The config directory is created with mode `0700` on Unix. One server runs per user: a second
-server exits quietly, a second attached client is rejected with `Fatal(AlreadyAttached)`.
+All keys go to the focused pane except the prefix chord (default `Ctrl+b`) and the settings keys.
+With no focused pane, keys are dropped; prefix commands and settings still work. Clicking pane
+content, a pane frame or a floating title focuses that pane; clicking empty workspace, tab bar,
+sidebar or a tab clears focus.
+
+| Keys | Action |
+| --- | --- |
+| *(any other key)* | sent to the focused pane (Ctrl+C, Ctrl+W, Ctrl+Z, Tab, Alt+… are never intercepted) |
+| `Ctrl+b` | prefix key (configurable); press `Esc` after it to cancel |
+| `Ctrl+b` `c` | new tab in the active workspace |
+| `Ctrl+b` `w` | new workspace dialog (path + optional name) |
+| `Ctrl+b` `%` | split the focused pane to the right |
+| `Ctrl+b` `"` | split the focused pane downward |
+| `Ctrl+b` `f` | make the focused tiled pane floating; tile the focused floating pane back; create a new floating pane when no pane is focused |
+| `Ctrl+b` `x` | close the focused pane |
+| `Ctrl+b` `←` `→` `↑` `↓` | focus the pane in that direction |
+| `Ctrl+b` `[` / `]` | previous / next tab (wraps around) |
+| `Ctrl+b` `1`…`9` | select a tab of the active workspace by index |
+| `Ctrl+b` `y` | copy the focused pane's current text selection (server answers with a "Nothing selected" toast when there is none) |
+| `Ctrl+b` `d` | detach (server and shells keep running when `on_close = "detach"`) |
+| `Ctrl+b` `Ctrl+b` | send the prefix chord literally to the pane |
+| `F2` or `Ctrl+,` | open the settings screen |
+
+Second keys after the prefix do not accept Ctrl/Alt/Super; Shift is ignored for character keys
+(so `%`, `"` and uppercase letters work on any layout). Unknown prefix keys show a localized
+info toast.
+
+The terminal paste shortcut of your terminal emulator arrives as a paste event: fram sends it to
+the focused pane, wrapping it in `ESC[200~ … ESC[201~` when the application enabled bracketed
+paste (DECSET 2004), otherwise converting newlines to carriage returns. Inside open dialogs,
+paste goes to the active text field.
+
+### Mouse
+
+| Action | Effect |
+| --- | --- |
+| left click pane border, floating header, floating content or button | focus the pane; floating panes are raised to the top of the z-order |
+| left click floating `[⇱]` button | tile the pane back into the split tree |
+| left click floating `[×]` button | close the pane (closing the last pane of a tab replaces the tab) |
+| left drag floating title bar | move the pane (clamped to the workspace); release inside an edge band to tile it at that edge |
+| left drag floating border / corner | resize within `min_pane_width` / `min_pane_height` and workspace bounds |
+| left click tab / sidebar workspace | select it and clear pane focus |
+| left click empty workspace, tab bar or sidebar | clear pane focus |
+| left drag split divider | resize the two adjacent panes (per-mille ratio, minimum pane sizes enforced) |
+| left drag a tab | reorder tabs in the active workspace |
+| middle click tab | close that tab |
+| left click `+` on the tab bar | menu: new tab, new floating pane |
+| right click tiled pane border | pane menu: split right, split down, make floating, rename…, close pane |
+| right click floating header or border | floating pane menu: tile back, rename…, close pane |
+| right click tab, sidebar workspace/empty area, empty workspace | context menu for that region; the empty-workspace menu creates a split pane or a floating pane at the click point; menus never cover pane content |
+| right click pane content | **content menu** (Copy / Paste) when the event is terminal-local (mouse reporting off or Alt held); otherwise forwarded to the application inside the pane |
+| click a toast | dismiss it |
+| left click a settings row / dialog button | focus/toggle the row; activate the button |
+
+#### Mouse routing inside pane content
+
+Pane frames, floating title bars, split dividers, tabs, the sidebar and empty workspace belong
+to fram. Everything inside a pane's content rectangle belongs to the terminal application:
+
+* **Mouse reporting enabled** (the inner application turned on `DECSET 1000`, `1002` or `1003`):
+  clicks, drags, motion, wheel and right clicks are encoded and written to the pane's PTY.
+
+  | Reporting mode | Events sent |
+  | --- | --- |
+  | `1000` (click) | press, release and wheel (all buttons) |
+  | `1002` (drag) | above + drag with the held button |
+  | `1003` (motion) | above + pointer motion without a button |
+
+  Encodings, in priority order: **SGR `1006`** (`ESC [ < Cb ; x ; y M` press/drag/move/wheel,
+  final `m` for release; `x`/`y` are 1-based content-local cell coordinates), **UTF-8 `1005`**
+  (`ESC [ M` + button byte + UTF-8 codepoints `x+32`, `y+32`), otherwise **legacy X10**
+  (`ESC [ M` + `Cb+32`, `min(x,223)+32`, `min(y,223)+32`; release is button code `3`,
+  regardless of the button). Button codes: left 0, middle 1, right 2, wheel up 64, down 65,
+  left 66, right 67; motion adds 32; modifiers add Shift 4, Alt 8, Ctrl 16 (Super is ignored).
+  `DECSET 1001` is not tracked by the emulator (applications should use 1000/1002/1003);
+  `DECSET 1015` (urxvt) is not supported by `alacritty_terminal` 0.26 and applications that
+  enable it without 1006/1005 fall back to the legacy X10 encoding. The kitty keyboard protocol
+  is never emitted.
+* **Alt override**: holding **Alt** while clicking, dragging, moving or using the wheel inside
+  pane content makes the event terminal-local — it is never forwarded to the inner application.
+  On macOS, whether Option/Alt is reported in mouse events depends on the terminal emulator
+  (iTerm2, Kitty, WezTerm, Ghostty and Windows Terminal report it; Terminal.app may not, and
+  Option may also be used for character composition depending on its "Option as Meta" setting).
+* **Wheel**:
+  * primary screen (local): scrolls the scrollback history by 3 lines per notch;
+  * alternate screen, event local: if the application enabled alternate scroll (`DECSET 1007`),
+    three arrow keys per notch are written to the PTY (`ESC [ A`/`ESC [ B`, or `ESC O A`/
+    `ESC O B` while application cursor keys `DECCKM` are active); otherwise the wheel is ignored;
+  * alternate screen with mouse reporting on (and no Alt): the wheel is forwarded as mouse
+    buttons 64/65/66/67 like any other reporting event.
+* **Selection** (local): press starts an anchor and clears the pane's previous selection; drag
+  extends a simple linear selection between the anchor and the pointer (clamped to the pane
+  content, also across scrollback while scrolled back); release finalizes it. Selected cells are
+  drawn with foreground and background swapped (after `INVERSE` handling). A **plain click
+  without dragging only clears the selection**. Selecting while scrolled back keeps the
+  selection attached to the history lines. Typing into the pane clears its selection.
+  * **Auto-copy**: on release, a non-empty selection is sent to the client and written to the OS
+    clipboard (`arboard`, text only).
+  * **Copy** is also available from the **content menu** (enabled only while the pane has a
+    selection) and with `prefix y`.
+  * **Paste** is available from the **content menu** (reads the OS clipboard and sends it to that
+    pane with the same bracketed-paste/CR rules as terminal paste). An empty clipboard shows an
+    "Clipboard is empty" info toast; clipboard failures show a localized error toast.
+  * The content menu opens on **right click in pane content only when the event is local**
+    (mouse reporting off or Alt held). Right click while reporting is on belongs to the inner
+    application and is forwarded. Horizontal wheel and pointer motion outside `1003` are not
+    sent to applications.
+* **Clipboard from applications**: `OSC 52` clipboard *store* requests are decoded by the
+  emulator and forwarded to the attached client, which sets the OS clipboard (a failure shows an
+  error toast). `OSC 52` *load* (reading the clipboard) is not answered.
+* **Focus events**: when the application enabled `DECSET 1004`, client focus gained/lost sends
+  `ESC [ I` / `ESC [ O` to the focused pane (focus changes are not reported while a dialog is
+  open).
+
+### Dialogs and settings screen
+
+Workspace, tab and pane rename dialogs and the new-workspace dialog have text fields with typing,
+paste, cursor movement, `Tab` to switch fields, `Enter` to submit and `Esc` to cancel; invalid
+input shows a localized message next to the field and keeps the dialog open.
+
+The settings screen (`F2` / `Ctrl+,`) edits:
+
+| Field | Default | Range / values |
+| --- | --- | --- |
+| Interface language | `en` | English / Русский (applied immediately) |
+| Default shell | *(platform default)* | program path/name; empty = platform default |
+| Prefix key | `C-b` | chord such as `C-a`, `A-Space` |
+| Min pane width | `20` | integer `4..=200` cells |
+| Min pane height | `5` | integer `2..=100` cells |
+| Sidebar width | `24` | integer `8..=80` cells |
+| Show workspace paths | Yes | Yes / No |
+| Active border color | `cyan` | color name or `#rrggbb` |
+| Inactive border color | `darkgray` | color name or `#rrggbb` |
+| On close | Detach | Detach / Quit server |
+
+Settings keys: `↑`/`↓` or `Tab`/`Shift+Tab` move between fields (wrapping), `←`/`→` change
+toggles or move the text cursor, `Space` toggles (or inserts a space in text fields), text fields
+support typing, paste, `Backspace`/`Delete`, `Home`/`End` and `Ctrl+U`; `Enter` or **Save**
+validates and sends the configuration, `Esc` or **Cancel** closes without changes. After the
+server confirms the save, the dialog closes and language, colors, minimum sizes, sidebar width
+and prefix switch live. A server-side save failure shows an error toast and keeps the dialog
+open.
+
+### Workspaces, tabs, panes and floating panes
+
+* **Workspaces** are added from the sidebar empty-area menu (**Add workspace…**) or `Ctrl+b w`,
+  renamed/removed from the sidebar item menu. Removing the last workspace creates a default one
+  in the home directory.
+* **Tabs** are created with `+` → **New tab** or `Ctrl+b c`, renamed/closed from their context
+  menu or close glyph, reordered by dragging, selected with `Ctrl+b [`/`]` or `Ctrl+b 1..9`.
+  Closing the last pane of a tab replaces the tab; closing the last tab replaces the workspace.
+* **Splits** are created from the pane border menu (**Split right** / **Split down**), the
+  empty-workspace menu, or `Ctrl+b %` / `"`; dividers resize by drag.
+* **Floating panes** can be created three ways: from a tiled pane's menu or `Ctrl+b f`
+  (**Make floating**, keeping the shell process and screen content), from the `+`/tab-bar menu
+  (**New floating pane**, cascaded), or from the empty-workspace context menu (at the click
+  point, with optional cwd). They show a title and `[⇱]`/`[×]` buttons when at least 9×2 cells
+  wide, sit above the tiled grid in z-order, and can be moved, resized, raised, tiled back
+  (menu, button, `Ctrl+b f`, or by dropping on a workspace edge) or closed.
 
 ## Configuration
 
-`config.toml` is optional; every key is optional and missing keys fall back to the defaults.
-The settings screen (`F2` / `Ctrl+,`) edits all of these keys and writes the file atomically
-(`config.toml.tmp` in the same directory, synced, then renamed) while keeping existing comments
-(header, inline and trailing), key order and unknown keys. Keys missing from an existing file are
-appended with their values; if the file is missing or is not valid TOML it is created/replaced
-from the built-in commented template. Invalid values are sanitized to the nearest valid value or
-the default (for example out-of-range numbers are clamped, invalid colors and chords reset) and the
-adjustments are reported in the session view's configuration warning and the server log.
+`config.toml` is optional; every key is optional and missing keys use the defaults. The settings
+screen edits all keys and writes the file atomically (temp file in the same directory, sync,
+rename) while preserving comments (header, inline, trailing), key order and unknown keys. Keys
+missing from an existing file are appended; a missing or syntactically invalid file is
+created/replaced from the built-in commented template. Invalid values are sanitized (clamped
+numbers, invalid colors/chords reset to defaults; a shell containing NUL resets to the platform
+default) with warnings logged and shown in the session view's configuration warning. Configuration
+is read by the server at start; changes from the settings screen are applied live and persisted.
+
+```toml
+# Interface language: "en" or "ru"
+# language = "en"
+
+# Default shell program. An empty string uses the platform default shell.
+# default_shell = ""
+
+# Prefix key chord, for example "C-b" (Ctrl+b), "C-a", "A-Space".
+# prefix = "C-b"
+
+# Minimum size of a terminal pane (in cells).
+# min_pane_width = 20
+# min_pane_height = 5
+
+# Width of the workspaces sidebar (in cells).
+# sidebar_width = 24
+
+# Show workspace paths in the sidebar.
+# show_paths = true
+
+# Border colors of the focused and unfocused panes (color name or "#RRGGBB").
+# active_border = "cyan"
+# inactive_border = "darkgray"
+
+# What happens when the client closes: "detach" keeps the server running, "quit" stops it.
+# on_close = "detach"
+```
 
 | Key | Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `language` | `"en"` or `"ru"` | `"en"` | interface language, applied immediately after saving |
-| `default_shell` | program string; `""` = platform default | `""` | shell used for new and restored panes |
-| `prefix` | prefix chord such as `"C-b"`, `"C-a"`, `"A-Space"` | `"C-b"` | prefix key (`C-`/`Ctrl-`, `A-`/`Alt-`, `S-`/`Shift-` modifiers followed by a key name or character) |
-| `min_pane_width` | integer `4..=200` (cells) | `20` | minimum size of a terminal pane |
-| `min_pane_height` | integer `2..=100` (cells) | `5` | minimum size of a terminal pane |
-| `sidebar_width` | integer `8..=80` (cells) | `24` | width of the workspaces sidebar (hidden below 40 total columns) |
+| `default_shell` | program string; `""` = platform default | `""` | shell used for new and restored panes (no extra arguments are added for a configured shell) |
+| `prefix` | chord, e.g. `"C-b"`, `"C-a"`, `"A-Space"` | `"C-b"` | prefix key |
+| `min_pane_width` | integer `4..=200` (cells) | `20` | minimum width of a terminal pane |
+| `min_pane_height` | integer `2..=100` (cells) | `5` | minimum height of a terminal pane |
+| `sidebar_width` | integer `8..=80` (cells) | `24` | sidebar width (the sidebar is hidden below 40 total columns) |
 | `show_paths` | `true` / `false` | `true` | show workspace paths in the sidebar |
-| `active_border` | color name or `"#RRGGBB"` | `"cyan"` | border color of the focused pane |
-| `inactive_border` | color name or `"#RRGGBB"` | `"darkgray"` | border color of unfocused panes |
-| `on_close` | `"detach"` or `"quit"` | `"detach"` | what happens to the server when the last client closes or detaches |
+| `active_border` | color name or `"#rrggbb"` | `"cyan"` | border color of the focused pane |
+| `inactive_border` | color name or `"#rrggbb"` | `"darkgray"` | border color of unfocused panes |
+| `on_close` | `"detach"` or `"quit"` | `"detach"` | what happens to the server when the client detaches, closes or loses its connection |
 
-Color names are the 16 classic xterm names (`black`, `red`, `green`, `yellow`, `blue`, `magenta`,
-`cyan`, `gray`/`grey`, `darkgray`/`darkgrey`, `lightred`, `lightgreen`, `lightyellow`,
-`lightblue`, `lightmagenta`, `lightcyan`, `white`), case-insensitive; hex colors are `#rrggbb`
-(no short `#rgb` form).
+**Chord syntax**: zero or more modifiers `C`/`Ctrl`, `A`/`Alt`, `S`/`Shift` (case-insensitive)
+separated by `-`, followed by one character (`b`, `,`, `%`, …) or a key name: `Space`, `Tab`,
+`BackTab`, `Enter`/`Return`, `Esc`/`Escape`, `Backspace`, `Up`, `Down`, `Left`, `Right`, `Home`,
+`End`, `PageUp`, `PageDown`, `Insert`, `Delete`, `F1`…`F12`.
+
+**Color names** (case-insensitive): `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`,
+`gray`/`grey`, `darkgray`/`darkgrey`, `lightred`, `lightgreen`, `lightyellow`, `lightblue`,
+`lightmagenta`, `lightcyan`, `white`. Hex colors are `#rrggbb` (no short `#rgb` form).
+
+## Files and paths
+
+All user files live in the same relative layout on macOS and Windows:
+
+* macOS: `~/.config/fram/` (`$HOME`)
+* Windows: `%USERPROFILE%\.config\fram\`
+
+No `~/Library/Application Support`, no `%APPDATA%`.
+
+| Path | Purpose |
+| --- | --- |
+| `~/.config/fram/config.toml` | configuration (optional; atomic, comment-preserving saves from the settings screen) |
+| `~/.config/fram/state.json` | persisted layout, panes, floating geometry/z-order and active selection (atomic, debounced writes) |
+| `~/.config/fram/state.json.bak` | previous `state.json` moved aside when it was corrupt, unreadable or had an unsupported schema version |
+| `~/.config/fram/logs/fram-server.log` | server log (`tracing`) |
+| `~/.config/fram/logs/fram-client.log` | client log (`tracing`) |
+| `~/.config/fram/fram.sock` | Unix socket (macOS), mode `0600` |
+| `\\.\pipe\fram-<user>` | named pipe (Windows) |
+
+The config directory is created with mode `0700` on Unix. Environment variables:
+
+* `FRAM_CONFIG_DIR` — overrides the config directory (used by tests and portable setups);
+* `FRAM_LOG` — tracing filter for both logs (e.g. `FRAM_LOG=debug`), default `info`.
+
+One server runs per user: on Unix the socket file plus a liveness probe is the lock (a stale
+socket left by a crashed server is removed automatically); on Windows the mutex
+`Local\fram-server-<user>` is the lock. A second `fram __server` exits quietly; a second attached
+client is rejected with a localized `AlreadyAttached` fatal error.
 
 ## Persistence and recovery
 
-The server owns all state and keeps it in `state.json` (schema version `1`): workspaces (id, name,
-path), tabs (id, title, split tree with per-mille ratios, pane metadata, active pane), per-pane
-metadata (saved `cwd`, optional explicit `argv`, title), floating panes (pane id, workspace-relative
-`x`/`y`/`w`/`h` and stacking `z`), active workspace, active tab and active pane. Every mutation
-marks the state dirty and triggers an atomic write (serialize to a temp file in the same directory,
-sync, rename) after a short debounce (~500 ms). Detaching or shutting down flushes the pending state
-immediately, and a clean shutdown writes it before terminating the shells.
+The server owns all state and serializes it to `state.json` (schema version `1`): workspaces (id,
+name, path), tabs (id, title, split tree with per-mille ratios, pane metadata, active pane),
+per-pane metadata (saved `cwd`, optional explicit `argv`, title), floating panes (pane id,
+workspace-relative `x`/`y`/`w`/`h`, stacking `z`), active workspace, active tab and active pane.
+Every mutation marks the state dirty and schedules an atomic write (temp file in the same
+directory, sync, rename) after a ~500 ms debounce. Detach and shutdown flush pending state
+immediately; a clean shutdown writes it before terminating the shells.
 
-Lifecycle guarantees:
+Two levels of survival:
 
-* **Client closed or connection lost** — the server and shells keep running with the detach policy
-  `on_close = "detach"` (the default); a later attach returns everything as it was. With
-  `on_close = "quit"`, the server flushes `state.json`, terminates the panes and exits on detach
-  or connection loss. `Command::Quit`, `fram kill`, signals and the settings' `on_close` follow
-  the same state-saving path.
-* **Server killed / computer restarted** — on the next start (for example after `SIGKILL`) the
-  state is loaded and each persisted pane gets a fresh shell in its saved `cwd`. If that directory
-  no longer exists the workspace directory is used, then the home directory. A pane with an
-  explicit `argv` falls back to the default shell (clearing `argv`) if its program cannot start.
-  Restored workspaces, tabs, split trees, floating panes (position, size and z-order), titles,
-  active workspace/tab/pane and ids match the saved state; old processes are naturally not alive.
-* **Corrupt, unreadable or old state** — invalid JSON, a read error or an unsupported
-  `schema_version` never crashes the server: the file is moved aside to `state.json.bak`, a clean
-  default single-workspace state is started, a warning is logged and a localized warning toast is
-  shown on attach. Repairable invariant violations (duplicate/out-of-range ids, invalid active
-  selections, missing pane references, empty split nodes, out-of-range floating geometry or
-  z-order, empty workspace list) are repaired in place, logged, reported in a localized warning
-  toast, and the repaired state is persisted again — no backup is made for repairable states.
-* **Working directory tracking** — fram sniffs OSC 7 (`ESC ] 7 ; file://<host>/<path>` terminated
-  by BEL or `ESC \`) from pane output, percent-decodes the path, updates the pane's saved `cwd`
-  and marks state dirty; the update is written on the next debounce. Prompts should emit OSC 7
-  after each command so recovery uses the shell's current directory:
+1. **Client closed / connection lost** — with `on_close = "detach"` (the default) the server,
+   PTYs and shells keep running; the next attach gets a snapshot with everything as it was.
+   With `on_close = "quit"` the server flushes `state.json`, terminates the panes and exits.
+   `Command::Quit`, `fram kill`, termination signals and the settings' `on_close` follow the same
+   state-saving path.
+2. **Server killed / computer restarted** — at the next start the saved state is loaded and each
+   pane gets a fresh shell in its saved `cwd`. If that directory no longer exists the workspace
+   directory is used, then the home directory. A pane with an explicit `argv` whose program fails
+   to start falls back to the default shell with `argv` cleared. Workspaces, tabs, split trees,
+   floating panes (geometry and z-order), titles, active workspace/tab/pane and ids match the
+   saved state; the old processes are naturally gone.
 
-  zsh (`~/.zshrc`):
+Corrupt, unreadable or outdated state never crashes the server: invalid JSON, a read error or an
+unsupported `schema_version` moves the file aside to `state.json.bak`, starts a clean default
+single-workspace state, logs a warning and shows a localized warning toast on attach. Repairable
+invariant violations (duplicate/out-of-range ids, invalid active selections, missing pane
+references, empty split nodes, out-of-range floating geometry or z-order, empty workspace list)
+are repaired in place, logged and reported with a localized warning toast, and the repaired
+state is persisted again (no backup is made for repairable states).
 
-  ```zsh
-  autoload -Uz add-zsh-hook
-  _fram_osc7() { printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "$PWD" }
-  add-zsh-hook precmd _fram_osc7
-  add-zsh-hook chpwd _fram_osc7
-  ```
+### Working-directory tracking (OSC 7)
 
-  bash (`~/.bashrc`):
+fram sniffs OSC 7 (`ESC ] 7 ; file://<host>/<path>`, BEL or ST terminated) from pane output,
+percent-decodes the path (including Windows drive paths `/C:/...` → `C:\...`), updates the pane's
+saved `cwd` and marks the state dirty. Shell integration is opt-in; add one of these snippets so
+recovery opens panes in the shell's current directory:
 
-  ```bash
-  _fram_osc7() { printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "$PWD"; }
-  PROMPT_COMMAND="_fram_osc7${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
-  ```
+zsh (`~/.zshrc`):
 
-  PowerShell (`$PROFILE`, Windows):
+```zsh
+autoload -Uz add-zsh-hook
+_fram_osc7() { printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "$PWD" }
+add-zsh-hook precmd _fram_osc7
+add-zsh-hook chpwd _fram_osc7
+```
 
-  ```powershell
-  function Set-FramOsc7 {
-      $esc = [char]27; $bel = [char]7
-      $path = "/" + ($PWD.Path -replace '\\', '/' -replace ' ', '%20')
-      [Console]::Write("$esc]7;file://$env:COMPUTERNAME$path$bel")
-  }
-  $global:__fram_original_prompt = $function:prompt
-  function global:prompt { Set-FramOsc7; & $global:__fram_original_prompt }
-  ```
+bash (`~/.bashrc`):
 
-  Without shell integration the pane's saved cwd stays at the directory it was started in (or the
-  last OSC 7 value reported by a program running in it).
+```bash
+_fram_osc7() { printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "$PWD"; }
+PROMPT_COMMAND="_fram_osc7${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+```
 
-## Status
+PowerShell (`$PROFILE`, Windows):
 
-Implemented through **M3**:
+```powershell
+function Set-FramOsc7 {
+    $esc = [char]27; $bel = [char]7
+    $path = "/" + ($PWD.Path -replace '\\', '/' -replace ' ', '%20')
+    [Console]::Write("$esc]7;file://$env:COMPUTERNAME$path$bel")
+}
+$global:__fram_original_prompt = $function:prompt
+function global:prompt { Set-FramOsc7; & $global:__fram_original_prompt }
+```
 
-* Cargo project (library + binary), clap CLI (`attach` default, `ls`, `kill`, hidden `__server`).
-* Background server (`setsid` on macOS; `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP |
-  CREATE_NO_WINDOW` on Windows) with a single-instance lock, local socket, and graceful shutdown
-  on `fram kill`, `Command::Quit`, SIGINT/SIGTERM/SIGHUP (Ctrl+C on Windows) and `on_close = "quit"`.
-* NDJSON protocol (`protocol` module) with a versioned `Hello`/`Welcome` handshake, snapshot +
-  incremental pane deltas, `SessionView` updates carrying the computed layout, toasts and status
-  queries.
-* **M0 foundation**: PTY + `alacritty_terminal` 0.26 emulation rendered with ratatui 0.30 /
-  crossterm 0.29 (alternate screen, raw mode, bracketed paste, focus events, mouse capture),
-  full keyboard/paste I/O, cursor and mode rendering, xterm key encoding, wide-character and
-  scrollback display-offset handling, synchronized-update buffering, client resize forwarding to
-  the emulated grid and PTY (SIGWINCH on Unix, ConPTY resize on Windows), detach/reattach with
-  the shell and screen state preserved, `tracing` logs to `logs/fram-server.log` and
-  `logs/fram-client.log`, `config.toml` read at server start (invalid values sanitized; warnings
-  logged).
-* **M1 layout**: pure layout engine shared by server and client (`layout` module):
-  workspace sidebar (hides below 40 columns, shows name + optional path from `show_paths`,
-  windowed around the active workspace), tab bar (title or active-pane title, active highlight,
-  close glyph, `+` button), split tree of tiled panes with one application-owned cell of frame
-  around each terminal content area, per-mille split ratios clamped by `min_pane_width` /
-  `min_pane_height`, draggable divider bands, tab item windows and hit-testing.
-* **M1 server**: workspaces (add with validated directory, remove, rename, select), tabs (new,
-  close, select, rename), panes (split horizontally/vertically, close, rename, focus by
-  direction or id); closing the last tab or last pane creates a fresh replacement; removing the
-  last workspace creates a default workspace in the home directory; every visible pane's PTY is
-  resized to its content rectangle; mouse focus-first clicks, clearing focus on empty chrome
-  clicks, divider drag resizing, tab reorder drag, middle-click tab close, primary-screen wheel
-  scrollback.
-* **M1 client**: renders sidebar, tabs, pane frames (active pane accent border from
-  `active_border`, inactive from `inactive_border`), pane titles (custom → OSC title → default;
-  `(exited)` suffix after shell exit) and pane content; routes input per region (frame/chrome to
-  the app, content to the terminal; application mouse reporting arrives in M4); prefix state
-  machine with the bindings above; client-side context menus (pane border, tab, `+`, tab-bar
-  empty area, sidebar item, sidebar empty area, empty workspace) placed to avoid pane content;
-  modal dialogs for new workspace and workspace/tab/pane rename with validation and mouse button
-  support; leveled toasts (info/warn 4 s, error 8 s) clickable to dismiss.
-* **M2 persistence**: `state.json` atomic debounced writes and flushes on detach/shutdown;
-  startup restore of workspaces, tabs, split trees, pane metadata, active selections and ids with
-  a fresh shell per pane in its saved cwd; OSC 7 cwd tracking; recovery from corrupt/old state via
-  `state.json.bak` + warning toast, in-place repair of invariant violations, and missing-cwd /
-  failing-argv fallbacks; `on_close` detach/quit behavior for explicit detach and connection loss.
-* **M2 settings and localization**: modal settings screen (`F2` / `Ctrl+,`) editing language,
-  default shell, prefix, minimum pane width/height, sidebar width, show-paths, active/inactive
-  border colors and on-close behavior, with adjacent localized validation errors, mouse and
-  keyboard operation; saving writes `config.toml` atomically preserving comments, key order and
-  unknown keys (built-in template fallback for missing/invalid files), sanitizes invalid values,
-  applies the new configuration immediately (language, theme, prefix, layout) and shows a
-  localized confirmation toast; all UI strings go through the `i18n` module with complete,
-  key-identical English and Russian tables and live language switching without restart.
-* **M3 floating panes**: per-tab floating panes rendered above the tiled grid in ascending z-order
-  with an application-owned 1-cell frame, title (custom → OSC → default, `(exited)` suffix),
-  active/inactive border colors, `[⇱]` tile-back and `[×]` close buttons and full terminal
-  content/cursor; geometry is stored workspace-relative and clamped non-destructively for display
-  (minimum pane size, workspace bounds, tiny workspaces). Creation from the tiled pane menu or
-  `Ctrl+b` `f` (**Make floating**, preserving the pane's shell process and screen content),
-  **New floating pane** in the `+`/tab-bar menus (cascaded) and the empty-workspace menu (at the
-  click point, with optional cwd); **Tile back** from the menu, the `[⇱]` button or the `Ctrl+b`
-  `f` toggle inserts beside the last tiled leaf (or at a workspace edge when a floating pane is
-  dropped on an edge band); closing the last pane of a tab creates a replacement tab. Header drag
-  moves the pane, border/corner drag resizes it (minimum outer size and workspace limits), left
-  clicks raise it to the top of the z-order and focus it, and right clicks on the header/border open
-  the floating pane menu (tile back, rename, close). Geometry, z-order and the active pane are
-  persisted in `state.json` and restored after a crash/restart.
+Without shell integration the saved cwd stays at the directory the pane started in (or the last
+value reported by a program running inside it).
 
-Not implemented yet (later milestones):
+## Platform implementations
 
-* **M4** — forwarding mouse events to applications that enabled mouse reporting (with the Alt
-  override), selection/copy-paste, alternate-screen wheel handling and polish.
-* No status bar, themes, plugins, network or additional languages beyond English/Russian.
+All logic (model, layout, rendering, input, protocol, state, settings, localization, terminal
+extraction, mouse encoding, clipboard glue) is shared code without OS `cfg`s. Only thin adapters
+in `src/platform/` differ:
 
-## Platform notes
+| Concern | macOS (`platform::unix`) | Windows (`platform::windows`) |
+| --- | --- | --- |
+| Spawn detached server | `fork` + `setsid` via `pre_exec`, then exec the current binary with `__server` | `CreateProcess` with `DETACHED_PROCESS \| CREATE_NEW_PROCESS_GROUP \| CREATE_NO_WINDOW` |
+| Local socket | Unix domain socket `~/.config/fram/fram.sock`, mode `0600`; stale-socket probe + removal | Named pipe `\\.\pipe\fram-<user>`; session-local mutex `Local\fram-server-<user>` as single-instance lock |
+| PTY and default shell | `portable-pty` fork/exec in a new session; shell from `$SHELL` or `/bin/zsh` | `portable-pty` ConPTY; `pwsh.exe` if found in `PATH`, else `powershell.exe` (both `-NoLogo`), else `cmd.exe` |
+| Resize | PTY resize delivers SIGWINCH; emulator grid resized | ConPTY re-resize; emulator grid resized |
+| Terminate pane | `SIGHUP` to the pane's process group + child killer; wait for exit with timeout | child/ConPTY killer; wait for exit with timeout |
+| Home directory | `$HOME` | `%USERPROFILE%` |
+| Permissions | config dir `0700`, socket `0600` | per-user profile and pipe namespace are already user-scoped |
 
-* **macOS**: the first workspace is the server's working directory; default shell is `$SHELL` or
-  `/bin/zsh`. The socket is `~/.config/fram/fram.sock` (mode `0600`); a stale socket left by a
-  crashed server is detected and removed automatically. Restored shells start in saved pane cwds
-  (falling back to the workspace path, then home) with the same shell integration as above.
-* **Windows**: local socket is the named pipe `\\.\pipe\fram-<user>`; the single-instance lock is
-  the mutex `Local\fram-server-<user>`; PTYs use ConPTY via `portable-pty`. Default shell is
-  `pwsh.exe` if found in `PATH`, otherwise `powershell.exe`, otherwise `cmd.exe` (with `-NoLogo`
-  for PowerShell). OSC 7 paths `/C:/...` are mapped to `C:\...`. Full ANSI/mouse support requires
-  Windows Terminal or a modern console with virtual terminal processing; legacy `conhost` may
-  degrade.
-* **Linux** is not a supported target.
+## Platform differences and limitations
+
+* **Legacy Windows console (`conhost`)**: full ANSI/VT, SGR mouse reporting and bracketed paste
+  need virtual terminal processing, which is reliable in **Windows Terminal** and modern
+  consoles. In legacy `conhost` rendering or mouse input may degrade; use Windows Terminal.
+* **Windows verification**: in this development environment the Windows target is verified by
+  cross-compilation (`cargo check` and `cargo clippy` for `x86_64-pc-windows-msvc`); the Windows
+  binary has not been executed on a Windows machine here. macOS is exercised natively, including
+  the real-binary smoke tests.
+* **Mouse protocol 1015** (urxvt) is not parsed by `alacritty_terminal` 0.26. Applications that
+  request only 1015 without SGR (1006) or UTF-8 (1005) receive the legacy X10 encoding instead
+  (1-based coordinates capped at 223, release code 3). SGR is preferred whenever 1006 is on;
+  1005 is used only when 1006 is off.
+* **Kitty keyboard protocol** is not tracked or emitted; keys use classic xterm encodings.
+* **Single client per server**: a second `fram attach` while a client is attached is rejected
+  with a localized `Another client is already attached` error; detach first or run `fram ls`.
+* **OSC 52 is copy-only** for applications: clipboard *store* reaches the OS clipboard, clipboard
+  *load* (query) is ignored. The client uses the `arboard` crate with text-only, default features
+  disabled (no image support).
+* **OSC 7 shell integration is opt-in** (snippets above); without it cwd tracking only follows
+  what programs report.
+* **macOS Option key**: Alt-click/drag is the mouse override; some terminal emulators use Option
+  for character composition or do not include Alt in mouse events (notably Terminal.app), in
+  which case the override may be unavailable in that terminal.
+* **Selection** is a simple linear character selection (no word/line/block modes); selected cells
+  are highlighted by swapping colors, and a drag that stays within one cell selects that single
+  character. Copy/Paste is plain text (no HTML/RTF/image clipboard formats).
+* **Scrollback** is limited to 10,000 lines per pane; synchronized output (DEC 2026) is buffered
+  until the application's end marker or a short timeout.
+* **Linux is not a supported target.** No status bar, themes, plugins, WASM, web client,
+  network/remote sessions, built-in editor, agent detection, or languages other than English and
+  Russian.
+* **Config `default_shell`** is a program path/name only; extra arguments are not supported.
+  A pane's explicit `argv` (persisted state) is run as-is.
+* **CLI output** (`fram ls`, errors before the TUI starts) is English; all TUI strings are
+  localized.
 
 ## Development
+
+Module map (roughly):
+
+| Module | Responsibility |
+| --- | --- |
+| `src/model/` | persisted model types, tree/floating operations, state repair/serialization |
+| `src/layout/` | pure layout engine: sidebar, tabs, split tree, floating panes, hit-testing, menu placement |
+| `src/protocol/` | versioned NDJSON framing and wire types (snapshot, views, pane deltas, commands, input events) |
+| `src/input/` | key chords, xterm key encoding, prefix state machine, mouse conversion + mouse-report encoding, routing |
+| `src/terminal/` | PTY runtime, `alacritty_terminal` extraction (cells, cursor, modes, selection highlight, deltas), OSC 7 sniffer |
+| `src/server/` | core actor: connections, commands, input routing, mouse/selection handling, persistence scheduler, status |
+| `src/client/` | TUI: app state, rendering, terminal view, dialogs, settings, menus, overlays, clipboard adapter |
+| `src/platform/` | thin Unix/Windows adapters (see above) |
+| `src/config.rs`, `src/i18n.rs`, `src/theme.rs`, `src/paths.rs`, `src/cli.rs` | configuration, en/ru dictionaries, color parsing, paths, CLI |
+
+Checks:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
+cargo build
+
+# Windows cross-check (target x86_64-pc-windows-msvc must be installed)
+cargo check --target x86_64-pc-windows-msvc --all-targets
+cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 ```
 
-Tests include unit tests for model operations and state serialization/recovery and repair, atomic
-persistence and the debounce scheduler, config loading/sanitizing and comment-preserving saves,
-OSC 7 parsing, the layout engine and hit-testing, menu placement and dialogs, settings form
-validation and the settings dialog flows, prefix/input routing, protocol framing, terminal
-extraction and client state, plus end-to-end smoke tests (`tests/server_smoke.rs`, Unix only)
-that drive the real binary through a real PTY and socket: M0 attach, paste/typing, resize,
-detach/reattach, status, kill; M1 layout geometry, splits/focus/paste targeting, divider drag,
-tabs, workspaces, dialogs' server commands, mouse focus/selection, status and error toasts; M2
-state persistence with OSC 7 restore after `SIGKILL`, settings/config saves preserving comments
-and applying immediately, `on_close` detach/quit behavior (including abrupt disconnect), and
-corrupt/old/repaired state recovery; M3 floating pane creation (make floating / tile back with
-the same shell process and content, click-point and cascaded new floating panes with fresh
-shells), header drag, edge/corner resize, z-order raises on click, tile-back and close buttons,
-header drag to a workspace edge tiling at that edge, closing the only floating pane replacing
-the tab, and geometry/z-order/active-pane persistence across a `SIGKILL` restart.
+Crate lints deny `unwrap`/`expect`/`panic` in non-test code; user data never panics. Errors are
+logged with `tracing` and surfaced as localized toasts where a client is attached.
+
+Tests:
+
+* **Unit tests** cover the layout engine and hit-testing, menu placement, model ops and state
+  persistence/migration/repair, config parsing/sanitizing/comment-preserving saves, OSC 7 parsing,
+  keyboard/paste/focus encoding, prefix machine, mouse encoding matrix (SGR/UTF-8/X10, buttons,
+  modifiers, coordinates, reporting-mode filtering, alternate-scroll arrows), input routing
+  (including Alt override), terminal extraction (cursor, modes, scrollback, wide chars,
+  synchronized updates, selection highlight and `has_selection`), protocol framing/serde
+  compatibility, i18n dictionary parity/sorting, client menu/dialog/settings/clipboard/right-click
+  routing/rendering.
+* **Integration smoke tests** (`tests/server_smoke.rs`, Unix only) spawn the real `fram __server`
+  binary with an isolated config directory, a real PTY and a real socket, and drive the protocol
+  directly: attach/I/O/resize/detach/reattach/status/kill, layout/tabs/workspaces/mouse, state
+  persistence with OSC 7 restore after `SIGKILL`, settings/config saves, `on_close`, corrupt/old
+  state recovery, floating panes (creation, drag, resize, z-order, edge tiling, persistence),
+  scrollback wheel, selection auto-copy/replace/clear, mouse reporting passthrough + Alt override,
+  alternate-screen wheel arrows, bracketed paste on/off, paste targeting floating panes, and
+  OSC 52 clipboard store from focused and unfocused panes.
+
+## License
+
+No license file is included; this is a private project.

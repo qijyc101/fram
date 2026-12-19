@@ -9,6 +9,6 @@ pub mod route;
 
 pub use chord::{matches_chord, parse_chord};
 pub use keys::{encode_key, key_event_to_chord};
-pub use mouse::mouse_event_to_input;
+pub use mouse::{encode_mouse, mouse_event_to_input, wheel_arrow_bytes};
 pub use prefix::{PrefixAction, PrefixMachine, PrefixOutcome, action_for};
 pub use route::{Route, route_mouse};

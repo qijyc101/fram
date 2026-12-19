@@ -22,20 +22,39 @@ pub enum DialogKind {
 pub enum MenuAction {
     Command(Command),
     OpenDialog(DialogKind),
+    /// Reads the OS clipboard and pastes into `pane`.
+    Paste {
+        pane: PaneId,
+    },
     Detach,
 }
 
 /// Context a menu was opened for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
-    PaneBorder { pane: PaneId },
-    FloatingPane { pane: PaneId },
-    Tab { tab: TabId },
+    PaneBorder {
+        pane: PaneId,
+    },
+    /// Context menu of the terminal content inside a pane (opened when the event is local:
+    /// mouse reporting is off or Alt is held).
+    PaneContent {
+        pane: PaneId,
+    },
+    FloatingPane {
+        pane: PaneId,
+    },
+    Tab {
+        tab: TabId,
+    },
     TabsAdd,
     TabBarEmpty,
-    WorkspaceEmpty { at: Pos },
+    WorkspaceEmpty {
+        at: Pos,
+    },
     SidebarEmpty,
-    SidebarWorkspace { workspace: WorkspaceId },
+    SidebarWorkspace {
+        workspace: WorkspaceId,
+    },
 }
 
 /// One row of a context menu.
@@ -51,6 +70,8 @@ pub struct MenuItem {
 pub struct MenuContext {
     /// Focused pane when it is a tiled pane; used by the empty-workspace split actions.
     pub focused_tiled: Option<PaneId>,
+    /// Whether the pane of a content menu currently has a non-empty selection.
+    pub has_selection: bool,
 }
 
 /// Builds the localized items of the menu for `kind`.
@@ -94,6 +115,14 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> Vec<MenuIte
                 "menu.pane.close",
                 MenuAction::Command(Command::ClosePane { pane: *pane }),
             ),
+        ],
+        MenuKind::PaneContent { pane } => vec![
+            MenuItem {
+                label: i18n::t(lang, "menu.content.copy").to_string(),
+                action: MenuAction::Command(Command::CopySelection { pane: *pane }),
+                enabled: ctx.has_selection,
+            },
+            item("menu.content.paste", MenuAction::Paste { pane: *pane }),
         ],
         MenuKind::FloatingPane { pane } => vec![
             item(
@@ -495,6 +524,7 @@ mod tests {
     fn workspace_empty_menu_targets_focused_tiled_pane() {
         let ctx = MenuContext {
             focused_tiled: Some(5),
+            ..MenuContext::default()
         };
         let items = build_menu(
             &MenuKind::WorkspaceEmpty {
@@ -533,6 +563,69 @@ mod tests {
                 axis: Axis::Horizontal,
                 cwd: None
             })
+        );
+    }
+
+    #[test]
+    fn content_menu_copy_depends_on_selection_and_navigation_skips_disabled_items() {
+        let none = MenuContext {
+            has_selection: false,
+            ..MenuContext::default()
+        };
+        let items = build_menu(&MenuKind::PaneContent { pane: 8 }, Lang::En, &none);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].label, "Copy");
+        assert_eq!(items[1].label, "Paste");
+        assert!(!items[0].enabled, "Copy is disabled without a selection");
+        assert!(items[1].enabled);
+        assert_eq!(
+            items[0].action,
+            MenuAction::Command(Command::CopySelection { pane: 8 })
+        );
+        assert_eq!(items[1].action, MenuAction::Paste { pane: 8 });
+
+        let ru = build_menu(&MenuKind::PaneContent { pane: 8 }, Lang::Ru, &none);
+        assert_eq!(ru[0].label, "Копировать");
+        assert_eq!(ru[1].label, "Вставить");
+        assert_eq!(ru[0].action, items[0].action);
+        assert_eq!(ru[1].action, items[1].action);
+
+        let some = MenuContext {
+            has_selection: true,
+            ..MenuContext::default()
+        };
+        let enabled = build_menu(&MenuKind::PaneContent { pane: 8 }, Lang::En, &some);
+        assert!(enabled.iter().all(|item| item.enabled));
+        let mut menu = MenuState::new(
+            MenuKind::PaneContent { pane: 8 },
+            enabled,
+            Rect::new(0, 0, 12, 4),
+        );
+        assert_eq!(menu.selected, 0);
+        assert_eq!(
+            menu.activate_selected(),
+            Some(MenuAction::Command(Command::CopySelection { pane: 8 }))
+        );
+        menu.move_selection(1);
+        assert_eq!(menu.selected, 1);
+        assert_eq!(
+            menu.activate_selected(),
+            Some(MenuAction::Paste { pane: 8 })
+        );
+
+        // Without a selection the first enabled item (Paste) is selected and Copy is skipped.
+        let disabled = build_menu(&MenuKind::PaneContent { pane: 8 }, Lang::En, &none);
+        let mut menu = MenuState::new(
+            MenuKind::PaneContent { pane: 8 },
+            disabled,
+            Rect::new(0, 0, 12, 4),
+        );
+        assert_eq!(menu.selected, 1);
+        menu.move_selection(-1);
+        assert_eq!(menu.selected, 1, "disabled Copy is skipped");
+        assert_eq!(
+            menu.activate_selected(),
+            Some(MenuAction::Paste { pane: 8 })
         );
     }
 

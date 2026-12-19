@@ -363,6 +363,9 @@ pub struct PaneDelta {
     pub cursor: CursorView,
     pub modes: PaneModes,
     pub display_offset: u32,
+    /// Whether the pane currently has a non-empty text selection.
+    #[serde(default)]
+    pub has_selection: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -549,9 +552,8 @@ pub struct Toast {
     pub message: String,
 }
 
-/// High-level commands. Workspace, tab, pane, split, and floating-pane commands are executed by
-/// the server; clipboard commands are accepted and answered with a localized "not available yet"
-/// toast until M4.
+/// High-level commands. Workspace, tab, pane, split, floating-pane and clipboard commands are
+/// executed by the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "c", rename_all = "snake_case")]
 pub enum Command {
@@ -820,5 +822,45 @@ mod tests {
             let decoded: ClientMsg = decode_frame(&frame).expect("decode");
             assert_eq!(decoded, msg);
         }
+    }
+
+    fn sample_delta() -> PaneDelta {
+        PaneDelta {
+            pane: 1,
+            rev: 2,
+            cols: 2,
+            rows: 1,
+            body: DeltaBody::Full {
+                lines: vec![LineView {
+                    cells: vec![CellWire("a".to_string(), 1, 2, 0), blank_cell()],
+                }],
+            },
+            cursor: CursorView::default(),
+            modes: PaneModes::default(),
+            display_offset: 0,
+            has_selection: true,
+        }
+    }
+
+    fn blank_cell() -> CellWire {
+        CellWire(" ".to_string(), 0, 0, 0)
+    }
+
+    #[test]
+    fn pane_delta_has_selection_roundtrips_and_defaults_to_false() {
+        let delta = sample_delta();
+        let mut value = serde_json::to_value(&delta).expect("json");
+        assert_eq!(value["has_selection"], serde_json::json!(true));
+        let decoded: PaneDelta = serde_json::from_value(value.clone()).expect("decode");
+        assert_eq!(decoded, delta);
+
+        // Old peers that do not send the field decode as "no selection".
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("has_selection");
+        let decoded: PaneDelta = serde_json::from_value(value).expect("decode legacy");
+        assert!(!decoded.has_selection);
+        assert_eq!(decoded.pane, 1);
     }
 }

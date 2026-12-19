@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::VERSION;
 use crate::config::{Config, OnClose};
 use crate::i18n;
-use crate::input::{Route, encode_key, route_mouse};
+use crate::input::{Route, encode_key, encode_mouse, route_mouse, wheel_arrow_bytes};
 use crate::layout::floating::{cascade_rect_ws, click_rect, edge_drop_zone, resize_rect};
 use crate::layout::{
     EdgeMask, FloatingButton, Hit, LayoutSnapshot, Rect, compute_layout, find_neighbor, hit_test,
@@ -59,6 +59,8 @@ const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_PANE_WAIT: Duration = Duration::from_millis(1500);
 /// Lines scrolled per mouse wheel notch in the primary screen.
 const WHEEL_SCROLL_LINES: i32 = 3;
+/// Arrow key presses sent per wheel notch for alternate-screen scrolling.
+const ALT_SCROLL_ARROWS: u16 = 3;
 
 /// Mouse gesture currently in progress.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -90,6 +92,16 @@ pub enum DragState {
         start_col: u16,
         start_row: u16,
     },
+}
+
+/// Anchor of a text selection drag inside a pane's content (content-local, zero-based).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionAnchor {
+    pub pane: PaneId,
+    pub col: u16,
+    pub row: u16,
+    /// Set once a drag event extends the selection beyond the initial press.
+    pub dragged: bool,
 }
 
 /// Messages processed by the core actor.
@@ -186,6 +198,8 @@ pub struct ServerState {
     /// Sorted-update deadline for which a timer is already scheduled, per pane.
     pub sync_scheduled: BTreeMap<PaneId, Instant>,
     pub drag: DragState,
+    /// Active text selection drag in a pane's content, if any.
+    pub selection_drag: Option<SelectionAnchor>,
     /// Shared pane-event channel endpoint; new pane reader/writer threads send here.
     pub pane_tx: UnboundedSender<PaneEvent>,
     /// Debounced persistence scheduler for `state.json`.
@@ -229,6 +243,7 @@ impl ServerState {
             core_tx,
             sync_scheduled: BTreeMap::new(),
             drag: DragState::None,
+            selection_drag: None,
             pane_tx,
             persist: PersistScheduler::new(DEFAULT_DEBOUNCE),
             persist_generation: 0,
@@ -896,6 +911,12 @@ fn kill_runtime(state: &mut ServerState, pane: PaneId) {
     state.dirty_panes.remove(&pane);
     state.force_full.remove(&pane);
     state.sync_scheduled.remove(&pane);
+    if state
+        .selection_drag
+        .is_some_and(|anchor| anchor.pane == pane)
+    {
+        state.selection_drag = None;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1304,7 +1325,7 @@ async fn handle_attach(
         closed: Some(closed),
     });
     state.layout_dirty = true;
-    state.drag = DragState::None;
+    reset_drags(state);
     tracing::info!(
         conn,
         pid = hello.pid,
@@ -1351,9 +1372,14 @@ fn handle_input(state: &mut ServerState, event: InputEvent) {
                 tracing::trace!(?chord, "key dropped: no focused pane");
                 return;
             };
-            let Some(rt) = state.runtime.get(&pane) else {
+            let Some(rt) = state.runtime.get_mut(&pane) else {
                 return;
             };
+            // Typing into a terminal clears its selection so the highlight does not linger.
+            if rt.clear_selection() {
+                state.dirty_panes.insert(pane);
+                state.force_full.insert(pane);
+            }
             if let Some(bytes) = encode_key(&chord, rt.app_cursor()) {
                 rt.write_input(&bytes);
             }
@@ -1421,6 +1447,12 @@ fn clear_active_focus(state: &mut ServerState) {
     }
 }
 
+/// Ends any mouse gesture in progress (application drags and text selection drags).
+fn reset_drags(state: &mut ServerState) {
+    state.drag = DragState::None;
+    state.selection_drag = None;
+}
+
 fn handle_mouse(state: &mut ServerState, m: MouseInput) {
     sync_layout(state);
     let hit = hit_test(&state.layout, m.col, m.row);
@@ -1478,7 +1510,7 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
         }
         DragState::FloatMove { pane, moved, .. } if left_up => {
             let workspace = state.layout.workspace;
-            state.drag = DragState::None;
+            reset_drags(state);
             let zone = if moved && workspace.contains(m.col, m.row) {
                 edge_drop_zone(workspace, m.col, m.row)
             } else {
@@ -1491,11 +1523,25 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
             return;
         }
         DragState::FloatResize { .. } if left_up => {
-            state.drag = DragState::None;
+            reset_drags(state);
             mark_state_dirty(state);
             return;
         }
         _ => {}
+    }
+
+    // A text selection drag receives the remaining drag and release events even when the pointer
+    // leaves the pane.
+    if let Some(anchor) = state.selection_drag {
+        if left_drag {
+            update_selection(state, anchor, m.col, m.row);
+            return;
+        }
+        if left_up {
+            finish_selection(state, anchor, m.col, m.row);
+            state.selection_drag = None;
+            return;
+        }
     }
 
     let focused = active_pane(state);
@@ -1505,21 +1551,32 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
     };
     let route = route_mouse(&hit, focused, modes.as_ref(), m.mods, m.kind, m.button);
 
+    // Any button press or release that is not a selection drag ends a stale anchor.
+    if matches!(m.kind, MouseKindDto::Down | MouseKindDto::Up) {
+        state.selection_drag = None;
+    }
+
     match route {
         Route::Ignore => {}
         Route::TerminalReport => {
-            tracing::debug!(kind = ?m.kind, "mouse reporting passthrough arrives in M4");
+            if let Hit::PaneContent { pane, col, row } = hit
+                && let Some(pane_modes) = modes.as_ref()
+                && let Some(rt) = state.runtime.get(&pane)
+                && let Some(bytes) = encode_mouse(&m, col, row, pane_modes)
+            {
+                rt.write_input(&bytes);
+            }
         }
         Route::TerminalLocal => {
-            if let Hit::PaneContent { pane, .. } = &hit {
-                handle_terminal_local_mouse(state, *pane, m.kind);
+            if let Hit::PaneContent { pane, col, row } = hit {
+                handle_terminal_local_mouse(state, pane, col, row, &m);
             }
         }
         Route::App => handle_app_mouse(state, &hit, &m),
     }
 
     if m.kind == MouseKindDto::Up {
-        state.drag = DragState::None;
+        reset_drags(state);
     }
 }
 
@@ -1553,21 +1610,155 @@ fn hit_pane(hit: &Hit) -> Option<PaneId> {
     }
 }
 
-fn handle_terminal_local_mouse(state: &mut ServerState, pane: PaneId, kind: MouseKindDto) {
-    let delta = match kind {
-        MouseKindDto::WheelUp => WHEEL_SCROLL_LINES,
-        MouseKindDto::WheelDown => -WHEEL_SCROLL_LINES,
-        _ => return,
-    };
+/// Handles a mouse event inside pane content that belongs to the local terminal (mouse reporting
+/// is off or Alt is held).
+fn handle_terminal_local_mouse(
+    state: &mut ServerState,
+    pane: PaneId,
+    col: u16,
+    row: u16,
+    m: &MouseInput,
+) {
+    match m.kind {
+        MouseKindDto::WheelUp => local_wheel(state, pane, true),
+        MouseKindDto::WheelDown => local_wheel(state, pane, false),
+        MouseKindDto::Down if m.button == Some(MouseButtonDto::Left) => {
+            start_selection(state, pane, col, row);
+        }
+        // Drags and releases of a selection are handled before routing through the active anchor.
+        // Right clicks are ignored here: the client opens the content menu. Other buttons, moves
+        // and horizontal wheels have no local action.
+        MouseKindDto::Down
+        | MouseKindDto::Up
+        | MouseKindDto::Drag
+        | MouseKindDto::Move
+        | MouseKindDto::WheelLeft
+        | MouseKindDto::WheelRight => {}
+    }
+}
+
+/// Mouse wheel while the event is handled locally: scrollback in the primary screen, arrow keys
+/// (when alternate scroll is enabled) in the alternate screen.
+fn local_wheel(state: &mut ServerState, pane: PaneId, scroll_up: bool) {
     let Some(rt) = state.runtime.get_mut(&pane) else {
         return;
     };
-    if rt.in_alt_screen() {
-        // Alternate-screen wheel handling belongs to M4.
+    let modes = rt.modes();
+    if modes.alt_screen {
+        if modes.alternate_scroll {
+            let bytes = wheel_arrow_bytes(scroll_up, ALT_SCROLL_ARROWS, modes.app_cursor);
+            rt.write_input(&bytes);
+        }
         return;
     }
+    let delta = if scroll_up {
+        WHEEL_SCROLL_LINES
+    } else {
+        -WHEEL_SCROLL_LINES
+    };
     rt.scroll_display(delta);
     state.dirty_panes.insert(pane);
+}
+
+/// Clamps screen coordinates into the pane's content rectangle and returns zero-based local
+/// coordinates. Returns `None` when the pane is not currently laid out.
+fn clamp_to_pane_content(
+    state: &ServerState,
+    pane: PaneId,
+    col: u16,
+    row: u16,
+) -> Option<(u16, u16)> {
+    let layout = state
+        .layout
+        .panes
+        .iter()
+        .find(|layout| layout.pane == pane && !layout.content.is_empty())?;
+    let x = col.clamp(layout.content.x, layout.content.right().saturating_sub(1));
+    let y = row.clamp(layout.content.y, layout.content.bottom().saturating_sub(1));
+    Some((x - layout.content.x, y - layout.content.y))
+}
+
+/// Starts a selection drag in `pane`, clearing any previous selection there.
+fn start_selection(state: &mut ServerState, pane: PaneId, col: u16, row: u16) {
+    let Some(rt) = state.runtime.get_mut(&pane) else {
+        return;
+    };
+    let cleared = rt.clear_selection();
+    state.selection_drag = Some(SelectionAnchor {
+        pane,
+        col,
+        row,
+        dragged: false,
+    });
+    if cleared {
+        state.dirty_panes.insert(pane);
+        state.force_full.insert(pane);
+        tracing::debug!(pane, "selection cleared for a new drag");
+    }
+}
+
+/// Updates the selection between `anchor` and the pointer, clamping the pointer to the pane.
+fn update_selection(state: &mut ServerState, anchor: SelectionAnchor, col: u16, row: u16) {
+    let Some((local_col, local_row)) = clamp_to_pane_content(state, anchor.pane, col, row) else {
+        return;
+    };
+    let Some(rt) = state.runtime.get_mut(&anchor.pane) else {
+        return;
+    };
+    rt.set_selection((anchor.col, anchor.row), (local_col, local_row));
+    if let Some(current) = state.selection_drag.as_mut() {
+        current.dragged = true;
+    }
+    state.dirty_panes.insert(anchor.pane);
+    state.force_full.insert(anchor.pane);
+}
+
+/// Finalizes the selection on button release and auto-copies non-empty text to the client.
+///
+/// A plain click without a drag only clears any previous selection (done on press) and does not
+/// create a new one.
+fn finish_selection(state: &mut ServerState, anchor: SelectionAnchor, col: u16, row: u16) {
+    let end =
+        clamp_to_pane_content(state, anchor.pane, col, row).unwrap_or((anchor.col, anchor.row));
+    if !anchor.dragged && end == (anchor.col, anchor.row) {
+        return;
+    }
+    let text = {
+        let Some(rt) = state.runtime.get_mut(&anchor.pane) else {
+            return;
+        };
+        rt.set_selection((anchor.col, anchor.row), end);
+        let text = rt.selection_text();
+
+        if text.is_none() {
+            rt.clear_selection();
+        }
+        text
+    };
+    state.dirty_panes.insert(anchor.pane);
+    state.force_full.insert(anchor.pane);
+    if let Some(text) = text {
+        tracing::debug!(
+            pane = anchor.pane,
+            len = text.len(),
+            "selection auto-copied"
+        );
+        send_clipboard(state, &text, anchor.pane);
+    }
+}
+
+/// Queues clipboard text for the attached client. Logs when there is no client or the outbox is
+/// closed/full.
+fn send_clipboard(state: &ServerState, text: &str, pane: PaneId) {
+    let Some(tx) = state.attached.as_ref().map(|client| client.tx.clone()) else {
+        tracing::debug!(pane, "clipboard text dropped: no client attached");
+        return;
+    };
+    if let Err(error) = tx.try_send(ServerMsg::ClipboardSet {
+        text: text.to_string(),
+    }) {
+        tracing::warn!(pane, error = %error, "failed to queue clipboard text");
+    }
 }
 
 fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
@@ -1839,7 +2030,7 @@ fn select_tab(state: &mut ServerState, tab: TabId) -> bool {
     }
     ws.active_tab = Some(tab);
 
-    state.drag = DragState::None;
+    reset_drags(state);
     mark_state_dirty(state);
     if changed {
         refresh_visible(state);
@@ -1861,7 +2052,7 @@ fn select_workspace(state: &mut ServerState, ws_id: WorkspaceId) -> bool {
     if let Some(tab) = state.state.active_tab_mut() {
         tab.active_pane = None;
     }
-    state.drag = DragState::None;
+    reset_drags(state);
     mark_state_dirty(state);
     refresh_visible(state);
     true
@@ -1895,10 +2086,7 @@ fn handle_command(state: &mut ServerState, cmd: Command) {
         Command::NewFloating { workspace, at, cwd } => cmd_new_floating(state, workspace, at, cwd),
         Command::MakeFloating { pane, at } => cmd_make_floating(state, pane, at),
         Command::TileBack { pane, zone } => cmd_tile_back(state, pane, zone),
-        // Clipboard commands (M4) are not available yet.
-        Command::CopySelection { .. } => {
-            toast_key(state, ToastLevel::Warn, "error.not_supported");
-        }
+        Command::CopySelection { pane } => cmd_copy_selection(state, pane),
         Command::Quit => {
             // Handled asynchronously in `handle_event`.
         }
@@ -1951,7 +2139,7 @@ fn cmd_add_workspace(state: &mut ServerState, name: Option<String>, path: String
 
     let pane_id = ops::alloc_id(&mut state.state);
     ops::new_workspace(&mut state.state, workspace_name, resolved.clone(), pane_id);
-    state.drag = DragState::None;
+    reset_drags(state);
     mark_state_dirty(state);
     spawn_new_pane(state, pane_id, resolved, &[]);
     state.view_dirty = true;
@@ -1967,7 +2155,7 @@ fn cmd_remove_workspace(state: &mut ServerState, workspace: WorkspaceId) {
     for pane in panes {
         kill_runtime(state, pane);
     }
-    state.drag = DragState::None;
+    reset_drags(state);
     state.layout_dirty = true;
     if state.state.workspaces.is_empty() {
         let home = home_dir_or_dot();
@@ -2043,7 +2231,7 @@ fn cmd_new_tab(state: &mut ServerState, workspace: Option<WorkspaceId>, cwd: Opt
     {
         meta.cwd = pane_cwd.clone();
     }
-    state.drag = DragState::None;
+    reset_drags(state);
     mark_state_dirty(state);
     spawn_new_pane(state, pane_id, pane_cwd, &[]);
     state.view_dirty = true;
@@ -2066,7 +2254,7 @@ fn cmd_close_tab(state: &mut ServerState, tab: TabId) {
     for pane in panes {
         kill_runtime(state, pane);
     }
-    state.drag = DragState::None;
+    reset_drags(state);
     state.layout_dirty = true;
     if was_active
         && let Some(ws) = state.state.active_workspace_mut()
@@ -2118,7 +2306,7 @@ fn create_replacement_tab(
     {
         meta.cwd = pane_cwd.clone();
     }
-    state.drag = DragState::None;
+    reset_drags(state);
     spawn_new_pane(state, pane_id, pane_cwd, &[]);
     state.view_dirty = true;
     Some(pane_id)
@@ -2210,7 +2398,7 @@ fn cmd_split_pane(state: &mut ServerState, pane: Option<PaneId>, axis: Axis, cwd
     }
     tab.active_pane = Some(new_pane);
 
-    state.drag = DragState::None;
+    reset_drags(state);
     mark_state_dirty(state);
     spawn_new_pane(state, new_pane, pane_cwd, &[]);
     state.view_dirty = true;
@@ -2222,7 +2410,7 @@ fn cmd_close_pane(state: &mut ServerState, pane: PaneId) {
         return;
     };
     kill_runtime(state, pane);
-    state.drag = DragState::None;
+    reset_drags(state);
 
     let mut tab_empty = false;
     if let Some(ws) = state.state.workspaces.iter_mut().find(|ws| ws.id == ws_id)
@@ -2369,7 +2557,7 @@ fn cmd_new_floating(
     tab.active_pane = Some(pane_id);
     ops::normalize_floating_z(tab);
 
-    state.drag = DragState::None;
+    reset_drags(state);
     mark_state_dirty(state);
     state.layout_dirty = true;
     state.view_dirty = true;
@@ -2400,7 +2588,7 @@ fn cmd_make_floating(state: &mut ServerState, pane: PaneId, at: Option<Pos>) {
         // Not a tiled leaf (already floating or detached); ignore gracefully.
         return;
     }
-    state.drag = DragState::None;
+    reset_drags(state);
     state.dirty_panes.insert(pane);
     state.force_full.insert(pane);
     state.layout_dirty = true;
@@ -2448,12 +2636,29 @@ fn cmd_tile_back(state: &mut ServerState, pane: PaneId, zone: Option<Edge>) {
     if !ops::tile_back_with(tab, pane, zone, fallback_axis) {
         return;
     }
-    state.drag = DragState::None;
+    reset_drags(state);
     state.dirty_panes.insert(pane);
     state.force_full.insert(pane);
     state.layout_dirty = true;
     state.view_dirty = true;
     mark_state_dirty(state);
+}
+
+fn cmd_copy_selection(state: &mut ServerState, pane: PaneId) {
+    let text = state
+        .runtime
+        .get(&pane)
+        .and_then(PaneRuntime::selection_text);
+    match text {
+        Some(text) => {
+            tracing::debug!(pane, len = text.len(), "copying pane selection");
+            send_clipboard(state, &text, pane);
+        }
+        None => {
+            tracing::debug!(pane, "copy requested without a selection");
+            toast_key(state, ToastLevel::Warn, "toast.nothing_selected");
+        }
+    }
 }
 
 fn cmd_rename_pane(state: &mut ServerState, pane: PaneId, title: Option<String>) {
@@ -2594,7 +2799,13 @@ fn handle_pane_event(state: &mut ServerState, event: PaneEvent) {
             if !generation_matches(state, pane, generation) {
                 return;
             }
+            tracing::debug!(
+                pane,
+                len = text.len(),
+                "forwarding OSC 52 clipboard text to the attached client"
+            );
             let Some(tx) = state.attached.as_ref().map(|client| client.tx.clone()) else {
+                tracing::debug!(pane, "OSC 52 clipboard text dropped: no client attached");
                 return;
             };
             if let Err(error) = tx.try_send(ServerMsg::ClipboardSet { text }) {
@@ -2669,7 +2880,7 @@ async fn close_attached(state: &mut ServerState, reason: DetachReason) {
     state.dirty_panes.clear();
     state.force_full.clear();
     state.view_dirty = false;
-    state.drag = DragState::None;
+    reset_drags(state);
     tracing::info!(conn, reason = ?reason, "client detached");
 }
 

@@ -238,6 +238,103 @@ mod tests {
         );
     }
 
+    #[test]
+    fn alt_override_routes_every_event_locally_in_every_reporting_mode() {
+        let hit = Hit::PaneContent {
+            pane: 7,
+            col: 2,
+            row: 3,
+        };
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        for reporting in [
+            MouseReporting::Click,
+            MouseReporting::Drag,
+            MouseReporting::Motion,
+        ] {
+            let pane_modes = modes(reporting);
+            for (kind, button) in mouse_samples() {
+                assert_eq!(
+                    route_mouse(
+                        &hit,
+                        Some(7),
+                        Some(&pane_modes),
+                        Mods::default(),
+                        kind,
+                        button
+                    ),
+                    Route::TerminalReport,
+                    "without alt {kind:?} {button:?} {reporting:?}"
+                );
+                assert_eq!(
+                    route_mouse(&hit, Some(7), Some(&pane_modes), alt, kind, button),
+                    Route::TerminalLocal,
+                    "with alt {kind:?} {button:?} {reporting:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn right_click_follows_reporting_and_alt_override() {
+        let hit = Hit::PaneContent {
+            pane: 7,
+            col: 0,
+            row: 0,
+        };
+        let right_click = (MouseKindDto::Down, Some(MouseButtonDto::Right));
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        // Reporting off: right-click is terminal-local (opens the content menu client-side).
+        assert_eq!(
+            route_mouse(
+                &hit,
+                Some(7),
+                Some(&modes(MouseReporting::Off)),
+                Mods::default(),
+                right_click.0,
+                right_click.1
+            ),
+            Route::TerminalLocal
+        );
+        // Reporting on: right-click belongs to the inner application.
+        for reporting in [
+            MouseReporting::Click,
+            MouseReporting::Drag,
+            MouseReporting::Motion,
+        ] {
+            assert_eq!(
+                route_mouse(
+                    &hit,
+                    Some(7),
+                    Some(&modes(reporting)),
+                    Mods::default(),
+                    right_click.0,
+                    right_click.1
+                ),
+                Route::TerminalReport,
+                "{reporting:?}"
+            );
+            // Alt override keeps right-click local even while reporting is enabled.
+            assert_eq!(
+                route_mouse(
+                    &hit,
+                    Some(7),
+                    Some(&modes(reporting)),
+                    alt,
+                    right_click.0,
+                    right_click.1
+                ),
+                Route::TerminalLocal,
+                "alt {reporting:?}"
+            );
+        }
+    }
+
     // Keep the test module referencing protocol types that participate in the matrix even if
     // the routing rules evolve.
     #[test]
