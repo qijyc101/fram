@@ -1,0 +1,257 @@
+//! Input routing: decides whether a mouse event inside a pane belongs to the terminal
+//! application (mouse reporting), to the client-local terminal handling (scroll/selection), or
+//! to the multiplexer itself.
+
+use crate::layout::Hit;
+use crate::model::PaneId;
+use crate::protocol::{Mods, MouseButtonDto, MouseKindDto, MouseReporting, PaneModes};
+
+/// Where an input event is handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// Multiplexer gestures (focus, resize, tabs, context menus).
+    App,
+    /// Forwarded to the application inside the pane (it enabled mouse reporting).
+    TerminalReport,
+    /// Handled locally for the terminal pane (scrollback, selection, focus click).
+    TerminalLocal,
+    /// Dropped.
+    Ignore,
+}
+
+/// Classifies a mouse event by the hit region it landed on.
+///
+/// * Anything outside pane content (borders, dividers, tabs, sidebar, empty workspace) is
+///   always [`Route::App`].
+/// * Inside pane content: when the pane's application enabled mouse reporting and Alt is not
+///   held, all mouse events go to the application ([`Route::TerminalReport`]). Otherwise they
+///   are handled by the client-local terminal behavior ([`Route::TerminalLocal`]).
+/// * If no runtime modes are available for the pane, the event is dropped.
+///
+/// The focused pane, event kind and button are accepted for future routing rules and do not
+/// change the classification in M1.
+pub fn route_mouse(
+    hit: &Hit,
+    focused: Option<PaneId>,
+    modes: Option<&PaneModes>,
+    mods: Mods,
+    kind: MouseKindDto,
+    button: Option<MouseButtonDto>,
+) -> Route {
+    let _ = (focused, kind, button);
+    match hit {
+        Hit::PaneContent { .. } => match modes {
+            Some(pane_modes) => {
+                if pane_modes.mouse_reporting != MouseReporting::Off && !mods.alt {
+                    Route::TerminalReport
+                } else {
+                    Route::TerminalLocal
+                }
+            }
+            None => Route::Ignore,
+        },
+        _ => Route::App,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{EdgeMask, FloatingButton, SplitPath};
+    use crate::model::{Axis, TabId};
+    use crate::protocol::KeyChord;
+
+    fn modes(reporting: MouseReporting) -> PaneModes {
+        PaneModes {
+            mouse_reporting: reporting,
+            ..PaneModes::default()
+        }
+    }
+
+    fn non_content_hits() -> Vec<Hit> {
+        vec![
+            Hit::Outside,
+            Hit::SidebarItem(1),
+            Hit::SidebarEmpty,
+            Hit::Tab(2),
+            Hit::TabClose(2),
+            Hit::TabAdd,
+            Hit::TabBarEmpty,
+            Hit::Divider {
+                path: SplitPath(vec![]),
+                axis: Axis::Horizontal,
+            },
+            Hit::PaneBorder {
+                pane: 3,
+                floating: false,
+                edges: EdgeMask(EdgeMask::TOP),
+            },
+            Hit::FloatingHeader { pane: 3 },
+            Hit::FloatingButton {
+                pane: 3,
+                button: FloatingButton::Close,
+            },
+            Hit::WorkspaceEmpty { wx: 1, wy: 2 },
+        ]
+    }
+
+    fn mouse_samples() -> Vec<(MouseKindDto, Option<MouseButtonDto>)> {
+        vec![
+            (MouseKindDto::Down, Some(MouseButtonDto::Left)),
+            (MouseKindDto::Up, Some(MouseButtonDto::Left)),
+            (MouseKindDto::Drag, Some(MouseButtonDto::Left)),
+            (MouseKindDto::Down, Some(MouseButtonDto::Middle)),
+            (MouseKindDto::Up, Some(MouseButtonDto::Middle)),
+            (MouseKindDto::Down, Some(MouseButtonDto::Right)),
+            (MouseKindDto::Move, None),
+            (MouseKindDto::WheelUp, None),
+            (MouseKindDto::WheelDown, None),
+            (MouseKindDto::WheelLeft, None),
+            (MouseKindDto::WheelRight, None),
+        ]
+    }
+
+    #[test]
+    fn non_content_hits_always_route_to_the_app() {
+        for hit in non_content_hits() {
+            for (kind, button) in mouse_samples() {
+                for reporting in [
+                    MouseReporting::Off,
+                    MouseReporting::Click,
+                    MouseReporting::Drag,
+                    MouseReporting::Motion,
+                ] {
+                    let pane_modes = modes(reporting);
+                    for alt in [false, true] {
+                        let mods = Mods {
+                            alt,
+                            ..Mods::default()
+                        };
+                        assert_eq!(
+                            route_mouse(&hit, Some(3), Some(&pane_modes), mods, kind, button),
+                            Route::App,
+                            "hit {hit:?} kind {kind:?} reporting {reporting:?} alt {alt}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pane_content_matrix() {
+        let hit = Hit::PaneContent {
+            pane: 3,
+            col: 4,
+            row: 5,
+        };
+        for (kind, button) in mouse_samples() {
+            for reporting in [
+                MouseReporting::Off,
+                MouseReporting::Click,
+                MouseReporting::Drag,
+                MouseReporting::Motion,
+            ] {
+                let pane_modes = modes(reporting);
+                for alt in [false, true] {
+                    let mods = Mods {
+                        alt,
+                        shift: true,
+                        ..Mods::default()
+                    };
+                    let expected = if reporting != MouseReporting::Off && !alt {
+                        Route::TerminalReport
+                    } else {
+                        Route::TerminalLocal
+                    };
+                    for focused in [None, Some(3), Some(9)] {
+                        assert_eq!(
+                            route_mouse(&hit, focused, Some(&pane_modes), mods, kind, button),
+                            expected,
+                            "kind {kind:?} button {button:?} reporting {reporting:?} alt {alt} focused {focused:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_modes_inside_content_is_ignored() {
+        let hit = Hit::PaneContent {
+            pane: 3,
+            col: 0,
+            row: 0,
+        };
+        assert_eq!(
+            route_mouse(
+                &hit,
+                Some(3),
+                None,
+                Mods::default(),
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left)
+            ),
+            Route::Ignore
+        );
+    }
+
+    #[test]
+    fn other_modifiers_do_not_affect_classification() {
+        let hit = Hit::PaneContent {
+            pane: 3,
+            col: 0,
+            row: 0,
+        };
+        let pane_modes = modes(MouseReporting::Drag);
+        let ctrl_shift = Mods {
+            ctrl: true,
+            shift: true,
+            ..Mods::default()
+        };
+        assert_eq!(
+            route_mouse(
+                &hit,
+                Some(3),
+                Some(&pane_modes),
+                ctrl_shift,
+                MouseKindDto::Drag,
+                Some(MouseButtonDto::Left)
+            ),
+            Route::TerminalReport
+        );
+        let alt_override = Mods {
+            alt: true,
+            ctrl: true,
+            ..Mods::default()
+        };
+        assert_eq!(
+            route_mouse(
+                &hit,
+                Some(3),
+                Some(&pane_modes),
+                alt_override,
+                MouseKindDto::Drag,
+                Some(MouseButtonDto::Left)
+            ),
+            Route::TerminalLocal
+        );
+    }
+
+    // Keep the test module referencing protocol types that participate in the matrix even if
+    // the routing rules evolve.
+    #[test]
+    fn route_is_copy_and_comparable() {
+        let route = Route::App;
+        let copy = route;
+        assert_eq!(route, copy);
+        match route {
+            Route::App | Route::TerminalReport | Route::TerminalLocal | Route::Ignore => {}
+        }
+        let _ = TabId::default();
+        let _ = KeyChord {
+            code: crate::protocol::KeyCodeDto::Unknown,
+            mods: Mods::default(),
+        };
+    }
+}

@@ -7,7 +7,10 @@
 
 pub mod app;
 pub mod connect;
+pub mod dialogs;
 pub mod events;
+pub mod menu;
+pub mod overlays;
 pub mod render;
 pub mod terminal_view;
 pub mod tui;

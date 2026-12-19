@@ -354,6 +354,27 @@ impl PaneRuntime {
     pub fn focus_events(&self) -> bool {
         self.term.mode().contains(TermMode::FOCUS_IN_OUT)
     }
+
+    /// Current terminal modes as sent to clients (mouse reporting, alt screen, ...).
+    pub fn modes(&self) -> PaneModes {
+        extract::modes_from_flags(*self.term.mode())
+    }
+
+    /// Whether the alternate screen buffer is active (DECSET 47/1047/1049).
+    pub fn in_alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Current scrollback display offset (lines scrolled up from the bottom).
+    pub fn display_offset(&self) -> u32 {
+        self.term.grid().display_offset() as u32
+    }
+
+    /// Scrolls the viewport through scrollback history by `delta` lines (positive scrolls up).
+    pub fn scroll_display(&mut self, delta: i32) {
+        self.term
+            .scroll_display(alacritty_terminal::grid::Scroll::Delta(delta));
+    }
 }
 
 /// Spawns a pane: opens a PTY, starts `spec.program`, and creates the terminal emulator.

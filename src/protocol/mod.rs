@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::config::Config;
+use crate::layout::LayoutSnapshot;
 use crate::model::{Axis, Dir, Edge, PaneId, PersistedState, Pos, TabId, WorkspaceId};
 
 /// Protocol version negotiated in the `Hello`/`Welcome` handshake.
@@ -324,7 +325,7 @@ pub struct Snapshot {
     pub panes: Vec<PaneDelta>,
 }
 
-/// Client-visible view of the server state. Layout/geometry will be added in M1.
+/// Client-visible view of the server state, including the computed layout geometry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionView {
     pub config: Config,
@@ -332,6 +333,8 @@ pub struct SessionView {
     pub state: PersistedState,
     pub runtime: Vec<PaneRuntimeView>,
     pub focused: Option<PaneId>,
+    #[serde(default)]
+    pub layout: LayoutSnapshot,
 }
 
 /// Runtime-only information about a pane.
@@ -546,7 +549,8 @@ pub struct Toast {
     pub message: String,
 }
 
-/// High-level commands. M0 only executes `Quit`; the rest are accepted and ignored for now.
+/// High-level commands. M1 executes the workspace/tab/pane layout commands; floating and
+/// clipboard commands are accepted and answered with a localized "not available yet" toast.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "c", rename_all = "snake_case")]
 pub enum Command {

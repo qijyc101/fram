@@ -21,19 +21,21 @@ fn hello(kind: ClientKind) -> Hello {
 fn sample_snapshot() -> Snapshot {
     let (state, pane_id) =
         PersistedState::single_pane("proj", Path::new("/work/proj"), Path::new("/work/proj"));
+    let config = Config {
+        language: Lang::Ru,
+        default_shell: "/bin/zsh".to_string(),
+        prefix: "C-a".to_string(),
+        min_pane_width: 24,
+        min_pane_height: 6,
+        sidebar_width: 30,
+        show_paths: true,
+        active_border: "#00ffcc".to_string(),
+        inactive_border: "darkgray".to_string(),
+        on_close: OnClose::Quit,
+    };
+    let layout = fram::layout::compute_layout(&state, &config, 100, 30);
     let view = SessionView {
-        config: Config {
-            language: Lang::Ru,
-            default_shell: "/bin/zsh".to_string(),
-            prefix: "C-a".to_string(),
-            min_pane_width: 24,
-            min_pane_height: 6,
-            sidebar_width: 30,
-            show_paths: true,
-            active_border: "#00ffcc".to_string(),
-            inactive_border: "darkgray".to_string(),
-            on_close: OnClose::Quit,
-        },
+        config,
         config_warning: Some("example warning".to_string()),
         state,
         runtime: vec![PaneRuntimeView {
@@ -45,6 +47,7 @@ fn sample_snapshot() -> Snapshot {
             }),
         }],
         focused: Some(pane_id),
+        layout,
     };
     let cells: Vec<CellWire> = vec![
         CellWire("a".to_string(), 0x00D4D4D4, 0x001C1C1C, ATTR_BOLD),
@@ -546,6 +549,127 @@ fn json_keys_are_stable_for_external_tools() {
     let value = serde_json::to_value(&status).expect("json");
     assert_eq!(value["t"], "status");
     assert_eq!(value["attached"]["cols"], 100);
+}
+
+#[test]
+fn snapshot_carries_layout_geometry_on_the_wire() {
+    let snapshot = ServerMsg::Snapshot(Box::new(sample_snapshot()));
+    let value = serde_json::to_value(&snapshot).expect("json");
+    let layout = &value["view"]["layout"];
+    // 100x30 screen: sidebar 30 (cols/2), tab bar 70x1, workspace 70x29.
+    assert_eq!(layout["cols"], 100);
+    assert_eq!(layout["rows"], 30);
+    assert_eq!(
+        layout["sidebar"],
+        serde_json::json!({"x":0,"y":0,"w":30,"h":30})
+    );
+    assert_eq!(
+        layout["tab_bar"],
+        serde_json::json!({"x":30,"y":0,"w":70,"h":1})
+    );
+    assert_eq!(
+        layout["workspace"],
+        serde_json::json!({"x":30,"y":1,"w":70,"h":29})
+    );
+    assert_eq!(layout["sidebar_items"][0]["workspace"], 1);
+    assert_eq!(
+        layout["sidebar_items"][0]["rect"],
+        serde_json::json!({"x":0,"y":0,"w":30,"h":2})
+    );
+    assert_eq!(layout["sidebar_items"][0]["show_path"], true);
+    // Untitled tab: 1 title cell + 3.
+    assert_eq!(layout["tab_items"][0]["tab"], 2);
+    assert_eq!(
+        layout["tab_items"][0]["rect"],
+        serde_json::json!({"x":30,"y":0,"w":4,"h":1})
+    );
+    assert_eq!(
+        layout["tab_items"][0]["close"],
+        serde_json::json!({"x":32,"y":0,"w":2,"h":1})
+    );
+    assert_eq!(
+        layout["add_tab_button"],
+        serde_json::json!({"x":97,"y":0,"w":3,"h":1})
+    );
+    assert_eq!(layout["panes"][0]["pane"], 3);
+    assert_eq!(
+        layout["panes"][0]["outer"],
+        serde_json::json!({"x":30,"y":1,"w":70,"h":29})
+    );
+    assert_eq!(
+        layout["panes"][0]["content"],
+        serde_json::json!({"x":31,"y":2,"w":68,"h":27})
+    );
+    assert_eq!(layout["panes"][0]["floating"], false);
+    assert_eq!(layout["panes"][0]["z"], 0);
+    assert_eq!(layout["panes"][0]["buttons"], serde_json::Value::Null);
+    assert_eq!(layout["dividers"], serde_json::json!([]));
+
+    // The whole snapshot round-trips through the encoded frame and keeps the layout intact.
+    let frame = encode_frame(&snapshot).expect("encode");
+    let decoded: ServerMsg = decode_frame(&frame).expect("decode");
+    match decoded {
+        ServerMsg::Snapshot(decoded) => {
+            assert_eq!(decoded.view.layout, sample_snapshot().view.layout);
+            assert_eq!(*decoded, sample_snapshot());
+        }
+        other => panic!("expected snapshot, got {other:?}"),
+    }
+
+    // A view without the layout field (older peer) deserializes with an empty default layout.
+    let mut without_layout = serde_json::to_value(sample_snapshot().view).expect("view json");
+    without_layout
+        .as_object_mut()
+        .expect("object")
+        .remove("layout");
+    let view: SessionView = serde_json::from_value(without_layout).expect("default layout");
+    assert_eq!(view.layout, fram::layout::LayoutSnapshot::default());
+}
+
+#[test]
+fn mouse_input_wire_shape_is_stable() {
+    let message = ClientMsg::Input(InputEvent::Mouse(MouseInput {
+        kind: MouseKindDto::Down,
+        button: Some(MouseButtonDto::Left),
+        col: 12,
+        row: 4,
+        mods: Mods {
+            alt: true,
+            ..Mods::default()
+        },
+    }));
+    let value = serde_json::to_value(&message).expect("json");
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "t": "input",
+            "e": "mouse",
+            "kind": "down",
+            "button": "left",
+            "col": 12,
+            "row": 4,
+            "mods": { "shift": false, "ctrl": false, "alt": true, "super_key": false }
+        })
+    );
+    let decoded: ClientMsg =
+        decode_frame(&encode_frame(&message).expect("encode")).expect("decode");
+    assert_eq!(decoded, message);
+
+    // Wheel events carry no button.
+    let wheel: ClientMsg = serde_json::from_str(
+        r#"{"t":"input","e":"mouse","kind":"wheel_up","button":null,"col":3,"row":5,"mods":{"shift":false,"ctrl":false,"alt":false,"super_key":false}}"#,
+    )
+    .expect("wheel deserializes");
+    assert!(matches!(
+        wheel,
+        ClientMsg::Input(InputEvent::Mouse(MouseInput {
+            kind: MouseKindDto::WheelUp,
+            button: None,
+            col: 3,
+            row: 5,
+            ..
+        }))
+    ));
 }
 
 #[test]

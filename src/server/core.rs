@@ -1,27 +1,41 @@
-//! Single-actor server core.
+//! Multi-pane server core.
 //!
 //! All mutable server state lives in [`ServerState`] and is owned by [`run`]. Connections and
 //! pane threads communicate with the core exclusively through [`ServerEvent`] messages on one
-//! bounded queue, which removes the need for locks around state, PTYs and the terminal emulators.
+//! bounded queue, which removes the need for locks around state, PTYs and the terminal
+//! emulators.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::VERSION;
 use crate::config::{Config, OnClose};
 use crate::i18n;
-use crate::input::encode_key;
-use crate::model::{PaneId, PersistedState};
+use crate::input::{Route, encode_key, route_mouse};
+use crate::layout::{
+    Hit, LayoutSnapshot, Rect, compute_layout, find_neighbor, hit_test, ratio_from_pointer,
+};
+use crate::model::ops;
+use crate::model::view::{find_tab_mut, pane_owner};
+use crate::model::{
+    Axis, Dir, Pane, PaneId, PersistedState, RATIO_EVEN, SplitNode, SplitPath, Tab, TabId,
+    WorkspaceId,
+};
 use crate::paths::Paths;
 use crate::platform;
 use crate::protocol::{
-    Command, DetachReason, ErrorCode, ExitInfo, Hello, InputEvent, PROTOCOL_VERSION, PaneDelta,
-    PaneRuntimeView, ServerMsg, SessionView, Snapshot, StatusInfo, Toast, ToastLevel,
+    Command, DetachReason, ErrorCode, ExitInfo, Hello, InputEvent, MouseButtonDto, MouseInput,
+    MouseKindDto, PaneDelta, PaneRuntimeView, ServerMsg, SessionView, Snapshot, StatusInfo, Toast,
+    ToastLevel,
 };
 use crate::terminal::extract;
-use crate::terminal::{MIN_COLS, MIN_ROWS, PaneEvent, PaneRuntime};
+use crate::terminal::{
+    DEFAULT_COLS, DEFAULT_ROWS, MIN_COLS, MIN_ROWS, PaneEvent, PaneRuntime, SpawnSpec,
+};
 
 use super::session::ConnId;
 use super::status::build_status_info;
@@ -37,6 +51,24 @@ const OUTBOX_RETRY_DELAY: Duration = Duration::from_millis(16);
 const CLOSE_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_PANE_WAIT: Duration = Duration::from_millis(1500);
+/// Lines scrolled per mouse wheel notch in the primary screen.
+const WHEEL_SCROLL_LINES: i32 = 3;
+
+/// Mouse gesture currently in progress.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DragState {
+    #[default]
+    None,
+    Divider {
+        path: SplitPath,
+        axis: Axis,
+    },
+    TabReorder {
+        tab: TabId,
+        moved: bool,
+        start_col: u16,
+    },
+}
 
 /// Messages processed by the core actor.
 #[derive(Debug)]
@@ -107,11 +139,14 @@ pub struct ServerState {
     pub config_warning: Option<String>,
     pub state: PersistedState,
     pub session_id: u64,
-    pub active_pane: PaneId,
     pub runtime: BTreeMap<PaneId, PaneRuntime>,
     pub attached: Option<AttachedClient>,
-    pub layout_size: (u16, u16),
+    /// Layout computed for `state`, `config` and the attached client size.
+    pub layout: LayoutSnapshot,
+    /// Set whenever the model, config or client size changed since the last layout pass.
+    pub layout_dirty: bool,
     pub dirty_panes: BTreeSet<PaneId>,
+    pub force_full: BTreeSet<PaneId>,
     pub view_dirty: bool,
     pub started: Instant,
     pub shutdown: bool,
@@ -120,6 +155,9 @@ pub struct ServerState {
     pub core_tx: mpsc::Sender<ServerEvent>,
     /// Sorted-update deadline for which a timer is already scheduled, per pane.
     pub sync_scheduled: BTreeMap<PaneId, Instant>,
+    pub drag: DragState,
+    /// Shared pane-event channel endpoint; new pane reader/writer threads send here.
+    pub pane_tx: UnboundedSender<PaneEvent>,
 }
 
 impl ServerState {
@@ -129,32 +167,31 @@ impl ServerState {
         config: Config,
         config_warning: Option<String>,
         state: PersistedState,
-        active_pane: PaneId,
         runtime: BTreeMap<PaneId, PaneRuntime>,
         generation_counter: u64,
         core_tx: mpsc::Sender<ServerEvent>,
+        pane_tx: UnboundedSender<PaneEvent>,
     ) -> ServerState {
-        let layout_size = runtime
-            .get(&active_pane)
-            .map(|rt| rt.size)
-            .unwrap_or((80, 24));
         ServerState {
             paths,
             config,
             config_warning,
             state,
             session_id: 0,
-            active_pane,
             runtime,
             attached: None,
-            layout_size,
+            layout: LayoutSnapshot::default(),
+            layout_dirty: true,
             dirty_panes: BTreeSet::new(),
+            force_full: BTreeSet::new(),
             view_dirty: false,
             started: Instant::now(),
             shutdown: false,
             generation_counter,
             core_tx,
             sync_scheduled: BTreeMap::new(),
+            drag: DragState::None,
+            pane_tx,
         }
     }
 }
@@ -196,12 +233,119 @@ pub async fn run(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------------------------
+// Layout synchronisation
+// ---------------------------------------------------------------------------------------------
+
+fn active_pane(state: &ServerState) -> Option<PaneId> {
+    state.state.active_tab().and_then(|tab| tab.active_pane)
+}
+
+fn pane_visible(state: &ServerState, pane: PaneId) -> bool {
+    state.layout.panes.iter().any(|p| p.pane == pane)
+}
+
+fn sync_layout(state: &mut ServerState) {
+    let (cols, rows) = match state.attached.as_ref() {
+        Some(attached) => (attached.cols, attached.rows),
+        None => {
+            if state.layout.cols == 0 || state.layout.rows == 0 {
+                (DEFAULT_COLS, DEFAULT_ROWS)
+            } else {
+                (state.layout.cols, state.layout.rows)
+            }
+        }
+    };
+    if !state.layout_dirty && state.layout.cols == cols && state.layout.rows == rows {
+        return;
+    }
+
+    let layout = compute_layout(&state.state, &state.config, cols, rows);
+    let changed = layout != state.layout;
+    state.layout = layout;
+    state.layout_dirty = false;
+    if changed {
+        state.view_dirty = true;
+    }
+
+    let targets: Vec<(PaneId, u16, u16)> = state
+        .layout
+        .panes
+        .iter()
+        .filter(|pane| state.runtime.contains_key(&pane.pane))
+        .map(|pane| {
+            (
+                pane.pane,
+                pane.content.w.max(MIN_COLS),
+                pane.content.h.max(MIN_ROWS),
+            )
+        })
+        .collect();
+    for (pane, cols, rows) in targets {
+        resize_pane(state, pane, cols, rows);
+    }
+}
+
+/// Recomputes the layout and marks every visible pane for a full redraw.
+fn refresh_visible(state: &mut ServerState) {
+    state.layout_dirty = true;
+    sync_layout(state);
+    let panes: Vec<PaneId> = state.layout.panes.iter().map(|pane| pane.pane).collect();
+    for pane in panes {
+        if let Some(rt) = state.runtime.get_mut(&pane)
+            && rt.sync_pending()
+        {
+            rt.flush_sync();
+        }
+        if state.runtime.contains_key(&pane) {
+            state.dirty_panes.insert(pane);
+            state.force_full.insert(pane);
+        }
+    }
+    state.view_dirty = true;
+}
+
+fn resize_pane(state: &mut ServerState, pane: PaneId, cols: u16, rows: u16) {
+    let Some(rt) = state.runtime.get_mut(&pane) else {
+        return;
+    };
+    match rt.resize(cols, rows) {
+        Ok(true) => {
+            let (new_cols, new_rows) = rt.size;
+            tracing::debug!(pane, cols = new_cols, rows = new_rows, "pane resized");
+            state.dirty_panes.insert(pane);
+            state.force_full.insert(pane);
+            state.view_dirty = true;
+        }
+        Ok(false) => {}
+        Err(message) => {
+            tracing::error!(pane, error = %message, "pane resize failed");
+            state.dirty_panes.insert(pane);
+            state.force_full.insert(pane);
+            state.view_dirty = true;
+            let text = format!(
+                "{}: {message}",
+                i18n::t(state.config.language, "toast.resize_failed")
+            );
+            enqueue_toast(state, ToastLevel::Error, text);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flushing and views
+// ---------------------------------------------------------------------------------------------
+
 /// Pushes pending view/pane updates to the attached client.
 ///
 /// Returns `true` when something is still pending because the outbox is full and the flush must
 /// be retried after a short delay.
 fn flush(state: &mut ServerState) -> bool {
+    sync_layout(state);
     let Some(tx) = state.attached.as_ref().map(|client| client.tx.clone()) else {
+        state.dirty_panes.clear();
+        state.force_full.clear();
+        state.view_dirty = false;
         return false;
     };
     if tx.capacity() < FLUSH_RESERVE_SLOTS {
@@ -216,25 +360,34 @@ fn flush(state: &mut ServerState) -> bool {
         state.view_dirty = false;
     }
 
+    let visible: BTreeSet<PaneId> = state.layout.panes.iter().map(|pane| pane.pane).collect();
     let dirty = std::mem::take(&mut state.dirty_panes);
     let mut iter = dirty.into_iter();
     while let Some(pane) = iter.next() {
+        if !visible.contains(&pane) {
+            // Not visible: drop the flag; the pane gets a forced full delta when it is shown.
+            state.force_full.remove(&pane);
+            continue;
+        }
         if tx.capacity() < FLUSH_RESERVE_SLOTS {
             state.dirty_panes.insert(pane);
             state.dirty_panes.extend(iter);
             return true;
         }
+        let force = state.force_full.contains(&pane);
         let Some(rt) = state.runtime.get_mut(&pane) else {
+            state.force_full.remove(&pane);
             continue;
         };
-        let force = rt.force_full;
-        let Some(delta) = extract::pending_delta(rt, force) else {
+        let Some(delta) = extract::pending_delta(rt, force || rt.force_full) else {
+            state.force_full.remove(&pane);
             continue;
         };
         if let Err(error) = tx.try_send(ServerMsg::Pane(Box::new(delta))) {
             match error {
                 mpsc::error::TrySendError::Full(_) => {
                     rt.force_full = true;
+                    state.force_full.insert(pane);
                     state.dirty_panes.insert(pane);
                     state.dirty_panes.extend(iter);
                     return true;
@@ -242,19 +395,24 @@ fn flush(state: &mut ServerState) -> bool {
                 mpsc::error::TrySendError::Closed(_) => {
                     // The connection is going away; a Disconnected event will follow.
                     tracing::debug!(pane, "pane delta dropped: client outbox closed");
+                    state.force_full.insert(pane);
+                    state.dirty_panes.insert(pane);
+                    state.dirty_panes.extend(iter);
                     return false;
                 }
             }
         }
+        state.force_full.remove(&pane);
     }
 
     false
 }
 
 fn build_session_view(state: &ServerState) -> SessionView {
-    let runtime = state
-        .state
-        .active_tab_pane_ids()
+    let active_tab = state.state.active_tab();
+    let runtime = active_tab
+        .map(Tab::pane_ids)
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|pane| {
             state.runtime.get(&pane).map(|rt| PaneRuntimeView {
@@ -264,31 +422,190 @@ fn build_session_view(state: &ServerState) -> SessionView {
             })
         })
         .collect();
-    let focused = state
-        .runtime
-        .contains_key(&state.active_pane)
-        .then_some(state.active_pane);
+    let focused =
+        active_tab.and_then(|tab| tab.active_pane.filter(|pane| tab.panes.contains_key(pane)));
     SessionView {
         config: state.config.clone(),
         config_warning: state.config_warning.clone(),
         state: state.state.clone(),
         runtime,
         focused,
+        layout: state.layout.clone(),
     }
 }
 
 fn build_snapshot(state: &mut ServerState) -> Snapshot {
     let view = build_session_view(state);
     let mut panes: Vec<PaneDelta> = Vec::new();
-    for pane in state.state.active_tab_pane_ids() {
+    let visible: Vec<PaneId> = state.layout.panes.iter().map(|pane| pane.pane).collect();
+    for pane in visible {
         if let Some(rt) = state.runtime.get_mut(&pane) {
+            rt.flush_sync();
             panes.push(extract::full_delta(rt));
         }
     }
     state.dirty_panes.clear();
+    state.force_full.clear();
     state.view_dirty = false;
     Snapshot { view, panes }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Pane spawning and removal
+// ---------------------------------------------------------------------------------------------
+
+fn home_dir_or_dot() -> PathBuf {
+    match platform::home_dir() {
+        Ok(home) => home,
+        Err(error) => {
+            tracing::warn!(error = %error, "cannot determine home directory; using current directory");
+            PathBuf::from(".")
+        }
+    }
+}
+
+fn dir_name_or_default(path: &Path, default: &str) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(default)
+        .to_string()
+}
+
+fn workspace_fallback_cwd(ws_path: &Path) -> PathBuf {
+    if ws_path.is_dir() {
+        ws_path.to_path_buf()
+    } else {
+        home_dir_or_dot()
+    }
+}
+
+/// Resolves the working directory for a new pane.
+///
+/// A valid explicit `requested` directory wins. Otherwise the target pane's `base_cwd` (when it
+/// still exists), then the workspace path, then the home directory are tried.
+fn resolve_pane_cwd(requested: Option<&str>, base_cwd: Option<&Path>, ws_path: &Path) -> PathBuf {
+    let fallback = || {
+        base_cwd
+            .filter(|path| path.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| workspace_fallback_cwd(ws_path))
+    };
+    match requested.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => {
+            let path = PathBuf::from(text);
+            if path.is_dir() {
+                path
+            } else {
+                tracing::warn!(
+                    path = text,
+                    "requested working directory is not usable; using fallback"
+                );
+                fallback()
+            }
+        }
+        None => fallback(),
+    }
+}
+
+fn layout_target_size(state: &ServerState, pane: PaneId) -> (u16, u16) {
+    state
+        .layout
+        .panes
+        .iter()
+        .find(|layout| layout.pane == pane)
+        .map(|layout| {
+            (
+                layout.content.w.max(MIN_COLS),
+                layout.content.h.max(MIN_ROWS),
+            )
+        })
+        .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS))
+}
+
+/// Starts a shell for `pane_id` in `cwd` (or the explicit `argv` program) and registers its
+/// runtime. Returns `false` after showing a toast when spawning failed.
+fn spawn_pane_for(
+    state: &mut ServerState,
+    pane_id: PaneId,
+    cwd: PathBuf,
+    argv: &[String],
+    target: (u16, u16),
+) -> bool {
+    let shell = platform::default_shell();
+    let (program, args) = if let Some((first, rest)) = argv.split_first() {
+        (first.clone(), rest.to_vec())
+    } else {
+        let configured = state.config.default_shell.trim();
+        let program = if configured.is_empty() {
+            shell.program
+        } else {
+            configured.to_string()
+        };
+        (program, shell.args)
+    };
+
+    let generation = state.generation_counter;
+    state.generation_counter = state.generation_counter.saturating_add(1);
+    let spec = SpawnSpec {
+        pane: pane_id,
+        program: program.clone(),
+        args,
+        cwd,
+    };
+    match crate::terminal::spawn_pane(spec, target, generation, state.pane_tx.clone()) {
+        Ok(rt) => {
+            tracing::info!(
+                pane = pane_id,
+                pid = ?rt.pid,
+                program = %program,
+                "pane shell started"
+            );
+            state.runtime.insert(pane_id, rt);
+            state.dirty_panes.insert(pane_id);
+            state.force_full.insert(pane_id);
+            state.view_dirty = true;
+            true
+        }
+        Err(error) => {
+            tracing::error!(
+                pane = pane_id,
+                error = %error,
+                program = %program,
+                "failed to start pane shell"
+            );
+            let message = format!(
+                "{}: {error}",
+                i18n::t(state.config.language, "error.spawn_failed")
+            );
+            enqueue_toast(state, ToastLevel::Error, message);
+            false
+        }
+    }
+}
+
+/// Spawns a pane whose layout position has just been added to the state.
+fn spawn_new_pane(state: &mut ServerState, pane_id: PaneId, cwd: PathBuf, argv: &[String]) -> bool {
+    state.layout_dirty = true;
+    sync_layout(state);
+    let target = layout_target_size(state, pane_id);
+    spawn_pane_for(state, pane_id, cwd, argv, target)
+}
+
+fn kill_runtime(state: &mut ServerState, pane: PaneId) {
+    if let Some(mut rt) = state.runtime.remove(&pane) {
+        tracing::info!(pane, pid = ?rt.pid, "terminating pane");
+        rt.flush_sync();
+        platform::terminate_pane(rt.killer.as_mut(), rt.pid);
+    }
+    state.dirty_panes.remove(&pane);
+    state.force_full.remove(&pane);
+    state.sync_scheduled.remove(&pane);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Toasts and event helpers
+// ---------------------------------------------------------------------------------------------
 
 fn is_attached_conn(state: &ServerState, conn: ConnId) -> bool {
     state
@@ -325,28 +642,18 @@ fn enqueue_toast(state: &ServerState, level: ToastLevel, message: String) {
     }
 }
 
-fn resize_pane(state: &mut ServerState, pane: PaneId, cols: u16, rows: u16) {
-    let Some(rt) = state.runtime.get_mut(&pane) else {
-        return;
-    };
-    match rt.resize(cols, rows) {
-        Ok(true) => {
-            let (new_cols, new_rows) = rt.size;
-            tracing::debug!(pane, cols = new_cols, rows = new_rows, "pane resized");
-            state.dirty_panes.insert(pane);
-        }
-        Ok(false) => {}
-        Err(message) => {
-            tracing::error!(pane, error = %message, "pane resize failed");
-            state.dirty_panes.insert(pane);
-            let text = format!(
-                "{}: {message}",
-                i18n::t(state.config.language, "toast.resize_failed")
-            );
-            enqueue_toast(state, ToastLevel::Error, text);
-        }
-    }
+fn toast_key(state: &ServerState, level: ToastLevel, key: &'static str) {
+    let message = i18n::t(state.config.language, key).to_string();
+    enqueue_toast(state, level, message);
 }
+
+fn toast_error(state: &ServerState, message: String) {
+    enqueue_toast(state, ToastLevel::Error, message);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Event handling
+// ---------------------------------------------------------------------------------------------
 
 async fn handle_event(state: &mut ServerState, event: ServerEvent) {
     match event {
@@ -388,10 +695,9 @@ async fn handle_event(state: &mut ServerState, event: ServerEvent) {
             let rows = rows.max(MIN_ROWS);
             attached.cols = cols;
             attached.rows = rows;
-            state.layout_size = (cols, rows);
+            state.layout_dirty = true;
+            state.view_dirty = true;
             tracing::debug!(conn, cols, rows, "client resized");
-            let pane = state.active_pane;
-            resize_pane(state, pane, cols, rows);
         }
         ServerEvent::Command { conn, cmd } => {
             if !is_attached_conn(state, conn) {
@@ -402,13 +708,16 @@ async fn handle_event(state: &mut ServerState, event: ServerEvent) {
                     tracing::info!(conn, "quit requested by client");
                     begin_shutdown(state).await;
                 }
-                other => {
-                    tracing::debug!(conn, command = ?other, "ignoring command not supported in M0");
-                }
+                other => handle_command(state, other),
             }
         }
         ServerEvent::ResyncPane { conn, pane } => {
             if !is_attached_conn(state, conn) {
+                return;
+            }
+            sync_layout(state);
+            if !pane_visible(state, pane) {
+                tracing::debug!(pane, "resync requested for a non-visible pane");
                 return;
             }
             let Some(rt) = state.runtime.get_mut(&pane) else {
@@ -424,10 +733,13 @@ async fn handle_event(state: &mut ServerState, event: ServerEvent) {
                     if let Some(rt) = state.runtime.get_mut(&pane) {
                         rt.force_full = true;
                     }
+                    state.force_full.insert(pane);
                     state.dirty_panes.insert(pane);
                 } else {
                     tracing::debug!(pane, "resync delta dropped: client outbox closed");
                 }
+            } else {
+                state.force_full.remove(&pane);
             }
         }
         ServerEvent::DetachRequest { conn } => {
@@ -474,15 +786,22 @@ async fn handle_event(state: &mut ServerState, event: ServerEvent) {
                 return;
             }
             state.sync_scheduled.remove(&pane);
-            let Some(rt) = state.runtime.get_mut(&pane) else {
-                return;
+            let flushed = {
+                let Some(rt) = state.runtime.get_mut(&pane) else {
+                    return;
+                };
+                if rt.generation != generation {
+                    return;
+                }
+                if rt.sync_pending() {
+                    rt.flush_sync();
+                    tracing::trace!(pane, "synchronized update flushed by timer");
+                    true
+                } else {
+                    false
+                }
             };
-            if rt.generation != generation {
-                return;
-            }
-            if rt.sync_pending() {
-                rt.flush_sync();
-                tracing::trace!(pane, "synchronized update flushed by timer");
+            if flushed && state.attached.is_some() && pane_visible(state, pane) {
                 state.dirty_panes.insert(pane);
             }
         }
@@ -502,12 +821,12 @@ async fn handle_attach(
     tx: mpsc::Sender<ServerMsg>,
     closed: oneshot::Receiver<()>,
 ) {
-    if hello.protocol != PROTOCOL_VERSION {
+    if hello.protocol != crate::protocol::PROTOCOL_VERSION {
         let message = format!(
             "{} (client {}, server {})",
             i18n::t(crate::config::Lang::En, "error.protocol_mismatch"),
             hello.protocol,
-            PROTOCOL_VERSION
+            crate::protocol::PROTOCOL_VERSION
         );
         let _ = send_now(
             &tx,
@@ -545,7 +864,6 @@ async fn handle_attach(
     let rows = rows.max(MIN_ROWS);
     state.session_id = state.session_id.wrapping_add(1);
     let session = state.session_id;
-    state.layout_size = (cols, rows);
     state.attached = Some(AttachedClient {
         conn,
         pid: hello.pid,
@@ -555,6 +873,8 @@ async fn handle_attach(
         tx: tx.clone(),
         closed: Some(closed),
     });
+    state.layout_dirty = true;
+    state.drag = DragState::None;
     tracing::info!(
         conn,
         pid = hello.pid,
@@ -565,11 +885,11 @@ async fn handle_attach(
         "client attached"
     );
 
-    let pane = state.active_pane;
-    resize_pane(state, pane, cols, rows);
+    // Compute the layout for the client size and resize every visible pane before snapshotting.
+    sync_layout(state);
 
     let welcome = ServerMsg::Welcome {
-        protocol: PROTOCOL_VERSION,
+        protocol: crate::protocol::PROTOCOL_VERSION,
         version: VERSION.to_string(),
         session,
     };
@@ -590,10 +910,17 @@ async fn handle_attach(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------------------------
+
 fn handle_input(state: &mut ServerState, event: InputEvent) {
     match event {
         InputEvent::Key(chord) => {
-            let pane = state.active_pane;
+            let Some(pane) = active_pane(state) else {
+                tracing::trace!(?chord, "key dropped: no focused pane");
+                return;
+            };
             let Some(rt) = state.runtime.get(&pane) else {
                 return;
             };
@@ -602,10 +929,16 @@ fn handle_input(state: &mut ServerState, event: InputEvent) {
             }
         }
         InputEvent::Paste { pane, text } => {
+            let in_active_tab = |id: PaneId| {
+                state
+                    .state
+                    .active_tab()
+                    .is_some_and(|tab| tab.panes.contains_key(&id) || tab.pane_ids().contains(&id))
+            };
             let target = pane
-                .filter(|id| state.runtime.contains_key(id))
-                .unwrap_or(state.active_pane);
-            let Some(rt) = state.runtime.get(&target) else {
+                .filter(|id| in_active_tab(*id) && state.runtime.contains_key(id))
+                .or_else(|| active_pane(state).filter(|id| state.runtime.contains_key(id)));
+            let Some(rt) = state.runtime.get(&target.unwrap_or_default()) else {
                 return;
             };
             let payload = if rt.bracketed_paste() {
@@ -620,7 +953,9 @@ fn handle_input(state: &mut ServerState, event: InputEvent) {
             rt.write_input(&payload);
         }
         InputEvent::Focus { focused } => {
-            let pane = state.active_pane;
+            let Some(pane) = active_pane(state) else {
+                return;
+            };
             let Some(rt) = state.runtime.get(&pane) else {
                 return;
             };
@@ -629,11 +964,726 @@ fn handle_input(state: &mut ServerState, event: InputEvent) {
                 rt.write_input(sequence);
             }
         }
-        InputEvent::Mouse(_) => {
-            // Mouse passthrough to applications is implemented in M4.
+        InputEvent::Mouse(mouse) => handle_mouse(state, mouse),
+    }
+}
+
+fn focus_pane(state: &mut ServerState, pane: PaneId) {
+    let Some(tab) = state.state.active_tab_mut() else {
+        return;
+    };
+    if !tab.panes.contains_key(&pane) {
+        return;
+    }
+    if tab.active_pane != Some(pane) {
+        tab.active_pane = Some(pane);
+        state.view_dirty = true;
+    }
+}
+
+fn clear_active_focus(state: &mut ServerState) {
+    if let Some(tab) = state.state.active_tab_mut()
+        && tab.active_pane.take().is_some()
+    {
+        state.view_dirty = true;
+    }
+}
+
+fn handle_mouse(state: &mut ServerState, m: MouseInput) {
+    sync_layout(state);
+    let hit = hit_test(&state.layout, m.col, m.row);
+
+    // Clicking a pane (border or content) focuses it, even if the application inside reports
+    // mouse events.
+    if m.kind == MouseKindDto::Down
+        && m.button == Some(MouseButtonDto::Left)
+        && let Some(pane) = hit_pane(&hit)
+    {
+        focus_pane(state, pane);
+    }
+
+    // A drag in progress keeps receiving drag events even when the pointer leaves the divider
+    // band or the tab bar.
+    match state.drag.clone() {
+        DragState::Divider { path, axis }
+            if m.kind == MouseKindDto::Drag && m.button == Some(MouseButtonDto::Left) =>
+        {
+            drag_divider(state, &path, axis, m.col, m.row);
+            return;
+        }
+        DragState::TabReorder { tab, .. }
+            if m.kind == MouseKindDto::Drag && m.button == Some(MouseButtonDto::Left) =>
+        {
+            drag_tab(state, tab, m.col);
+            return;
+        }
+        _ => {}
+    }
+
+    let focused = active_pane(state);
+    let modes = match &hit {
+        Hit::PaneContent { pane, .. } => state.runtime.get(pane).map(PaneRuntime::modes),
+        _ => None,
+    };
+    let route = route_mouse(&hit, focused, modes.as_ref(), m.mods, m.kind, m.button);
+
+    match route {
+        Route::Ignore => {}
+        Route::TerminalReport => {
+            tracing::debug!(kind = ?m.kind, "mouse reporting passthrough arrives in M4");
+        }
+        Route::TerminalLocal => {
+            if let Hit::PaneContent { pane, .. } = &hit {
+                handle_terminal_local_mouse(state, *pane, m.kind);
+            }
+        }
+        Route::App => handle_app_mouse(state, &hit, &m),
+    }
+
+    if m.kind == MouseKindDto::Up {
+        state.drag = DragState::None;
+    }
+}
+
+fn hit_pane(hit: &Hit) -> Option<PaneId> {
+    match hit {
+        Hit::PaneContent { pane, .. }
+        | Hit::PaneBorder { pane, .. }
+        | Hit::FloatingHeader { pane }
+        | Hit::FloatingButton { pane, .. } => Some(*pane),
+        _ => None,
+    }
+}
+
+fn handle_terminal_local_mouse(state: &mut ServerState, pane: PaneId, kind: MouseKindDto) {
+    let delta = match kind {
+        MouseKindDto::WheelUp => WHEEL_SCROLL_LINES,
+        MouseKindDto::WheelDown => -WHEEL_SCROLL_LINES,
+        _ => return,
+    };
+    let Some(rt) = state.runtime.get_mut(&pane) else {
+        return;
+    };
+    if rt.in_alt_screen() {
+        // Alternate-screen wheel handling belongs to M4.
+        return;
+    }
+    rt.scroll_display(delta);
+    state.dirty_panes.insert(pane);
+}
+
+fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
+    match hit {
+        Hit::Divider { path, axis } => {
+            if m.kind == MouseKindDto::Down && m.button == Some(MouseButtonDto::Left) {
+                state.drag = DragState::Divider {
+                    path: path.clone(),
+                    axis: *axis,
+                };
+            }
+        }
+        Hit::Tab(tab) => handle_tab_mouse(state, *tab, m),
+        Hit::TabClose(tab) => {
+            if m.kind == MouseKindDto::Down && m.button == Some(MouseButtonDto::Left) {
+                cmd_close_tab(state, *tab);
+            }
+        }
+        Hit::TabAdd => {
+            // The client opens the "+" menu locally.
+        }
+        Hit::SidebarItem(workspace) => {
+            if m.kind == MouseKindDto::Down && m.button == Some(MouseButtonDto::Left) {
+                let _ = select_workspace(state, *workspace);
+            }
+        }
+        Hit::SidebarEmpty | Hit::TabBarEmpty | Hit::WorkspaceEmpty { .. } | Hit::Outside => {
+            if m.kind == MouseKindDto::Down && m.button == Some(MouseButtonDto::Left) {
+                clear_active_focus(state);
+            }
+        }
+        Hit::PaneBorder { .. } | Hit::PaneContent { .. } => {}
+        // Floating drag/resize gestures arrive in M3.
+        Hit::FloatingHeader { .. } | Hit::FloatingButton { .. } => {}
+    }
+}
+
+fn drag_divider(state: &mut ServerState, path: &SplitPath, axis: Axis, col: u16, row: u16) {
+    let Some(divider) = state
+        .layout
+        .dividers
+        .iter()
+        .find(|d| &d.path == path && d.axis == axis)
+        .cloned()
+    else {
+        return;
+    };
+    let ratio = ratio_from_pointer(divider.split_rect, axis, col, row);
+    if let Some(tab) = state.state.active_tab_mut()
+        && let Some(SplitNode::Split { ratio: current, .. }) =
+            ops::find_split_mut(&mut tab.root, path)
+        && *current != ratio
+    {
+        *current = ratio;
+        state.layout_dirty = true;
+        state.view_dirty = true;
+    }
+}
+
+fn handle_tab_mouse(state: &mut ServerState, tab: TabId, m: &MouseInput) {
+    match (m.kind, m.button) {
+        (MouseKindDto::Down, Some(MouseButtonDto::Left)) => {
+            if select_tab(state, tab) {
+                state.drag = DragState::TabReorder {
+                    tab,
+                    moved: false,
+                    start_col: m.col,
+                };
+            }
+        }
+        (MouseKindDto::Down, Some(MouseButtonDto::Middle)) => cmd_close_tab(state, tab),
+        _ => {}
+    }
+}
+
+fn drag_tab(state: &mut ServerState, tab: TabId, col: u16) {
+    let Some(ws) = state.state.active_workspace() else {
+        return;
+    };
+    let Some(current_index) = ws.tabs.iter().position(|t| t.id == tab) else {
+        return;
+    };
+    let mut best: Option<(u32, usize)> = None;
+    for item in &state.layout.tab_items {
+        let x0 = item.rect.x;
+        let x1 = item.rect.right();
+        let distance = if col < x0 {
+            u32::from(x0 - col)
+        } else if col >= x1 {
+            u32::from(col - x1 + 1)
+        } else {
+            0
+        };
+        if let Some(index) = ws.tabs.iter().position(|t| t.id == item.tab)
+            && best.is_none_or(|(best_distance, _)| distance < best_distance)
+        {
+            best = Some((distance, index));
+        }
+    }
+    let Some((_, target_index)) = best else {
+        return;
+    };
+    if target_index == current_index {
+        return;
+    }
+    let Some(ws) = state.state.active_workspace_mut() else {
+        return;
+    };
+    let moved = ws.tabs.remove(current_index);
+    let insert_at = target_index.min(ws.tabs.len());
+    ws.tabs.insert(insert_at, moved);
+    if let DragState::TabReorder { moved, .. } = &mut state.drag {
+        *moved = true;
+    }
+    state.layout_dirty = true;
+    state.view_dirty = true;
+}
+
+fn select_tab(state: &mut ServerState, tab: TabId) -> bool {
+    let Some(ws) = state.state.active_workspace_mut() else {
+        return false;
+    };
+    let Some(index) = ws.tabs.iter().position(|t| t.id == tab) else {
+        return false;
+    };
+    let previous = ws.active_tab;
+    let changed = previous != Some(tab);
+
+    if let Some(prev_tab) = previous.and_then(|id| ws.tabs.iter_mut().find(|t| t.id == id)) {
+        prev_tab.active_pane = None;
+    }
+    if let Some(new_tab) = ws.tabs.get_mut(index) {
+        new_tab.active_pane = None;
+    }
+    ws.active_tab = Some(tab);
+
+    state.drag = DragState::None;
+    if changed {
+        refresh_visible(state);
+    } else {
+        state.view_dirty = true;
+    }
+    true
+}
+
+fn select_workspace(state: &mut ServerState, ws_id: WorkspaceId) -> bool {
+    if !state.state.workspaces.iter().any(|ws| ws.id == ws_id) {
+        return false;
+    }
+    // Clicking the sidebar clears focus: on the previously active tab and on the selected one.
+    if let Some(tab) = state.state.active_tab_mut() {
+        tab.active_pane = None;
+    }
+    state.state.active_workspace = Some(ws_id);
+    if let Some(tab) = state.state.active_tab_mut() {
+        tab.active_pane = None;
+    }
+    state.drag = DragState::None;
+    refresh_visible(state);
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------------------------
+
+fn handle_command(state: &mut ServerState, cmd: Command) {
+    match cmd {
+        Command::AddWorkspace { name, path } => cmd_add_workspace(state, name, path),
+        Command::RemoveWorkspace { workspace } => cmd_remove_workspace(state, workspace),
+        Command::RenameWorkspace { workspace, name } => {
+            cmd_rename_workspace(state, workspace, name)
+        }
+        Command::SelectWorkspace { workspace } => {
+            if !select_workspace(state, workspace) {
+                toast_key(state, ToastLevel::Error, "error.workspace_not_found");
+            }
+        }
+        Command::NewTab { workspace, cwd } => cmd_new_tab(state, workspace, cwd),
+        Command::CloseTab { tab } => cmd_close_tab(state, tab),
+        Command::SelectTab { tab } => cmd_select_tab(state, tab),
+        Command::RenameTab { tab, title } => cmd_rename_tab(state, tab, title),
+        Command::SplitPane { pane, axis, cwd } => cmd_split_pane(state, pane, axis, cwd),
+        Command::ClosePane { pane } => cmd_close_pane(state, pane),
+        Command::FocusPane { pane } => cmd_focus_pane(state, pane),
+        Command::FocusDir { dir } => cmd_focus_dir(state, dir),
+        Command::RenamePane { pane, title } => cmd_rename_pane(state, pane, title),
+        // Floating panes (M3) and clipboard commands (M4) are not available yet.
+        Command::NewFloating { .. }
+        | Command::MakeFloating { .. }
+        | Command::TileBack { .. }
+        | Command::CopySelection { .. } => {
+            toast_key(state, ToastLevel::Warn, "error.not_supported");
+        }
+        Command::Quit => {
+            // Handled asynchronously in `handle_event`.
         }
     }
 }
+
+fn cmd_add_workspace(state: &mut ServerState, name: Option<String>, path: String) {
+    let lang = state.config.language;
+    let raw = path.trim();
+    if raw.is_empty() {
+        let message = format!("{}: {raw:?}", i18n::t(lang, "error.path_not_found"));
+        toast_error(state, message);
+        return;
+    }
+    let mut resolved = PathBuf::from(raw);
+    if resolved.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        resolved = cwd.join(resolved);
+    }
+    match std::fs::metadata(&resolved) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            let message = format!(
+                "{}: {}",
+                i18n::t(lang, "error.path_not_dir"),
+                resolved.display()
+            );
+            toast_error(state, message);
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(path = %resolved.display(), error = %error, "workspace path is not usable");
+            let message = format!(
+                "{}: {}",
+                i18n::t(lang, "error.path_not_found"),
+                resolved.display()
+            );
+            toast_error(state, message);
+            return;
+        }
+    }
+
+    let workspace_name = name
+        .as_deref()
+        .map(str::trim)
+        .filter(|trimmed| !trimmed.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| dir_name_or_default(&resolved, i18n::t(lang, "workspace.default_name")));
+
+    let pane_id = ops::alloc_id(&mut state.state);
+    ops::new_workspace(&mut state.state, workspace_name, resolved.clone(), pane_id);
+    state.drag = DragState::None;
+    spawn_new_pane(state, pane_id, resolved, &[]);
+    state.view_dirty = true;
+}
+
+fn cmd_remove_workspace(state: &mut ServerState, workspace: WorkspaceId) {
+    let lang = state.config.language;
+    if !state.state.workspaces.iter().any(|ws| ws.id == workspace) {
+        toast_key(state, ToastLevel::Error, "error.workspace_not_found");
+        return;
+    }
+    let panes = ops::close_workspace(&mut state.state, workspace);
+    for pane in panes {
+        kill_runtime(state, pane);
+    }
+    state.drag = DragState::None;
+    state.layout_dirty = true;
+    if state.state.workspaces.is_empty() {
+        let home = home_dir_or_dot();
+        let name = dir_name_or_default(&home, i18n::t(lang, "workspace.default_name"));
+        let pane_id = ops::alloc_id(&mut state.state);
+        ops::new_workspace(&mut state.state, name, home.clone(), pane_id);
+        spawn_new_pane(state, pane_id, home, &[]);
+    } else {
+        refresh_visible(state);
+    }
+    state.view_dirty = true;
+}
+
+fn cmd_rename_workspace(state: &mut ServerState, workspace: WorkspaceId, name: String) {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        toast_key(state, ToastLevel::Error, "error.name_empty");
+        return;
+    }
+    let Some(ws) = state
+        .state
+        .workspaces
+        .iter_mut()
+        .find(|ws| ws.id == workspace)
+    else {
+        toast_key(state, ToastLevel::Error, "error.workspace_not_found");
+        return;
+    };
+    if ws.name != trimmed {
+        ws.name = trimmed.to_string();
+        state.view_dirty = true;
+    }
+}
+
+fn cmd_new_tab(state: &mut ServerState, workspace: Option<WorkspaceId>, cwd: Option<String>) {
+    let target = workspace.or(state.state.active_workspace);
+    let Some(ws_id) = target else {
+        toast_key(state, ToastLevel::Error, "error.workspace_not_found");
+        return;
+    };
+    let Some(ws) = state.state.workspaces.iter().find(|ws| ws.id == ws_id) else {
+        toast_key(state, ToastLevel::Error, "error.workspace_not_found");
+        return;
+    };
+    let ws_path = ws.path.clone();
+    let pane_cwd = resolve_pane_cwd(cwd.as_deref(), None, &ws_path);
+
+    if state.state.active_workspace != Some(ws_id) {
+        clear_active_focus(state);
+        state.state.active_workspace = Some(ws_id);
+    }
+    let pane_id = ops::alloc_id(&mut state.state);
+    let Some(ws) = state.state.workspaces.iter_mut().find(|ws| ws.id == ws_id) else {
+        return;
+    };
+    if let Some(prev) = ws
+        .active_tab
+        .and_then(|id| ws.tabs.iter_mut().find(|tab| tab.id == id))
+    {
+        prev.active_pane = None;
+    }
+    let tab_id = ops::new_tab(ws, None, pane_id);
+    if let Some(tab) = ws.tabs.iter_mut().find(|tab| tab.id == tab_id)
+        && let Some(meta) = tab.panes.get_mut(&pane_id)
+    {
+        meta.cwd = pane_cwd.clone();
+    }
+    state.drag = DragState::None;
+    spawn_new_pane(state, pane_id, pane_cwd, &[]);
+    state.view_dirty = true;
+}
+
+fn cmd_close_tab(state: &mut ServerState, tab: TabId) {
+    let exists = state
+        .state
+        .active_workspace()
+        .is_some_and(|ws| ws.tabs.iter().any(|t| t.id == tab));
+    if !exists {
+        toast_key(state, ToastLevel::Error, "error.tab_not_found");
+        return;
+    }
+    let Some(ws) = state.state.active_workspace_mut() else {
+        return;
+    };
+    let was_active = ws.active_tab == Some(tab);
+    let panes = ops::close_tab(ws, tab);
+    for pane in panes {
+        kill_runtime(state, pane);
+    }
+    state.drag = DragState::None;
+    state.layout_dirty = true;
+    if was_active
+        && let Some(ws) = state.state.active_workspace_mut()
+        && let Some(active) = ws
+            .active_tab
+            .and_then(|id| ws.tabs.iter_mut().find(|t| t.id == id))
+    {
+        active.active_pane = None;
+    }
+    let ws_empty = state
+        .state
+        .active_workspace()
+        .is_some_and(|ws| ws.tabs.is_empty());
+    if ws_empty {
+        create_replacement_tab(state, None);
+    } else if was_active {
+        refresh_visible(state);
+    } else {
+        state.view_dirty = true;
+    }
+    state.view_dirty = true;
+}
+
+/// Creates a fresh single-pane tab in the active workspace (or `workspace`) and spawns its shell.
+fn create_replacement_tab(
+    state: &mut ServerState,
+    workspace: Option<WorkspaceId>,
+) -> Option<PaneId> {
+    let ws_id = workspace.or(state.state.active_workspace)?;
+    let ws_path = state
+        .state
+        .workspaces
+        .iter()
+        .find(|ws| ws.id == ws_id)
+        .map(|ws| ws.path.clone())
+        .unwrap_or_default();
+    let pane_cwd = workspace_fallback_cwd(&ws_path);
+    let pane_id = ops::alloc_id(&mut state.state);
+    let ws = state
+        .state
+        .workspaces
+        .iter_mut()
+        .find(|ws| ws.id == ws_id)?;
+    let tab_id = ops::new_tab(ws, None, pane_id);
+    if let Some(tab) = ws.tabs.iter_mut().find(|tab| tab.id == tab_id)
+        && let Some(meta) = tab.panes.get_mut(&pane_id)
+    {
+        meta.cwd = pane_cwd.clone();
+    }
+    state.drag = DragState::None;
+    spawn_new_pane(state, pane_id, pane_cwd, &[]);
+    state.view_dirty = true;
+    Some(pane_id)
+}
+
+fn cmd_select_tab(state: &mut ServerState, tab: TabId) {
+    if !select_tab(state, tab) {
+        toast_key(state, ToastLevel::Error, "error.tab_not_found");
+    }
+}
+
+fn cmd_rename_tab(state: &mut ServerState, tab: TabId, title: Option<String>) {
+    let exists = state
+        .state
+        .active_workspace()
+        .is_some_and(|ws| ws.tabs.iter().any(|t| t.id == tab));
+    if !exists {
+        toast_key(state, ToastLevel::Error, "error.tab_not_found");
+        return;
+    }
+    let normalized = title
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let mut changed = false;
+    if let Some(ws) = state.state.active_workspace_mut()
+        && let Some(t) = find_tab_mut(ws, tab)
+        && t.title != normalized
+    {
+        t.title = normalized;
+        changed = true;
+    }
+    if changed {
+        // Tab widths depend on the custom title.
+        state.layout_dirty = true;
+        state.view_dirty = true;
+    }
+}
+
+fn cmd_split_pane(state: &mut ServerState, pane: Option<PaneId>, axis: Axis, cwd: Option<String>) {
+    let Some(ws_idx) = state
+        .state
+        .active_workspace
+        .and_then(|id| state.state.workspaces.iter().position(|ws| ws.id == id))
+    else {
+        return;
+    };
+    let Some(tab_idx) = state.state.workspaces[ws_idx].active_tab.and_then(|id| {
+        state.state.workspaces[ws_idx]
+            .tabs
+            .iter()
+            .position(|t| t.id == id)
+    }) else {
+        return;
+    };
+    let ws_path = state.state.workspaces[ws_idx].path.clone();
+    let (target, target_cwd) = {
+        let tab = &state.state.workspaces[ws_idx].tabs[tab_idx];
+        let focused = tab.active_pane;
+        let requested = pane.or(focused);
+        let tiled = ops::tiled_panes(&tab.root);
+        let target = requested
+            .filter(|id| tiled.contains(id))
+            .or_else(|| ops::last_leaf(&tab.root));
+        let target_cwd = target
+            .and_then(|id| tab.panes.get(&id))
+            .map(|meta| meta.cwd.clone());
+        (target, target_cwd)
+    };
+    let pane_cwd = resolve_pane_cwd(cwd.as_deref(), target_cwd.as_deref(), &ws_path);
+    let new_pane = ops::alloc_id(&mut state.state);
+    let ws = &mut state.state.workspaces[ws_idx];
+    let tab = &mut ws.tabs[tab_idx];
+    tab.panes.insert(
+        new_pane,
+        Pane {
+            id: new_pane,
+            cwd: pane_cwd.clone(),
+            argv: Vec::new(),
+            title: None,
+        },
+    );
+    let inserted = match target {
+        Some(target) => ops::split_leaf(&mut tab.root, target, axis, new_pane, RATIO_EVEN),
+        None => ops::insert_root_pane(&mut tab.root, new_pane),
+    };
+    if !inserted {
+        ops::insert_root_pane(&mut tab.root, new_pane);
+    }
+    tab.active_pane = Some(new_pane);
+
+    state.drag = DragState::None;
+    spawn_new_pane(state, new_pane, pane_cwd, &[]);
+    state.view_dirty = true;
+}
+
+fn cmd_close_pane(state: &mut ServerState, pane: PaneId) {
+    let Some((ws_id, tab_id)) = pane_owner(&state.state, pane) else {
+        toast_key(state, ToastLevel::Error, "error.pane_not_found");
+        return;
+    };
+    kill_runtime(state, pane);
+    state.drag = DragState::None;
+
+    let mut tab_empty = false;
+    if let Some(ws) = state.state.workspaces.iter_mut().find(|ws| ws.id == ws_id)
+        && let Some(tab) = ws.tabs.iter_mut().find(|tab| tab.id == tab_id)
+    {
+        ops::remove_pane_everywhere(tab, pane);
+        tab_empty = tab.root == SplitNode::Empty && tab.floating.is_empty() && tab.panes.is_empty();
+    }
+    state.layout_dirty = true;
+
+    if !tab_empty {
+        if state.state.active_workspace == Some(ws_id) {
+            refresh_visible(state);
+        } else {
+            state.view_dirty = true;
+        }
+        return;
+    }
+
+    let was_active_tab = state
+        .state
+        .workspaces
+        .iter()
+        .find(|ws| ws.id == ws_id)
+        .and_then(|ws| ws.active_tab)
+        == Some(tab_id);
+    if let Some(ws) = state.state.workspaces.iter_mut().find(|ws| ws.id == ws_id) {
+        let _ = ops::close_tab(ws, tab_id);
+        if was_active_tab
+            && let Some(active) = ws
+                .active_tab
+                .and_then(|id| ws.tabs.iter_mut().find(|t| t.id == id))
+        {
+            active.active_pane = None;
+        }
+    }
+    let ws_is_active = state.state.active_workspace == Some(ws_id);
+    let ws_empty = state
+        .state
+        .workspaces
+        .iter()
+        .find(|ws| ws.id == ws_id)
+        .is_some_and(|ws| ws.tabs.is_empty());
+    if ws_empty {
+        create_replacement_tab(state, Some(ws_id));
+    } else if ws_is_active {
+        refresh_visible(state);
+    } else {
+        state.view_dirty = true;
+    }
+    state.view_dirty = true;
+}
+
+fn cmd_focus_pane(state: &mut ServerState, pane: Option<PaneId>) {
+    match pane {
+        Some(pane) => focus_pane(state, pane),
+        None => clear_active_focus(state),
+    }
+}
+
+fn cmd_focus_dir(state: &mut ServerState, dir: Dir) {
+    sync_layout(state);
+    let rects: Vec<(PaneId, Rect)> = state
+        .layout
+        .panes
+        .iter()
+        .filter(|pane| !pane.content.is_empty())
+        .map(|pane| (pane.pane, pane.content))
+        .collect();
+    if rects.is_empty() {
+        return;
+    }
+    let current = active_pane(state);
+    let from = match current.filter(|pane| rects.iter().any(|(id, _)| id == pane)) {
+        Some(pane) => pane,
+        None => {
+            focus_pane(state, rects[0].0);
+            return;
+        }
+    };
+    if let Some(next) = find_neighbor(&rects, from, dir) {
+        focus_pane(state, next);
+    }
+}
+
+fn cmd_rename_pane(state: &mut ServerState, pane: PaneId, title: Option<String>) {
+    let Some((ws_id, tab_id)) = pane_owner(&state.state, pane) else {
+        toast_key(state, ToastLevel::Error, "error.pane_not_found");
+        return;
+    };
+    let normalized = title
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let mut changed = false;
+    if let Some(ws) = state.state.workspaces.iter_mut().find(|ws| ws.id == ws_id)
+        && let Some(tab) = ws.tabs.iter_mut().find(|tab| tab.id == tab_id)
+        && let Some(meta) = tab.panes.get_mut(&pane)
+        && meta.title != normalized
+    {
+        meta.title = normalized;
+        changed = true;
+    }
+    if changed {
+        state.view_dirty = true;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pane events
+// ---------------------------------------------------------------------------------------------
 
 fn handle_pane_event(state: &mut ServerState, event: PaneEvent) {
     match event {
@@ -642,17 +1692,20 @@ fn handle_pane_event(state: &mut ServerState, event: PaneEvent) {
             generation,
             bytes,
         } => {
-            let Some(rt) = state.runtime.get_mut(&pane) else {
-                return;
+            let (deadline, sync_pending) = {
+                let Some(rt) = state.runtime.get_mut(&pane) else {
+                    return;
+                };
+                if rt.generation != generation {
+                    return;
+                }
+                rt.feed(&bytes);
+                (rt.take_sync_deadline(), rt.sync_pending())
             };
-            if rt.generation != generation {
+            if state.attached.is_none() || !pane_visible(state, pane) {
                 return;
             }
-            rt.feed(&bytes);
-            let deadline = rt.take_sync_deadline();
-            let sync_pending = rt.sync_pending();
             state.dirty_panes.insert(pane);
-
             if let Some(deadline) = deadline {
                 if state.sync_scheduled.get(&pane) != Some(&deadline) {
                     state.sync_scheduled.insert(pane, deadline);
@@ -789,7 +1842,9 @@ async fn close_attached(state: &mut ServerState, reason: DetachReason) {
         tracing::debug!(conn, "timed out waiting for the client writer to flush");
     }
     state.dirty_panes.clear();
+    state.force_full.clear();
     state.view_dirty = false;
+    state.drag = DragState::None;
     tracing::info!(conn, reason = ?reason, "client detached");
 }
 

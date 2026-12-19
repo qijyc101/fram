@@ -240,44 +240,10 @@ fn sanitize_color(name: &str, value: &mut String, default: &str, warnings: &mut 
 }
 
 /// Returns `true` if `value` is a color name supported by the UI or a `#RRGGBB` hex color.
+///
+/// Leading or trailing whitespace is rejected (the config file value must be exact).
 pub fn is_valid_color(value: &str) -> bool {
-    const NAMED: &[&str] = &[
-        "reset",
-        "black",
-        "red",
-        "green",
-        "yellow",
-        "blue",
-        "magenta",
-        "cyan",
-        "gray",
-        "grey",
-        "darkgray",
-        "darkgrey",
-        "lightred",
-        "lightgreen",
-        "lightyellow",
-        "lightblue",
-        "lightmagenta",
-        "lightcyan",
-        "white",
-    ];
-
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed != value {
-        return false;
-    }
-
-    let lower = trimmed.to_ascii_lowercase();
-    if NAMED.contains(&lower.as_str()) {
-        return true;
-    }
-
-    let Some(hex) = trimmed.strip_prefix('#') else {
-        return false;
-    };
-
-    hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    value.trim() == value && crate::theme::parse_color(value).is_some()
 }
 
 /// Commented TOML template containing every configuration key.

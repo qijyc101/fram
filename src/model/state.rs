@@ -1,8 +1,8 @@
 //! Persistent layout model: workspaces, tabs, panes and the split tree.
 //!
-//! The layout tree is `Leaf(pane)` / `Split { axis, ratio, first, second }`. A ratio of `50` means
-//! an even split; the ratio is a percentage of the space given to `first`. Floating panes live in
-//! a separate per-tab list.
+//! The layout tree is `Leaf(pane)` / `Split { axis, ratio, first, second }`. A ratio of `500`
+//! (per mille of the space given to `first`) means an even split; valid ratios are
+//! [`RATIO_MIN`]..=[`RATIO_MAX`]. Floating panes live in a separate per-tab list.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,17 @@ use super::ids::{IdGen, PaneId, TabId, WorkspaceId};
 
 /// Schema version written into `state.json`.
 pub const STATE_SCHEMA_VERSION: u32 = 1;
+
+/// Smallest ratio (per mille) a split node may carry.
+pub const RATIO_MIN: u16 = 100;
+/// Largest ratio (per mille) a split node may carry.
+pub const RATIO_MAX: u16 = 900;
+/// Even split (50%).
+pub const RATIO_EVEN: u16 = 500;
+
+/// Path from the split-tree root to a node: `false` takes `first`, `true` takes `second`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct SplitPath(pub Vec<bool>);
 
 /// Split direction. `Horizontal` places the two children left and right of each other;
 /// `Vertical` places them one above the other.
@@ -60,7 +71,7 @@ pub enum SplitNode {
     },
     Split {
         axis: Axis,
-        /// Percentage `1..=99` of the space given to `first`.
+        /// Per mille (`RATIO_MIN..=RATIO_MAX`) of the space given to `first`.
         ratio: u16,
         first: Box<SplitNode>,
         second: Box<SplitNode>,
@@ -341,11 +352,11 @@ mod tests {
     fn split_tree_json_roundtrip() {
         let tree = SplitNode::Split {
             axis: Axis::Horizontal,
-            ratio: 40,
+            ratio: 400,
             first: Box::new(SplitNode::Leaf { pane: 1 }),
             second: Box::new(SplitNode::Split {
                 axis: Axis::Vertical,
-                ratio: 50,
+                ratio: 500,
                 first: Box::new(SplitNode::Leaf { pane: 2 }),
                 second: Box::new(SplitNode::Empty),
             }),

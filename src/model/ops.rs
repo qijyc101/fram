@@ -1,0 +1,1296 @@
+//! Pure model operations on [`PersistedState`]: workspaces, tabs, panes and split trees.
+//!
+//! None of these functions touch terminals, the filesystem or the protocol; the server maps
+//! pane ids to running [`PaneRuntime`](crate::terminal::PaneRuntime) instances separately.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use super::ids::{FIRST_ID, IdGen, PaneId, TabId, WorkspaceId};
+use super::state::{
+    Axis, FloatingPane, Pane, PersistedState, RATIO_EVEN, RATIO_MAX, RATIO_MIN,
+    STATE_SCHEMA_VERSION, SplitNode, SplitPath, Tab, Workspace,
+};
+
+/// Allocates a fresh global id from the persisted counter.
+pub fn alloc_id(state: &mut PersistedState) -> u64 {
+    let mut ids = IdGen::new(state.next_id);
+    let id = ids.alloc();
+    state.next_id = ids.peek();
+    id
+}
+
+fn build_tab(id: TabId, title: Option<String>, first_pane: PaneId, cwd: PathBuf) -> Tab {
+    let pane = Pane {
+        id: first_pane,
+        cwd,
+        argv: Vec::new(),
+        title: None,
+    };
+    let mut panes = BTreeMap::new();
+    panes.insert(first_pane, pane);
+    Tab {
+        id,
+        title,
+        root: SplitNode::leaf(first_pane),
+        floating: Vec::new(),
+        panes,
+        active_pane: Some(first_pane),
+    }
+}
+
+/// Creates a workspace with one tab and one pane (`first_pane`) and makes it the active
+/// workspace.
+pub fn new_workspace(
+    state: &mut PersistedState,
+    name: String,
+    path: PathBuf,
+    first_pane: PaneId,
+) -> WorkspaceId {
+    let workspace_id = alloc_id(state);
+    let tab_id = alloc_id(state);
+    let tab = build_tab(tab_id, None, first_pane, path.clone());
+    let workspace = Workspace {
+        id: workspace_id,
+        name,
+        path,
+        tabs: vec![tab],
+        active_tab: Some(tab_id),
+    };
+    state.workspaces.push(workspace);
+    state.active_workspace = Some(workspace_id);
+    workspace_id
+}
+
+fn next_tab_id(ws: &Workspace) -> TabId {
+    ws.tabs
+        .iter()
+        .map(|tab| tab.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+}
+
+/// Adds a new single-pane tab to `ws` and makes it the active tab.
+///
+/// Tab ids are allocated per workspace (`max + 1`); commands address tabs of the active
+/// workspace only, so ids never need to be globally unique.
+pub fn new_tab(ws: &mut Workspace, title: Option<String>, first_pane: PaneId) -> TabId {
+    let id = next_tab_id(ws);
+    let tab = build_tab(id, title, first_pane, ws.path.clone());
+    ws.tabs.push(tab);
+    ws.active_tab = Some(id);
+    id
+}
+
+fn tab_pane_ids(tab: &Tab) -> Vec<PaneId> {
+    let mut ids = tab.pane_ids();
+    for pane in tab.panes.keys() {
+        if !ids.contains(pane) {
+            ids.push(*pane);
+        }
+    }
+    ids
+}
+
+/// Removes a tab, returning all pane ids it owned. When the active tab is closed the tab at
+/// the same index (or the previous one) becomes active; no replacement tab is created.
+pub fn close_tab(ws: &mut Workspace, tab: TabId) -> Vec<PaneId> {
+    let Some(index) = ws.tabs.iter().position(|t| t.id == tab) else {
+        return Vec::new();
+    };
+    let was_active = ws.active_tab == Some(tab);
+    let removed = ws.tabs.remove(index);
+    let panes = tab_pane_ids(&removed);
+    if was_active {
+        ws.active_tab = if ws.tabs.is_empty() {
+            None
+        } else {
+            let next = index.min(ws.tabs.len() - 1);
+            Some(ws.tabs[next].id)
+        };
+    }
+    panes
+}
+
+/// Removes a workspace, returning all pane ids it owned. When the active workspace is closed
+/// its neighbor becomes active (or `None` when none remain).
+pub fn close_workspace(state: &mut PersistedState, id: WorkspaceId) -> Vec<PaneId> {
+    let Some(index) = state.workspaces.iter().position(|ws| ws.id == id) else {
+        return Vec::new();
+    };
+    let was_active = state.active_workspace == Some(id);
+    let removed = state.workspaces.remove(index);
+    let mut panes = Vec::new();
+    for tab in &removed.tabs {
+        for pane in tab_pane_ids(tab) {
+            if !panes.contains(&pane) {
+                panes.push(pane);
+            }
+        }
+    }
+    if was_active {
+        state.active_workspace = if state.workspaces.is_empty() {
+            None
+        } else {
+            let next = index.min(state.workspaces.len() - 1);
+            Some(state.workspaces[next].id)
+        };
+    }
+    panes
+}
+
+/// Splits the leaf holding `target` into a new split with `new_pane` as the second child.
+pub fn split_leaf(
+    root: &mut SplitNode,
+    target: PaneId,
+    axis: Axis,
+    new_pane: PaneId,
+    ratio: u16,
+) -> bool {
+    match root {
+        SplitNode::Leaf { pane } if *pane == target => {
+            let first = Box::new(SplitNode::Leaf { pane: *pane });
+            let second = Box::new(SplitNode::Leaf { pane: new_pane });
+            *root = SplitNode::Split {
+                axis,
+                ratio: ratio.clamp(RATIO_MIN, RATIO_MAX),
+                first,
+                second,
+            };
+            true
+        }
+        SplitNode::Split { first, second, .. } => {
+            split_leaf(first, target, axis, new_pane, ratio)
+                || split_leaf(second, target, axis, new_pane, ratio)
+        }
+        _ => false,
+    }
+}
+
+/// Inserts `pane` into a tree: an empty tree becomes a leaf, otherwise the rightmost leaf is
+/// split horizontally at an even ratio.
+pub fn insert_root_pane(root: &mut SplitNode, pane: PaneId) -> bool {
+    if matches!(root, SplitNode::Empty) {
+        *root = SplitNode::Leaf { pane };
+        return true;
+    }
+    match last_leaf(root) {
+        Some(last) => split_leaf(root, last, Axis::Horizontal, pane, RATIO_EVEN),
+        None => {
+            *root = SplitNode::Leaf { pane };
+            true
+        }
+    }
+}
+
+/// Removes the leaf holding `target`; splits with an empty child collapse to the sibling.
+pub fn remove_leaf(root: &mut SplitNode, target: PaneId) -> bool {
+    let removed = remove_leaf_inner(root, target);
+    if removed {
+        collapse_empty(root);
+    }
+    removed
+}
+
+fn remove_leaf_inner(node: &mut SplitNode, target: PaneId) -> bool {
+    match node {
+        SplitNode::Empty => false,
+        SplitNode::Leaf { pane } => {
+            if *pane == target {
+                *node = SplitNode::Empty;
+                true
+            } else {
+                false
+            }
+        }
+        SplitNode::Split { first, second, .. } => {
+            remove_leaf_inner(first, target) || remove_leaf_inner(second, target)
+        }
+    }
+}
+
+fn collapse_empty(node: &mut SplitNode) {
+    if let SplitNode::Split { first, second, .. } = node {
+        collapse_empty(first);
+        collapse_empty(second);
+        if matches!(**first, SplitNode::Empty) && matches!(**second, SplitNode::Empty) {
+            *node = SplitNode::Empty;
+        } else if matches!(**first, SplitNode::Empty) {
+            let sibling = std::mem::replace(second.as_mut(), SplitNode::Empty);
+            *node = sibling;
+        } else if matches!(**second, SplitNode::Empty) {
+            let sibling = std::mem::replace(first.as_mut(), SplitNode::Empty);
+            *node = sibling;
+        }
+    }
+}
+
+/// Returns the split node reached by following `path` from `root`.
+pub fn find_split_mut<'a>(root: &'a mut SplitNode, path: &SplitPath) -> Option<&'a mut SplitNode> {
+    let mut node = root;
+    for &go_second in &path.0 {
+        match node {
+            SplitNode::Split { first, second, .. } => {
+                node = if go_second {
+                    second.as_mut()
+                } else {
+                    first.as_mut()
+                };
+            }
+            _ => return None,
+        }
+    }
+    match node {
+        SplitNode::Split { .. } => Some(node),
+        _ => None,
+    }
+}
+
+/// Rightmost leaf of the tree.
+pub fn last_leaf(root: &SplitNode) -> Option<PaneId> {
+    match root {
+        SplitNode::Empty => None,
+        SplitNode::Leaf { pane } => Some(*pane),
+        SplitNode::Split { first, second, .. } => last_leaf(second).or_else(|| last_leaf(first)),
+    }
+}
+
+/// Tiled pane ids in tree order (left to right, top to bottom).
+pub fn tiled_panes(root: &SplitNode) -> Vec<PaneId> {
+    let mut ids = Vec::new();
+    root.pane_ids(&mut ids);
+    ids
+}
+
+/// Clears the focused pane of a tab.
+pub fn clear_active_panes(tab: &mut Tab) {
+    tab.active_pane = None;
+}
+
+/// Removes a tiled pane from the split tree and pushes it to the top of the floating list.
+pub fn make_floating(tab: &mut Tab, pane: PaneId, rect: (u16, u16, u16, u16)) -> bool {
+    if tab.floating.iter().any(|f| f.pane == pane) {
+        return false;
+    }
+    if !tiled_panes(&tab.root).contains(&pane) {
+        return false;
+    }
+    if !remove_leaf(&mut tab.root, pane) {
+        return false;
+    }
+    let z = tab
+        .floating
+        .iter()
+        .map(|f| f.z)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    tab.floating.push(FloatingPane {
+        pane,
+        x: rect.0,
+        y: rect.1,
+        w: rect.2,
+        h: rect.3,
+        z,
+    });
+    tab.active_pane = Some(pane);
+    true
+}
+
+/// Removes a floating pane and reinserts it beside the last tiled leaf (or as root).
+pub fn tile_back(tab: &mut Tab, pane: PaneId) -> bool {
+    let Some(index) = tab.floating.iter().position(|f| f.pane == pane) else {
+        return false;
+    };
+    tab.floating.remove(index);
+    insert_root_pane(&mut tab.root, pane);
+    tab.active_pane = Some(pane);
+    true
+}
+
+/// Removes a pane from the split tree, the floating list and the pane map.
+pub fn remove_pane_everywhere(tab: &mut Tab, pane: PaneId) -> bool {
+    let mut removed = remove_leaf(&mut tab.root, pane);
+    let floating_before = tab.floating.len();
+    tab.floating.retain(|f| f.pane != pane);
+    if tab.floating.len() != floating_before {
+        removed = true;
+    }
+    if tab.panes.remove(&pane).is_some() {
+        removed = true;
+    }
+    if tab.active_pane == Some(pane) {
+        tab.active_pane = None;
+    }
+    removed
+}
+
+fn max_used_id(state: &PersistedState) -> u64 {
+    let mut max = 0u64;
+    for ws in &state.workspaces {
+        max = max.max(ws.id);
+        for tab in &ws.tabs {
+            max = max.max(tab.id);
+            for pane in tab.panes.keys() {
+                max = max.max(*pane);
+            }
+            for pane in tab.pane_ids() {
+                max = max.max(pane);
+            }
+        }
+    }
+    max
+}
+
+/// Checks the state invariants and repairs every violation it can find.
+///
+/// Returns human readable descriptions of all repairs that were applied. The function never
+/// panics on malformed data.
+pub fn validate_and_repair(state: &mut PersistedState) -> Vec<String> {
+    let mut issues = Vec::new();
+
+    if state.schema_version != STATE_SCHEMA_VERSION {
+        issues.push(format!(
+            "schema_version {} replaced with {STATE_SCHEMA_VERSION}",
+            state.schema_version
+        ));
+        state.schema_version = STATE_SCHEMA_VERSION;
+    }
+
+    let max_used = max_used_id(state);
+    let min_next = max_used.saturating_add(1).max(FIRST_ID);
+    if state.next_id < min_next {
+        issues.push(format!(
+            "next_id {} is not above all ids in use; bumped to {min_next}",
+            state.next_id
+        ));
+        state.next_id = min_next;
+    }
+
+    // Duplicate workspace ids: the first occurrence keeps its id.
+    let mut seen_workspaces = BTreeSet::new();
+    for index in 0..state.workspaces.len() {
+        let id = state.workspaces[index].id;
+        if !seen_workspaces.insert(id) {
+            let new_id = alloc_id(state);
+            issues.push(format!(
+                "duplicate workspace id {id}; reassigned to {new_id}"
+            ));
+            state.workspaces[index].id = new_id;
+            seen_workspaces.insert(new_id);
+        }
+    }
+
+    match state.active_workspace {
+        Some(id) if seen_workspaces.contains(&id) => {}
+        _ => {
+            let replacement = state.workspaces.first().map(|ws| ws.id);
+            issues.push(format!(
+                "active workspace {:?} does not exist; selected {:?}",
+                state.active_workspace, replacement
+            ));
+            state.active_workspace = replacement;
+        }
+    }
+
+    for ws_index in 0..state.workspaces.len() {
+        let ws_id = state.workspaces[ws_index].id;
+        let ws_path = state.workspaces[ws_index].path.clone();
+
+        if state.workspaces[ws_index].tabs.is_empty() {
+            issues.push(format!(
+                "workspace {ws_id} has no tabs; created a default tab"
+            ));
+            let tab_id = alloc_id(state);
+            let pane_id = alloc_id(state);
+            let tab = build_tab(tab_id, None, pane_id, ws_path.clone());
+            state.workspaces[ws_index].tabs.push(tab);
+            state.workspaces[ws_index].active_tab = Some(tab_id);
+        }
+
+        let mut seen_tabs = BTreeSet::new();
+        for tab_index in 0..state.workspaces[ws_index].tabs.len() {
+            let id = state.workspaces[ws_index].tabs[tab_index].id;
+            if !seen_tabs.insert(id) {
+                let new_id = alloc_id(state);
+                issues.push(format!(
+                    "workspace {ws_id} has duplicate tab id {id}; reassigned to {new_id}"
+                ));
+                state.workspaces[ws_index].tabs[tab_index].id = new_id;
+                seen_tabs.insert(new_id);
+            }
+        }
+
+        match state.workspaces[ws_index].active_tab {
+            Some(id) if seen_tabs.contains(&id) => {}
+            other => {
+                let replacement = state.workspaces[ws_index].tabs.first().map(|tab| tab.id);
+                issues.push(format!(
+                    "workspace {ws_id} active tab {other:?} does not exist; selected {replacement:?}"
+                ));
+                state.workspaces[ws_index].active_tab = replacement;
+            }
+        }
+
+        for tab_index in 0..state.workspaces[ws_index].tabs.len() {
+            repair_tab(
+                &mut state.workspaces[ws_index].tabs[tab_index],
+                &ws_path,
+                &mut issues,
+            );
+        }
+    }
+
+    let max_used_after = max_used_id(state);
+    let min_next_after = max_used_after.saturating_add(1).max(FIRST_ID);
+    if state.next_id < min_next_after {
+        issues.push(format!(
+            "next_id {} is not above all ids in use; bumped to {min_next_after}",
+            state.next_id
+        ));
+        state.next_id = min_next_after;
+    }
+
+    issues
+}
+
+fn repair_tab(tab: &mut Tab, ws_path: &Path, issues: &mut Vec<String>) {
+    let tab_id = tab.id;
+
+    // A pane cannot be both floating and tiled: the floating entry wins.
+    let floating_ids: BTreeSet<PaneId> = tab.floating.iter().map(|f| f.pane).collect();
+    let mut tiled = BTreeSet::new();
+    repair_node(
+        &mut tab.root,
+        &mut tab.panes,
+        &floating_ids,
+        &mut tiled,
+        ws_path,
+        tab_id,
+        issues,
+    );
+
+    // Floating entries: synthesize missing pane metadata, drop duplicates.
+    let mut seen_floating = BTreeSet::new();
+    let mut index = 0usize;
+    while index < tab.floating.len() {
+        let pane = tab.floating[index].pane;
+        if !seen_floating.insert(pane) {
+            issues.push(format!(
+                "tab {tab_id} lists pane {pane} more than once as floating; dropped duplicate"
+            ));
+            tab.floating.remove(index);
+            continue;
+        }
+        tab.panes.entry(pane).or_insert_with(|| {
+            issues.push(format!(
+                "floating pane {pane} in tab {tab_id} has no metadata; recreated"
+            ));
+            Pane {
+                id: pane,
+                cwd: ws_path.to_path_buf(),
+                argv: Vec::new(),
+                title: None,
+            }
+        });
+        index += 1;
+    }
+
+    // Orphaned pane metadata.
+    let valid_panes: BTreeSet<PaneId> = tiled.iter().chain(seen_floating.iter()).copied().collect();
+    let orphans: Vec<PaneId> = tab
+        .panes
+        .keys()
+        .copied()
+        .filter(|pane| !valid_panes.contains(pane))
+        .collect();
+    for pane in orphans {
+        issues.push(format!(
+            "tab {tab_id} has orphaned pane metadata {pane}; removed"
+        ));
+        tab.panes.remove(&pane);
+    }
+
+    // Floating z-order: distinct and positive, preserving the relative order.
+    if !tab.floating.is_empty() {
+        let mut order: Vec<usize> = (0..tab.floating.len()).collect();
+        order.sort_by_key(|&i| (tab.floating[i].z, i));
+        let mut changed = false;
+        for (position, &i) in order.iter().enumerate() {
+            let expected = (position as u32).saturating_add(1);
+            if tab.floating[i].z != expected {
+                tab.floating[i].z = expected;
+                changed = true;
+            }
+        }
+        if changed {
+            issues.push(format!("tab {tab_id} floating z-order was normalized"));
+        }
+    }
+
+    if let Some(active) = tab.active_pane
+        && !valid_panes.contains(&active)
+    {
+        issues.push(format!(
+            "tab {tab_id} active pane {active} does not exist; cleared focus"
+        ));
+        tab.active_pane = None;
+    }
+}
+
+fn repair_node(
+    node: &mut SplitNode,
+    panes: &mut BTreeMap<PaneId, Pane>,
+    floating: &BTreeSet<PaneId>,
+    seen: &mut BTreeSet<PaneId>,
+    ws_path: &Path,
+    tab_id: TabId,
+    issues: &mut Vec<String>,
+) {
+    match node {
+        SplitNode::Empty => {}
+        SplitNode::Leaf { pane } => {
+            let pane_id = *pane;
+            let mut replace_with_empty = false;
+            if floating.contains(&pane_id) {
+                issues.push(format!(
+                    "pane {pane_id} in tab {tab_id} is both tiled and floating; removed from the split tree"
+                ));
+                replace_with_empty = true;
+            } else if !seen.insert(pane_id) {
+                issues.push(format!(
+                    "pane {pane_id} appears more than once in the tree of tab {tab_id}; removed duplicate"
+                ));
+                replace_with_empty = true;
+            } else if let std::collections::btree_map::Entry::Vacant(entry) = panes.entry(pane_id) {
+                issues.push(format!(
+                    "tiled pane {pane_id} in tab {tab_id} has no metadata; recreated"
+                ));
+                entry.insert(Pane {
+                    id: pane_id,
+                    cwd: ws_path.to_path_buf(),
+                    argv: Vec::new(),
+                    title: None,
+                });
+            }
+            if replace_with_empty {
+                *node = SplitNode::Empty;
+            }
+        }
+        SplitNode::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } => {
+            if !(RATIO_MIN..=RATIO_MAX).contains(ratio) {
+                let clamped = (*ratio).clamp(RATIO_MIN, RATIO_MAX);
+                issues.push(format!(
+                    "split ratio {ratio} in tab {tab_id} is out of range; clamped to {clamped}"
+                ));
+                *ratio = clamped;
+            }
+            repair_node(first, panes, floating, seen, ws_path, tab_id, issues);
+            repair_node(second, panes, floating, seen, ws_path, tab_id, issues);
+            if matches!(**first, SplitNode::Empty) && matches!(**second, SplitNode::Empty) {
+                issues.push(format!("empty split in tab {tab_id} collapsed"));
+                *node = SplitNode::Empty;
+            } else if matches!(**first, SplitNode::Empty) {
+                issues.push(format!(
+                    "split with an empty branch in tab {tab_id} collapsed to its sibling"
+                ));
+                let sibling = std::mem::replace(second.as_mut(), SplitNode::Empty);
+                *node = sibling;
+            } else if matches!(**second, SplitNode::Empty) {
+                issues.push(format!(
+                    "split with an empty branch in tab {tab_id} collapsed to its sibling"
+                ));
+                let sibling = std::mem::replace(first.as_mut(), SplitNode::Empty);
+                *node = sibling;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::state::Workspace;
+
+    fn empty_state() -> PersistedState {
+        PersistedState {
+            schema_version: STATE_SCHEMA_VERSION,
+            next_id: FIRST_ID,
+            workspaces: Vec::new(),
+            active_workspace: None,
+        }
+    }
+
+    fn single_workspace() -> (PersistedState, PaneId, WorkspaceId) {
+        let mut state = empty_state();
+        let pane = alloc_id(&mut state);
+        let ws = new_workspace(
+            &mut state,
+            "proj".to_string(),
+            PathBuf::from("/work/proj"),
+            pane,
+        );
+        (state, pane, ws)
+    }
+
+    fn tree_ids(root: &SplitNode) -> Vec<PaneId> {
+        tiled_panes(root)
+    }
+
+    #[test]
+    fn alloc_id_bumps_counter() {
+        let mut state = empty_state();
+        assert_eq!(alloc_id(&mut state), 1);
+        assert_eq!(alloc_id(&mut state), 2);
+        assert_eq!(state.next_id, 3);
+    }
+
+    #[test]
+    fn new_workspace_creates_tab_pane_and_selects_it() {
+        let mut state = empty_state();
+        let first = alloc_id(&mut state);
+        let id = new_workspace(
+            &mut state,
+            "proj".to_string(),
+            PathBuf::from("/work/proj"),
+            first,
+        );
+
+        assert_eq!(state.active_workspace, Some(id));
+        let ws = state.active_workspace().expect("active workspace");
+        assert_eq!(ws.name, "proj");
+        assert_eq!(ws.tabs.len(), 1);
+        let tab = ws.active_tab().expect("active tab");
+        assert_eq!(tab.root, SplitNode::Leaf { pane: first });
+        assert_eq!(tab.active_pane, Some(first));
+        let pane = tab.panes.get(&first).expect("pane");
+        assert_eq!(pane.cwd, PathBuf::from("/work/proj"));
+        assert!(pane.argv.is_empty());
+        assert_eq!(state.next_id, 4);
+    }
+
+    #[test]
+    fn new_tab_adds_a_single_pane_tab_and_selects_it() {
+        let (mut state, first, ws_id) = single_workspace();
+        let second = alloc_id(&mut state);
+        let ws = state
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == ws_id)
+            .expect("ws");
+        let tab_id = new_tab(ws, Some("logs".to_string()), second);
+
+        assert_ne!(tab_id, ws.tabs[0].id);
+        assert_eq!(ws.active_tab, Some(tab_id));
+        assert_eq!(ws.tabs.len(), 2);
+        let tab = ws.tabs.iter().find(|t| t.id == tab_id).expect("tab");
+        assert_eq!(tab.title.as_deref(), Some("logs"));
+        assert_eq!(tab.root, SplitNode::Leaf { pane: second });
+        assert_eq!(tab.panes.get(&second).expect("pane").cwd, ws.path);
+        assert_eq!(tab.active_pane, Some(second));
+        assert_eq!(ws.tabs[0].active_pane, Some(first));
+    }
+
+    #[test]
+    fn close_tab_picks_same_index_or_previous() {
+        let (mut state, first, ws_id) = single_workspace();
+        let pane2 = alloc_id(&mut state);
+        let pane3 = alloc_id(&mut state);
+        let (tab1, tab2, tab3) = {
+            let ws = state
+                .workspaces
+                .iter_mut()
+                .find(|w| w.id == ws_id)
+                .expect("ws");
+            let tab2 = new_tab(ws, None, pane2);
+            let tab3 = new_tab(ws, None, pane3);
+            (ws.tabs[0].id, tab2, tab3)
+        };
+
+        let ws = &mut state.workspaces[0];
+        let panes = close_tab(ws, tab2);
+        assert_eq!(panes, vec![pane2]);
+        assert_eq!(
+            ws.active_tab,
+            Some(tab3),
+            "tab after the closed one is selected"
+        );
+        let panes = close_tab(ws, tab3);
+        assert_eq!(panes, vec![pane3]);
+        assert_eq!(
+            ws.active_tab,
+            Some(tab1),
+            "previous tab is selected at the end"
+        );
+        let panes = close_tab(ws, tab1);
+        assert_eq!(panes, vec![first]);
+        assert!(ws.tabs.is_empty());
+        assert_eq!(ws.active_tab, None);
+    }
+
+    #[test]
+    fn close_tab_keeps_active_when_closing_another_tab() {
+        let (mut state, first, ws_id) = single_workspace();
+        let pane2 = alloc_id(&mut state);
+        let (tab1, tab2) = {
+            let ws = state
+                .workspaces
+                .iter_mut()
+                .find(|w| w.id == ws_id)
+                .expect("ws");
+            let tab2 = new_tab(ws, None, pane2);
+            (ws.tabs[0].id, tab2)
+        };
+        // tab2 is active now; close tab1 (inactive).
+        let ws = &mut state.workspaces[0];
+        let panes = close_tab(ws, tab1);
+        assert_eq!(panes, vec![first]);
+        assert_eq!(ws.active_tab, Some(tab2));
+        assert_eq!(ws.tabs.len(), 1);
+        assert!(close_tab(ws, 999).is_empty());
+    }
+
+    #[test]
+    fn close_tab_returns_floating_and_tiled_panes() {
+        let mut state = empty_state();
+        let first = alloc_id(&mut state);
+        let ws = new_workspace(&mut state, "w".to_string(), PathBuf::from("/w"), first);
+        let tab = state.workspaces[0].tabs[0].id;
+        let extra = alloc_id(&mut state);
+        let ws = state
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == ws)
+            .expect("ws");
+        let tab_ref = ws.tabs.iter_mut().find(|t| t.id == tab).expect("tab");
+        assert!(make_floating(tab_ref, first, (1, 1, 10, 5)));
+        insert_root_pane(&mut tab_ref.root, extra);
+        assert_eq!(close_tab(ws, tab), vec![extra, first]);
+    }
+
+    #[test]
+    fn close_workspace_picks_neighbor_and_returns_all_panes() {
+        let mut state = empty_state();
+        let p1 = alloc_id(&mut state);
+        let w1 = new_workspace(&mut state, "one".to_string(), PathBuf::from("/one"), p1);
+        let p2 = alloc_id(&mut state);
+        let w2 = new_workspace(&mut state, "two".to_string(), PathBuf::from("/two"), p2);
+        let p2t = alloc_id(&mut state);
+        {
+            let ws = state
+                .workspaces
+                .iter_mut()
+                .find(|w| w.id == w2)
+                .expect("w2");
+            let t2 = ws.tabs[0].id;
+            new_tab(ws, None, p2t);
+            let _ = t2;
+            let pane = ws.tabs[0].panes.get_mut(&p2).expect("pane");
+            pane.title = Some("x".to_string());
+        }
+        let panes = close_workspace(&mut state, w2);
+        assert_eq!(panes, vec![p2, p2t]);
+        assert_eq!(state.active_workspace, Some(w1));
+        let panes = close_workspace(&mut state, w1);
+        assert_eq!(panes, vec![p1]);
+        assert!(state.workspaces.is_empty());
+        assert_eq!(state.active_workspace, None);
+        assert!(close_workspace(&mut state, 12345).is_empty());
+    }
+
+    #[test]
+    fn close_non_active_workspace_keeps_active() {
+        let mut state = empty_state();
+        let p1 = alloc_id(&mut state);
+        let w1 = new_workspace(&mut state, "one".to_string(), PathBuf::from("/one"), p1);
+        let p2 = alloc_id(&mut state);
+        let w2 = new_workspace(&mut state, "two".to_string(), PathBuf::from("/two"), p2);
+        let panes = close_workspace(&mut state, w1);
+        assert_eq!(panes, vec![p1]);
+        assert_eq!(state.active_workspace, Some(w2));
+    }
+
+    #[test]
+    fn split_leaf_replaces_target_with_split() {
+        let mut root = SplitNode::leaf(1);
+        assert!(!split_leaf(&mut root, 99, Axis::Horizontal, 2, 500));
+        assert!(split_leaf(&mut root, 1, Axis::Horizontal, 2, 500));
+        assert_eq!(
+            root,
+            SplitNode::Split {
+                axis: Axis::Horizontal,
+                ratio: 500,
+                first: Box::new(SplitNode::leaf(1)),
+                second: Box::new(SplitNode::leaf(2)),
+            }
+        );
+
+        // Splitting the second leaf nests below the root.
+        assert!(split_leaf(&mut root, 2, Axis::Vertical, 3, 2500));
+        assert_eq!(tree_ids(&root), vec![1, 2, 3]);
+        match &root {
+            SplitNode::Split { ratio, second, .. } => {
+                assert_eq!(*ratio, 500);
+                match &**second {
+                    SplitNode::Split { axis, ratio, .. } => {
+                        assert_eq!(*axis, Axis::Vertical);
+                        assert_eq!(*ratio, RATIO_MAX, "ratio is clamped");
+                    }
+                    other => panic!("unexpected second node: {other:?}"),
+                }
+            }
+            other => panic!("unexpected root: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn split_leaf_clamps_low_ratio() {
+        let mut root = SplitNode::leaf(1);
+        assert!(split_leaf(&mut root, 1, Axis::Vertical, 2, 10));
+        assert!(matches!(
+            root,
+            SplitNode::Split {
+                ratio: RATIO_MIN,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn insert_root_pane_on_empty_and_split_tree() {
+        let mut root = SplitNode::Empty;
+        assert!(insert_root_pane(&mut root, 7));
+        assert_eq!(root, SplitNode::leaf(7));
+
+        assert!(insert_root_pane(&mut root, 8));
+        assert_eq!(
+            root,
+            SplitNode::Split {
+                axis: Axis::Horizontal,
+                ratio: RATIO_EVEN,
+                first: Box::new(SplitNode::leaf(7)),
+                second: Box::new(SplitNode::leaf(8)),
+            }
+        );
+        assert!(insert_root_pane(&mut root, 9));
+        assert_eq!(tree_ids(&root), vec![7, 8, 9]);
+        assert_eq!(last_leaf(&root), Some(9));
+    }
+
+    #[test]
+    fn remove_leaf_collapses_splits() {
+        let mut root = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 500,
+            first: Box::new(SplitNode::leaf(1)),
+            second: Box::new(SplitNode::Split {
+                axis: Axis::Vertical,
+                ratio: 400,
+                first: Box::new(SplitNode::leaf(2)),
+                second: Box::new(SplitNode::leaf(3)),
+            }),
+        };
+
+        assert!(!remove_leaf(&mut root, 99));
+        assert!(remove_leaf(&mut root, 2));
+        assert_eq!(tree_ids(&root), vec![1, 3]);
+        assert!(remove_leaf(&mut root, 1));
+        assert_eq!(root, SplitNode::leaf(3));
+        assert!(remove_leaf(&mut root, 3));
+        assert_eq!(root, SplitNode::Empty);
+        assert!(!remove_leaf(&mut root, 3));
+    }
+
+    #[test]
+    fn remove_leaf_collapses_parent_after_nested_removal() {
+        let mut root = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 500,
+            first: Box::new(SplitNode::Split {
+                axis: Axis::Vertical,
+                ratio: 500,
+                first: Box::new(SplitNode::leaf(1)),
+                second: Box::new(SplitNode::leaf(2)),
+            }),
+            second: Box::new(SplitNode::leaf(3)),
+        };
+        assert!(remove_leaf(&mut root, 1));
+        assert_eq!(tree_ids(&root), vec![2, 3]);
+        assert!(matches!(
+            root,
+            SplitNode::Split {
+                axis: Axis::Horizontal,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn find_split_mut_follows_the_path() {
+        let mut root = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 500,
+            first: Box::new(SplitNode::leaf(1)),
+            second: Box::new(SplitNode::Split {
+                axis: Axis::Vertical,
+                ratio: 300,
+                first: Box::new(SplitNode::leaf(2)),
+                second: Box::new(SplitNode::leaf(3)),
+            }),
+        };
+        let second = find_split_mut(&mut root, &SplitPath(vec![true])).expect("second split");
+        if let SplitNode::Split { ratio, .. } = second {
+            *ratio = 700;
+        }
+        assert_eq!(
+            find_split_mut(&mut root, &SplitPath(vec![])).map(|n| matches!(
+                n,
+                SplitNode::Split {
+                    axis: Axis::Horizontal,
+                    ..
+                }
+            )),
+            Some(true)
+        );
+        assert!(find_split_mut(&mut root, &SplitPath(vec![false])).is_none());
+        assert!(find_split_mut(&mut root, &SplitPath(vec![true, true])).is_none());
+        assert!(find_split_mut(&mut root, &SplitPath(vec![true, true, false])).is_none());
+        match &root {
+            SplitNode::Split { second, .. } => match &**second {
+                SplitNode::Split { ratio, .. } => assert_eq!(*ratio, 700),
+                other => panic!("unexpected node: {other:?}"),
+            },
+            other => panic!("unexpected root: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tiled_panes_and_last_leaf_follow_tree_order() {
+        let mut root = SplitNode::Empty;
+        assert_eq!(last_leaf(&root), None);
+        assert!(tiled_panes(&root).is_empty());
+        assert!(insert_root_pane(&mut root, 5));
+        assert!(split_leaf(&mut root, 5, Axis::Vertical, 6, 500));
+        assert!(split_leaf(&mut root, 5, Axis::Horizontal, 7, 500));
+        assert_eq!(tiled_panes(&root), vec![5, 7, 6]);
+        assert_eq!(last_leaf(&root), Some(6));
+    }
+
+    #[test]
+    fn clear_active_panes_clears_focus() {
+        let (mut state, _first, ws_id) = single_workspace();
+        let tab = state.workspaces[0].tabs.first_mut().expect("tab");
+        assert!(tab.active_pane.is_some());
+        clear_active_panes(tab);
+        assert_eq!(tab.active_pane, None);
+        let _ = ws_id;
+    }
+
+    #[test]
+    fn make_floating_removes_leaf_and_stacks_z() {
+        let mut root = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 500,
+            first: Box::new(SplitNode::leaf(1)),
+            second: Box::new(SplitNode::leaf(2)),
+        };
+        let mut tab = Tab {
+            id: 10,
+            title: None,
+            root: std::mem::replace(&mut root, SplitNode::Empty),
+            floating: Vec::new(),
+            panes: BTreeMap::new(),
+            active_pane: Some(1),
+        };
+        assert!(!make_floating(&mut tab, 99, (0, 0, 5, 5)));
+        assert!(make_floating(&mut tab, 1, (2, 3, 20, 8)));
+        assert_eq!(tree_ids(&tab.root), vec![2]);
+        assert_eq!(tab.active_pane, Some(1));
+        assert_eq!(tab.floating.len(), 1);
+        assert_eq!(
+            tab.floating[0],
+            FloatingPane {
+                pane: 1,
+                x: 2,
+                y: 3,
+                w: 20,
+                h: 8,
+                z: 1
+            }
+        );
+        assert!(make_floating(&mut tab, 2, (4, 5, 10, 4)));
+        assert_eq!(tab.floating[1].z, 2);
+        assert_eq!(tab.root, SplitNode::Empty);
+        // Already floating.
+        assert!(!make_floating(&mut tab, 1, (0, 0, 1, 1)));
+    }
+
+    #[test]
+    fn tile_back_reinserts_beside_last_leaf() {
+        let mut tab = Tab {
+            id: 1,
+            title: None,
+            root: SplitNode::leaf(1),
+            floating: Vec::new(),
+            panes: BTreeMap::new(),
+            active_pane: Some(1),
+        };
+        assert!(make_floating(&mut tab, 1, (0, 0, 5, 5)));
+        assert_eq!(tab.root, SplitNode::Empty);
+        assert!(tile_back(&mut tab, 1));
+        assert_eq!(tab.root, SplitNode::leaf(1));
+        assert_eq!(tab.active_pane, Some(1));
+        assert!(tab.floating.is_empty());
+        assert!(!tile_back(&mut tab, 1));
+
+        // With an existing tiled leaf it is split beside the last leaf.
+        let mut root = SplitNode::leaf(2);
+        assert!(split_leaf(&mut root, 2, Axis::Horizontal, 3, 500));
+        tab.root = root;
+        assert!(make_floating(&mut tab, 3, (0, 0, 5, 5)));
+        assert_eq!(tree_ids(&tab.root), vec![2]);
+        assert!(tile_back(&mut tab, 3));
+        assert_eq!(tree_ids(&tab.root), vec![2, 3]);
+    }
+
+    #[test]
+    fn remove_pane_everywhere_handles_tiled_floating_and_focus() {
+        let mut tab = Tab {
+            id: 1,
+            title: None,
+            root: SplitNode::Split {
+                axis: Axis::Horizontal,
+                ratio: 500,
+                first: Box::new(SplitNode::leaf(1)),
+                second: Box::new(SplitNode::leaf(2)),
+            },
+            floating: vec![FloatingPane {
+                pane: 3,
+                x: 0,
+                y: 0,
+                w: 5,
+                h: 5,
+                z: 1,
+            }],
+            panes: BTreeMap::new(),
+            active_pane: Some(3),
+        };
+        for id in 1..=3 {
+            tab.panes.insert(
+                id,
+                Pane {
+                    id,
+                    cwd: PathBuf::from("/"),
+                    argv: Vec::new(),
+                    title: None,
+                },
+            );
+        }
+        assert!(remove_pane_everywhere(&mut tab, 3));
+        assert!(tab.floating.is_empty());
+        assert_eq!(tab.active_pane, None);
+        assert!(!tab.panes.contains_key(&3));
+        assert!(remove_pane_everywhere(&mut tab, 1));
+        assert_eq!(tab.root, SplitNode::leaf(2));
+        assert!(!remove_pane_everywhere(&mut tab, 42));
+        assert!(remove_pane_everywhere(&mut tab, 2));
+        assert_eq!(tab.root, SplitNode::Empty);
+    }
+
+    #[test]
+    fn validate_repairs_next_id_schema_and_active_workspace() {
+        let (mut state, _first, ws) = single_workspace();
+        state.schema_version = 0;
+        state.next_id = 1;
+        state.active_workspace = Some(999);
+
+        let issues = validate_and_repair(&mut state);
+
+        assert_eq!(state.schema_version, STATE_SCHEMA_VERSION);
+        // Out-of-range ids are clamped to the valid window.
+        assert_eq!(state.next_id, 4);
+        assert_eq!(state.active_workspace, Some(ws));
+        assert!(issues.iter().any(|i| i.contains("schema_version")));
+        assert!(issues.iter().any(|i| i.contains("next_id")));
+        assert!(issues.iter().any(|i| i.contains("active workspace")));
+    }
+
+    #[test]
+    fn validate_repairs_clean_state_without_issues() {
+        let (mut state, first, ws_id) = single_workspace();
+        let pane = alloc_id(&mut state);
+        state.workspaces[0].tabs[0].root = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 500,
+            first: Box::new(SplitNode::leaf(first)),
+            second: Box::new(SplitNode::leaf(pane)),
+        };
+        state.workspaces[0].tabs[0].panes.insert(
+            pane,
+            Pane {
+                id: pane,
+                cwd: PathBuf::from("/work/proj"),
+                argv: Vec::new(),
+                title: None,
+            },
+        );
+        let mut state_copy = state.clone();
+        let issues = validate_and_repair(&mut state_copy);
+        assert!(issues.is_empty(), "unexpected issues: {issues:?}");
+        assert_eq!(state_copy, state);
+        let _ = ws_id;
+    }
+
+    #[test]
+    fn validate_repairs_broken_tree_floating_and_metadata() {
+        let mut state = empty_state();
+        let p1 = alloc_id(&mut state);
+        let ws_id = new_workspace(&mut state, "w".to_string(), PathBuf::from("/w"), p1);
+        let ws = &mut state.workspaces[0];
+        let tab = &mut ws.tabs[0];
+        // Ratio out of range, duplicate leaf, missing metadata, orphan metadata.
+        tab.root = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 3,
+            first: Box::new(SplitNode::leaf(p1)),
+            second: Box::new(SplitNode::Split {
+                axis: Axis::Vertical,
+                ratio: 2000,
+                first: Box::new(SplitNode::leaf(p1)),
+                second: Box::new(SplitNode::leaf(50)),
+            }),
+        };
+        tab.panes.insert(
+            60,
+            Pane {
+                id: 60,
+                cwd: PathBuf::from("/w"),
+                argv: Vec::new(),
+                title: None,
+            },
+        );
+        tab.floating.push(FloatingPane {
+            pane: 70,
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 5,
+            z: 0,
+        });
+        tab.floating.push(FloatingPane {
+            pane: 70,
+            x: 1,
+            y: 1,
+            w: 10,
+            h: 5,
+            z: 0,
+        });
+        tab.active_pane = Some(1234);
+
+        let issues = validate_and_repair(&mut state);
+
+        let ws = &state.workspaces[0];
+        assert_eq!(ws.id, ws_id);
+        let tab = &ws.tabs[0];
+        assert_eq!(
+            tab.panes.get(&50).expect("synthesized pane").cwd,
+            PathBuf::from("/w")
+        );
+        assert!(tab.panes.contains_key(&70), "floating metadata synthesized");
+        assert!(!tab.panes.contains_key(&60), "orphan removed");
+        assert_eq!(tab.floating.len(), 1);
+        assert_eq!(tab.floating[0].z, 1);
+        assert_eq!(tab.active_pane, None);
+        assert_eq!(tree_ids(&tab.root), vec![p1, 50]);
+        if let SplitNode::Split { ratio, .. } = &tab.root {
+            assert_eq!(*ratio, RATIO_MIN);
+        } else {
+            panic!("root should be a split");
+        }
+        // No duplicate leaf remains.
+        let count_p1 = tree_ids(&tab.root).iter().filter(|&&p| p == p1).count();
+        assert_eq!(count_p1, 1);
+        assert!(issues.len() >= 6, "expected repairs, got: {issues:?}");
+
+        // Repairing again must be a no-op.
+        let mut again = state.clone();
+        assert!(validate_and_repair(&mut again).is_empty());
+    }
+
+    #[test]
+    fn validate_repairs_floating_and_tiled_conflict() {
+        let mut state = empty_state();
+        let p1 = alloc_id(&mut state);
+        new_workspace(&mut state, "w".to_string(), PathBuf::from("/w"), p1);
+        let tab = &mut state.workspaces[0].tabs[0];
+        tab.floating.push(FloatingPane {
+            pane: p1,
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 5,
+            z: 5,
+        });
+
+        let issues = validate_and_repair(&mut state);
+
+        let tab = &state.workspaces[0].tabs[0];
+        assert_eq!(tab.root, SplitNode::Empty);
+        assert_eq!(tab.floating.len(), 1);
+        assert_eq!(tab.floating[0].z, 1);
+        assert_eq!(tab.active_pane, Some(p1));
+        assert!(issues.iter().any(|i| i.contains("both tiled and floating")));
+    }
+
+    #[test]
+    fn validate_creates_tab_for_empty_workspace_and_dedupes_ids() {
+        let mut state = empty_state();
+        let p1 = alloc_id(&mut state);
+        let w1 = new_workspace(&mut state, "a".to_string(), PathBuf::from("/a"), p1);
+        state.workspaces.push(Workspace {
+            id: w1,
+            name: "dup".to_string(),
+            path: PathBuf::from("/dup"),
+            tabs: Vec::new(),
+            active_tab: None,
+        });
+
+        let issues = validate_and_repair(&mut state);
+
+        assert_eq!(state.workspaces.len(), 2);
+        assert_ne!(state.workspaces[0].id, state.workspaces[1].id);
+        let second = &state.workspaces[1];
+        assert_eq!(second.tabs.len(), 1);
+        assert_eq!(second.active_tab, Some(second.tabs[0].id));
+        assert_eq!(second.tabs[0].panes.len(), 1);
+        assert!(issues.iter().any(|i| i.contains("duplicate workspace id")));
+        assert!(issues.iter().any(|i| i.contains("no tabs")));
+    }
+
+    #[test]
+    fn validate_handles_duplicate_tab_ids_and_missing_active_tab() {
+        let mut state = empty_state();
+        let p1 = alloc_id(&mut state);
+        new_workspace(&mut state, "w".to_string(), PathBuf::from("/w"), p1);
+        let ws = &mut state.workspaces[0];
+        let mut clone = ws.tabs[0].clone();
+        clone.id = ws.tabs[0].id;
+        ws.tabs.push(clone);
+        ws.active_tab = Some(4242);
+
+        let issues = validate_and_repair(&mut state);
+
+        let ws = &state.workspaces[0];
+        assert_eq!(ws.tabs.len(), 2);
+        assert_ne!(ws.tabs[0].id, ws.tabs[1].id);
+        assert_eq!(ws.active_tab, Some(ws.tabs[0].id));
+        assert!(issues.iter().any(|i| i.contains("duplicate tab id")));
+        assert!(issues.iter().any(|i| i.contains("active tab")));
+    }
+}

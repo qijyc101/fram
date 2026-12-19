@@ -1,7 +1,14 @@
-//! Input handling: key chords, chord matching and xterm key encoding.
+//! Input handling: key chords, chord matching, xterm key encoding, the prefix state machine
+//! and mouse routing.
 
 pub mod chord;
 pub mod keys;
+pub mod mouse;
+pub mod prefix;
+pub mod route;
 
 pub use chord::{matches_chord, parse_chord};
 pub use keys::{encode_key, key_event_to_chord};
+pub use mouse::mouse_event_to_input;
+pub use prefix::{PrefixAction, PrefixMachine, PrefixOutcome, action_for};
+pub use route::{Route, route_mouse};

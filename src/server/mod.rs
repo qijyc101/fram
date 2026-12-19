@@ -17,6 +17,7 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
+use crate::i18n;
 use crate::model::PersistedState;
 use crate::paths::Paths;
 use crate::platform::{self, BindError};
@@ -94,7 +95,7 @@ pub async fn run_server(paths: Paths) -> Result<(), String> {
         "fram server starting"
     );
 
-    let (workspace_name, workspace_path, cwd) = initial_location();
+    let (workspace_name, workspace_path, cwd) = initial_location(config.language);
     let (state, active_pane) = PersistedState::single_pane(&workspace_name, &workspace_path, &cwd);
 
     let shell = platform::default_shell();
@@ -114,12 +115,13 @@ pub async fn run_server(paths: Paths) -> Result<(), String> {
     let (core_tx, core_rx) = mpsc::channel::<core::ServerEvent>(EVENT_QUEUE_CAPACITY);
     // Pane threads use an unbounded channel (they must never block on a full queue); a
     // forwarder task moves those events into the bounded core queue, preserving their order.
+    // New panes spawned later reuse the same sender stored in `ServerState`.
     let (pane_tx, mut pane_rx) = mpsc::unbounded_channel::<PaneEvent>();
     let runtime = match terminal::spawn_pane(
         spec,
         (DEFAULT_COLS, DEFAULT_ROWS),
         FIRST_GENERATION,
-        pane_tx,
+        pane_tx.clone(),
     ) {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -136,10 +138,10 @@ pub async fn run_server(paths: Paths) -> Result<(), String> {
         config,
         config_warning,
         state,
-        active_pane,
         runtime_map,
         FIRST_GENERATION.saturating_add(1),
         core_tx.clone(),
+        pane_tx,
     );
 
     let pane_forwarder = tokio::spawn({
@@ -183,7 +185,7 @@ pub async fn run_server(paths: Paths) -> Result<(), String> {
 
 /// Workspace name, workspace path and cwd of the initial pane: the current directory, or the
 /// home directory if the current directory cannot be determined.
-fn initial_location() -> (String, PathBuf, PathBuf) {
+fn initial_location(lang: crate::config::Lang) -> (String, PathBuf, PathBuf) {
     let dir = match std::env::current_dir() {
         Ok(dir) => dir,
         Err(error) => {
@@ -195,8 +197,8 @@ fn initial_location() -> (String, PathBuf, PathBuf) {
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
-        .unwrap_or("workspace")
-        .to_string();
+        .map(str::to_string)
+        .unwrap_or_else(|| i18n::t(lang, "workspace.default_name").to_string());
     (name, dir.clone(), dir)
 }
 

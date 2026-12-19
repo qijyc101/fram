@@ -1,21 +1,32 @@
-//! Top-level frame rendering: the focused pane viewport filling the terminal and toast overlays.
-//!
-//! M0 has no sidebar, tab bar or pane frames — the single pane occupies the whole screen.
+//! Top-level frame rendering: workspace sidebar, tab bar, tiled pane frames and content, and
+//! overlays (context menu, modal dialogs, toasts).
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use unicode_width::UnicodeWidthStr;
 
+use crate::config::Lang;
 use crate::i18n;
-use crate::protocol::ToastLevel;
+use crate::layout;
+use crate::model::PaneId;
+use crate::model::view::{pane_title_custom, tab_custom_title};
+use crate::model::{Tab, Workspace};
+use crate::protocol::SessionView;
 use crate::terminal::extract::{DEFAULT_BG, DEFAULT_FG};
 
-use super::app::{ClientApp, MAX_TOASTS};
+use super::app::ClientApp;
+use super::menu::MenuKind;
+use super::overlays::{
+    clamp_rect_to, draw_box, draw_dialog, draw_menu, draw_text, draw_toasts, fill_rect,
+};
 use super::terminal_view::{render_viewport, rgb_color};
 
-/// Default foreground/background style of the terminal area.
+const CHROME_DIM_FG: Color = Color::Rgb(0x88, 0x88, 0x88);
+const TAB_INACTIVE_FG: Color = Color::Rgb(0xB0, 0xB0, 0xB0);
+const TAB_CLOSE_FG: Color = Color::Rgb(0x90, 0x90, 0x90);
+
+/// Default terminal foreground/background style used for the whole screen.
 pub fn base_style() -> Style {
     Style::default()
         .fg(rgb_color(DEFAULT_FG))
@@ -31,82 +42,268 @@ pub fn draw(frame: &mut Frame, app: &ClientApp) {
         return;
     }
 
-    match app.focused_viewport() {
-        Some(viewport) => render_viewport(buf, area, viewport, true),
-        None => draw_placeholder(buf, area, i18n::t(app.lang(), "client.connecting")),
-    }
+    draw_sidebar(buf, area, app);
+    draw_tab_bar(buf, area, app);
+    draw_panes(buf, area, app);
 
-    draw_toasts(buf, area, app);
+    if let Some(menu) = &app.menu {
+        draw_menu(buf, menu);
+    }
+    if let Some(dialog) = &app.dialog {
+        draw_dialog(
+            buf,
+            dialog,
+            app.lang(),
+            (area.width, area.height),
+            app.theme.active_border,
+        );
+    }
+    draw_toasts(buf, area, &app.toasts);
 }
 
-fn draw_placeholder(buf: &mut Buffer, area: Rect, text: &str) {
-    let width = UnicodeWidthStr::width(text) as u16;
-    if width == 0 || width > area.width {
+fn to_ui(rect: layout::Rect) -> Rect {
+    Rect::new(rect.x, rect.y, rect.w, rect.h)
+}
+
+fn draw_sidebar(buf: &mut Buffer, area: Rect, app: &ClientApp) {
+    let sidebar = to_ui(app.view.layout.sidebar);
+    let Some(sidebar) = clamp_rect_to(sidebar, area) else {
         return;
-    }
-    let x = area.x + (area.width - width) / 2;
-    let y = area.y + area.height / 2;
-    let style = base_style().add_modifier(Modifier::DIM);
-    buf.set_stringn(x, y, text, width as usize, style);
-}
+    };
+    fill_rect(buf, sidebar, base_style());
 
-/// Style of a toast depending on its severity.
-pub fn toast_style(level: ToastLevel) -> Style {
-    match level {
-        ToastLevel::Info => Style::default()
-            .fg(Color::Rgb(240, 240, 240))
-            .bg(Color::Rgb(60, 70, 90)),
-        ToastLevel::Warn => Style::default()
-            .fg(Color::Rgb(0, 0, 0))
-            .bg(Color::Rgb(230, 180, 40)),
-        ToastLevel::Error => Style::default()
-            .fg(Color::Rgb(255, 255, 255))
-            .bg(Color::Rgb(190, 40, 40)),
-    }
-}
-
-fn draw_toasts(buf: &mut Buffer, area: Rect, app: &ClientApp) {
-    let visible: Vec<_> = app.toasts.iter().rev().take(MAX_TOASTS).collect();
-    for (index, entry) in visible.iter().enumerate() {
-        let offset = index as u16;
-        if offset >= area.height {
-            break;
-        }
-        let y = area.y + area.height - 1 - offset;
-        let style = toast_style(entry.toast.level);
-        let text = format!(" {} ", entry.toast.message);
-        let width = UnicodeWidthStr::width(text.as_str()).min(area.width as usize) as u16;
-        if width == 0 {
+    for item in &app.view.layout.sidebar_items {
+        let Some(ws) = app
+            .view
+            .state
+            .workspaces
+            .iter()
+            .find(|ws| ws.id == item.workspace)
+        else {
+            continue;
+        };
+        let rect = to_ui(item.rect);
+        let Some(rect) = clamp_rect_to(rect, sidebar) else {
+            continue;
+        };
+        let active = app.view.state.active_workspace == Some(ws.id);
+        let name_style = if active {
+            base_style()
+                .fg(app.theme.active_border)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            base_style()
+        };
+        let text_x = rect.x.saturating_add(1);
+        let available = usize::from(rect.width.saturating_sub(2));
+        if available == 0 {
             continue;
         }
-        let x = area.x + area.width - width;
+        let name = layout::truncate_to_width(&ws.name, available);
+        draw_text(buf, text_x, rect.y, &name, available, name_style);
 
-        // Clear the area under the toast so terminal content does not bleed through.
-        for cx in x..area.x + area.width {
-            if let Some(cell) = buf.cell_mut((cx, y)) {
-                cell.reset();
-                cell.set_symbol(" ");
-                cell.set_style(style);
+        if item.show_path && rect.height > 1 {
+            let path_text = ws.path.display().to_string();
+            let path = layout::truncate_to_width(&path_text, available);
+            let path_style = base_style().fg(CHROME_DIM_FG);
+            draw_text(
+                buf,
+                text_x,
+                rect.y.saturating_add(1),
+                &path,
+                available,
+                path_style,
+            );
+        }
+    }
+}
+
+fn draw_tab_bar(buf: &mut Buffer, area: Rect, app: &ClientApp) {
+    let tab_bar = to_ui(app.view.layout.tab_bar);
+    let Some(tab_bar) = clamp_rect_to(tab_bar, area) else {
+        return;
+    };
+    fill_rect(buf, tab_bar, base_style());
+    let lang = app.lang();
+    let Some(ws) = app.view.state.active_workspace() else {
+        return;
+    };
+
+    for item in &app.view.layout.tab_items {
+        let Some(tab) = ws.tabs.iter().find(|tab| tab.id == item.tab) else {
+            continue;
+        };
+        let rect = to_ui(item.rect);
+        let Some(rect) = clamp_rect_to(rect, tab_bar) else {
+            continue;
+        };
+        let active = ws.active_tab == Some(tab.id);
+        let style = if active {
+            base_style()
+                .fg(app.theme.active_border)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            base_style().fg(TAB_INACTIVE_FG)
+        };
+        fill_rect(buf, rect, style);
+
+        if rect.width >= 4 {
+            let title_width = usize::from(rect.width.saturating_sub(3));
+            let title = tab_display_title(&app.view, tab, lang);
+            let clipped = layout::truncate_to_width(&title, title_width);
+            draw_text(
+                buf,
+                rect.x.saturating_add(1),
+                rect.y,
+                &clipped,
+                title_width,
+                style,
+            );
+        }
+        if rect.width >= 2 {
+            let close_style = base_style().fg(TAB_CLOSE_FG);
+            draw_text(
+                buf,
+                rect.x.saturating_add(rect.width).saturating_sub(2),
+                rect.y,
+                " ×",
+                2,
+                close_style,
+            );
+        } else {
+            draw_text(buf, rect.x, rect.y, " ", 1, style);
+        }
+    }
+
+    if let Some(add) = app.view.layout.add_tab_button {
+        let add = to_ui(add);
+        if let Some(add) = clamp_rect_to(add, tab_bar) {
+            let menu_open = app
+                .menu
+                .as_ref()
+                .is_some_and(|menu| matches!(menu.kind, MenuKind::TabsAdd));
+            let style = if menu_open {
+                base_style()
+                    .fg(app.theme.active_border)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                base_style().add_modifier(Modifier::BOLD)
+            };
+            fill_rect(buf, add, style);
+            draw_text(buf, add.x, add.y, " + ", usize::from(add.width), style);
+        }
+    }
+}
+
+fn draw_panes(buf: &mut Buffer, area: Rect, app: &ClientApp) {
+    let lang = app.lang();
+    let focused = app.view.focused;
+    let active_tab = app.view.state.active_tab();
+
+    for pane in &app.view.layout.panes {
+        let full_outer = to_ui(pane.outer);
+        let Some(outer) = clamp_rect_to(full_outer, area) else {
+            continue;
+        };
+        let is_focused = focused == Some(pane.pane);
+        let border_color = if is_focused {
+            app.theme.active_border
+        } else {
+            app.theme.inactive_border
+        };
+        draw_box(buf, outer, base_style().fg(border_color), false);
+
+        // Title on the top border: " title " or " title (exited) ".
+        let title = pane_title_from(&app.view, active_tab, pane.pane, lang);
+        let exited = app
+            .view
+            .runtime
+            .iter()
+            .find(|runtime| runtime.pane == pane.pane)
+            .is_some_and(|runtime| runtime.exited.is_some());
+        let title_text = if exited {
+            format!(" {} {} ", title, i18n::t(lang, "pane.exited"))
+        } else {
+            format!(" {title} ")
+        };
+        let title_width = usize::from(full_outer.width.saturating_sub(2));
+        if title_width > 0 {
+            let mut style = base_style().fg(border_color);
+            if is_focused {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            let clipped = layout::truncate_to_width(&title_text, title_width);
+            draw_text(
+                buf,
+                full_outer.x.saturating_add(1),
+                full_outer.y,
+                &clipped,
+                title_width,
+                style,
+            );
+        }
+
+        // Terminal content inside the frame.
+        let content = to_ui(pane.content);
+        if let Some(content) = clamp_rect_to(content, area) {
+            fill_rect(buf, content, base_style());
+            if let Some(viewport) = app.viewports.get(&pane.pane) {
+                render_viewport(buf, content, viewport, is_focused);
             }
         }
-        buf.set_stringn(x, y, text.as_str(), width as usize, style);
     }
+}
+
+fn pane_title_from(view: &SessionView, tab: Option<&Tab>, pane: PaneId, lang: Lang) -> String {
+    if let Some(meta) = tab.and_then(|tab| tab.panes.get(&pane))
+        && let Some(custom) = pane_title_custom(meta)
+    {
+        return custom.to_string();
+    }
+    if let Some(runtime) = view.runtime.iter().find(|runtime| runtime.pane == pane)
+        && let Some(osc) = runtime
+            .osc_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+    {
+        return osc.to_string();
+    }
+    i18n::t(lang, "pane.default_title").to_string()
+}
+
+/// Display title of a tab: its custom title, else the active pane's title, else the default.
+pub fn tab_display_title(view: &SessionView, tab: &Tab, lang: Lang) -> String {
+    if let Some(custom) = tab_custom_title(tab) {
+        return custom.to_string();
+    }
+    match tab.active_pane {
+        Some(pane) => pane_title_from(view, Some(tab), pane, lang),
+        None => i18n::t(lang, "tab.default_title").to_string(),
+    }
+}
+
+/// Workspace display name (kept here for symmetry with the renderer).
+pub fn workspace_display_name(ws: &Workspace) -> &str {
+    crate::model::view::workspace_name(ws)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::app::ToastEntry;
-    use crate::config::Config;
-    use crate::model::PersistedState;
+    use crate::client::app::{ClientApp, ToastEntry};
+    use crate::config::{Config, Lang};
+    use crate::layout::compute_layout;
+    use crate::model::ops;
+    use crate::model::{PersistedState, TabId};
     use crate::protocol::{
         CellWire, ClientMsg, CursorView, DeltaBody, LineView, PaneDelta, PaneModes,
-        PaneRuntimeView, SessionView, Toast,
+        PaneRuntimeView, SessionView, Toast, ToastLevel,
     };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
-    use std::path::Path;
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     struct NoopTransport;
@@ -117,23 +314,7 @@ mod tests {
         }
     }
 
-    fn test_view() -> SessionView {
-        let (state, _) =
-            PersistedState::single_pane("ws", Path::new("/tmp/ws"), Path::new("/tmp/ws"));
-        SessionView {
-            config: Config::default(),
-            config_warning: None,
-            state,
-            runtime: vec![PaneRuntimeView {
-                pane: 3,
-                osc_title: None,
-                exited: None,
-            }],
-            focused: Some(3),
-        }
-    }
-
-    fn full_delta(text: &str, cols: u16, rows: u16) -> PaneDelta {
+    fn pane_delta(pane: PaneId, cols: u16, rows: u16, text: &str) -> PaneDelta {
         let blank = || CellWire(" ".to_string(), DEFAULT_FG, DEFAULT_BG, 0);
         let mut cells: Vec<CellWire> = text
             .chars()
@@ -147,7 +328,7 @@ mod tests {
             });
         }
         PaneDelta {
-            pane: 3,
+            pane,
             rev: 1,
             cols,
             rows,
@@ -158,17 +339,329 @@ mod tests {
         }
     }
 
+    /// Two workspaces, two tabs and two tiled panes (split horizontally) at 90x24.
+    fn sample_view(size: (u16, u16)) -> (SessionView, Vec<PaneDelta>) {
+        let mut state = PersistedState {
+            schema_version: crate::model::STATE_SCHEMA_VERSION,
+            next_id: 1,
+            workspaces: Vec::new(),
+            active_workspace: None,
+        };
+        let p1 = ops::alloc_id(&mut state);
+        let ws1 = ops::new_workspace(
+            &mut state,
+            "proj".to_string(),
+            PathBuf::from("/work/proj"),
+            p1,
+        );
+        let p1b = ops::alloc_id(&mut state);
+        {
+            let ws = state
+                .workspaces
+                .iter_mut()
+                .find(|w| w.id == ws1)
+                .expect("ws");
+            ops::new_tab(ws, Some("logs".to_string()), p1b);
+            ws.active_tab = ws.tabs.first().map(|t| t.id);
+        }
+        let p2 = ops::alloc_id(&mut state);
+        ops::new_workspace(
+            &mut state,
+            "other".to_string(),
+            PathBuf::from("/work/other"),
+            p2,
+        );
+        state.active_workspace = Some(ws1);
+
+        let p_split = ops::alloc_id(&mut state);
+        let first_tab_id: TabId = state.workspaces[0].tabs[0].id;
+        {
+            let ws = &mut state.workspaces[0];
+            let tab = &mut ws.tabs[0];
+            assert!(ops::split_leaf(
+                &mut tab.root,
+                p1,
+                crate::model::Axis::Horizontal,
+                p_split,
+                500
+            ));
+            tab.panes.insert(
+                p_split,
+                crate::model::Pane {
+                    id: p_split,
+                    cwd: PathBuf::from("/work/proj"),
+                    argv: Vec::new(),
+                    title: Some("editor".to_string()),
+                },
+            );
+            tab.active_pane = Some(p_split);
+            ws.active_tab = Some(first_tab_id);
+        }
+
+        let config = Config::default();
+        let layout = compute_layout(&state, &config, size.0, size.1);
+        let mut panes = Vec::new();
+        for layout_pane in &layout.panes {
+            let content = layout_pane.content;
+            let text = if layout_pane.pane == p1 { "one" } else { "two" };
+            panes.push(pane_delta(
+                layout_pane.pane,
+                content.w.max(2),
+                content.h.max(1),
+                text,
+            ));
+        }
+        let view = SessionView {
+            config,
+            config_warning: None,
+            state,
+            runtime: vec![
+                PaneRuntimeView {
+                    pane: p1,
+                    osc_title: None,
+                    exited: None,
+                },
+                PaneRuntimeView {
+                    pane: p_split,
+                    osc_title: None,
+                    exited: None,
+                },
+                PaneRuntimeView {
+                    pane: p1b,
+                    osc_title: None,
+                    exited: None,
+                },
+                PaneRuntimeView {
+                    pane: p2,
+                    osc_title: None,
+                    exited: None,
+                },
+            ],
+            focused: Some(p_split),
+            layout,
+        };
+        (view, panes)
+    }
+
     fn row_string(buf: &Buffer, y: u16, width: u16) -> String {
         (0..width)
             .map(|x| buf[(x, y)].symbol().to_string())
             .collect()
     }
 
+    fn render(app: &ClientApp, size: (u16, u16)) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).expect("test terminal");
+        terminal.draw(|frame| draw(frame, app)).expect("draw");
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn m1_chrome_sidebar_tabs_and_panes_are_drawn() {
+        let size = (90, 24);
+        let (view, panes) = sample_view(size);
+        let layout = view.layout.clone();
+        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+
+        // Sidebar shows both workspace names and the active one is highlighted.
+        let sidebar = layout.sidebar;
+        assert_eq!(sidebar.w, 24);
+        let first_item = layout.sidebar_items[0].rect;
+        let name_row = row_string(&buf, first_item.y, sidebar.w);
+        assert!(name_row.contains("proj"), "sidebar row: {name_row:?}");
+        let path_row = row_string(&buf, first_item.y + 1, sidebar.w);
+        assert!(path_row.contains("/work/proj"), "path row: {path_row:?}");
+        // Active workspace name uses the accent color; inactive uses the default foreground.
+        let active_fg = buf[(first_item.x + 1, first_item.y)].fg;
+        assert_eq!(active_fg, rgb_color(DEFAULT_ACTIVE_FOR_TESTS));
+        let second_item = layout.sidebar_items[1].rect;
+        let other_row = row_string(&buf, second_item.y, sidebar.w);
+        assert!(other_row.contains("other"), "sidebar row: {other_row:?}");
+        assert_ne!(buf[(second_item.x + 1, second_item.y)].fg, active_fg);
+
+        // Tab bar: untitled tab has width 4 (" … ×" style with truncated title), the "logs" tab
+        // shows its title, and the "+" button is at the right end.
+        let tab_bar = layout.tab_bar;
+        let add = layout.add_tab_button.expect("add button");
+        let add_row = row_string(&buf, add.y, tab_bar.x + tab_bar.w);
+        assert!(add_row.ends_with(" + "), "tab bar: {add_row:?}");
+        let tabs_row: String = layout
+            .tab_items
+            .iter()
+            .map(|item| {
+                (0..item.rect.w)
+                    .map(|x| buf[(item.rect.x + x, item.rect.y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(tabs_row.contains("logs"), "tabs row: {tabs_row:?}");
+        assert!(tabs_row.contains("×"), "tabs row: {tabs_row:?}");
+        // Active tab text uses the accent color.
+        let first_tab = layout.tab_items[0].rect;
+        assert_eq!(
+            buf[(first_tab.x + 1, first_tab.y)].fg,
+            rgb_color(DEFAULT_ACTIVE_FOR_TESTS)
+        );
+
+        // Pane frames: corners on the outer rects, title on the top border.
+        for pane in &layout.panes {
+            assert_eq!(buf[(pane.outer.x, pane.outer.y)].symbol(), "┌");
+            assert_eq!(
+                buf[(pane.outer.x + pane.outer.w - 1, pane.outer.y)].symbol(),
+                "┐"
+            );
+            assert_eq!(
+                buf[(pane.outer.x, pane.outer.y + pane.outer.h - 1)].symbol(),
+                "└"
+            );
+        }
+        let left = &layout.panes[0];
+        let right = &layout.panes[1];
+        let left_top = row_string(&buf, left.outer.y, 90);
+        assert!(left_top.contains("Shell"), "left title: {left_top:?}");
+        assert_eq!(right.pane, layout.panes[1].pane);
+        let right_top = row_string(&buf, right.outer.y, 90);
+        assert!(right_top.contains("editor"), "right title: {right_top:?}");
+
+        // Focused pane border uses the active color, unfocused uses the inactive color.
+        assert_eq!(
+            buf[(left.outer.x, left.outer.y)].fg,
+            Color::Rgb(0x7F, 0x7F, 0x7F)
+        );
+        assert_eq!(
+            buf[(right.outer.x, right.outer.y)].fg,
+            Color::Rgb(0x00, 0xCD, 0xCD)
+        );
+
+        // Terminal content is rendered inside the frames.
+        let left_content_y = left.content.y;
+        let left_content_row = row_string(&buf, left_content_y, 90);
+        assert!(
+            left_content_row.contains("one"),
+            "left content: {left_content_row:?}"
+        );
+        let right_content_row = row_string(&buf, right.content.y, 90);
+        assert!(
+            right_content_row.contains("two"),
+            "right content: {right_content_row:?}"
+        );
+    }
+
+    const DEFAULT_ACTIVE_FOR_TESTS: u32 = 0x00CDCD;
+
+    #[test]
+    fn pane_title_shows_custom_or_exited_suffix() {
+        let size = (90, 24);
+        let (mut view, panes) = sample_view(size);
+        if let Some(rt) = view
+            .runtime
+            .iter_mut()
+            .find(|rt| rt.pane == view.state.workspaces[0].tabs[0].active_pane.unwrap_or(0))
+        {
+            rt.exited = Some(crate::protocol::ExitInfo {
+                code: Some(0),
+                signal: None,
+            });
+        }
+        // Mark the right pane (the split one) as exited.
+        let split_pane = view.focused.expect("focused");
+        if let Some(rt) = view.runtime.iter_mut().find(|rt| rt.pane == split_pane) {
+            rt.exited = Some(crate::protocol::ExitInfo {
+                code: Some(0),
+                signal: None,
+            });
+        }
+        let layout = view.layout.clone();
+        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+        let right = &layout.panes[1];
+        let top = row_string(&buf, right.outer.y, 90);
+        assert!(top.contains("editor (exited)"), "top row: {top:?}");
+    }
+
+    #[test]
+    fn open_pane_menu_is_drawn_inside_the_screen_and_off_content() {
+        let size = (90, 24);
+        let (view, panes) = sample_view(size);
+        let layout = view.layout.clone();
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let left = layout.panes[0].outer;
+        app.open_menu(
+            MenuKind::PaneBorder {
+                pane: layout.panes[0].pane,
+            },
+            crate::model::Pos {
+                x: left.x,
+                y: left.y,
+            },
+        );
+        let rect = app.menu.as_ref().expect("menu").rect;
+        assert!(rect.x + rect.width <= size.0 && rect.y + rect.height <= size.1);
+        for pane in &layout.panes {
+            let content = Rect::new(
+                pane.content.x,
+                pane.content.y,
+                pane.content.w,
+                pane.content.h,
+            );
+            assert!(
+                !(rect.x < content.x + content.width
+                    && content.x < rect.x + rect.width
+                    && rect.y < content.y + content.height
+                    && content.y < rect.y + rect.height),
+                "menu {rect:?} overlaps content {content:?}"
+            );
+        }
+        let buf = render(&app, size);
+        let menu_row = row_string(&buf, rect.y, size.0);
+        assert!(menu_row.contains("┌"), "menu border missing: {menu_row:?}");
+        let first_item_row: String = (0..rect.width)
+            .map(|x| buf[(rect.x + x, rect.y + 1)].symbol().to_string())
+            .collect();
+        assert!(
+            first_item_row.contains("Split right"),
+            "menu row: {first_item_row:?}"
+        );
+        // Content is still rendered outside the menu.
+        let left_content_row = row_string(&buf, layout.panes[0].content.y, size.0);
+        assert!(left_content_row.contains("one"));
+    }
+
+    #[test]
+    fn new_workspace_dialog_is_rendered_with_localized_title_and_buttons() {
+        let size = (90, 24);
+        let (view, panes) = sample_view(size);
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        app.open_dialog(crate::client::menu::DialogKind::NewWorkspace);
+        let dialog = app.dialog.as_ref().expect("dialog").clone();
+        let layout = crate::client::dialogs::dialog_layout(&dialog, Lang::En, size);
+        let buf = render(&app, size);
+        let title_row = row_string(&buf, layout.rect.y, size.0);
+        assert!(title_row.contains("New workspace"), "title: {title_row:?}");
+        let buttons_row = row_string(&buf, layout.save.y, size.0);
+        assert!(buttons_row.contains("[ Save ]"), "buttons: {buttons_row:?}");
+        assert!(
+            buttons_row.contains("[ Cancel ]"),
+            "buttons: {buttons_row:?}"
+        );
+        let path_row = row_string(&buf, layout.field_path.expect("path").y, size.0);
+        assert!(path_row.contains("/work/proj"), "path row: {path_row:?}");
+        // Dialog background covers the pane content underneath it.
+        let inner = &buf[(layout.rect.x + 1, layout.rect.y + 1)];
+        assert_eq!(inner.bg, Color::Rgb(0x1F, 0x24, 0x2C));
+    }
+
     #[test]
     fn toast_overlay_is_drawn_at_the_bottom_right() {
         let area = Rect::new(0, 0, 20, 4);
         let mut buf = Buffer::empty(area);
-        let mut app = ClientApp::new(test_view(), Vec::new(), Box::new(NoopTransport), (20, 4));
+        let app = ClientApp::new(
+            session_view_small((20, 4)),
+            Vec::new(),
+            Box::new(NoopTransport),
+            (20, 4),
+        );
+        let mut app = app;
         app.toasts.push(ToastEntry {
             toast: Toast {
                 level: ToastLevel::Error,
@@ -177,7 +670,7 @@ mod tests {
             expires_at: Instant::now() + Duration::from_secs(60),
         });
 
-        draw_toasts(&mut buf, area, &app);
+        draw_toasts(&mut buf, area, &app.toasts);
 
         let last_row = row_string(&buf, 3, 20);
         assert!(
@@ -188,34 +681,124 @@ mod tests {
         assert_eq!(row_string(&buf, 2, 20).trim(), "");
     }
 
-    #[test]
-    fn draw_renders_viewport_into_frame_buffer() {
-        let app = ClientApp::new(
-            test_view(),
-            vec![full_delta("hello", 10, 3)],
-            Box::new(NoopTransport),
-            (10, 3),
+    fn session_view_small(size: (u16, u16)) -> SessionView {
+        let (state, _) = PersistedState::single_pane(
+            "ws",
+            std::path::Path::new("/tmp/ws"),
+            std::path::Path::new("/tmp/ws"),
         );
-        let mut terminal = Terminal::new(TestBackend::new(10, 3)).expect("test terminal");
-
-        terminal.draw(|frame| draw(frame, &app)).expect("draw");
-
-        let buffer = terminal.backend().buffer();
-        assert_eq!(row_string(buffer, 0, 10), "hello     ");
+        let config = Config::default();
+        let layout = compute_layout(&state, &config, size.0, size.1);
+        SessionView {
+            config,
+            config_warning: None,
+            state,
+            runtime: vec![PaneRuntimeView {
+                pane: 3,
+                osc_title: None,
+                exited: None,
+            }],
+            focused: Some(3),
+            layout,
+        }
     }
 
     #[test]
-    fn draw_without_viewport_shows_placeholder() {
-        let app = ClientApp::new(test_view(), Vec::new(), Box::new(NoopTransport), (40, 5));
-        let mut terminal = Terminal::new(TestBackend::new(40, 5)).expect("test terminal");
-
-        terminal.draw(|frame| draw(frame, &app)).expect("draw");
-
-        let buffer = terminal.backend().buffer();
-        let row = row_string(buffer, 2, 40);
-        assert!(
-            row.contains("Connecting"),
-            "unexpected placeholder row: {row:?}"
+    fn draw_without_viewport_shows_blank_content_inside_frame() {
+        let size = (60, 12);
+        let (state, _) = PersistedState::single_pane(
+            "ws",
+            std::path::Path::new("/tmp/ws"),
+            std::path::Path::new("/tmp/ws"),
         );
+        let config = Config::default();
+        let layout = compute_layout(&state, &config, size.0, size.1);
+        let view = SessionView {
+            config,
+            config_warning: None,
+            state,
+            runtime: vec![PaneRuntimeView {
+                pane: 3,
+                osc_title: None,
+                exited: None,
+            }],
+            focused: Some(3),
+            layout: layout.clone(),
+        };
+        let app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+        let pane = &layout.panes[0];
+        assert_eq!(buf[(pane.outer.x, pane.outer.y)].symbol(), "┌");
+        let content_row: String = (0..pane.content.w)
+            .map(|dx| {
+                buf[(pane.content.x + dx, pane.content.y)]
+                    .symbol()
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            content_row.trim().is_empty(),
+            "content row: {content_row:?}"
+        );
+        assert_eq!(
+            buf[(pane.content.x + 1, pane.content.y + 1)].bg,
+            rgb_color(DEFAULT_BG)
+        );
+    }
+
+    #[test]
+    fn inactive_pane_border_differs_from_active_border() {
+        let size = (90, 24);
+        let (mut view, panes) = sample_view(size);
+        view.focused = Some(
+            view.state.workspaces[0].tabs[0]
+                .panes
+                .keys()
+                .copied()
+                .min()
+                .unwrap_or(0),
+        );
+        let layout = view.layout.clone();
+        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+        let colors: Vec<Color> = layout
+            .panes
+            .iter()
+            .map(|pane| buf[(pane.outer.x, pane.outer.y)].fg)
+            .collect();
+        assert_eq!(colors.len(), 2);
+        assert_ne!(colors[0], colors[1]);
+        // One of them is the configured active border color.
+        assert!(colors.contains(&Color::Rgb(0x00, 0xCD, 0xCD)));
+    }
+
+    #[test]
+    fn tab_display_title_falls_back_to_pane_title_and_default() {
+        let size = (90, 24);
+        let (view, _) = sample_view(size);
+        let ws = view.state.active_workspace().expect("ws");
+        let untitled = &ws.tabs[0];
+        let titled = &ws.tabs[1];
+        assert_eq!(tab_display_title(&view, titled, Lang::En), "logs");
+        assert_eq!(
+            tab_display_title(&view, untitled, Lang::En),
+            "editor",
+            "untitled tab uses the active pane's custom title"
+        );
+        assert_eq!(workspace_display_name(ws), "proj");
+    }
+
+    #[test]
+    fn sidebar_hidden_on_narrow_screens_leaves_workspace_full_width() {
+        let size = (30, 10);
+        let (view, panes) = sample_view(size);
+        assert_eq!(view.layout.sidebar.w, 0);
+        let layout = view.layout.clone();
+        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+        let pane = &layout.panes[0];
+        assert_eq!(buf[(pane.outer.x, pane.outer.y)].symbol(), "┌");
+        let tabs = row_string(&buf, 0, size.0);
+        assert!(tabs.contains("+") || tabs.contains("…"));
     }
 }
