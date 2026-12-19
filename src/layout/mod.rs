@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::model::state::Axis;
-use crate::model::{PaneId, PersistedState, SplitNode, Tab, TabId, WorkspaceId};
+use crate::model::{FloatingPane, PaneId, PersistedState, SplitNode, Tab, TabId, WorkspaceId};
 
 pub use crate::model::{RATIO_EVEN, RATIO_MAX, RATIO_MIN, SplitPath};
 pub use hit::{EdgeMask, FloatingButton, Hit, hit_test};
@@ -98,7 +98,9 @@ pub struct LayoutSnapshot {
 
 /// Computes the layout for a `cols` × `rows` screen.
 ///
-/// Floating panes are not yet part of the computed snapshot (M3).
+/// Tiled panes of the active tab come first in tree order, followed by its floating panes in
+/// ascending `z` order. Floating geometry is stored workspace-relative and clamped for display
+/// only (the persisted values are never modified here).
 pub fn compute_layout(
     state: &PersistedState,
     config: &Config,
@@ -135,6 +137,7 @@ pub fn compute_layout(
             &mut panes,
             &mut dividers,
         );
+        compute_floating(&tab.floating, workspace, min_outer, &mut panes);
     }
 
     LayoutSnapshot {
@@ -411,6 +414,70 @@ fn compute_tiled(
             path.0.pop();
         }
     }
+}
+
+/// Displays a floating pane's persisted workspace-relative geometry clamped into `workspace`.
+///
+/// The size is raised to `min_outer` (capped to the workspace) and limited to the workspace, then
+/// the position is shifted so the whole rect stays inside; the stored values stay untouched.
+fn floating_screen_rect(fp: &FloatingPane, workspace: Rect, min_outer: (u16, u16)) -> Rect {
+    if workspace.is_empty() {
+        return Rect::new(workspace.x, workspace.y, 0, 0);
+    }
+    let min_w = min_outer.0.min(workspace.w).max(1);
+    let min_h = min_outer.1.min(workspace.h).max(1);
+    let w = fp.w.clamp(min_w, workspace.w);
+    let h = fp.h.clamp(min_h, workspace.h);
+    let x = workspace.x.saturating_add(fp.x.min(workspace.w - w));
+    let y = workspace.y.saturating_add(fp.y.min(workspace.h - h));
+    Rect::new(x, y, w, h)
+}
+
+fn compute_floating(
+    floating: &[FloatingPane],
+    workspace: Rect,
+    min_outer: (u16, u16),
+    panes: &mut Vec<PaneLayout>,
+) {
+    let mut ordered: Vec<&FloatingPane> = floating.iter().collect();
+    ordered.sort_by_key(|fp| fp.z);
+    for fp in ordered {
+        let outer = floating_screen_rect(fp, workspace, min_outer);
+        if outer.is_empty() {
+            continue;
+        }
+        panes.push(PaneLayout {
+            pane: fp.pane,
+            outer,
+            content: outer.shrink(BORDER),
+            floating: true,
+            z: fp.z,
+            buttons: floating_buttons(outer),
+        });
+    }
+}
+
+/// Clicks on the right side of a floating top border are reserved as a resize corner.
+pub const FLOAT_BUTTON_W: u16 = 3;
+/// Minimum floating outer width that fits the tile button, close button, corner and a title cell.
+pub const FLOAT_BUTTONS_MIN_WIDTH: u16 = 9;
+/// Minimum floating outer height that fits a title-bar button row plus content/ring.
+pub const FLOAT_BUTTONS_MIN_HEIGHT: u16 = 2;
+
+/// Button rectangles on a floating pane's top border (`[⇱]` tile, `[×]` close), or `None` when
+/// the pane is too small to show them. The rightmost corner cell stays free for resizing.
+pub fn floating_buttons(outer: Rect) -> Option<FloatingButtons> {
+    if outer.w < FLOAT_BUTTONS_MIN_WIDTH || outer.h < FLOAT_BUTTONS_MIN_HEIGHT {
+        return None;
+    }
+    let right = outer.right();
+    let min_x = outer.x.saturating_add(1);
+    let close_x = right.saturating_sub(4).max(min_x);
+    let tile_x = right.saturating_sub(7).max(min_x);
+    Some(FloatingButtons {
+        tile: Rect::new(tile_x, outer.y, FLOAT_BUTTON_W, 1),
+        close: Rect::new(close_x, outer.y, FLOAT_BUTTON_W, 1),
+    })
 }
 
 /// Returns the sidebar item height for the given config.
@@ -959,5 +1026,189 @@ mod tests {
     fn sidebar_item_height_helper() {
         assert_eq!(sidebar_item_height(true), 2);
         assert_eq!(sidebar_item_height(false), 1);
+    }
+
+    fn add_floating(
+        state: &mut PersistedState,
+        pane: PaneId,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        z: u32,
+    ) {
+        let tab = state.active_tab_mut().expect("active tab");
+        tab.panes.insert(
+            pane,
+            crate::model::Pane {
+                id: pane,
+                cwd: PathBuf::from("/work/proj"),
+                argv: Vec::new(),
+                title: None,
+            },
+        );
+        tab.floating.push(FloatingPane {
+            pane,
+            x,
+            y,
+            w,
+            h,
+            z,
+        });
+    }
+
+    #[test]
+    fn floating_panes_follow_tiled_in_z_order() {
+        let mut state = test_state();
+        let top = ops::alloc_id(&mut state);
+        let bottom = ops::alloc_id(&mut state);
+        // Pushed out of z order on purpose: the layout sorts by ascending z.
+        add_floating(&mut state, top, 5, 4, 30, 10, 2);
+        add_floating(&mut state, bottom, 1, 2, 24, 8, 1);
+        let layout = compute_layout(&state, &test_config(), 80, 24);
+
+        assert_eq!(layout.panes.len(), 3);
+        assert_eq!(layout.panes[0].pane, 3);
+        assert!(!layout.panes[0].floating);
+        let first = &layout.panes[1];
+        assert_eq!(first.pane, bottom);
+        assert!(first.floating);
+        assert_eq!(first.z, 1);
+        assert_eq!(first.outer, Rect::new(24 + 1, 1 + 2, 24, 8));
+        assert_eq!(first.content, Rect::new(26, 4, 22, 6));
+        let buttons = first
+            .buttons
+            .as_ref()
+            .expect("wide floating pane has buttons");
+        assert_eq!(
+            buttons.close,
+            Rect::new(first.outer.right() - 4, first.outer.y, 3, 1)
+        );
+        assert_eq!(
+            buttons.tile,
+            Rect::new(first.outer.right() - 7, first.outer.y, 3, 1)
+        );
+        // Button rects stay inside the outer rect and leave both corners free.
+        assert!(buttons.tile.x > first.outer.x);
+        assert!(buttons.tile.x + 3 <= buttons.close.x);
+        assert!(buttons.close.x + 3 < first.outer.right());
+        let second = &layout.panes[2];
+        assert_eq!(second.pane, top);
+        assert_eq!(second.z, 2);
+        assert_eq!(second.outer, Rect::new(24 + 5, 1 + 4, 30, 10));
+    }
+
+    #[test]
+    fn floating_geometry_is_clamped_for_display_without_mutating_state() {
+        let mut state = test_state();
+        let pane = ops::alloc_id(&mut state);
+        // Too small and hanging off the bottom-right corner of the workspace (24,1,56,23).
+        add_floating(&mut state, pane, 90, 90, 4, 2, 1);
+        let before = state.active_tab().expect("tab").floating.clone();
+        let layout = compute_layout(&state, &test_config(), 80, 24);
+        let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
+        // min_outer = (22, 7); clamped to workspace: w=22, h=7 at the far corner.
+        assert_eq!(floating.outer, Rect::new(24 + 34, 1 + 16, 22, 7));
+        assert_eq!(floating.content, Rect::new(24 + 35, 1 + 17, 20, 5));
+        assert_eq!(state.active_tab().expect("tab").floating, before);
+
+        // Oversized floating pane covers exactly the workspace.
+        let mut state = test_state();
+        let pane = ops::alloc_id(&mut state);
+        add_floating(&mut state, pane, 0, 0, 500, 500, 1);
+        let layout = compute_layout(&state, &test_config(), 80, 24);
+        let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
+        assert_eq!(floating.outer, layout.workspace);
+        assert_eq!(floating.content, layout.workspace.shrink(1));
+        assert_eq!(state.active_tab().expect("tab").floating[0].w, 500);
+    }
+
+    #[test]
+    fn floating_panes_handle_tiny_workspaces() {
+        // Workspace 22x9: equal to the minimum outer width, taller than the minimum height.
+        let mut state = test_state();
+        let pane = ops::alloc_id(&mut state);
+        add_floating(&mut state, pane, 50, 50, 3, 1, 1);
+        // cols 44 -> sidebar w 22, workspace 22x9.
+        let layout = compute_layout(&state, &test_config(), 44, 10);
+        assert_eq!(layout.workspace, Rect::new(22, 1, 22, 9));
+        let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
+        assert_eq!(floating.outer, Rect::new(22, 3, 22, 7));
+        assert_eq!(floating.content, Rect::new(23, 4, 20, 5));
+        assert!(floating.buttons.is_some());
+
+        // Workspace narrower than min_outer (21 columns) and shorter than min height (2 rows).
+        let layout = compute_layout(&state, &test_config(), 41, 3);
+        assert_eq!(layout.workspace, Rect::new(20, 1, 21, 2));
+        let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
+        assert_eq!(floating.outer, Rect::new(20, 1, 21, 2));
+        assert!(floating.content.is_empty());
+        assert!(floating.buttons.is_some(), "21x2 still fits the buttons");
+
+        // Workspace only 8 columns wide: too small for title-bar buttons.
+        let mut state = test_state();
+        let pane = ops::alloc_id(&mut state);
+        add_floating(&mut state, pane, 0, 0, 4, 2, 1);
+        let layout = compute_layout(&state, &test_config(), 8, 4);
+        assert_eq!(layout.workspace, Rect::new(0, 1, 8, 3));
+        let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
+        assert_eq!(floating.outer, Rect::new(0, 1, 8, 3));
+        assert!(floating.buttons.is_none());
+
+        // Empty workspace: floating panes are skipped entirely.
+        let layout = compute_layout(&state, &test_config(), 80, 1);
+        assert!(layout.workspace.is_empty());
+        assert!(layout.panes.is_empty());
+    }
+
+    #[test]
+    fn floating_panes_only_belong_to_the_active_tab() {
+        let mut state = state_with_tabs(&[None]);
+        let other_tab = state
+            .active_workspace()
+            .expect("ws")
+            .tabs
+            .iter()
+            .find(|tab| tab.id != state.active_tab().expect("active").id)
+            .expect("second tab")
+            .id;
+        let pane = ops::alloc_id(&mut state);
+        {
+            let ws = state.active_workspace_mut().expect("ws");
+            let tab = ws.tabs.iter_mut().find(|t| t.id == other_tab).expect("tab");
+            tab.panes.insert(
+                pane,
+                crate::model::Pane {
+                    id: pane,
+                    cwd: PathBuf::from("/work/proj"),
+                    argv: Vec::new(),
+                    title: None,
+                },
+            );
+            tab.floating.push(FloatingPane {
+                pane,
+                x: 0,
+                y: 0,
+                w: 20,
+                h: 10,
+                z: 1,
+            });
+        }
+        let layout = compute_layout(&state, &test_config(), 80, 24);
+        assert_eq!(layout.panes.len(), 1);
+        assert!(!layout.panes[0].floating);
+    }
+
+    #[test]
+    fn floating_button_rects_require_minimum_space() {
+        assert!(floating_buttons(Rect::new(0, 0, 8, 5)).is_none());
+        assert!(floating_buttons(Rect::new(0, 0, 20, 1)).is_none());
+        let buttons = floating_buttons(Rect::new(3, 4, 9, 2)).expect("buttons at minimum size");
+        // Columns: 3 (corner), 4 (title), 5..=7 tile, 8..=10 close, 11 (resize corner).
+        assert_eq!(buttons.tile, Rect::new(5, 4, 3, 1));
+        assert_eq!(buttons.close, Rect::new(8, 4, 3, 1));
+        let wide = floating_buttons(Rect::new(10, 2, 22, 7)).expect("buttons");
+        assert_eq!(wide.tile, Rect::new(10 + 22 - 7, 2, 3, 1));
+        assert_eq!(wide.close, Rect::new(10 + 22 - 4, 2, 3, 1));
     }
 }

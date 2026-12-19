@@ -602,6 +602,28 @@ impl ClientApp {
                     cwd: None,
                 }));
             }
+            PrefixAction::ToggleFloating => match self.view.focused {
+                Some(pane) => {
+                    let floating = self
+                        .view
+                        .state
+                        .active_tab()
+                        .is_some_and(|tab| tab.is_floating(pane));
+                    let command = if floating {
+                        Command::TileBack { pane, zone: None }
+                    } else {
+                        Command::MakeFloating { pane, at: None }
+                    };
+                    self.send(ClientMsg::Command(command));
+                }
+                None => {
+                    self.send(ClientMsg::Command(Command::NewFloating {
+                        workspace: None,
+                        at: None,
+                        cwd: None,
+                    }));
+                }
+            },
             PrefixAction::ClosePane => {
                 if let Some(pane) = self.view.focused {
                     self.send(ClientMsg::Command(Command::ClosePane { pane }));
@@ -708,7 +730,17 @@ impl ClientApp {
     fn open_context_menu(&mut self, m: &MouseInput) {
         let hit = layout::hit_test(&self.view.layout, m.col, m.row);
         let kind = match hit {
-            Hit::PaneBorder { pane, .. } => Some(MenuKind::PaneBorder { pane }),
+            Hit::PaneBorder {
+                pane,
+                floating: true,
+                ..
+            }
+            | Hit::FloatingHeader { pane } => Some(MenuKind::FloatingPane { pane }),
+            Hit::PaneBorder {
+                pane,
+                floating: false,
+                ..
+            } => Some(MenuKind::PaneBorder { pane }),
             Hit::Tab(tab) => Some(MenuKind::Tab { tab }),
             Hit::TabAdd => Some(MenuKind::TabsAdd),
             Hit::TabBarEmpty => Some(MenuKind::TabBarEmpty),
@@ -720,7 +752,6 @@ impl ClientApp {
             Hit::PaneContent { .. }
             | Hit::Divider { .. }
             | Hit::TabClose(_)
-            | Hit::FloatingHeader { .. }
             | Hit::FloatingButton { .. }
             | Hit::Outside => None,
         };
@@ -1763,8 +1794,8 @@ mod tests {
         assert!(app.prefix.pending());
         assert_eq!(transport.sent.borrow().len(), 1);
 
-        // The key following the prefix is consumed by the prefix handler; `f` is unbound.
-        press_char(&mut app, 'f');
+        // The key following the prefix is consumed by the prefix handler; `z` is unbound.
+        press_char(&mut app, 'z');
         assert!(!app.prefix.pending());
         assert_eq!(
             transport.sent.borrow().len(),
@@ -2612,7 +2643,7 @@ mod tests {
             })
         );
 
-        // Open again, move down twice (rename), activate with Space -> dialog opens.
+        // Open again, move down three times (make floating, rename), activate with Space -> dialog opens.
         send_mouse(
             &mut app,
             mouse(
@@ -2622,6 +2653,7 @@ mod tests {
                 outer.y,
             ),
         );
+        app.handle_term(Event::Key(key_event(KeyCode::Down, KeyModifiers::NONE)));
         app.handle_term(Event::Key(key_event(KeyCode::Down, KeyModifiers::NONE)));
         app.handle_term(Event::Key(key_event(KeyCode::Down, KeyModifiers::NONE)));
         app.handle_term(Event::Key(key_event(
@@ -3014,6 +3046,247 @@ mod tests {
             Some(DialogState::Rename(rename)) => assert_eq!(rename.input.value, "x"),
             other => panic!("expected dialog, got {other:?}"),
         }
+    }
+
+    fn app_with_floating(transport: &RecordingTransport) -> ClientApp {
+        let mut view = session_view("C-b", TEST_SIZE);
+        let mut state = view.state.clone();
+        let pane = ops::alloc_id(&mut state);
+        let tab = state.active_tab_mut().expect("tab");
+        tab.panes.insert(
+            pane,
+            crate::model::Pane {
+                id: pane,
+                cwd: std::path::PathBuf::from("/tmp/ws"),
+                argv: Vec::new(),
+                title: None,
+            },
+        );
+        tab.floating.push(crate::model::FloatingPane {
+            pane,
+            x: 3,
+            y: 2,
+            w: 30,
+            h: 10,
+            z: 1,
+        });
+        view.state = state;
+        view.layout = compute_layout(&view.state, &view.config, TEST_SIZE.0, TEST_SIZE.1);
+        let mut deltas = Vec::new();
+        for layout_pane in &view.layout.panes {
+            let text = if layout_pane.pane == pane { "f" } else { "hi" };
+            deltas.push(full_delta(
+                layout_pane.pane,
+                1,
+                layout_pane.content.w,
+                layout_pane.content.h,
+                &[text],
+            ));
+        }
+        ClientApp::new(view, deltas, Box::new(transport.clone()), TEST_SIZE)
+    }
+
+    #[test]
+    fn prefix_f_makes_tiles_or_creates_floating_panes() {
+        // Focused tiled pane -> MakeFloating.
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        press_prefix(&mut app);
+        press_char(&mut app, 'f');
+        assert_eq!(
+            transport.sent.borrow()[0],
+            ClientMsg::Command(Command::MakeFloating { pane: 3, at: None })
+        );
+
+        // Focused floating pane -> TileBack.
+        let transport = RecordingTransport::default();
+        let mut app = app_with_floating(&transport);
+        let floating = app.view.layout.panes[1].pane;
+        assert!(app.view.layout.panes[1].floating);
+        app.view.focused = Some(floating);
+        press_prefix(&mut app);
+        press_char(&mut app, 'f');
+        assert_eq!(
+            transport.sent.borrow()[0],
+            ClientMsg::Command(Command::TileBack {
+                pane: floating,
+                zone: None
+            })
+        );
+
+        // No focused pane -> NewFloating.
+        app.view.focused = None;
+        press_prefix(&mut app);
+        press_char(&mut app, 'f');
+        assert_eq!(
+            transport.sent.borrow()[1],
+            ClientMsg::Command(Command::NewFloating {
+                workspace: None,
+                at: None,
+                cwd: None
+            })
+        );
+    }
+
+    #[test]
+    fn tabs_add_menu_offers_new_floating_pane() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let add = app.view.layout.add_tab_button.expect("add button");
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                add.x + 1,
+                add.y,
+            ),
+        );
+        let menu = app.menu.as_ref().expect("menu");
+        assert_eq!(menu.kind, MenuKind::TabsAdd);
+        assert_eq!(menu.items.len(), 2);
+        assert_eq!(menu.items[1].label, "New floating pane");
+        // Move to the second item and activate it.
+        app.handle_term(Event::Key(key_event(KeyCode::Down, KeyModifiers::NONE)));
+        app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(app.menu.is_none());
+        assert_eq!(
+            transport.sent.borrow()[0],
+            ClientMsg::Command(Command::NewFloating {
+                workspace: None,
+                at: None,
+                cwd: None
+            })
+        );
+    }
+
+    #[test]
+    fn right_click_on_floating_header_and_border_opens_floating_menu_off_content() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with_floating(&transport);
+        let floating_layout = app.view.layout.panes[1].clone();
+        let floating = floating_layout.pane;
+        // Header cell right of the left corner.
+        let header = (floating_layout.outer.x + 2, floating_layout.outer.y);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                header.0,
+                header.1,
+            ),
+        );
+        let menu = app.menu.clone().expect("menu open");
+        assert_eq!(menu.kind, MenuKind::FloatingPane { pane: floating });
+        let labels: Vec<&str> = menu.items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, vec!["Tile back", "Rename…", "Close pane"]);
+        assert!(menu.rect.x + menu.rect.width <= TEST_SIZE.0);
+        assert!(menu.rect.y + menu.rect.height <= TEST_SIZE.1);
+        for pane in &app.view.layout.panes {
+            let content = Rect::new(
+                pane.content.x,
+                pane.content.y,
+                pane.content.w,
+                pane.content.h,
+            );
+            assert!(
+                !ui_intersects(menu.rect, content),
+                "menu {:?} overlaps content {content:?}",
+                menu.rect
+            );
+        }
+        // Enter activates "Tile back".
+        app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
+        assert_eq!(
+            transport.sent.borrow()[0],
+            ClientMsg::Command(Command::TileBack {
+                pane: floating,
+                zone: None
+            })
+        );
+
+        // Right click on the left border of the floating pane also opens the floating menu.
+        let transport = RecordingTransport::default();
+        let mut app = app_with_floating(&transport);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                floating_layout.outer.x,
+                floating_layout.outer.y + 2,
+            ),
+        );
+        let menu = app.menu.as_ref().expect("menu open");
+        assert_eq!(menu.kind, MenuKind::FloatingPane { pane: floating });
+
+        // Buttons and content do not open an application menu.
+        let transport = RecordingTransport::default();
+        let mut app = app_with_floating(&transport);
+        let buttons = floating_layout.buttons.expect("buttons");
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                buttons.close.x,
+                buttons.close.y,
+            ),
+        );
+        assert!(app.menu.is_none());
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                floating_layout.content.x + 1,
+                floating_layout.content.y + 1,
+            ),
+        );
+        assert!(app.menu.is_none());
+        assert!(transport.sent.borrow().is_empty());
+
+        // The tiled pane border still opens the tiled pane menu.
+        let transport = RecordingTransport::default();
+        let mut app = app_with_floating(&transport);
+        let tiled_outer = app.view.layout.panes[0].outer;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                tiled_outer.x,
+                tiled_outer.y,
+            ),
+        );
+        assert_eq!(
+            app.menu.as_ref().expect("menu").kind,
+            MenuKind::PaneBorder { pane: 3 }
+        );
+    }
+
+    #[test]
+    fn pane_menu_make_floating_item_sends_command() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let outer = app.view.layout.panes[0].outer;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                outer.x,
+                outer.y,
+            ),
+        );
+        app.handle_term(Event::Key(key_event(KeyCode::Down, KeyModifiers::NONE)));
+        app.handle_term(Event::Key(key_event(KeyCode::Down, KeyModifiers::NONE)));
+        app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
+        assert_eq!(
+            transport.sent.borrow()[0],
+            ClientMsg::Command(Command::MakeFloating { pane: 3, at: None })
+        );
     }
 
     #[test]

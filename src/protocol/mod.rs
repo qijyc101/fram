@@ -549,8 +549,9 @@ pub struct Toast {
     pub message: String,
 }
 
-/// High-level commands. M1 executes the workspace/tab/pane layout commands; floating and
-/// clipboard commands are accepted and answered with a localized "not available yet" toast.
+/// High-level commands. Workspace, tab, pane, split, and floating-pane commands are executed by
+/// the server; clipboard commands are accepted and answered with a localized "not available yet"
+/// toast until M4.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "c", rename_all = "snake_case")]
 pub enum Command {

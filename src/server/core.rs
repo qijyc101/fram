@@ -16,15 +16,17 @@ use crate::VERSION;
 use crate::config::{Config, OnClose};
 use crate::i18n;
 use crate::input::{Route, encode_key, route_mouse};
+use crate::layout::floating::{cascade_rect_ws, click_rect, edge_drop_zone, resize_rect};
 use crate::layout::{
-    Hit, LayoutSnapshot, Rect, compute_layout, find_neighbor, hit_test, ratio_from_pointer,
+    EdgeMask, FloatingButton, Hit, LayoutSnapshot, Rect, compute_layout, find_neighbor, hit_test,
+    ratio_from_pointer,
 };
 use crate::model::ops;
 use crate::model::persist as state_persist;
 use crate::model::view::{find_tab_mut, pane_owner};
 use crate::model::{
-    Axis, Dir, Pane, PaneId, PersistedState, RATIO_EVEN, SplitNode, SplitPath, Tab, TabId,
-    WorkspaceId,
+    Axis, Dir, Edge, FloatingPane, Pane, PaneId, PersistedState, Pos, RATIO_EVEN, SplitNode,
+    SplitPath, Tab, TabId, WorkspaceId,
 };
 use crate::paths::Paths;
 use crate::platform;
@@ -71,6 +73,22 @@ pub enum DragState {
         tab: TabId,
         moved: bool,
         start_col: u16,
+    },
+    FloatMove {
+        pane: PaneId,
+        grab_dx: i32,
+        grab_dy: i32,
+        moved: bool,
+        start_col: u16,
+        start_row: u16,
+    },
+    FloatResize {
+        pane: PaneId,
+        edges: EdgeMask,
+        /// Workspace-relative floating geometry captured when the drag started.
+        start_rect: Rect,
+        start_col: u16,
+        start_row: u16,
     },
 }
 
@@ -263,6 +281,59 @@ pub async fn run(
 
 fn active_pane(state: &ServerState) -> Option<PaneId> {
     state.state.active_tab().and_then(|tab| tab.active_pane)
+}
+
+/// Minimum outer size (content minimum plus the two frame cells) of a pane.
+fn min_outer_size(state: &ServerState) -> (u16, u16) {
+    let border = 2 * crate::layout::BORDER;
+    (
+        state.config.min_pane_width.saturating_add(border),
+        state.config.min_pane_height.saturating_add(border),
+    )
+}
+
+/// Screen rectangle of the workspace area after syncing the layout, falling back to a default
+/// screen when no client size is known yet (for example a command arriving before attach).
+fn workspace_rect(state: &mut ServerState) -> Rect {
+    sync_layout(state);
+    if state.layout.workspace.is_empty() {
+        Rect::new(0, 0, DEFAULT_COLS, DEFAULT_ROWS)
+    } else {
+        state.layout.workspace
+    }
+}
+
+/// Workspace-relative rect for a pane becoming floating: at the screen-relative click position
+/// `at` when given, otherwise cascaded by `index`.
+fn floating_rect_for(ws_rect: Rect, at: Option<Pos>, index: usize, min_outer: (u16, u16)) -> Rect {
+    match at {
+        Some(pos) => click_rect(
+            ws_rect,
+            Pos {
+                x: pos.x.saturating_sub(ws_rect.x),
+                y: pos.y.saturating_sub(ws_rect.y),
+            },
+            min_outer,
+        ),
+        None => cascade_rect_ws(ws_rect, index, min_outer),
+    }
+}
+
+/// Moves `pane` to the top of its tab's floating z-order. Returns `true` when the order changed.
+fn raise_floating(tab: &mut Tab, pane: PaneId) -> bool {
+    let Some(index) = tab.floating.iter().position(|f| f.pane == pane) else {
+        return false;
+    };
+    if index + 1 == tab.floating.len() {
+        return false;
+    }
+    let entry = tab.floating.remove(index);
+    for (position, floating) in tab.floating.iter_mut().enumerate() {
+        floating.z = u32::try_from(position.saturating_add(1)).unwrap_or(u32::MAX);
+    }
+    let top = u32::try_from(tab.floating.len().saturating_add(1)).unwrap_or(u32::MAX);
+    tab.floating.push(FloatingPane { z: top, ..entry });
+    true
 }
 
 fn pane_visible(state: &ServerState, pane: PaneId) -> bool {
@@ -1353,29 +1424,75 @@ fn clear_active_focus(state: &mut ServerState) {
 fn handle_mouse(state: &mut ServerState, m: MouseInput) {
     sync_layout(state);
     let hit = hit_test(&state.layout, m.col, m.row);
+    let left_down = m.kind == MouseKindDto::Down && m.button == Some(MouseButtonDto::Left);
+    let left_drag = m.kind == MouseKindDto::Drag && m.button == Some(MouseButtonDto::Left);
+    let left_up = m.kind == MouseKindDto::Up && m.button == Some(MouseButtonDto::Left);
 
-    // Clicking a pane (border or content) focuses it, even if the application inside reports
-    // mouse events.
-    if m.kind == MouseKindDto::Down
-        && m.button == Some(MouseButtonDto::Left)
-        && let Some(pane) = hit_pane(&hit)
-    {
-        focus_pane(state, pane);
+    // Left clicks focus the hit pane; floating panes are also raised to the top of the z-order.
+    if left_down {
+        if let Some(pane) = floating_hit_pane(state, &hit) {
+            if let Some(tab) = state.state.active_tab_mut()
+                && raise_floating(tab, pane)
+            {
+                state.layout_dirty = true;
+                state.view_dirty = true;
+                mark_state_dirty(state);
+            }
+            focus_pane(state, pane);
+        } else if let Some(pane) = hit_pane(&hit) {
+            focus_pane(state, pane);
+        }
     }
 
-    // A drag in progress keeps receiving drag events even when the pointer leaves the divider
-    // band or the tab bar.
+    // A drag in progress keeps receiving drag/release events even when the pointer leaves the
+    // region where it started.
     match state.drag.clone() {
-        DragState::Divider { path, axis }
-            if m.kind == MouseKindDto::Drag && m.button == Some(MouseButtonDto::Left) =>
-        {
+        DragState::Divider { path, axis } if left_drag => {
             drag_divider(state, &path, axis, m.col, m.row);
             return;
         }
-        DragState::TabReorder { tab, .. }
-            if m.kind == MouseKindDto::Drag && m.button == Some(MouseButtonDto::Left) =>
-        {
+        DragState::TabReorder { tab, .. } if left_drag => {
             drag_tab(state, tab, m.col);
+            return;
+        }
+        DragState::FloatMove {
+            pane,
+            grab_dx,
+            grab_dy,
+            ..
+        } if left_drag => {
+            drag_float_move(state, pane, grab_dx, grab_dy, m.col, m.row);
+            return;
+        }
+        DragState::FloatResize {
+            pane,
+            edges,
+            start_rect,
+            start_col,
+            start_row,
+        } if left_drag => {
+            drag_float_resize(
+                state, pane, edges, start_rect, start_col, start_row, m.col, m.row,
+            );
+            return;
+        }
+        DragState::FloatMove { pane, moved, .. } if left_up => {
+            let workspace = state.layout.workspace;
+            state.drag = DragState::None;
+            let zone = if moved && workspace.contains(m.col, m.row) {
+                edge_drop_zone(workspace, m.col, m.row)
+            } else {
+                None
+            };
+            match zone {
+                Some(edge) => cmd_tile_back(state, pane, Some(edge)),
+                None => mark_state_dirty(state),
+            }
+            return;
+        }
+        DragState::FloatResize { .. } if left_up => {
+            state.drag = DragState::None;
+            mark_state_dirty(state);
             return;
         }
         _ => {}
@@ -1403,6 +1520,26 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
 
     if m.kind == MouseKindDto::Up {
         state.drag = DragState::None;
+    }
+}
+
+/// Returns the floating pane a left click landed on, if any.
+fn floating_hit_pane(state: &ServerState, hit: &Hit) -> Option<PaneId> {
+    match hit {
+        Hit::FloatingHeader { pane }
+        | Hit::FloatingButton { pane, .. }
+        | Hit::PaneBorder {
+            pane,
+            floating: true,
+            ..
+        } => Some(*pane),
+        Hit::PaneContent { pane, .. } => state
+            .layout
+            .panes
+            .iter()
+            .any(|layout| layout.pane == *pane && layout.floating)
+            .then_some(*pane),
+        _ => None,
     }
 }
 
@@ -1434,9 +1571,10 @@ fn handle_terminal_local_mouse(state: &mut ServerState, pane: PaneId, kind: Mous
 }
 
 fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
+    let left_down = m.kind == MouseKindDto::Down && m.button == Some(MouseButtonDto::Left);
     match hit {
         Hit::Divider { path, axis } => {
-            if m.kind == MouseKindDto::Down && m.button == Some(MouseButtonDto::Left) {
+            if left_down {
                 state.drag = DragState::Divider {
                     path: path.clone(),
                     axis: *axis,
@@ -1445,7 +1583,7 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
         }
         Hit::Tab(tab) => handle_tab_mouse(state, *tab, m),
         Hit::TabClose(tab) => {
-            if m.kind == MouseKindDto::Down && m.button == Some(MouseButtonDto::Left) {
+            if left_down {
                 cmd_close_tab(state, *tab);
             }
         }
@@ -1453,19 +1591,151 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
             // The client opens the "+" menu locally.
         }
         Hit::SidebarItem(workspace) => {
-            if m.kind == MouseKindDto::Down && m.button == Some(MouseButtonDto::Left) {
+            if left_down {
                 let _ = select_workspace(state, *workspace);
             }
         }
         Hit::SidebarEmpty | Hit::TabBarEmpty | Hit::WorkspaceEmpty { .. } | Hit::Outside => {
-            if m.kind == MouseKindDto::Down && m.button == Some(MouseButtonDto::Left) {
+            if left_down {
                 clear_active_focus(state);
             }
         }
-        Hit::PaneBorder { .. } | Hit::PaneContent { .. } => {}
-        // Floating drag/resize gestures arrive in M3.
-        Hit::FloatingHeader { .. } | Hit::FloatingButton { .. } => {}
+        Hit::PaneBorder {
+            pane,
+            floating: true,
+            edges,
+        } => {
+            if left_down {
+                let start_rect = state
+                    .state
+                    .active_tab()
+                    .and_then(|tab| tab.floating.iter().find(|f| f.pane == *pane))
+                    .map(|f| Rect::new(f.x, f.y, f.w, f.h));
+                if let Some(start_rect) = start_rect {
+                    state.drag = DragState::FloatResize {
+                        pane: *pane,
+                        edges: *edges,
+                        start_rect,
+                        start_col: m.col,
+                        start_row: m.row,
+                    };
+                }
+            }
+        }
+        Hit::FloatingHeader { pane } => {
+            if left_down {
+                let outer = state
+                    .layout
+                    .panes
+                    .iter()
+                    .find(|layout| layout.pane == *pane && layout.floating)
+                    .map(|layout| layout.outer);
+                if let Some(outer) = outer {
+                    state.drag = DragState::FloatMove {
+                        pane: *pane,
+                        grab_dx: i32::from(m.col) - i32::from(outer.x),
+                        grab_dy: i32::from(m.row) - i32::from(outer.y),
+                        moved: false,
+                        start_col: m.col,
+                        start_row: m.row,
+                    };
+                }
+            }
+        }
+        Hit::FloatingButton { pane, button } => {
+            if left_down {
+                match button {
+                    FloatingButton::TileBack => cmd_tile_back(state, *pane, None),
+                    FloatingButton::Close => cmd_close_pane(state, *pane),
+                }
+            }
+        }
+        Hit::PaneBorder {
+            floating: false, ..
+        }
+        | Hit::PaneContent { .. } => {}
     }
+}
+
+fn drag_float_move(
+    state: &mut ServerState,
+    pane: PaneId,
+    grab_dx: i32,
+    grab_dy: i32,
+    col: u16,
+    row: u16,
+) {
+    let workspace = state.layout.workspace;
+    let Some(tab) = state.state.active_tab_mut() else {
+        return;
+    };
+    let Some(floating) = tab.floating.iter_mut().find(|f| f.pane == pane) else {
+        return;
+    };
+    let max_x = i32::from(workspace.w.saturating_sub(floating.w));
+    let max_y = i32::from(workspace.h.saturating_sub(floating.h));
+    let new_x = (i32::from(col) - grab_dx - i32::from(workspace.x)).clamp(0, max_x.max(0));
+    let new_y = (i32::from(row) - grab_dy - i32::from(workspace.y)).clamp(0, max_y.max(0));
+    let new_x = u16::try_from(new_x).unwrap_or(0);
+    let new_y = u16::try_from(new_y).unwrap_or(0);
+    if floating.x == new_x && floating.y == new_y {
+        return;
+    }
+    floating.x = new_x;
+    floating.y = new_y;
+    if let DragState::FloatMove { moved, .. } = &mut state.drag {
+        *moved = true;
+    }
+    state.layout_dirty = true;
+    state.view_dirty = true;
+    mark_state_dirty(state);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drag_float_resize(
+    state: &mut ServerState,
+    pane: PaneId,
+    edges: EdgeMask,
+    start_rect: Rect,
+    start_col: u16,
+    start_row: u16,
+    col: u16,
+    row: u16,
+) {
+    let workspace = state.layout.workspace;
+    let min_outer = min_outer_size(state);
+    let dx = i32::from(col) - i32::from(start_col);
+    let dy = i32::from(row) - i32::from(start_row);
+    let resized = resize_rect(
+        start_rect,
+        edges,
+        dx,
+        dy,
+        (workspace.w, workspace.h),
+        min_outer,
+    );
+    let Some(tab) = state.state.active_tab_mut() else {
+        return;
+    };
+    let Some(floating) = tab.floating.iter_mut().find(|f| f.pane == pane) else {
+        return;
+    };
+    if floating.x == resized.x
+        && floating.y == resized.y
+        && floating.w == resized.w
+        && floating.h == resized.h
+    {
+        return;
+    }
+    floating.x = resized.x;
+    floating.y = resized.y;
+    floating.w = resized.w;
+    floating.h = resized.h;
+    state.layout_dirty = true;
+    state.view_dirty = true;
+    state.dirty_panes.insert(pane);
+    state.force_full.insert(pane);
+    mark_state_dirty(state);
 }
 
 fn drag_divider(state: &mut ServerState, path: &SplitPath, axis: Axis, col: u16, row: u16) {
@@ -1622,11 +1892,11 @@ fn handle_command(state: &mut ServerState, cmd: Command) {
         Command::FocusPane { pane } => cmd_focus_pane(state, pane),
         Command::FocusDir { dir } => cmd_focus_dir(state, dir),
         Command::RenamePane { pane, title } => cmd_rename_pane(state, pane, title),
-        // Floating panes (M3) and clipboard commands (M4) are not available yet.
-        Command::NewFloating { .. }
-        | Command::MakeFloating { .. }
-        | Command::TileBack { .. }
-        | Command::CopySelection { .. } => {
+        Command::NewFloating { workspace, at, cwd } => cmd_new_floating(state, workspace, at, cwd),
+        Command::MakeFloating { pane, at } => cmd_make_floating(state, pane, at),
+        Command::TileBack { pane, zone } => cmd_tile_back(state, pane, zone),
+        // Clipboard commands (M4) are not available yet.
+        Command::CopySelection { .. } => {
             toast_key(state, ToastLevel::Warn, "error.not_supported");
         }
         Command::Quit => {
@@ -2038,6 +2308,152 @@ fn cmd_focus_dir(state: &mut ServerState, dir: Dir) {
     if let Some(next) = find_neighbor(&rects, from, dir) {
         focus_pane(state, next);
     }
+}
+
+fn cmd_new_floating(
+    state: &mut ServerState,
+    workspace: Option<WorkspaceId>,
+    at: Option<Pos>,
+    cwd: Option<String>,
+) {
+    let target = workspace.or(state.state.active_workspace);
+    let Some(ws_id) = target else {
+        toast_key(state, ToastLevel::Error, "error.workspace_not_found");
+        return;
+    };
+    if state.state.active_workspace != Some(ws_id) || state.state.active_tab().is_none() {
+        tracing::warn!(
+            workspace = ws_id,
+            "new floating pane requested for an inactive workspace"
+        );
+        toast_key(state, ToastLevel::Error, "error.workspace_not_found");
+        return;
+    }
+    let Some(ws_path) = state
+        .state
+        .workspaces
+        .iter()
+        .find(|ws| ws.id == ws_id)
+        .map(|ws| ws.path.clone())
+    else {
+        toast_key(state, ToastLevel::Error, "error.workspace_not_found");
+        return;
+    };
+    let ws_rect = workspace_rect(state);
+    let min_outer = min_outer_size(state);
+    let pane_cwd = resolve_pane_cwd(cwd.as_deref(), None, &ws_path);
+    let pane_id = ops::alloc_id(&mut state.state);
+    let Some(tab) = state.state.active_tab_mut() else {
+        return;
+    };
+    let index = tab.floating.len();
+    let rect = floating_rect_for(ws_rect, at, index, min_outer);
+    let z = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
+    tab.panes.insert(
+        pane_id,
+        Pane {
+            id: pane_id,
+            cwd: pane_cwd.clone(),
+            argv: Vec::new(),
+            title: None,
+        },
+    );
+    tab.floating.push(FloatingPane {
+        pane: pane_id,
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: rect.h,
+        z,
+    });
+    tab.active_pane = Some(pane_id);
+    ops::normalize_floating_z(tab);
+
+    state.drag = DragState::None;
+    mark_state_dirty(state);
+    state.layout_dirty = true;
+    state.view_dirty = true;
+    spawn_new_pane(state, pane_id, pane_cwd, &[]);
+    state.view_dirty = true;
+}
+
+fn cmd_make_floating(state: &mut ServerState, pane: PaneId, at: Option<Pos>) {
+    let Some(tab) = state.state.active_tab() else {
+        toast_key(state, ToastLevel::Error, "error.pane_not_found");
+        return;
+    };
+    if tab.is_floating(pane) {
+        return;
+    }
+    if !tab.panes.contains_key(&pane) && !ops::tiled_panes(&tab.root).contains(&pane) {
+        toast_key(state, ToastLevel::Error, "error.pane_not_found");
+        return;
+    }
+    let index = tab.floating.len();
+    let ws_rect = workspace_rect(state);
+    let min_outer = min_outer_size(state);
+    let rect = floating_rect_for(ws_rect, at, index, min_outer);
+    let Some(tab) = state.state.active_tab_mut() else {
+        return;
+    };
+    if !ops::make_floating(tab, pane, (rect.x, rect.y, rect.w, rect.h)) {
+        // Not a tiled leaf (already floating or detached); ignore gracefully.
+        return;
+    }
+    state.drag = DragState::None;
+    state.dirty_panes.insert(pane);
+    state.force_full.insert(pane);
+    state.layout_dirty = true;
+    state.view_dirty = true;
+    mark_state_dirty(state);
+}
+
+fn cmd_tile_back(state: &mut ServerState, pane: PaneId, zone: Option<Edge>) {
+    let Some(tab) = state.state.active_tab() else {
+        toast_key(state, ToastLevel::Error, "error.pane_not_found");
+        return;
+    };
+    if !tab.is_floating(pane) {
+        // Tiled panes are ignored; unknown panes report an error.
+        if !tab.panes.contains_key(&pane) && !ops::tiled_panes(&tab.root).contains(&pane) {
+            toast_key(state, ToastLevel::Error, "error.pane_not_found");
+        }
+        return;
+    }
+    let fallback_axis = {
+        sync_layout(state);
+        state
+            .state
+            .active_tab()
+            .and_then(|tab| ops::last_leaf(&tab.root))
+            .and_then(|target| {
+                state
+                    .layout
+                    .panes
+                    .iter()
+                    .find(|pane| pane.pane == target && !pane.floating)
+            })
+            .map(|pane| {
+                if pane.outer.w >= pane.outer.h {
+                    Axis::Horizontal
+                } else {
+                    Axis::Vertical
+                }
+            })
+            .unwrap_or(Axis::Horizontal)
+    };
+    let Some(tab) = state.state.active_tab_mut() else {
+        return;
+    };
+    if !ops::tile_back_with(tab, pane, zone, fallback_axis) {
+        return;
+    }
+    state.drag = DragState::None;
+    state.dirty_panes.insert(pane);
+    state.force_full.insert(pane);
+    state.layout_dirty = true;
+    state.view_dirty = true;
+    mark_state_dirty(state);
 }
 
 fn cmd_rename_pane(state: &mut ServerState, pane: PaneId, title: Option<String>) {

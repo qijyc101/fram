@@ -29,6 +29,7 @@ pub enum MenuAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
     PaneBorder { pane: PaneId },
+    FloatingPane { pane: PaneId },
     Tab { tab: TabId },
     TabsAdd,
     TabBarEmpty,
@@ -79,6 +80,30 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> Vec<MenuIte
                 }),
             ),
             item(
+                "menu.pane.make_floating",
+                MenuAction::Command(Command::MakeFloating {
+                    pane: *pane,
+                    at: None,
+                }),
+            ),
+            item(
+                "menu.pane.rename",
+                MenuAction::OpenDialog(DialogKind::RenamePane(*pane)),
+            ),
+            item(
+                "menu.pane.close",
+                MenuAction::Command(Command::ClosePane { pane: *pane }),
+            ),
+        ],
+        MenuKind::FloatingPane { pane } => vec![
+            item(
+                "menu.pane.tile_back",
+                MenuAction::Command(Command::TileBack {
+                    pane: *pane,
+                    zone: None,
+                }),
+            ),
+            item(
                 "menu.pane.rename",
                 MenuAction::OpenDialog(DialogKind::RenamePane(*pane)),
             ),
@@ -97,14 +122,24 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> Vec<MenuIte
                 MenuAction::Command(Command::CloseTab { tab: *tab }),
             ),
         ],
-        MenuKind::TabsAdd | MenuKind::TabBarEmpty => vec![item(
-            "menu.tabs.new_tab",
-            MenuAction::Command(Command::NewTab {
-                workspace: None,
-                cwd: None,
-            }),
-        )],
-        MenuKind::WorkspaceEmpty { .. } => vec![
+        MenuKind::TabsAdd | MenuKind::TabBarEmpty => vec![
+            item(
+                "menu.tabs.new_tab",
+                MenuAction::Command(Command::NewTab {
+                    workspace: None,
+                    cwd: None,
+                }),
+            ),
+            item(
+                "menu.tabs.new_floating",
+                MenuAction::Command(Command::NewFloating {
+                    workspace: None,
+                    at: None,
+                    cwd: None,
+                }),
+            ),
+        ],
+        MenuKind::WorkspaceEmpty { at } => vec![
             item(
                 "menu.empty.new_split_right",
                 MenuAction::Command(Command::SplitPane {
@@ -118,6 +153,14 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> Vec<MenuIte
                 MenuAction::Command(Command::SplitPane {
                     pane: ctx.focused_tiled,
                     axis: Axis::Vertical,
+                    cwd: None,
+                }),
+            ),
+            item(
+                "menu.empty.new_floating",
+                MenuAction::Command(Command::NewFloating {
+                    workspace: None,
+                    at: Some(*at),
                     cwd: None,
                 }),
             ),
@@ -264,22 +307,23 @@ mod tests {
         MenuState::new(
             MenuKind::PaneBorder { pane: 3 },
             items,
-            Rect::new(10, 5, 20, 6),
+            Rect::new(10, 5, 20, 7),
         )
     }
 
     #[test]
-    fn pane_menu_has_the_m1_actions() {
+    fn pane_menu_has_the_split_floating_rename_and_close_actions() {
         let items = build_menu(
             &MenuKind::PaneBorder { pane: 7 },
             Lang::En,
             &MenuContext::default(),
         );
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 5);
         assert_eq!(items[0].label, "Split right");
         assert_eq!(items[1].label, "Split down");
-        assert_eq!(items[2].label, "Rename…");
-        assert_eq!(items[3].label, "Close pane");
+        assert_eq!(items[2].label, "Make floating");
+        assert_eq!(items[3].label, "Rename…");
+        assert_eq!(items[4].label, "Close pane");
         assert_eq!(
             items[0].action,
             MenuAction::Command(Command::SplitPane {
@@ -298,13 +342,58 @@ mod tests {
         );
         assert_eq!(
             items[2].action,
-            MenuAction::OpenDialog(DialogKind::RenamePane(7))
+            MenuAction::Command(Command::MakeFloating { pane: 7, at: None })
         );
         assert_eq!(
             items[3].action,
+            MenuAction::OpenDialog(DialogKind::RenamePane(7))
+        );
+        assert_eq!(
+            items[4].action,
             MenuAction::Command(Command::ClosePane { pane: 7 })
         );
         assert!(items.iter().all(|item| item.enabled));
+    }
+
+    #[test]
+    fn floating_pane_menu_offers_tile_back_rename_and_close() {
+        let items = build_menu(
+            &MenuKind::FloatingPane { pane: 4 },
+            Lang::En,
+            &MenuContext::default(),
+        );
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].label, "Tile back");
+        assert_eq!(items[1].label, "Rename…");
+        assert_eq!(items[2].label, "Close pane");
+        assert_eq!(
+            items[0].action,
+            MenuAction::Command(Command::TileBack {
+                pane: 4,
+                zone: None
+            })
+        );
+        assert_eq!(
+            items[1].action,
+            MenuAction::OpenDialog(DialogKind::RenamePane(4))
+        );
+        assert_eq!(
+            items[2].action,
+            MenuAction::Command(Command::ClosePane { pane: 4 })
+        );
+        assert!(items.iter().all(|item| item.enabled));
+        // Russian labels are all translated.
+        let ru = build_menu(
+            &MenuKind::FloatingPane { pane: 4 },
+            Lang::Ru,
+            &MenuContext::default(),
+        );
+        assert_eq!(ru.len(), 3);
+        for (en_item, ru_item) in items.iter().zip(ru.iter()) {
+            assert_ne!(en_item.label, ru_item.label);
+            assert_eq!(en_item.action, ru_item.action);
+        }
+        assert_eq!(ru[0].label, "Вернуть в тайлинг");
     }
 
     #[test]
@@ -324,7 +413,17 @@ mod tests {
             assert_eq!(en_item.action, ru_item.action);
         }
         let add_en = build_menu(&MenuKind::TabsAdd, Lang::En, &MenuContext::default());
+        assert_eq!(add_en.len(), 2);
         assert_eq!(add_en[0].label, "New tab");
+        assert_eq!(add_en[1].label, "New floating pane");
+        assert_eq!(
+            add_en[1].action,
+            MenuAction::Command(Command::NewFloating {
+                workspace: None,
+                at: None,
+                cwd: None
+            })
+        );
         let empty = build_menu(
             &MenuKind::WorkspaceEmpty {
                 at: Pos { x: 1, y: 2 },
@@ -332,7 +431,36 @@ mod tests {
             Lang::En,
             &MenuContext::default(),
         );
-        assert_eq!(empty.len(), 2);
+        assert_eq!(empty.len(), 3);
+        assert_eq!(empty[2].label, "New floating pane");
+        assert_eq!(
+            empty[2].action,
+            MenuAction::Command(Command::NewFloating {
+                workspace: None,
+                at: Some(Pos { x: 1, y: 2 }),
+                cwd: None
+            })
+        );
+        let tabs_empty = build_menu(&MenuKind::TabBarEmpty, Lang::En, &MenuContext::default());
+        assert_eq!(tabs_empty.len(), 2);
+        assert_eq!(tabs_empty[1].action, add_en[1].action);
+        // Every new menu label is localized too.
+        let ru_floating = build_menu(
+            &MenuKind::PaneBorder { pane: 3 },
+            Lang::Ru,
+            &MenuContext::default(),
+        );
+        assert_eq!(ru_floating[2].label, "Сделать плавающей");
+        let ru_tabs = build_menu(&MenuKind::TabsAdd, Lang::Ru, &MenuContext::default());
+        assert_eq!(ru_tabs[1].label, "Новая плавающая панель");
+        let ru_empty = build_menu(
+            &MenuKind::WorkspaceEmpty {
+                at: Pos { x: 0, y: 0 },
+            },
+            Lang::Ru,
+            &MenuContext::default(),
+        );
+        assert_eq!(ru_empty[2].label, "Новая плавающая панель");
         let sidebar = build_menu(
             &MenuKind::SidebarWorkspace { workspace: 4 },
             Lang::En,
@@ -421,9 +549,9 @@ mod tests {
             .map(|item| display_width(&item.label))
             .max()
             .unwrap_or(0);
-        assert_eq!(widest, display_width("Split right"));
+        assert_eq!(widest, display_width("Make floating"));
         assert_eq!(w, widest as u16 + 4);
-        assert_eq!(h, 4 + 2);
+        assert_eq!(h, 5 + 2);
         let empty: Vec<MenuItem> = Vec::new();
         assert_eq!(menu_size(&empty), (4, 2));
         let wide = vec![MenuItem {
@@ -437,15 +565,16 @@ mod tests {
     #[test]
     fn item_hit_testing_covers_interior_only() {
         let menu = sample_menu();
-        // rect = x 10..30, y 5..11; interior x 11..29, y 6..10.
+        // rect = x 10..30, y 5..12; interior x 11..29, y 6..12 (5 items on rows 6..=10).
         assert_eq!(menu.item_at(11, 6), Some(0));
         assert_eq!(menu.item_at(28, 6), Some(0));
         assert_eq!(menu.item_at(11, 9), Some(3));
+        assert_eq!(menu.item_at(11, 10), Some(4));
         // Border cells are not items.
         assert_eq!(menu.item_at(10, 6), None);
         assert_eq!(menu.item_at(29, 6), None);
         assert_eq!(menu.item_at(11, 5), None);
-        assert_eq!(menu.item_at(11, 10), None);
+        assert_eq!(menu.item_at(11, 11), None);
         // Inside the box but beyond the last item row.
         let tall = MenuState::new(
             MenuKind::TabsAdd,
@@ -453,7 +582,7 @@ mod tests {
             Rect::new(0, 0, 12, 6),
         );
         assert_eq!(tall.item_at(1, 1), Some(0));
-        assert_eq!(tall.item_at(1, 2), None);
+        assert_eq!(tall.item_at(1, 2), Some(1));
         assert_eq!(tall.item_at(1, 3), None);
         assert_eq!(tall.item_rect(0), Rect::new(1, 1, 10, 1));
     }

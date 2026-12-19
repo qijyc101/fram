@@ -195,61 +195,116 @@ fn draw_tab_bar(buf: &mut Buffer, area: Rect, app: &ClientApp) {
     }
 }
 
+/// Labels drawn on floating pane title bars; each glyph is one cell wide.
+pub const FLOAT_TILE_LABEL: &str = "[⇱]";
+pub const FLOAT_CLOSE_LABEL: &str = "[×]";
+
 fn draw_panes(buf: &mut Buffer, area: Rect, app: &ClientApp) {
     let lang = app.lang();
     let focused = app.view.focused;
     let active_tab = app.view.state.active_tab();
 
-    for pane in &app.view.layout.panes {
-        let full_outer = to_ui(pane.outer);
-        let Some(outer) = clamp_rect_to(full_outer, area) else {
-            continue;
-        };
-        let is_focused = focused == Some(pane.pane);
-        let border_color = if is_focused {
-            app.theme.active_border
-        } else {
-            app.theme.inactive_border
-        };
-        draw_box(buf, outer, base_style().fg(border_color), false);
+    for pane in app.view.layout.panes.iter().filter(|pane| !pane.floating) {
+        draw_pane(buf, area, app, pane, lang, focused, active_tab, false);
+    }
+    // Floating panes sit on top of the tiled grid: clear the outer rect first so frames and
+    // terminal cells underneath never bleed through, then draw the frame, title, buttons and
+    // content in ascending z order.
+    for pane in app.view.layout.panes.iter().filter(|pane| pane.floating) {
+        let outer = to_ui(pane.outer);
+        fill_rect(buf, outer, base_style());
+        draw_pane(buf, area, app, pane, lang, focused, active_tab, true);
+    }
+}
 
-        // Title on the top border: " title " or " title (exited) ".
-        let title = pane_title_from(&app.view, active_tab, pane.pane, lang);
-        let exited = app
-            .view
-            .runtime
-            .iter()
-            .find(|runtime| runtime.pane == pane.pane)
-            .is_some_and(|runtime| runtime.exited.is_some());
-        let title_text = if exited {
-            format!(" {} {} ", title, i18n::t(lang, "pane.exited"))
-        } else {
-            format!(" {title} ")
-        };
-        let title_width = usize::from(full_outer.width.saturating_sub(2));
-        if title_width > 0 {
-            let mut style = base_style().fg(border_color);
-            if is_focused {
-                style = style.add_modifier(Modifier::BOLD);
-            }
-            let clipped = layout::truncate_to_width(&title_text, title_width);
-            draw_text(
-                buf,
-                full_outer.x.saturating_add(1),
-                full_outer.y,
-                &clipped,
-                title_width,
-                style,
-            );
-        }
+#[allow(clippy::too_many_arguments)]
+fn draw_pane(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &ClientApp,
+    pane: &layout::PaneLayout,
+    lang: Lang,
+    focused: Option<PaneId>,
+    active_tab: Option<&Tab>,
+    floating: bool,
+) {
+    let full_outer = to_ui(pane.outer);
+    let Some(outer) = clamp_rect_to(full_outer, area) else {
+        return;
+    };
+    let is_focused = focused == Some(pane.pane);
+    let border_color = if is_focused {
+        app.theme.active_border
+    } else {
+        app.theme.inactive_border
+    };
+    draw_box(buf, outer, base_style().fg(border_color), false);
 
-        // Terminal content inside the frame.
-        let content = to_ui(pane.content);
-        if let Some(content) = clamp_rect_to(content, area) {
-            fill_rect(buf, content, base_style());
-            if let Some(viewport) = app.viewports.get(&pane.pane) {
-                render_viewport(buf, content, viewport, is_focused);
-            }
+    // Title on the top border: " title " or " title (exited) ".
+    let title = pane_title_from(&app.view, active_tab, pane.pane, lang);
+    let exited = app
+        .view
+        .runtime
+        .iter()
+        .find(|runtime| runtime.pane == pane.pane)
+        .is_some_and(|runtime| runtime.exited.is_some());
+    let title_text = if exited {
+        format!(" {} {} ", title, i18n::t(lang, "pane.exited"))
+    } else {
+        format!(" {title} ")
+    };
+    let mut title_style = base_style().fg(border_color);
+    if is_focused {
+        title_style = title_style.add_modifier(Modifier::BOLD);
+    }
+    // Tiled titles use the whole top border; floating titles stop left of the buttons.
+    let title_width = match (&pane.buttons, floating) {
+        (Some(buttons), true) => usize::from(
+            buttons
+                .tile
+                .x
+                .saturating_sub(full_outer.x.saturating_add(1)),
+        ),
+        _ => usize::from(full_outer.width.saturating_sub(2)),
+    };
+    if title_width > 0 {
+        let clipped = layout::truncate_to_width(&title_text, title_width);
+        draw_text(
+            buf,
+            full_outer.x.saturating_add(1),
+            full_outer.y,
+            &clipped,
+            title_width,
+            title_style,
+        );
+    }
+    if floating && let Some(buttons) = &pane.buttons {
+        let tile = to_ui(buttons.tile);
+        draw_text(
+            buf,
+            tile.x,
+            tile.y,
+            FLOAT_TILE_LABEL,
+            usize::from(tile.width),
+            title_style,
+        );
+        let close = to_ui(buttons.close);
+        draw_text(
+            buf,
+            close.x,
+            close.y,
+            FLOAT_CLOSE_LABEL,
+            usize::from(close.width),
+            title_style,
+        );
+    }
+
+    // Terminal content inside the frame.
+    let content = to_ui(pane.content);
+    if let Some(content) = clamp_rect_to(content, area) {
+        fill_rect(buf, content, base_style());
+        if let Some(viewport) = app.viewports.get(&pane.pane) {
+            render_viewport(buf, content, viewport, is_focused);
         }
     }
 }
@@ -915,5 +970,174 @@ mod tests {
         assert_eq!(buf[(pane.outer.x, pane.outer.y)].symbol(), "┌");
         let tabs = row_string(&buf, 0, size.0);
         assert!(tabs.contains("+") || tabs.contains("…"));
+    }
+
+    fn floating_sample(size: (u16, u16)) -> (SessionView, Vec<PaneDelta>) {
+        let (mut view, _) = sample_view(size);
+        let mut state = view.state.clone();
+        let pane = ops::alloc_id(&mut state);
+        {
+            let ws = state.active_workspace_mut().expect("ws");
+            let tab_id = ws.active_tab;
+            let tab = ws
+                .tabs
+                .iter_mut()
+                .find(|tab| Some(tab.id) == tab_id)
+                .expect("active tab");
+            tab.panes.insert(
+                pane,
+                crate::model::Pane {
+                    id: pane,
+                    cwd: PathBuf::from("/work/proj"),
+                    argv: Vec::new(),
+                    title: None,
+                },
+            );
+            tab.floating.push(crate::model::FloatingPane {
+                pane,
+                x: 2,
+                y: 0,
+                w: 30,
+                h: 10,
+                z: 1,
+            });
+        }
+        view.state = state;
+        view.runtime.push(PaneRuntimeView {
+            pane,
+            osc_title: None,
+            exited: None,
+        });
+        view.focused = Some(pane);
+        let layout = compute_layout(&view.state, &view.config, size.0, size.1);
+        let left_pane = layout
+            .panes
+            .iter()
+            .find(|pane| !pane.floating)
+            .map(|pane| pane.pane)
+            .expect("tiled pane");
+        let mut deltas = Vec::new();
+        for layout_pane in &layout.panes {
+            let cols = layout_pane.content.w.max(2);
+            let rows = layout_pane.content.h.max(1);
+            let text = if layout_pane.floating {
+                "floaty".to_string()
+            } else if layout_pane.pane == left_pane {
+                "x".repeat(usize::from(cols))
+            } else {
+                "two".to_string()
+            };
+            deltas.push(pane_delta(layout_pane.pane, cols, rows, &text));
+        }
+        view.layout = layout;
+        (view, deltas)
+    }
+
+    #[test]
+    fn floating_pane_draws_cleared_frame_title_buttons_and_content() {
+        use unicode_width::UnicodeWidthStr;
+
+        assert_eq!(UnicodeWidthStr::width(FLOAT_TILE_LABEL), 3);
+        assert_eq!(UnicodeWidthStr::width(FLOAT_CLOSE_LABEL), 3);
+
+        let size = (90, 24);
+        let (view, panes) = floating_sample(size);
+        let layout = view.layout.clone();
+        let floating = layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .clone();
+        let buttons = floating.buttons.as_ref().expect("floating buttons");
+        // Workspace is (24,1,66,23); the floating pane sits at workspace-relative (2,0).
+        assert_eq!(floating.outer, layout::Rect::new(26, 1, 30, 10));
+        assert_eq!(floating.content, layout::Rect::new(27, 2, 28, 8));
+        assert_eq!(buttons.tile, layout::Rect::new(49, 1, 3, 1));
+        assert_eq!(buttons.close, layout::Rect::new(52, 1, 3, 1));
+
+        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+
+        // Top border: corners, title left of the buttons, button labels, right corner.
+        let top = row_string(&buf, 1, size.0);
+        assert!(top.contains("Shell"), "title missing: {top:?}");
+        assert!(top.contains("[⇱][×]"), "buttons missing: {top:?}");
+        assert_eq!(buf[(floating.outer.x, floating.outer.y)].symbol(), "┌");
+        assert_eq!(
+            buf[(floating.outer.x + floating.outer.w - 1, floating.outer.y)].symbol(),
+            "┐"
+        );
+        assert_eq!(buf[(floating.outer.x, floating.outer.y + 9)].symbol(), "└");
+        // The title never runs into the button area.
+        let title_and_buttons: String = (floating.outer.x + 1..buttons.tile.x)
+            .map(|x| buf[(x, 1)].symbol().to_string())
+            .collect();
+        assert!(title_and_buttons.contains("Shell"));
+        assert!(!title_and_buttons.contains('['));
+        // Focused floating pane uses the accent border color for frame, title and buttons.
+        let accent = rgb_color(DEFAULT_ACTIVE_FOR_TESTS);
+        assert_eq!(buf[(floating.outer.x, floating.outer.y)].fg, accent);
+        assert_eq!(buf[(buttons.tile.x, buttons.tile.y)].fg, accent);
+        assert_eq!(buf[(buttons.close.x, buttons.close.y)].fg, accent);
+
+        // The tiled row under the floating pane is cleared, not overwritten by old 'x' cells.
+        // Column 25 is still the tiled pane content (outside the floating outer rect).
+        assert_eq!(buf[(25, 2)].symbol(), "x");
+        assert_eq!(buf[(26, 2)].symbol(), "│");
+        let content_row: String = (27..56).map(|x| buf[(x, 2)].symbol().to_string()).collect();
+        assert!(
+            content_row.starts_with("floaty"),
+            "content: {content_row:?}"
+        );
+        assert!(
+            !content_row.contains('x'),
+            "tiled cells bled through: {content_row:?}"
+        );
+        assert_eq!(buf[(33, 2)].symbol(), " ");
+        assert_eq!(buf[(33, 2)].bg, rgb_color(DEFAULT_BG));
+    }
+
+    #[test]
+    fn inactive_floating_pane_uses_the_inactive_border_color() {
+        let size = (90, 24);
+        let (mut view, panes) = floating_sample(size);
+        // Focus a tiled pane instead of the floating pane.
+        let tiled_focus = view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| !pane.floating && pane.pane != view.layout.panes[0].pane)
+            .map(|pane| pane.pane)
+            .expect("right tiled pane");
+        view.focused = Some(tiled_focus);
+        let layout = view.layout.clone();
+        let floating = layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating");
+        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+        assert_eq!(
+            buf[(floating.outer.x, floating.outer.y)].fg,
+            Color::Rgb(0x7F, 0x7F, 0x7F)
+        );
+        let tile_x = floating.buttons.as_ref().expect("buttons").tile.x;
+        assert_eq!(
+            buf[(tile_x, floating.outer.y)].fg,
+            Color::Rgb(0x7F, 0x7F, 0x7F)
+        );
+        // The focused tiled pane keeps the accent color.
+        let focused_outer = layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == tiled_focus)
+            .expect("focused pane")
+            .outer;
+        assert_eq!(
+            buf[(focused_outer.x, focused_outer.y)].fg,
+            rgb_color(DEFAULT_ACTIVE_FOR_TESTS)
+        );
     }
 }

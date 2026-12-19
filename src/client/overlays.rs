@@ -724,7 +724,7 @@ mod tests {
             Lang::En,
             &MenuContext::default(),
         );
-        let rect = Rect::new(2, 1, 20, 6);
+        let rect = Rect::new(2, 1, 20, 7);
         let mut menu = MenuState::new(MenuKind::PaneBorder { pane: 3 }, items, rect);
         menu.selected = 1;
         let mut buf = Buffer::empty(Rect::new(0, 0, 26, 10));
@@ -732,15 +732,17 @@ mod tests {
 
         assert_eq!(buf[(2, 1)].symbol(), "┌");
         assert_eq!(buf[(21, 1)].symbol(), "┐");
-        assert_eq!(buf[(2, 6)].symbol(), "└");
-        assert_eq!(buf[(21, 6)].symbol(), "┘");
+        assert_eq!(buf[(2, 7)].symbol(), "└");
+        assert_eq!(buf[(21, 7)].symbol(), "┘");
         let first = row_text(&buf, 2, 22);
         assert!(first.contains("Split right"), "row: {first:?}");
         let second = row_text(&buf, 3, 22);
         assert!(second.contains("Split down"), "row: {second:?}");
+        let third = row_text(&buf, 4, 22);
+        assert!(third.contains("Make floating"), "row: {third:?}");
         // Selected row has the highlight background.
         assert_eq!(cell_style(&buf, 4, 3).bg, Some(MENU_HIGHLIGHT_BG));
-        let last = row_text(&buf, 5, 22);
+        let last = row_text(&buf, 6, 22);
         assert!(last.contains("Close pane"), "row: {last:?}");
         // Everything outside the menu stays untouched.
         assert_eq!(buf[(0, 0)].symbol(), " ");

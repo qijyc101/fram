@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use super::ids::{FIRST_ID, IdGen, PaneId, TabId, WorkspaceId};
 use super::state::{
-    Axis, FLOATING_MIN_HEIGHT, FLOATING_MIN_WIDTH, FloatingPane, Pane, PersistedState, RATIO_EVEN,
-    RATIO_MAX, RATIO_MIN, STATE_SCHEMA_VERSION, SplitNode, SplitPath, Tab, Workspace,
+    Axis, Edge, FLOATING_MIN_HEIGHT, FLOATING_MIN_WIDTH, FloatingPane, Pane, PersistedState,
+    RATIO_EVEN, RATIO_MAX, RATIO_MIN, STATE_SCHEMA_VERSION, SplitNode, SplitPath, Tab, Workspace,
 };
 
 /// Allocates a fresh global id from the persisted counter.
@@ -266,6 +266,15 @@ pub fn clear_active_panes(tab: &mut Tab) {
     tab.active_pane = None;
 }
 
+/// Sorts a tab's floating panes into ascending stacking order and renumbers their `z` values
+/// to `1..=n`, so removing or raising a pane never leaves gaps in the persisted z-order.
+pub fn normalize_floating_z(tab: &mut Tab) {
+    tab.floating.sort_by_key(|floating| floating.z);
+    for (index, floating) in tab.floating.iter_mut().enumerate() {
+        floating.z = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
+    }
+}
+
 /// Removes a tiled pane from the split tree and pushes it to the top of the floating list.
 pub fn make_floating(tab: &mut Tab, pane: PaneId, rect: (u16, u16, u16, u16)) -> bool {
     if tab.floating.iter().any(|f| f.pane == pane) {
@@ -292,17 +301,69 @@ pub fn make_floating(tab: &mut Tab, pane: PaneId, rect: (u16, u16, u16, u16)) ->
         h: rect.3,
         z,
     });
+    normalize_floating_z(tab);
     tab.active_pane = Some(pane);
+    true
+}
+
+/// Wraps the whole tree in a new split at `zone` so `pane` lands on that workspace edge.
+fn insert_edge(root: &mut SplitNode, pane: PaneId, zone: Edge) -> bool {
+    if matches!(root, SplitNode::Empty) {
+        *root = SplitNode::leaf(pane);
+        return true;
+    }
+    let old = std::mem::replace(root, SplitNode::Empty);
+    let new_leaf = SplitNode::leaf(pane);
+    let (axis, first, second) = match zone {
+        Edge::Left => (Axis::Horizontal, new_leaf, old),
+        Edge::Right => (Axis::Horizontal, old, new_leaf),
+        Edge::Top => (Axis::Vertical, new_leaf, old),
+        Edge::Bottom => (Axis::Vertical, old, new_leaf),
+    };
+    *root = SplitNode::Split {
+        axis,
+        ratio: RATIO_EVEN,
+        first: Box::new(first),
+        second: Box::new(second),
+    };
     true
 }
 
 /// Removes a floating pane and reinserts it beside the last tiled leaf (or as root).
 pub fn tile_back(tab: &mut Tab, pane: PaneId) -> bool {
+    tile_back_with(tab, pane, None, Axis::Horizontal)
+}
+
+/// Removes a floating pane and reinserts it into the tiling: at `zone` (wrapping the root tree
+/// at that workspace edge) when given, otherwise splitting the last leaf along
+/// `fallback_axis` at an even ratio.
+pub fn tile_back_with(
+    tab: &mut Tab,
+    pane: PaneId,
+    zone: Option<Edge>,
+    fallback_axis: Axis,
+) -> bool {
     let Some(index) = tab.floating.iter().position(|f| f.pane == pane) else {
         return false;
     };
     tab.floating.remove(index);
-    insert_root_pane(&mut tab.root, pane);
+    normalize_floating_z(tab);
+    match zone {
+        Some(edge) => {
+            insert_edge(&mut tab.root, pane, edge);
+        }
+        None => {
+            if matches!(tab.root, SplitNode::Empty) {
+                tab.root = SplitNode::leaf(pane);
+            } else if let Some(last) = last_leaf(&tab.root) {
+                if !split_leaf(&mut tab.root, last, fallback_axis, pane, RATIO_EVEN) {
+                    insert_root_pane(&mut tab.root, pane);
+                }
+            } else {
+                tab.root = SplitNode::leaf(pane);
+            }
+        }
+    }
     tab.active_pane = Some(pane);
     true
 }
@@ -313,6 +374,7 @@ pub fn remove_pane_everywhere(tab: &mut Tab, pane: PaneId) -> bool {
     let floating_before = tab.floating.len();
     tab.floating.retain(|f| f.pane != pane);
     if tab.floating.len() != floating_before {
+        normalize_floating_z(tab);
         removed = true;
     }
     if tab.panes.remove(&pane).is_some() {
@@ -542,19 +604,20 @@ fn repair_tab(tab: &mut Tab, ws_path: &Path, next_id: &mut u64, issues: &mut Vec
         tab.active_pane = Some(new_pane);
     }
 
-    // Floating z-order: distinct and positive, preserving the relative order.
+    // Floating z-order: distinct, positive and sorted ascending, preserving relative order.
     if !tab.floating.is_empty() {
-        let mut order: Vec<usize> = (0..tab.floating.len()).collect();
-        order.sort_by_key(|&i| (tab.floating[i].z, i));
-        let mut changed = false;
-        for (position, &i) in order.iter().enumerate() {
-            let expected = (position as u32).saturating_add(1);
-            if tab.floating[i].z != expected {
-                tab.floating[i].z = expected;
-                changed = true;
-            }
-        }
-        if changed {
+        let before: Vec<(PaneId, u32)> = tab
+            .floating
+            .iter()
+            .map(|floating| (floating.pane, floating.z))
+            .collect();
+        normalize_floating_z(tab);
+        let after: Vec<(PaneId, u32)> = tab
+            .floating
+            .iter()
+            .map(|floating| (floating.pane, floating.z))
+            .collect();
+        if before != after {
             issues.push(format!("tab {tab_id} floating z-order was normalized"));
         }
     }
@@ -1411,5 +1474,285 @@ mod tests {
         assert_eq!(tab.floating[0].y, 3);
         assert!(issues.iter().any(|i| i.contains("clamped to 4x2")));
         assert!(validate_and_repair(&mut state.clone()).is_empty());
+    }
+
+    fn empty_tab(root: SplitNode, floating: Vec<FloatingPane>) -> Tab {
+        let mut panes = BTreeMap::new();
+        for id in 1..=9u64 {
+            if tiled_panes(&root).contains(&id) || floating.iter().any(|f| f.pane == id) {
+                panes.insert(
+                    id,
+                    Pane {
+                        id,
+                        cwd: PathBuf::from("/w"),
+                        argv: Vec::new(),
+                        title: None,
+                    },
+                );
+            }
+        }
+        Tab {
+            id: 99,
+            title: None,
+            root,
+            floating,
+            panes,
+            active_pane: None,
+        }
+    }
+
+    #[test]
+    fn make_floating_and_tile_back_keep_z_dense() {
+        let mut root = SplitNode::leaf(1);
+        assert!(split_leaf(&mut root, 1, Axis::Horizontal, 2, 500));
+        assert!(split_leaf(&mut root, 2, Axis::Horizontal, 3, 500));
+        let mut tab = empty_tab(root, Vec::new());
+
+        assert!(make_floating(&mut tab, 1, (0, 0, 10, 5)));
+        assert!(make_floating(&mut tab, 2, (2, 1, 10, 5)));
+        let z: Vec<u32> = tab.floating.iter().map(|f| f.z).collect();
+        assert_eq!(z, vec![1, 2]);
+        assert_eq!(tree_ids(&tab.root), vec![3]);
+
+        // Tiling the bottom pane back leaves the remaining one renumbered to 1.
+        assert!(tile_back(&mut tab, 1));
+        assert_eq!(tab.floating.len(), 1);
+        assert_eq!(tab.floating[0].pane, 2);
+        assert_eq!(tab.floating[0].z, 1);
+        assert_eq!(tab.active_pane, Some(1));
+        assert_eq!(tree_ids(&tab.root), vec![3, 1]);
+
+        // The next floating pane goes on top with z = 2.
+        assert!(make_floating(&mut tab, 3, (0, 0, 10, 5)));
+        assert_eq!(tab.floating.last().map(|f| (f.pane, f.z)), Some((3, 2)));
+
+        assert!(tile_back(&mut tab, 2));
+        assert_eq!(tab.floating.len(), 1);
+        assert_eq!((tab.floating[0].pane, tab.floating[0].z), (3, 1));
+        assert!(tile_back(&mut tab, 3));
+        assert!(tab.floating.is_empty());
+        let tiled = tree_ids(&tab.root);
+        assert_eq!(tiled.len(), 3);
+        assert!(tiled.contains(&1) && tiled.contains(&2) && tiled.contains(&3));
+        // Tiling a tiled pane is a no-op.
+        assert!(!tile_back(&mut tab, 1));
+    }
+
+    fn floating_at(pane: PaneId) -> FloatingPane {
+        FloatingPane {
+            pane,
+            x: 3,
+            y: 4,
+            w: 20,
+            h: 8,
+            z: 1,
+        }
+    }
+
+    #[test]
+    fn tile_back_with_zone_wraps_the_whole_tree() {
+        // Empty root: any edge simply installs the leaf.
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            let mut tab = empty_tab(SplitNode::Empty, vec![floating_at(5)]);
+            assert!(tile_back_with(&mut tab, 5, Some(edge), Axis::Horizontal));
+            assert_eq!(tab.root, SplitNode::leaf(5));
+            assert!(tab.floating.is_empty());
+            assert_eq!(tab.active_pane, Some(5));
+        }
+
+        // Single tiled leaf: the edge decides axis and child order.
+        let cases = [
+            (Edge::Left, 2, 1),
+            (Edge::Right, 1, 2),
+            (Edge::Top, 2, 1),
+            (Edge::Bottom, 1, 2),
+        ];
+        for (edge, first_pane, second_pane) in cases {
+            let mut tab = empty_tab(SplitNode::leaf(1), vec![floating_at(2)]);
+            assert!(tile_back_with(&mut tab, 2, Some(edge), Axis::Horizontal));
+            let expected_axis = match edge {
+                Edge::Left | Edge::Right => Axis::Horizontal,
+                Edge::Top | Edge::Bottom => Axis::Vertical,
+            };
+            assert_eq!(
+                tab.root,
+                SplitNode::Split {
+                    axis: expected_axis,
+                    ratio: RATIO_EVEN,
+                    first: Box::new(SplitNode::leaf(first_pane)),
+                    second: Box::new(SplitNode::leaf(second_pane)),
+                },
+                "{edge:?}"
+            );
+        }
+
+        // Nested tree: the new edge split wraps the entire existing root at an even ratio.
+        let nested = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 400,
+            first: Box::new(SplitNode::leaf(1)),
+            second: Box::new(SplitNode::leaf(2)),
+        };
+        let mut tab = empty_tab(nested.clone(), vec![floating_at(3)]);
+        assert!(tile_back_with(
+            &mut tab,
+            3,
+            Some(Edge::Bottom),
+            Axis::Horizontal
+        ));
+        assert_eq!(
+            tab.root,
+            SplitNode::Split {
+                axis: Axis::Vertical,
+                ratio: RATIO_EVEN,
+                first: Box::new(nested),
+                second: Box::new(SplitNode::leaf(3)),
+            }
+        );
+        assert_eq!(tree_ids(&tab.root), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn tile_back_without_zone_uses_fallback_axis_beside_last_leaf() {
+        let mut tab = empty_tab(SplitNode::leaf(1), vec![floating_at(2)]);
+        assert!(tile_back_with(&mut tab, 2, None, Axis::Vertical));
+        assert_eq!(
+            tab.root,
+            SplitNode::Split {
+                axis: Axis::Vertical,
+                ratio: RATIO_EVEN,
+                first: Box::new(SplitNode::leaf(1)),
+                second: Box::new(SplitNode::leaf(2)),
+            }
+        );
+        let mut tab = empty_tab(SplitNode::Empty, vec![floating_at(2)]);
+        assert!(tile_back_with(&mut tab, 2, None, Axis::Vertical));
+        assert_eq!(tab.root, SplitNode::leaf(2));
+        assert!(!tile_back_with(&mut tab, 2, None, Axis::Vertical));
+    }
+
+    #[test]
+    fn normalize_floating_z_sorts_and_remove_pane_renumbers() {
+        let floating = vec![
+            FloatingPane {
+                pane: 4,
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 5,
+                z: 3,
+            },
+            FloatingPane {
+                pane: 5,
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 5,
+                z: 1,
+            },
+            FloatingPane {
+                pane: 6,
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 5,
+                z: 2,
+            },
+        ];
+        let mut tab = empty_tab(SplitNode::leaf(1), floating);
+        tab.panes.insert(
+            4,
+            Pane {
+                id: 4,
+                cwd: PathBuf::from("/w"),
+                argv: Vec::new(),
+                title: None,
+            },
+        );
+        tab.panes.insert(
+            5,
+            Pane {
+                id: 5,
+                cwd: PathBuf::from("/w"),
+                argv: Vec::new(),
+                title: None,
+            },
+        );
+        tab.panes.insert(
+            6,
+            Pane {
+                id: 6,
+                cwd: PathBuf::from("/w"),
+                argv: Vec::new(),
+                title: None,
+            },
+        );
+        normalize_floating_z(&mut tab);
+        let order: Vec<(PaneId, u32)> = tab.floating.iter().map(|f| (f.pane, f.z)).collect();
+        assert_eq!(order, vec![(5, 1), (6, 2), (4, 3)]);
+
+        // Removing a floating pane through remove_pane_everywhere renumbers the rest.
+        assert!(remove_pane_everywhere(&mut tab, 6));
+        let order: Vec<(PaneId, u32)> = tab.floating.iter().map(|f| (f.pane, f.z)).collect();
+        assert_eq!(order, vec![(5, 1), (4, 2)]);
+        assert!(!tab.panes.contains_key(&6));
+    }
+
+    #[test]
+    fn validate_normalizes_unordered_floating_z_once() {
+        let mut floating = vec![
+            FloatingPane {
+                pane: 8,
+                x: 0,
+                y: 0,
+                w: 10,
+                h: 5,
+                z: 9,
+            },
+            FloatingPane {
+                pane: 9,
+                x: 1,
+                y: 1,
+                w: 12,
+                h: 6,
+                z: 4,
+            },
+        ];
+        floating.push(FloatingPane {
+            pane: 10,
+            x: 2,
+            y: 2,
+            w: 14,
+            h: 7,
+            z: 9,
+        });
+        let mut state = empty_state();
+        let p1 = alloc_id(&mut state);
+        new_workspace(&mut state, "w".to_string(), PathBuf::from("/w"), p1);
+        {
+            let tab = &mut state.workspaces[0].tabs[0];
+            tab.floating = floating;
+            for id in [8, 9, 10] {
+                tab.panes.insert(
+                    id,
+                    Pane {
+                        id,
+                        cwd: PathBuf::from("/w"),
+                        argv: Vec::new(),
+                        title: None,
+                    },
+                );
+            }
+        }
+        let issues = validate_and_repair(&mut state);
+        let tab = &state.workspaces[0].tabs[0];
+        let order: Vec<(PaneId, u32)> = tab.floating.iter().map(|f| (f.pane, f.z)).collect();
+        // Relative order by previous z is preserved; ties keep their list order.
+        assert_eq!(order, vec![(9, 1), (8, 2), (10, 3)]);
+        assert!(issues.iter().any(|i| i.contains("z-order was normalized")));
+        assert!(
+            validate_and_repair(&mut state.clone()).is_empty(),
+            "second validation is clean"
+        );
     }
 }

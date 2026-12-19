@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{Axis, Edge, PaneId, SplitPath, TabId, WorkspaceId};
 
-use super::rect::Rect;
 use super::{LayoutSnapshot, PaneLayout};
 
 /// Bit set of pane border edges.
@@ -130,8 +129,8 @@ pub fn hit_test(layout: &LayoutSnapshot, col: u16, row: u16) -> Hit {
             })
         };
 
-        // Floating panes sit above dividers and tiled panes; iterate in reverse so higher
-        // panes win for overlapping floating panes.
+        // Floating panes sit above dividers and tiled panes; iterate in reverse layout order
+        // (ascending z in the layout) so the highest floating pane wins for overlaps.
         for pane in layout.panes.iter().rev().filter(|pane| pane.floating) {
             if let Some(buttons) = &pane.buttons {
                 if buttons.close.contains(col, row) {
@@ -150,8 +149,18 @@ pub fn hit_test(layout: &LayoutSnapshot, col: u16, row: u16) -> Hit {
             if !pane.outer.contains(col, row) {
                 continue;
             }
-            if floating_header_rect(pane.outer).contains(col, row) {
-                return Hit::FloatingHeader { pane: pane.pane };
+            // The top border row is the drag header except for its two corner cells, which
+            // resize the pane like the other ring cells.
+            if row == pane.outer.y {
+                let on_corner = col == pane.outer.x || col.saturating_add(1) == pane.outer.right();
+                if !on_corner {
+                    return Hit::FloatingHeader { pane: pane.pane };
+                }
+                return Hit::PaneBorder {
+                    pane: pane.pane,
+                    floating: true,
+                    edges: touched_edges(pane, col, row),
+                };
             }
             if let Some(hit) = content_hit(pane) {
                 return hit;
@@ -198,11 +207,6 @@ pub fn hit_test(layout: &LayoutSnapshot, col: u16, row: u16) -> Hit {
     Hit::Outside
 }
 
-/// Header strip of a floating pane: the top border row and the row below it.
-fn floating_header_rect(outer: Rect) -> Rect {
-    Rect::new(outer.x, outer.y, outer.w, outer.h.min(2))
-}
-
 fn touched_edges(pane: &PaneLayout, col: u16, row: u16) -> EdgeMask {
     let outer = pane.outer;
     let mut mask = EdgeMask::default();
@@ -223,7 +227,7 @@ fn touched_edges(pane: &PaneLayout, col: u16, row: u16) -> EdgeMask {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{computed_layout_for_tests, test_config, test_state};
+    use super::super::{Rect, computed_layout_for_tests, test_config, test_state};
     use super::*;
 
     #[test]
@@ -472,7 +476,15 @@ mod tests {
             }
         );
         assert_eq!(hit_test(&layout, 8, 3), Hit::FloatingHeader { pane: 2 });
-        assert_eq!(hit_test(&layout, 8, 4), Hit::FloatingHeader { pane: 2 });
+        // The row below the top border is terminal content, not a header strip.
+        assert_eq!(
+            hit_test(&layout, 8, 4),
+            Hit::PaneContent {
+                pane: 2,
+                col: 2,
+                row: 0
+            }
+        );
         assert_eq!(
             hit_test(&layout, 7, 5),
             Hit::PaneContent {
@@ -490,6 +502,349 @@ mod tests {
                 row: 0
             }
         );
+    }
+
+    fn floating_layout(floating: Vec<PaneLayout>) -> LayoutSnapshot {
+        let mut panes = vec![PaneLayout {
+            pane: 1,
+            outer: Rect::new(0, 1, 40, 11),
+            content: Rect::new(1, 2, 38, 9),
+            floating: false,
+            z: 0,
+            buttons: None,
+        }];
+        panes.extend(floating);
+        LayoutSnapshot {
+            cols: 40,
+            rows: 12,
+            sidebar: Rect::new(0, 0, 0, 12),
+            tab_bar: Rect::new(0, 0, 40, 1),
+            workspace: Rect::new(0, 1, 40, 11),
+            sidebar_items: Vec::new(),
+            tab_items: Vec::new(),
+            add_tab_button: None,
+            panes,
+            dividers: vec![super::super::DividerLayout {
+                path: SplitPath(vec![]),
+                axis: Axis::Horizontal,
+                band: Rect::new(19, 1, 2, 11),
+                split_rect: Rect::new(0, 1, 40, 11),
+            }],
+        }
+    }
+
+    fn floating_pane(
+        pane: PaneId,
+        outer: Rect,
+        z: u32,
+        buttons: Option<super::super::FloatingButtons>,
+    ) -> PaneLayout {
+        PaneLayout {
+            pane,
+            outer,
+            content: outer.shrink(1),
+            floating: true,
+            z,
+            buttons,
+        }
+    }
+
+    #[test]
+    fn hit_test_floating_z_order_and_priority_over_tiled_and_dividers() {
+        // Low pane z=1 at (5,3,12,6), high pane z=2 at (8,4,10,4) overlapping it.
+        let layout = floating_layout(vec![
+            floating_pane(2, Rect::new(5, 3, 12, 6), 1, None),
+            floating_pane(3, Rect::new(8, 4, 10, 4), 2, None),
+        ]);
+        // Overlap cell belongs to the higher-z pane.
+        assert_eq!(
+            hit_test(&layout, 9, 5),
+            Hit::PaneContent {
+                pane: 3,
+                col: 0,
+                row: 0
+            }
+        );
+        assert_eq!(
+            hit_test(&layout, 16, 6),
+            Hit::PaneContent {
+                pane: 3,
+                col: 7,
+                row: 1
+            }
+        );
+        // The bottom ring row of the high pane still belongs to it.
+        match hit_test(&layout, 10, 7) {
+            Hit::PaneBorder {
+                pane,
+                floating,
+                edges,
+            } => {
+                assert_eq!(pane, 3);
+                assert!(floating);
+                assert!(edges.contains(Edge::Bottom));
+            }
+            other => panic!("expected bottom border, got {other:?}"),
+        }
+        // Cell only covered by the lower-z pane hits the lower pane.
+        assert_eq!(
+            hit_test(&layout, 6, 4),
+            Hit::PaneContent {
+                pane: 2,
+                col: 0,
+                row: 0
+            }
+        );
+        // The high pane's left ring covers the low pane's content there.
+        assert_eq!(
+            hit_test(&layout, 8, 5),
+            Hit::PaneBorder {
+                pane: 3,
+                floating: true,
+                edges: {
+                    let mut mask = EdgeMask::default();
+                    mask.insert(Edge::Left);
+                    mask
+                }
+            }
+        );
+        // Floating content hides the tiled pane content underneath.
+        assert_eq!(
+            hit_test(&layout, 6, 4),
+            Hit::PaneContent {
+                pane: 2,
+                col: 0,
+                row: 0
+            }
+        );
+        // The low pane's left ring over the tiled content is its border.
+        match hit_test(&layout, 5, 5) {
+            Hit::PaneBorder {
+                pane,
+                floating,
+                edges,
+            } => {
+                assert_eq!(pane, 2);
+                assert!(floating);
+                assert!(edges.contains(Edge::Left));
+                assert!(!edges.contains(Edge::Right));
+            }
+            other => panic!("expected floating border, got {other:?}"),
+        }
+        // Divider cells outside both floating panes still resolve to the divider.
+        assert_eq!(
+            hit_test(&layout, 19, 5),
+            Hit::Divider {
+                path: SplitPath(vec![]),
+                axis: Axis::Horizontal
+            }
+        );
+        // Tiled content outside floating panes is reachable.
+        assert_eq!(
+            hit_test(&layout, 1, 2),
+            Hit::PaneContent {
+                pane: 1,
+                col: 0,
+                row: 0
+            }
+        );
+        // A floating pane over the divider hides the divider.
+        let over_divider =
+            floating_layout(vec![floating_pane(4, Rect::new(18, 6, 10, 4), 1, None)]);
+        assert_eq!(
+            hit_test(&over_divider, 20, 7),
+            Hit::PaneContent {
+                pane: 4,
+                col: 1,
+                row: 0
+            }
+        );
+        assert_eq!(
+            hit_test(&over_divider, 18, 6),
+            Hit::PaneBorder {
+                pane: 4,
+                floating: true,
+                edges: {
+                    let mut mask = EdgeMask::default();
+                    mask.insert(Edge::Top);
+                    mask.insert(Edge::Left);
+                    mask
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn hit_test_floating_buttons_corners_header_content_and_edges() {
+        // outer (5,3,12,6): corner 5, title 6..9, tile 10..12, close 13..15, corner 16.
+        let buttons = super::super::FloatingButtons {
+            tile: Rect::new(10, 3, 3, 1),
+            close: Rect::new(13, 3, 3, 1),
+        };
+        let layout = floating_layout(vec![floating_pane(
+            2,
+            Rect::new(5, 3, 12, 6),
+            1,
+            Some(buttons),
+        )]);
+        for x in [10, 11, 12] {
+            assert_eq!(
+                hit_test(&layout, x, 3),
+                Hit::FloatingButton {
+                    pane: 2,
+                    button: FloatingButton::TileBack
+                }
+            );
+        }
+        for x in [13, 14, 15] {
+            assert_eq!(
+                hit_test(&layout, x, 3),
+                Hit::FloatingButton {
+                    pane: 2,
+                    button: FloatingButton::Close
+                }
+            );
+        }
+        // Top corners are resize handles (TOP plus the side), not header cells.
+        for (x, side) in [(5, Edge::Left), (16, Edge::Right)] {
+            match hit_test(&layout, x, 3) {
+                Hit::PaneBorder {
+                    pane,
+                    floating,
+                    edges,
+                } => {
+                    assert_eq!(pane, 2);
+                    assert!(floating);
+                    assert!(edges.contains(Edge::Top));
+                    assert!(edges.contains(side));
+                    assert!(!edges.contains(Edge::Bottom));
+                    assert!(!edges.contains(if side == Edge::Left {
+                        Edge::Right
+                    } else {
+                        Edge::Left
+                    }));
+                }
+                other => panic!("expected corner border at {x},3, got {other:?}"),
+            }
+        }
+        // Remaining top-row cells between the left corner and the tile button are the header.
+        for x in [6, 7, 8, 9] {
+            assert_eq!(hit_test(&layout, x, 3), Hit::FloatingHeader { pane: 2 });
+        }
+        // All four ring sides.
+        match hit_test(&layout, 5, 5) {
+            Hit::PaneBorder { edges, .. } => {
+                assert!(edges.contains(Edge::Left));
+                assert!(!edges.contains(Edge::Top));
+                assert!(!edges.contains(Edge::Bottom));
+                assert!(!edges.contains(Edge::Right));
+            }
+            other => panic!("expected left border, got {other:?}"),
+        }
+        match hit_test(&layout, 16, 5) {
+            Hit::PaneBorder { edges, .. } => {
+                assert!(edges.contains(Edge::Right));
+                assert!(!edges.contains(Edge::Left));
+            }
+            other => panic!("expected right border, got {other:?}"),
+        }
+        for (x, expected) in [
+            (5, (Edge::Left, Edge::Bottom)),
+            (9, (Edge::Bottom, Edge::Bottom)),
+            (16, (Edge::Bottom, Edge::Right)),
+        ] {
+            match hit_test(&layout, x, 8) {
+                Hit::PaneBorder { edges, .. } => {
+                    assert!(edges.contains(expected.0));
+                    assert!(edges.contains(expected.1));
+                    assert!(!edges.contains(Edge::Top));
+                }
+                other => panic!("expected bottom border at {x},8, got {other:?}"),
+            }
+        }
+        // Content relative coordinates.
+        assert_eq!(
+            hit_test(&layout, 6, 4),
+            Hit::PaneContent {
+                pane: 2,
+                col: 0,
+                row: 0
+            }
+        );
+        assert_eq!(
+            hit_test(&layout, 15, 7),
+            Hit::PaneContent {
+                pane: 2,
+                col: 9,
+                row: 3
+            }
+        );
+    }
+
+    #[test]
+    fn hit_test_small_floating_panes_without_buttons_and_degenerate_sizes() {
+        // 6x4 pane without buttons: the whole top row except corners is the header.
+        let layout = floating_layout(vec![floating_pane(2, Rect::new(25, 2, 6, 4), 1, None)]);
+        assert_eq!(hit_test(&layout, 26, 2), Hit::FloatingHeader { pane: 2 });
+        assert_eq!(hit_test(&layout, 29, 2), Hit::FloatingHeader { pane: 2 });
+        match hit_test(&layout, 25, 2) {
+            Hit::PaneBorder { edges, .. } => {
+                assert!(edges.contains(Edge::Top));
+                assert!(edges.contains(Edge::Left));
+            }
+            other => panic!("expected top-left corner, got {other:?}"),
+        }
+        match hit_test(&layout, 30, 2) {
+            Hit::PaneBorder { edges, .. } => {
+                assert!(edges.contains(Edge::Top));
+                assert!(edges.contains(Edge::Right));
+            }
+            other => panic!("expected top-right corner, got {other:?}"),
+        }
+
+        // One row high: corners carry TOP|BOTTOM plus the side; inner cells are header cells.
+        let flat = floating_layout(vec![floating_pane(5, Rect::new(24, 10, 8, 1), 1, None)]);
+        match hit_test(&flat, 24, 10) {
+            Hit::PaneBorder { pane, edges, .. } => {
+                assert_eq!(pane, 5);
+                assert!(edges.contains(Edge::Top));
+                assert!(edges.contains(Edge::Bottom));
+                assert!(edges.contains(Edge::Left));
+                assert!(!edges.contains(Edge::Right));
+            }
+            other => panic!("expected flat corner border, got {other:?}"),
+        }
+        assert_eq!(hit_test(&flat, 27, 10), Hit::FloatingHeader { pane: 5 });
+        match hit_test(&flat, 31, 10) {
+            Hit::PaneBorder { edges, .. } => {
+                assert!(edges.contains(Edge::Top));
+                assert!(edges.contains(Edge::Bottom));
+                assert!(edges.contains(Edge::Right));
+            }
+            other => panic!("expected flat right corner, got {other:?}"),
+        }
+
+        // One column wide: every cell touches both left and right borders; top cell is a corner.
+        let skinny = floating_layout(vec![floating_pane(6, Rect::new(33, 2, 1, 3), 1, None)]);
+        match hit_test(&skinny, 33, 2) {
+            Hit::PaneBorder { pane, edges, .. } => {
+                assert_eq!(pane, 6);
+                assert!(edges.contains(Edge::Top));
+                assert!(edges.contains(Edge::Left));
+                assert!(edges.contains(Edge::Right));
+            }
+            other => panic!("expected skinny top corner, got {other:?}"),
+        }
+        match hit_test(&skinny, 33, 3) {
+            Hit::PaneBorder { pane, edges, .. } => {
+                assert_eq!(pane, 6);
+                assert!(edges.contains(Edge::Left));
+                assert!(edges.contains(Edge::Right));
+                assert!(!edges.contains(Edge::Top));
+                assert!(!edges.contains(Edge::Bottom));
+            }
+            other => panic!("expected skinny side border, got {other:?}"),
+        }
     }
 
     fn test_state_with_split() -> (crate::model::PersistedState, ()) {

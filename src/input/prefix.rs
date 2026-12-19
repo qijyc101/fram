@@ -15,6 +15,9 @@ pub enum PrefixAction {
     NewWorkspace,
     SplitRight,
     SplitDown,
+    /// Make the focused pane floating, tile a floating pane back, or create a floating pane
+    /// when no pane is focused.
+    ToggleFloating,
     ClosePane,
     FocusDir(Dir),
     PrevTab,
@@ -43,6 +46,7 @@ pub fn action_for(chord: &KeyChord) -> PrefixAction {
             'w' => PrefixAction::NewWorkspace,
             '%' => PrefixAction::SplitRight,
             '"' => PrefixAction::SplitDown,
+            'f' => PrefixAction::ToggleFloating,
             'x' => PrefixAction::ClosePane,
             '[' => PrefixAction::PrevTab,
             ']' => PrefixAction::NextTab,
@@ -178,6 +182,8 @@ mod tests {
             (KeyCodeDto::Char('w'), PrefixAction::NewWorkspace),
             (KeyCodeDto::Char('%'), PrefixAction::SplitRight),
             (KeyCodeDto::Char('"'), PrefixAction::SplitDown),
+            (KeyCodeDto::Char('f'), PrefixAction::ToggleFloating),
+            (KeyCodeDto::Char('F'), PrefixAction::ToggleFloating),
             (KeyCodeDto::Char('x'), PrefixAction::ClosePane),
             (KeyCodeDto::Left, PrefixAction::FocusDir(Dir::Left)),
             (KeyCodeDto::Right, PrefixAction::FocusDir(Dir::Right)),
@@ -241,7 +247,6 @@ mod tests {
     #[test]
     fn unbound_keys_are_unknown() {
         for code in [
-            KeyCodeDto::Char('f'),
             KeyCodeDto::Char('0'),
             KeyCodeDto::Char('z'),
             KeyCodeDto::Esc,
@@ -319,7 +324,7 @@ mod tests {
         let mut machine = PrefixMachine::new(prefix.clone());
         assert_eq!(machine.on_key(&prefix), PrefixOutcome::PrefixPressed);
         assert_eq!(
-            machine.on_key(&chord(KeyCodeDto::Char('f'), false)),
+            machine.on_key(&chord(KeyCodeDto::Char('z'), false)),
             PrefixOutcome::Action(PrefixAction::Unknown)
         );
         assert!(!machine.pending());

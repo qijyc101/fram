@@ -7,9 +7,10 @@ at once — each folder becomes a workspace with tabs and split/floating termina
 mouse-first controls, keyboard basics, English/Russian UI, and fully unified file paths on every
 OS.
 
-> Status: **M2** (persistent state with crash restore, settings screen writing `config.toml`,
-> live English/Russian switching). See [Status](#status) below for what is and is not implemented
-> yet.
+> Status: **M3** (floating panes: all three creation paths, make-floating / tile-back with the
+> shell and its content preserved, drag, resize, z-order on click, title-bar buttons, context
+> menus and persisted geometry/z-order). See [Status](#status) below for what is and is not
+> implemented yet.
 
 ## Build
 
@@ -27,7 +28,7 @@ cargo run                 # build (debug) and attach; starts the server on first
 ./target/release/fram     # attach (starts a detached server if none is running)
 ```
 
-Inside the TUI (M2). Keys without a focused pane are dropped; prefix commands still work.
+Inside the TUI (M3). Keys without a focused pane are dropped; prefix commands still work.
 
 | Keys | Action |
 | --- | --- |
@@ -37,6 +38,7 @@ Inside the TUI (M2). Keys without a focused pane are dropped; prefix commands st
 | `Ctrl+b` `w` | new workspace dialog (path + optional name) |
 | `Ctrl+b` `%` | split focused pane to the right |
 | `Ctrl+b` `"` | split focused pane downward |
+| `Ctrl+b` `f` | make the focused tiled pane floating; tile the focused floating pane back; create a new floating pane when no pane is focused |
 | `Ctrl+b` `x` | close focused pane |
 | `Ctrl+b` `←` `→` `↑` `↓` | focus the pane in that direction |
 | `Ctrl+b` `[` / `]` | previous / next tab (wraps around) |
@@ -60,18 +62,35 @@ Mouse:
 | Action | Effect |
 | --- | --- |
 | left click pane border or content | focus that pane; clicking content of an unfocused pane focuses it instead of reaching the shell |
+| left click floating pane header, border, content or button | focus it and raise it to the top of the floating z-order |
+| left drag floating title bar | move the pane inside the workspace (clamped to its bounds); release inside an edge band (1/8 of the shorter workspace side, at least one cell) to tile it at that edge |
+| left drag floating border / corners (bottom, left, right, top corners) | resize the pane, respecting `min_pane_width` / `min_pane_height` and the workspace bounds |
+| left click floating `[⇱]` button | tile the pane back into the split tree (beside the last tiled pane, or as the root when the tree is empty) |
+| left click floating `[×]` button | close the pane (closing the last pane of a tab replaces the tab) |
 | left click tab / workspace in the sidebar | select it and clear pane focus |
 | left click empty workspace, tab bar or sidebar | clear pane focus |
 | left drag split divider | resize the two panes (per-mille ratio, clamped by the minimum pane size) |
 | left drag a tab | reorder tabs of the active workspace |
 | middle click tab | close that tab |
-| left click `+` on the tab bar | open the "new tab" menu |
-| right click pane border, tab, sidebar workspace/empty area, empty workspace | open the context menu for that region; menus are placed so they never cover pane content |
-| right click pane content or split divider | no application menu |
+| left click `+` on the tab bar | open the menu: new tab, new floating pane |
+| right click tiled pane border | pane menu: split right, split down, make floating, rename, close |
+| right click floating pane header or border | floating pane menu: tile back, rename, close |
+| right click tab, sidebar workspace/empty area, empty workspace | open the context menu for that region; the empty-workspace menu creates a split pane or a floating pane at the click point; menus are placed so they never cover pane content (tiled or floating) |
+| right click pane content, floating button or split divider | no application menu |
 | click a toast | dismiss it |
 | left click a settings row | focus that row; toggle rows also switch their value |
 | left click **Save** / **Cancel** in a dialog | submit / cancel the dialog |
 | mouse wheel inside pane content | scroll the primary screen's scrollback by 3 lines per notch (alternate screen is forwarded only in M4) |
+
+Floating panes are created in three ways: from a tiled pane's menu (**Make floating**) or the
+`Ctrl+b` `f` prefix binding (the pane leaves the split tree and keeps its shell process and
+content), from the `+` menu or empty tab-bar menu (**New floating pane**, cascaded), and from the
+empty-workspace context menu (**New floating pane**, placed at the click point). New floating
+panes use a default size (70% of the workspace along each axis, at least the configured minimum
+pane size plus borders) and start a fresh shell. A floating pane with at least 9×2 cells shows its
+title and the `[⇱]` / `[×]` buttons on the top border; the rightmost corner cell stays a resize
+handle. Clicking anywhere on a floating pane raises it above the other floating panes; click
+ordering, position, size and the active pane are persisted.
 
 Workspace, tab and pane rename dialogs are opened from the context menus (and the workspace "New…"
 dialog from `Ctrl+b` `w`); fields support typing, paste, cursor movement, `Tab` between fields,
@@ -144,11 +163,11 @@ Color names are the 16 classic xterm names (`black`, `red`, `green`, `yellow`, `
 
 The server owns all state and keeps it in `state.json` (schema version `1`): workspaces (id, name,
 path), tabs (id, title, split tree with per-mille ratios, pane metadata, active pane), per-pane
-metadata (saved `cwd`, optional explicit `argv`, title), active workspace, active tab and active
-pane; the model also carries floating-pane records for M3. Every mutation marks the state dirty and
-triggers an atomic write (serialize to a temp file in the same directory, sync, rename) after a
-short debounce (~500 ms). Detaching or shutting down flushes the pending state immediately, and a
-clean shutdown writes it before terminating the shells.
+metadata (saved `cwd`, optional explicit `argv`, title), floating panes (pane id, workspace-relative
+`x`/`y`/`w`/`h` and stacking `z`), active workspace, active tab and active pane. Every mutation
+marks the state dirty and triggers an atomic write (serialize to a temp file in the same directory,
+sync, rename) after a short debounce (~500 ms). Detaching or shutting down flushes the pending state
+immediately, and a clean shutdown writes it before terminating the shells.
 
 Lifecycle guarantees:
 
@@ -161,8 +180,8 @@ Lifecycle guarantees:
   state is loaded and each persisted pane gets a fresh shell in its saved `cwd`. If that directory
   no longer exists the workspace directory is used, then the home directory. A pane with an
   explicit `argv` falls back to the default shell (clearing `argv`) if its program cannot start.
-  Restored workspaces, tabs, split trees, titles, active workspace/tab/pane and ids match the saved
-  state; old processes are naturally not alive.
+  Restored workspaces, tabs, split trees, floating panes (position, size and z-order), titles,
+  active workspace/tab/pane and ids match the saved state; old processes are naturally not alive.
 * **Corrupt, unreadable or old state** — invalid JSON, a read error or an unsupported
   `schema_version` never crashes the server: the file is moved aside to `state.json.bak`, a clean
   default single-workspace state is started, a warning is logged and a localized warning toast is
@@ -208,7 +227,7 @@ Lifecycle guarantees:
 
 ## Status
 
-Implemented through **M2**:
+Implemented through **M3**:
 
 * Cargo project (library + binary), clap CLI (`attach` default, `ls`, `kill`, hidden `__server`).
 * Background server (`setsid` on macOS; `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP |
@@ -259,13 +278,23 @@ Implemented through **M2**:
   applies the new configuration immediately (language, theme, prefix, layout) and shows a
   localized confirmation toast; all UI strings go through the `i18n` module with complete,
   key-identical English and Russian tables and live language switching without restart.
+* **M3 floating panes**: per-tab floating panes rendered above the tiled grid in ascending z-order
+  with an application-owned 1-cell frame, title (custom → OSC → default, `(exited)` suffix),
+  active/inactive border colors, `[⇱]` tile-back and `[×]` close buttons and full terminal
+  content/cursor; geometry is stored workspace-relative and clamped non-destructively for display
+  (minimum pane size, workspace bounds, tiny workspaces). Creation from the tiled pane menu or
+  `Ctrl+b` `f` (**Make floating**, preserving the pane's shell process and screen content),
+  **New floating pane** in the `+`/tab-bar menus (cascaded) and the empty-workspace menu (at the
+  click point, with optional cwd); **Tile back** from the menu, the `[⇱]` button or the `Ctrl+b`
+  `f` toggle inserts beside the last tiled leaf (or at a workspace edge when a floating pane is
+  dropped on an edge band); closing the last pane of a tab creates a replacement tab. Header drag
+  moves the pane, border/corner drag resizes it (minimum outer size and workspace limits), left
+  clicks raise it to the top of the z-order and focus it, and right clicks on the header/border open
+  the floating pane menu (tile back, rename, close). Geometry, z-order and the active pane are
+  persisted in `state.json` and restored after a crash/restart.
 
 Not implemented yet (later milestones):
 
-* **M3** — floating panes: creation from the pane menu, `+` menu and empty workspace menu; drag,
-  resize, z-order, tile-back button and persisted geometry. The model operations and wire/hit
-  types already exist, while the floating commands currently answer with a localized "not
-  supported yet" warning toast.
 * **M4** — forwarding mouse events to applications that enabled mouse reporting (with the Alt
   override), selection/copy-paste, alternate-screen wheel handling and polish.
 * No status bar, themes, plugins, network or additional languages beyond English/Russian.
@@ -302,4 +331,8 @@ detach/reattach, status, kill; M1 layout geometry, splits/focus/paste targeting,
 tabs, workspaces, dialogs' server commands, mouse focus/selection, status and error toasts; M2
 state persistence with OSC 7 restore after `SIGKILL`, settings/config saves preserving comments
 and applying immediately, `on_close` detach/quit behavior (including abrupt disconnect), and
-corrupt/old/repaired state recovery.
+corrupt/old/repaired state recovery; M3 floating pane creation (make floating / tile back with
+the same shell process and content, click-point and cascaded new floating panes with fresh
+shells), header drag, edge/corner resize, z-order raises on click, tile-back and close buttons,
+header drag to a workspace edge tiling at that edge, closing the only floating pane replacing
+the tab, and geometry/z-order/active-pane persistence across a `SIGKILL` restart.
