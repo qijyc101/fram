@@ -33,6 +33,7 @@ use super::menu::{
     DialogKind, MenuAction, MenuContext, MenuKind, MenuState, build_menu, menu_size,
 };
 use super::overlays::{rect_contains, toast_layout};
+use super::settings::{self, SettingsForm, SettingsValue};
 
 /// Prefix chord used when the configured one cannot be parsed.
 pub const DEFAULT_PREFIX: &str = "C-b";
@@ -263,6 +264,8 @@ pub struct ClientApp {
     pub menu: Option<MenuState>,
     pub dialog: Option<DialogState>,
     pub theme: Theme,
+    /// Configuration sent with the last save while waiting for the server's matching View.
+    pub pending_config: Option<Config>,
     transport: Box<dyn ClientTransport>,
 }
 
@@ -301,6 +304,7 @@ impl ClientApp {
             menu: None,
             dialog: None,
             theme,
+            pending_config: None,
             transport,
         }
     }
@@ -336,7 +340,14 @@ impl ClientApp {
             ServerMsg::Snapshot(snapshot) => self.apply_snapshot(*snapshot),
             ServerMsg::View(view) => self.apply_view(*view),
             ServerMsg::Pane(delta) => self.apply_delta(*delta),
-            ServerMsg::Toast(toast) => self.push_toast(toast),
+            ServerMsg::Toast(toast) => {
+                // A failed settings save answers with an error toast (no View): stop waiting so
+                // a later unrelated View cannot close the dialog by accident.
+                if toast.level == ToastLevel::Error {
+                    self.pending_config = None;
+                }
+                self.push_toast(toast);
+            }
             ServerMsg::ClipboardSet { text } => {
                 tracing::debug!(
                     len = text.len(),
@@ -368,17 +379,27 @@ impl ClientApp {
         }
         self.menu = None;
         self.dialog = None;
+        self.pending_config = None;
         self.refresh_config();
         self.dirty = true;
     }
 
     fn apply_view(&mut self, view: SessionView) {
         let live = active_tab_panes(&view);
+        let pending_applied = self.pending_config.as_ref() == Some(&view.config);
         self.view = view;
         self.viewports.retain(|pane, _| live.contains(pane));
         self.pending_resync.retain(|pane| live.contains(pane));
         // Any layout change invalidates an open menu.
         self.menu = None;
+        // The settings dialog closes once the server confirmed the saved configuration, which
+        // also switches the UI language immediately.
+        if pending_applied {
+            self.pending_config = None;
+            if matches!(self.dialog, Some(DialogState::Settings(_))) {
+                self.dialog = None;
+            }
+        }
         // A rename dialog closes when its target no longer exists.
         let target_gone = self
             .dialog
@@ -475,6 +496,15 @@ impl ClientApp {
                 if key.kind == KeyEventKind::Release {
                     return;
                 }
+                let chord = key_event_to_chord(&key);
+                if is_settings_key(&chord) {
+                    // F2 / Ctrl+, opens the settings screen unless another dialog is already
+                    // open (then the key is ignored).
+                    if self.dialog.is_none() {
+                        self.open_settings();
+                    }
+                    return;
+                }
                 if self.dialog.is_some() {
                     self.handle_dialog_key(&key);
                 } else if self.menu.is_some() {
@@ -526,11 +556,6 @@ impl ClientApp {
 
     fn handle_key(&mut self, key: KeyEvent) {
         let chord = key_event_to_chord(&key);
-        if is_settings_key(&chord) {
-            // Reserved for the settings screen (M2); consumed and ignored in M1.
-            tracing::debug!(?chord, "settings key ignored (settings arrive in M2)");
-            return;
-        }
 
         match self.prefix.on_key(&chord) {
             PrefixOutcome::PrefixPressed => {
@@ -906,11 +931,31 @@ impl ClientApp {
         self.dirty = true;
     }
 
+    /// Opens the modal settings screen from the current configuration (closing any menu).
+    pub fn open_settings(&mut self) {
+        self.prefix.cancel();
+        self.menu = None;
+        self.pending_config = None;
+        self.dialog = Some(DialogState::Settings(SettingsForm::from_config(
+            &self.view.config,
+        )));
+        self.dirty = true;
+    }
+
+    fn close_dialog(&mut self) {
+        self.dialog = None;
+        self.pending_config = None;
+        self.dirty = true;
+    }
+
     fn handle_dialog_key(&mut self, key: &KeyEvent) {
+        if matches!(self.dialog, Some(DialogState::Settings(_))) {
+            self.handle_settings_key(key);
+            return;
+        }
         match key.code {
             KeyCode::Esc => {
-                self.dialog = None;
-                self.dirty = true;
+                self.close_dialog();
                 return;
             }
             KeyCode::Enter => {
@@ -932,52 +977,55 @@ impl ClientApp {
             || key.modifiers.contains(KeyModifiers::SUPER);
         let mut edited = false;
         let mut moved = false;
+        let Some(dialog) = self.dialog.as_mut() else {
+            return;
+        };
         match key.code {
             KeyCode::Char(c) if !blocked => {
-                if let Some(dialog) = self.dialog.as_mut() {
-                    dialog.active_input_mut().insert_char(c);
+                if let Some(input) = dialog.active_input_mut() {
+                    input.insert_char(c);
                     edited = true;
                 }
             }
             KeyCode::Backspace => {
-                if let Some(dialog) = self.dialog.as_mut() {
-                    dialog.active_input_mut().backspace();
+                if let Some(input) = dialog.active_input_mut() {
+                    input.backspace();
                     edited = true;
                 }
             }
             KeyCode::Delete => {
-                if let Some(dialog) = self.dialog.as_mut() {
-                    dialog.active_input_mut().delete();
+                if let Some(input) = dialog.active_input_mut() {
+                    input.delete();
                     edited = true;
                 }
             }
             KeyCode::Left => {
-                if let Some(dialog) = self.dialog.as_mut() {
-                    dialog.active_input_mut().left();
+                if let Some(input) = dialog.active_input_mut() {
+                    input.left();
                     moved = true;
                 }
             }
             KeyCode::Right => {
-                if let Some(dialog) = self.dialog.as_mut() {
-                    dialog.active_input_mut().right();
+                if let Some(input) = dialog.active_input_mut() {
+                    input.right();
                     moved = true;
                 }
             }
             KeyCode::Home => {
-                if let Some(dialog) = self.dialog.as_mut() {
-                    dialog.active_input_mut().home();
+                if let Some(input) = dialog.active_input_mut() {
+                    input.home();
                     moved = true;
                 }
             }
             KeyCode::End => {
-                if let Some(dialog) = self.dialog.as_mut() {
-                    dialog.active_input_mut().end();
+                if let Some(input) = dialog.active_input_mut() {
+                    input.end();
                     moved = true;
                 }
             }
             _ => {}
         }
-        if edited && let Some(dialog) = self.dialog.as_mut() {
+        if edited {
             dialog.clear_error();
         }
         if edited || moved {
@@ -985,10 +1033,145 @@ impl ClientApp {
         }
     }
 
+    fn handle_settings_key(&mut self, key: &KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.close_dialog();
+                return;
+            }
+            KeyCode::Enter => {
+                self.submit_settings();
+                return;
+            }
+            _ => {}
+        }
+
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let sup = key.modifiers.contains(KeyModifiers::SUPER);
+        let mut changed = false;
+        let mut navigated = false;
+        let Some(DialogState::Settings(form)) = self.dialog.as_mut() else {
+            return;
+        };
+
+        match key.code {
+            KeyCode::Up | KeyCode::BackTab => {
+                form.move_field(-1);
+                navigated = true;
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                form.move_field(1);
+                navigated = true;
+            }
+            KeyCode::Left | KeyCode::Right => {
+                let forward = key.code == KeyCode::Right;
+                let active_toggle = form
+                    .fields
+                    .get(form.active_field)
+                    .is_some_and(SettingsValue::is_toggle);
+                if active_toggle {
+                    let active = form.active_field;
+                    form.toggle_field(active);
+                    changed = true;
+                } else if let Some(input) = form.active_text_mut() {
+                    if forward {
+                        input.right();
+                    } else {
+                        input.left();
+                    }
+                    navigated = true;
+                }
+            }
+            KeyCode::Char(' ') if !ctrl && !alt && !sup => {
+                if form.toggle_active() {
+                    changed = true;
+                } else if let Some(input) = form.active_text_mut() {
+                    input.insert_char(' ');
+                    changed = true;
+                }
+            }
+            KeyCode::Char(c) if !ctrl && !alt && !sup => {
+                if let Some(input) = form.active_text_mut() {
+                    input.insert_char(c);
+                    changed = true;
+                }
+            }
+            KeyCode::Char('u') | KeyCode::Char('U') if ctrl && !alt => {
+                if let Some(input) = form.active_text_mut() {
+                    input.clear();
+                    changed = true;
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(input) = form.active_text_mut() {
+                    input.backspace();
+                    changed = true;
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(input) = form.active_text_mut() {
+                    input.delete();
+                    changed = true;
+                }
+            }
+            KeyCode::Home => {
+                if let Some(input) = form.active_text_mut() {
+                    input.home();
+                    navigated = true;
+                }
+            }
+            KeyCode::End => {
+                if let Some(input) = form.active_text_mut() {
+                    input.end();
+                    navigated = true;
+                }
+            }
+            _ => {}
+        }
+        if changed {
+            form.clear_error();
+        }
+        if changed || navigated {
+            self.dirty = true;
+        }
+    }
+
+    fn submit_settings(&mut self) {
+        let lang = self.lang();
+        let result = match self.dialog.as_ref() {
+            Some(DialogState::Settings(form)) => form.to_config(),
+            _ => return,
+        };
+        match result {
+            Ok(mut config) => {
+                let warnings = config.sanitize();
+                if !warnings.is_empty() {
+                    tracing::warn!(
+                        warnings = ?warnings,
+                        "settings form produced sanitize warnings"
+                    );
+                }
+                self.pending_config = Some(config.clone());
+                self.send(ClientMsg::SetConfig(Box::new(config)));
+                self.dirty = true;
+            }
+            Err(error) => {
+                let message = settings::error_message(lang, &error);
+                if let Some(DialogState::Settings(form)) = self.dialog.as_mut() {
+                    form.error = Some((error.field, message));
+                }
+                self.dirty = true;
+            }
+        }
+    }
+
     fn handle_dialog_paste(&mut self, text: &str) {
         let mut changed = false;
-        if let Some(dialog) = self.dialog.as_mut() {
-            dialog.active_input_mut().insert_str(text);
+        if let Some(dialog) = self.dialog.as_mut()
+            && let Some(input) = dialog.active_input_mut()
+        {
+            input.insert_str(text);
             dialog.clear_error();
             changed = true;
         }
@@ -1010,8 +1193,25 @@ impl ClientApp {
             return;
         }
         if rect_contains(layout.cancel, m.col, m.row) {
-            self.dialog = None;
-            self.dirty = true;
+            self.close_dialog();
+            return;
+        }
+        if matches!(self.dialog, Some(DialogState::Settings(_))) {
+            let Some(settings) = layout.settings.as_ref() else {
+                return;
+            };
+            let hit_row = settings
+                .rows
+                .iter()
+                .position(|row| rect_contains(*row, m.col, m.row));
+            if let Some(index) = hit_row
+                && let Some(DialogState::Settings(form)) = self.dialog.as_mut()
+            {
+                form.active_field = index;
+                form.toggle_field(index);
+                form.clear_error();
+                self.dirty = true;
+            }
             return;
         }
         if let Some(DialogState::NewWorkspace(ws)) = self.dialog.as_mut() {
@@ -1032,6 +1232,10 @@ impl ClientApp {
     }
 
     fn submit_dialog(&mut self) {
+        if matches!(self.dialog, Some(DialogState::Settings(_))) {
+            self.submit_settings();
+            return;
+        }
         let Some(dialog) = self.dialog.take() else {
             return;
         };
@@ -1078,6 +1282,7 @@ impl ClientApp {
                     }
                 }
             }
+            DialogState::Settings(_) => {}
         }
         self.dirty = true;
     }
@@ -1666,8 +1871,9 @@ mod tests {
         let mut app = app_with(&transport);
         {
             let pane = ops::alloc_id(&mut app.view.state);
+            let tab_id = ops::alloc_id(&mut app.view.state);
             let ws = app.view.state.active_workspace_mut().expect("ws");
-            ops::new_tab(ws, Some("second".to_string()), pane);
+            ops::new_tab(ws, tab_id, Some("second".to_string()), pane);
         }
         // Tabs: id 2 (active_tab None currently? keep existing active tab as first).
         let tab_ids: Vec<TabId> = app
@@ -1767,21 +1973,479 @@ mod tests {
         assert_eq!(transport.sent.borrow().len(), 2);
     }
 
+    fn session_view_with_config(config: Config, size: (u16, u16)) -> SessionView {
+        let (state, _) = PersistedState::single_pane(
+            "ws",
+            std::path::Path::new("/tmp/ws"),
+            std::path::Path::new("/tmp/ws"),
+        );
+        let layout = compute_layout(&state, &config, size.0, size.1);
+        SessionView {
+            config,
+            config_warning: None,
+            state,
+            runtime: vec![PaneRuntimeView {
+                pane: 3,
+                osc_title: None,
+                exited: None,
+            }],
+            focused: Some(3),
+            layout,
+        }
+    }
+
+    fn press_key(app: &mut ClientApp, code: KeyCode, modifiers: KeyModifiers) {
+        app.handle_term(Event::Key(key_event(code, modifiers)));
+    }
+
+    fn type_text(app: &mut ClientApp, text: &str) {
+        for ch in text.chars() {
+            press_char(app, ch);
+        }
+    }
+
+    fn clear_active_text(app: &mut ClientApp) {
+        press_key(app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    }
+
+    fn settings_form(app: &ClientApp) -> &SettingsForm {
+        match app.dialog.as_ref() {
+            Some(DialogState::Settings(form)) => form,
+            other => panic!("expected settings dialog, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn settings_keys_are_consumed_in_m1() {
+    fn settings_keys_open_and_cancel_the_settings_dialog() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
-        app.handle_term(Event::Key(key_event(KeyCode::F(2), KeyModifiers::NONE)));
-        app.handle_term(Event::Key(key_event(
-            KeyCode::Char(','),
-            KeyModifiers::CONTROL,
-        )));
+
+        // F2 opens the settings screen; it is client-side only.
+        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
         assert!(transport.sent.borrow().is_empty());
-        app.handle_term(Event::Key(key_event(
-            KeyCode::Char(','),
-            KeyModifiers::NONE,
-        )));
+        // F2 while a dialog is open is ignored.
+        let before = app.dialog.clone();
+        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        assert_eq!(app.dialog, before);
+
+        // Esc cancels without sending anything.
+        press_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert!(transport.sent.borrow().is_empty());
+
+        // Ctrl+, also opens the settings screen.
+        press_key(&mut app, KeyCode::Char(','), KeyModifiers::CONTROL);
+        assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
+        // The dialog swallows normal keys and prefix keys.
+        press_char(&mut app, 'x');
+        press_prefix(&mut app);
+        press_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(transport.sent.borrow().is_empty());
+
+        // A plain comma is not a settings key and goes to the focused pane.
+        press_key(&mut app, KeyCode::Char(','), KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
         assert_eq!(transport.sent.borrow().len(), 1);
+
+        // F2 with a menu open closes the menu and opens the settings screen.
+        let outer = app.view.layout.panes[0].outer;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                outer.x,
+                outer.y,
+            ),
+        );
+        assert!(app.menu.is_some());
+        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        assert!(app.menu.is_none());
+        assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
+    }
+
+    #[test]
+    fn settings_navigation_and_validation_errors() {
+        use crate::client::settings::{
+            FIELD_ACTIVE_BORDER, FIELD_LANGUAGE, FIELD_MIN_PANE_WIDTH, FIELD_PREFIX,
+        };
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).active_field, FIELD_LANGUAGE);
+
+        // Tab / Down move forward, Up / BackTab move backward, wrapping around.
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).active_field, 1);
+        press_key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).active_field, FIELD_PREFIX);
+        press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).active_field, 1);
+        press_key(&mut app, KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).active_field, FIELD_LANGUAGE);
+        press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).active_field, 9);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).active_field, FIELD_LANGUAGE);
+
+        // Move to prefix, replace it with an invalid chord and try to save.
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        clear_active_text(&mut app);
+        assert_eq!(settings_form(&app).active_field, FIELD_PREFIX);
+        type_text(&mut app, "bogus-");
+        assert_eq!(
+            settings_form(&app)
+                .text(FIELD_PREFIX)
+                .expect("prefix")
+                .value,
+            "bogus-"
+        );
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "invalid form is not sent"
+        );
+        let (field, message) = settings_form(&app).error.clone().expect("validation error");
+        assert_eq!(field, FIELD_PREFIX);
+        assert_eq!(message, i18n::t(Lang::En, "settings.error_prefix"));
+
+        // Typing edits the field and clears the error.
+        press_char(&mut app, 'C');
+        assert!(settings_form(&app).error.is_none());
+        assert_eq!(
+            settings_form(&app)
+                .text(FIELD_PREFIX)
+                .expect("prefix")
+                .value,
+            "bogus-C"
+        );
+        // Repair the prefix so later validations are reached.
+        clear_active_text(&mut app);
+        type_text(&mut app, "C-a");
+
+        // An out-of-range number reports a range error with bounds.
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE); // min_pane_width
+        assert_eq!(settings_form(&app).active_field, FIELD_MIN_PANE_WIDTH);
+        clear_active_text(&mut app);
+        type_text(&mut app, "3");
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let (field, message) = settings_form(&app).error.clone().expect("range error");
+        assert_eq!(field, FIELD_MIN_PANE_WIDTH);
+        assert!(message.contains(i18n::t(Lang::En, "settings.error_range")));
+        assert!(message.contains("4..=200"), "message: {message}");
+
+        // A non-numeric value reports a number error.
+        clear_active_text(&mut app);
+        type_text(&mut app, "abc");
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let (field, message) = settings_form(&app).error.clone().expect("number error");
+        assert_eq!(field, FIELD_MIN_PANE_WIDTH);
+        assert_eq!(message, i18n::t(Lang::En, "settings.error_number"));
+        clear_active_text(&mut app);
+        type_text(&mut app, "24");
+
+        // Invalid border color is reported on the active_border field.
+        for _ in 0..(FIELD_ACTIVE_BORDER - FIELD_MIN_PANE_WIDTH) {
+            press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+        assert_eq!(settings_form(&app).active_field, FIELD_ACTIVE_BORDER);
+        clear_active_text(&mut app);
+        type_text(&mut app, "neon");
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let (field, message) = settings_form(&app).error.clone().expect("color error");
+        assert_eq!(field, FIELD_ACTIVE_BORDER);
+        assert_eq!(message, i18n::t(Lang::En, "settings.error_color"));
+        assert!(transport.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn settings_save_sends_config_and_matching_view_applies_it() {
+        use crate::client::settings::{
+            FIELD_ACTIVE_BORDER, FIELD_LANGUAGE, FIELD_SHOW_PATHS, FIELD_SIDEBAR_WIDTH,
+        };
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+
+        // Language: Space toggles English -> Русский on the first field.
+        press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(
+            settings_form(&app).fields[FIELD_LANGUAGE],
+            SettingsValue::Language(Lang::Ru)
+        );
+        // Move to sidebar_width, replace "24" with "30".
+        for _ in 0..FIELD_SIDEBAR_WIDTH {
+            press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+        assert_eq!(settings_form(&app).active_field, FIELD_SIDEBAR_WIDTH);
+        clear_active_text(&mut app);
+        type_text(&mut app, "30");
+        // show_paths toggles with Space or Right.
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).active_field, FIELD_SHOW_PATHS);
+        press_key(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(
+            settings_form(&app).fields[FIELD_SHOW_PATHS],
+            SettingsValue::Bool(false)
+        );
+        // Active border color.
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).active_field, FIELD_ACTIVE_BORDER);
+        clear_active_text(&mut app);
+        type_text(&mut app, "lightblue");
+        // Up from active_border back to prefix, change C-b to C-a.
+        for _ in 0..(FIELD_ACTIVE_BORDER - 2) {
+            press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        }
+        assert_eq!(settings_form(&app).active_field, 2);
+        clear_active_text(&mut app);
+        type_text(&mut app, " C-a ");
+        assert_eq!(settings_form(&app).text(2).expect("prefix").value, " C-a ");
+
+        let expected = Config {
+            language: Lang::Ru,
+            prefix: "C-a".to_string(),
+            sidebar_width: 30,
+            show_paths: false,
+            active_border: "lightblue".to_string(),
+            ..Config::default()
+        };
+
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        {
+            let sent = transport.sent.borrow();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0], ClientMsg::SetConfig(Box::new(expected.clone())));
+        }
+        // The dialog stays open while waiting for the server's View.
+        assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
+        assert_eq!(app.pending_config, Some(expected.clone()));
+
+        // A View carrying a different configuration does not close the dialog.
+        let unrelated = Config {
+            sidebar_width: 20,
+            ..Config::default()
+        };
+        app.handle_server(ServerMsg::View(Box::new(session_view_with_config(
+            unrelated, TEST_SIZE,
+        ))));
+        assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
+        assert_eq!(app.pending_config, Some(expected.clone()));
+
+        // The matching View closes the dialog and switches language/theme/prefix immediately.
+        app.handle_server(ServerMsg::View(Box::new(session_view_with_config(
+            expected.clone(),
+            TEST_SIZE,
+        ))));
+        assert!(app.dialog.is_none());
+        assert!(app.pending_config.is_none());
+        assert_eq!(app.lang(), Lang::Ru);
+        assert_eq!(
+            app.theme.active_border,
+            Color::Rgb(0x5C, 0x5C, 0xFF),
+            "lightblue resolves to ANSI bright blue"
+        );
+        assert_eq!(app.prefix_chord, parse_chord("C-a").expect("chord"));
+    }
+
+    #[test]
+    fn settings_error_toast_clears_pending_and_keeps_dialog_open() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        clear_active_text(&mut app);
+        type_text(&mut app, "C-a");
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.pending_config.is_some());
+        let sent_count = transport.sent.borrow().len();
+
+        // Server rejects the save with an error toast: waiting stops, dialog stays open.
+        app.handle_server(ServerMsg::Toast(Toast {
+            level: ToastLevel::Error,
+            message: "failed to save configuration".to_string(),
+        }));
+        assert!(app.pending_config.is_none());
+        assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
+        assert_eq!(app.toasts.len(), 1);
+
+        // A later View cannot close the dialog through a stale pending configuration.
+        let submitted = Config {
+            prefix: "C-a".to_string(),
+            ..Config::default()
+        };
+        app.handle_server(ServerMsg::View(Box::new(session_view_with_config(
+            submitted, TEST_SIZE,
+        ))));
+        assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
+
+        // A snapshot always closes dialogs and clears pending state.
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.pending_config.is_some());
+        let snapshot = crate::protocol::Snapshot {
+            view: session_view("C-b", TEST_SIZE),
+            panes: Vec::new(),
+        };
+        app.handle_server(ServerMsg::Snapshot(Box::new(snapshot)));
+        assert!(app.dialog.is_none());
+        assert!(app.pending_config.is_none());
+        assert_eq!(transport.sent.borrow().len(), sent_count + 1);
+    }
+
+    #[test]
+    fn settings_mouse_click_toggles_marks_and_saves() {
+        use crate::client::settings::{FIELD_LANGUAGE, FIELD_SHOW_PATHS, FIELD_SIDEBAR_WIDTH};
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        let rows = layout
+            .settings
+            .as_ref()
+            .expect("settings layout")
+            .rows
+            .clone();
+        assert_eq!(rows.len(), 10);
+
+        // Click the language row: it becomes active and toggles to Russian.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                rows[FIELD_LANGUAGE].x,
+                rows[FIELD_LANGUAGE].y,
+            ),
+        );
+        assert_eq!(settings_form(&app).active_field, FIELD_LANGUAGE);
+        assert_eq!(
+            settings_form(&app).fields[FIELD_LANGUAGE],
+            SettingsValue::Language(Lang::Ru)
+        );
+        // Click the show_paths row: toggles to false.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                rows[FIELD_SHOW_PATHS].x,
+                rows[FIELD_SHOW_PATHS].y,
+            ),
+        );
+        assert_eq!(settings_form(&app).active_field, FIELD_SHOW_PATHS);
+        assert_eq!(
+            settings_form(&app).fields[FIELD_SHOW_PATHS],
+            SettingsValue::Bool(false)
+        );
+        // Click a text row: only focuses it, value is not changed.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                rows[FIELD_SIDEBAR_WIDTH].x,
+                rows[FIELD_SIDEBAR_WIDTH].y,
+            ),
+        );
+        assert_eq!(settings_form(&app).active_field, FIELD_SIDEBAR_WIDTH);
+        assert_eq!(
+            settings_form(&app)
+                .text(FIELD_SIDEBAR_WIDTH)
+                .expect("text")
+                .value,
+            "24"
+        );
+        // Clicking outside the dialog is ignored.
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 0, 0),
+        );
+        assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
+
+        // Click Save: sends the config derived from the toggles (language=ru, show_paths=false).
+        let save = layout.save;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                save.x,
+                save.y,
+            ),
+        );
+        let expected = Config {
+            language: Lang::Ru,
+            show_paths: false,
+            ..Config::default()
+        };
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::SetConfig(Box::new(expected.clone())))
+        );
+        assert_eq!(app.pending_config, Some(expected.clone()));
+
+        // Matching View closes the dialog.
+        app.handle_server(ServerMsg::View(Box::new(session_view_with_config(
+            expected, TEST_SIZE,
+        ))));
+        assert!(app.dialog.is_none());
+
+        // Reopen and click Cancel: closes without sending anything.
+        let sent_before = transport.sent.borrow().len();
+        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        let cancel = layout.cancel;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                cancel.x,
+                cancel.y,
+            ),
+        );
+        assert!(app.dialog.is_none());
+        assert!(app.pending_config.is_none());
+        assert_eq!(transport.sent.borrow().len(), sent_before);
+    }
+
+    #[test]
+    fn settings_selected_language_cleared_on_cancel_and_snapshot() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        // Toggle language twice with Left/Right and Space then cancel with Esc.
+        press_key(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(
+            settings_form(&app).fields[0],
+            SettingsValue::Language(Lang::Ru)
+        );
+        press_key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(
+            settings_form(&app).fields[0],
+            SettingsValue::Language(Lang::En)
+        );
+        // Toggle on_close with Space and show_paths with Right.
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE); // min width (text)
+        press_key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        // Space in a text field inserts a space.
+        press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(
+            settings_form(&app).text(3).expect("min width").value,
+            "20x "
+        );
+        // Escape cancels and discards everything.
+        press_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert!(app.pending_config.is_none());
+        assert!(transport.sent.borrow().is_empty());
+        // The view configuration is untouched.
+        assert_eq!(app.view.config, Config::default());
     }
 
     #[test]

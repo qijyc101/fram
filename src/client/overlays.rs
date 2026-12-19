@@ -12,8 +12,9 @@ use crate::layout::truncate_to_width;
 use crate::protocol::ToastLevel;
 
 use super::app::{MAX_TOASTS, ToastEntry};
-use super::dialogs::{DialogState, TextInput, dialog_layout};
+use super::dialogs::{DialogLayout, DialogState, SETTINGS_LABEL_WIDTH, TextInput, dialog_layout};
 use super::menu::MenuState;
+use super::settings::{SettingsForm, SettingsValue, label_key};
 
 pub const DIALOG_BG: Color = Color::Rgb(0x1F, 0x24, 0x2C);
 pub const MENU_BG: Color = Color::Rgb(0x26, 0x2B, 0x33);
@@ -327,6 +328,9 @@ pub fn draw_dialog(
                 draw_input(buf, field, &rename.input, true, accent);
             }
         }
+        DialogState::Settings(form) => {
+            draw_settings(buf, &layout, form, lang, accent, active_label, dim);
+        }
     }
 
     if let Some(error_rect) = layout.error
@@ -344,12 +348,15 @@ pub fn draw_dialog(
         );
     }
 
-    let hint = i18n::t(lang, "dialog.hint");
+    let hint = match dialog {
+        DialogState::Settings(_) => settings_hint(lang),
+        _ => i18n::t(lang, "dialog.hint").to_string(),
+    };
     draw_text(
         buf,
         layout.hint.x,
         layout.hint.y,
-        &truncate_to_width(hint, usize::from(layout.hint.width)),
+        &truncate_to_width(&hint, usize::from(layout.hint.width)),
         usize::from(layout.hint.width),
         dim,
     );
@@ -367,6 +374,113 @@ pub fn draw_dialog(
         &format!("[ {} ]", i18n::t(lang, "dialog.button.cancel")),
         false,
         accent,
+    );
+}
+
+/// Combined settings help line (navigation, toggling, save, cancel).
+fn settings_hint(lang: Lang) -> String {
+    format!(
+        "{} · {} · {} · {}",
+        i18n::t(lang, "settings.hint_navigate"),
+        i18n::t(lang, "settings.hint_toggle"),
+        i18n::t(lang, "settings.hint_save"),
+        i18n::t(lang, "settings.hint_cancel"),
+    )
+}
+
+fn draw_settings(
+    buf: &mut Buffer,
+    layout: &DialogLayout,
+    form: &SettingsForm,
+    lang: Lang,
+    accent: Color,
+    active_label: Style,
+    dim: Style,
+) {
+    let Some(settings) = &layout.settings else {
+        return;
+    };
+    let error_field = form.error.as_ref().map(|(field, _)| *field);
+    for (index, row) in settings.rows.iter().enumerate() {
+        let Some(value) = form.fields.get(index) else {
+            continue;
+        };
+        let active = index == form.active_field;
+        let label_style = if error_field == Some(index) {
+            Style::default()
+                .fg(DIALOG_ERROR_FG)
+                .bg(DIALOG_BG)
+                .add_modifier(Modifier::BOLD)
+        } else if active {
+            active_label
+        } else {
+            dim
+        };
+        let label_width = usize::from(SETTINGS_LABEL_WIDTH.min(row.width));
+        if label_width > 0 {
+            let label = i18n::t(lang, label_key(index));
+            draw_text(
+                buf,
+                row.x,
+                row.y,
+                &truncate_to_width(label, label_width),
+                label_width,
+                label_style,
+            );
+        }
+
+        let value_x = row.x.saturating_add(SETTINGS_LABEL_WIDTH);
+        let value_width = row.width.saturating_sub(SETTINGS_LABEL_WIDTH);
+        if value_width == 0 {
+            continue;
+        }
+        let value_rect = Rect::new(value_x, row.y, value_width, 1);
+        match value {
+            SettingsValue::Text(input) => draw_input(buf, value_rect, input, active, accent),
+            _ => draw_toggle(buf, value_rect, value, lang, active, accent),
+        }
+    }
+}
+
+/// Draws a toggle value (`◀ Yes ▶`) in a field-like box.
+fn draw_toggle(
+    buf: &mut Buffer,
+    rect: Rect,
+    value: &SettingsValue,
+    lang: Lang,
+    active: bool,
+    accent: Color,
+) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let field_bg = if active { FIELD_ACTIVE_BG } else { FIELD_BG };
+    let base = Style::default()
+        .fg(Color::Rgb(0xF0, 0xF0, 0xF0))
+        .bg(field_bg);
+    fill_rect(buf, rect, base);
+    let max_width = usize::from(rect.width.saturating_sub(2));
+    if max_width == 0 {
+        return;
+    }
+    let label = value.display_label(lang).unwrap_or_default();
+    let text = format!("◀ {label} ▶");
+    let style = if active {
+        Style::default()
+            .fg(accent)
+            .bg(field_bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        base
+    };
+    let clipped = truncate_to_width(&text, max_width);
+    draw_text(
+        buf,
+        rect.x.saturating_add(1),
+        rect.y,
+        &clipped,
+        max_width,
+        style,
     );
 }
 

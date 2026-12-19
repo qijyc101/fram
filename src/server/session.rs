@@ -218,6 +218,7 @@ async fn forward_to_core(
         ClientMsg::Resize { cols, rows } => ServerEvent::Resize { conn, cols, rows },
         ClientMsg::Command(cmd) => ServerEvent::Command { conn, cmd },
         ClientMsg::ResyncPane { pane } => ServerEvent::ResyncPane { conn, pane },
+        ClientMsg::SetConfig(config) => ServerEvent::SetConfig { conn, config },
         ClientMsg::Detach => {
             if core_tx
                 .send(ServerEvent::DetachRequest { conn })
@@ -227,10 +228,6 @@ async fn forward_to_core(
                 return false;
             }
             return false;
-        }
-        ClientMsg::SetConfig(_) => {
-            tracing::debug!(conn, "SetConfig is not supported yet; ignored");
-            return true;
         }
         ClientMsg::Hello(_) => {
             tracing::debug!(conn, "ignoring duplicate hello");

@@ -473,8 +473,9 @@ mod tests {
         let mut state = test_state();
         for title in titles {
             let pane = ops::alloc_id(&mut state);
+            let tab_id = ops::alloc_id(&mut state);
             let ws = state.active_workspace_mut().expect("ws");
-            ops::new_tab(ws, title.map(str::to_string), pane);
+            ops::new_tab(ws, tab_id, title.map(str::to_string), pane);
         }
         state
     }
@@ -625,8 +626,9 @@ mod tests {
         let mut state = test_state();
         for _ in 0..6 {
             let pane = ops::alloc_id(&mut state);
+            let tab_id = ops::alloc_id(&mut state);
             let ws = state.active_workspace_mut().expect("ws");
-            ops::new_tab(ws, Some("tab".to_string()), pane); // width 6 each
+            ops::new_tab(ws, tab_id, Some("tab".to_string()), pane); // width 6 each
         }
         // 7 tabs total, each 6 wide. Screen 40 -> sidebar 20, tab_bar 20 wide, avail 17 -> 2 tabs.
         let layout = compute_layout(&state, &test_config(), 40, 24);

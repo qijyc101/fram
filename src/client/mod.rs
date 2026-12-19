@@ -12,6 +12,7 @@ pub mod events;
 pub mod menu;
 pub mod overlays;
 pub mod render;
+pub mod settings;
 pub mod terminal_view;
 pub mod tui;
 

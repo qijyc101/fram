@@ -20,6 +20,10 @@ pub const RATIO_MIN: u16 = 100;
 pub const RATIO_MAX: u16 = 900;
 /// Even split (50%).
 pub const RATIO_EVEN: u16 = 500;
+/// Smallest width a persisted floating pane is clamped to.
+pub const FLOATING_MIN_WIDTH: u16 = 4;
+/// Smallest height a persisted floating pane is clamped to.
+pub const FLOATING_MIN_HEIGHT: u16 = 2;
 
 /// Path from the split-tree root to a node: `false` takes `first`, `true` takes `second`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

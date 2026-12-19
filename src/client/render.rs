@@ -355,13 +355,14 @@ mod tests {
             p1,
         );
         let p1b = ops::alloc_id(&mut state);
+        let p1b_tab = ops::alloc_id(&mut state);
         {
             let ws = state
                 .workspaces
                 .iter_mut()
                 .find(|w| w.id == ws1)
                 .expect("ws");
-            ops::new_tab(ws, Some("logs".to_string()), p1b);
+            ops::new_tab(ws, p1b_tab, Some("logs".to_string()), p1b);
             ws.active_tab = ws.tabs.first().map(|t| t.id);
         }
         let p2 = ops::alloc_id(&mut state);
@@ -786,6 +787,120 @@ mod tests {
             "untitled tab uses the active pane's custom title"
         );
         assert_eq!(workspace_display_name(ws), "proj");
+    }
+
+    #[test]
+    fn settings_dialog_renders_labels_values_and_hints_in_both_languages() {
+        use crate::client::dialogs::dialog_layout;
+        use crate::client::settings::label_key;
+
+        let size = (90, 24);
+        let (view, panes) = sample_view(size);
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        app.open_settings();
+        let dialog = app.dialog.as_ref().expect("settings dialog").clone();
+        let layout = dialog_layout(&dialog, Lang::En, size);
+        let buf = render(&app, size);
+
+        let title_row = row_string(&buf, layout.rect.y, size.0);
+        assert!(title_row.contains("Settings"), "title: {title_row:?}");
+        let settings = layout.settings.as_ref().expect("settings layout");
+        assert_eq!(settings.rows.len(), 10);
+        let en_values = [
+            Some("English"),
+            None,
+            Some("C-b"),
+            Some("20"),
+            Some("5"),
+            Some("24"),
+            Some("Yes"),
+            Some("cyan"),
+            Some("darkgray"),
+            Some("Detach"),
+        ];
+        for (index, expected) in en_values.iter().enumerate() {
+            let row = row_string(&buf, settings.rows[index].y, size.0);
+            let label = i18n::t(Lang::En, label_key(index));
+            assert!(
+                row.contains(label),
+                "row {index} missing {label:?}: {row:?}"
+            );
+            if let Some(value) = expected {
+                assert!(
+                    row.contains(value),
+                    "row {index} missing value {value:?}: {row:?}"
+                );
+            }
+        }
+        let hint_row = row_string(&buf, layout.hint.y, size.0);
+        for key in [
+            "settings.hint_navigate",
+            "settings.hint_toggle",
+            "settings.hint_save",
+            "settings.hint_cancel",
+        ] {
+            assert!(
+                hint_row.contains(i18n::t(Lang::En, key)),
+                "hint row missing {key}: {hint_row:?}"
+            );
+        }
+        let buttons = row_string(&buf, layout.save.y, size.0);
+        assert!(buttons.contains("[ Save ]"), "buttons: {buttons:?}");
+        assert!(buttons.contains("[ Cancel ]"), "buttons: {buttons:?}");
+
+        // Russian UI: every label, toggle value, hint and button is localized.
+        app.view.config.language = Lang::Ru;
+        app.open_settings();
+        let dialog = app.dialog.as_ref().expect("settings dialog").clone();
+        let layout = dialog_layout(&dialog, Lang::Ru, size);
+        let buf = render(&app, size);
+        let title_row = row_string(&buf, layout.rect.y, size.0);
+        assert!(title_row.contains("Настройки"), "title: {title_row:?}");
+        let settings = layout.settings.as_ref().expect("settings layout");
+        let ru_values = [
+            Some("Русский"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("Да"),
+            None,
+            None,
+            Some("Отсоединить"),
+        ];
+        for (index, expected) in ru_values.iter().enumerate() {
+            let row = row_string(&buf, settings.rows[index].y, size.0);
+            let label = i18n::t(Lang::Ru, label_key(index));
+            assert!(
+                row.contains(label),
+                "row {index} missing RU label {label:?}: {row:?}"
+            );
+            if let Some(value) = expected {
+                assert!(
+                    row.contains(value),
+                    "row {index} missing RU value {value:?}: {row:?}"
+                );
+            }
+        }
+        let hint_row = row_string(&buf, layout.hint.y, size.0);
+        assert!(hint_row.contains(i18n::t(Lang::Ru, "settings.hint_save")));
+        let buttons = row_string(&buf, layout.save.y, size.0);
+        assert!(buttons.contains("Сохранить"), "buttons: {buttons:?}");
+        assert!(buttons.contains("Отмена"), "buttons: {buttons:?}");
+
+        // Validation errors are drawn on the red error row.
+        if let Some(crate::client::dialogs::DialogState::Settings(form)) = app.dialog.as_mut() {
+            form.error = Some((2, i18n::t(Lang::Ru, "settings.error_prefix").to_string()));
+        }
+        let dialog = app.dialog.as_ref().expect("settings dialog").clone();
+        let layout = dialog_layout(&dialog, Lang::Ru, size);
+        let buf = render(&app, size);
+        let error_row = row_string(&buf, layout.error.expect("error row").y, size.0);
+        assert!(
+            error_row.contains(i18n::t(Lang::Ru, "settings.error_prefix")),
+            "error row: {error_row:?}"
+        );
     }
 
     #[test]

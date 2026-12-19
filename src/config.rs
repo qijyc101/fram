@@ -1,7 +1,7 @@
 //! User configuration (`~/.config/fram/config.toml`).
 //!
-//! The full configuration schema is already defined in M0 even though only loading is used;
-//! the settings screen and comment-preserving saves arrive in M2.
+//! The full configuration schema is defined in M0, loading and sanitizing live from the start,
+//! and the settings screen plus comment-preserving saves arrive in M2.
 
 use std::fs;
 use std::io;
@@ -202,6 +202,210 @@ impl Config {
         let warnings = config.sanitize();
         Ok((config, warnings))
     }
+
+    /// Writes every known key to `path` while preserving comments, key order and unknown keys.
+    ///
+    /// The file is parsed with `toml_edit`; if it does not exist or is not valid TOML, the
+    /// commented [`CONFIG_TEMPLATE`] is used as the starting document (a warning is logged and
+    /// the call still succeeds). Existing values keep their surrounding inline comments; keys
+    /// missing from the document are appended with the current value. The write itself is
+    /// atomic: the rendered document goes to `<name>.tmp` in the same directory, is synced, and
+    /// renamed over `path`.
+    pub fn save_preserving(&self, path: &Path) -> Result<(), String> {
+        let mut document = match fs::read_to_string(path) {
+            Ok(text) => match parse_document_preserving(&text) {
+                Ok(document) => document,
+                Err(error) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %error,
+                        "existing config is not valid TOML; rewriting from the template"
+                    );
+                    parse_document_preserving(CONFIG_TEMPLATE)
+                        .map_err(|e| format!("failed to parse the built-in config template: {e}"))?
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                parse_document_preserving(CONFIG_TEMPLATE)
+                    .map_err(|e| format!("failed to parse the built-in config template: {e}"))?
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "failed to read existing config; rewriting from the template"
+                );
+                parse_document_preserving(CONFIG_TEMPLATE)
+                    .map_err(|e| format!("failed to parse the built-in config template: {e}"))?
+            }
+        };
+
+        // Comments in a document without (or after its) keys live in the document's trailing
+        // decor. They become the leading prefix of the first appended key so that they stay
+        // above the values (or above the appended keys); if every key already exists, the
+        // trailing text is restored unchanged.
+        let original_trailing = document.trailing().as_str().unwrap_or_default().to_string();
+        let mut deferred_prefix =
+            (!original_trailing.is_empty()).then(|| leading_prefix(&original_trailing));
+        document.set_trailing("");
+
+        set_document_value(
+            &mut document,
+            "language",
+            toml_edit::Value::from(self.language.as_str()),
+            &mut deferred_prefix,
+        );
+        set_document_value(
+            &mut document,
+            "default_shell",
+            toml_edit::Value::from(self.default_shell.as_str()),
+            &mut deferred_prefix,
+        );
+        set_document_value(
+            &mut document,
+            "prefix",
+            toml_edit::Value::from(self.prefix.as_str()),
+            &mut deferred_prefix,
+        );
+        set_document_value(
+            &mut document,
+            "min_pane_width",
+            toml_edit::Value::from(i64::from(self.min_pane_width)),
+            &mut deferred_prefix,
+        );
+        set_document_value(
+            &mut document,
+            "min_pane_height",
+            toml_edit::Value::from(i64::from(self.min_pane_height)),
+            &mut deferred_prefix,
+        );
+        set_document_value(
+            &mut document,
+            "sidebar_width",
+            toml_edit::Value::from(i64::from(self.sidebar_width)),
+            &mut deferred_prefix,
+        );
+        set_document_value(
+            &mut document,
+            "show_paths",
+            toml_edit::Value::from(self.show_paths),
+            &mut deferred_prefix,
+        );
+        set_document_value(
+            &mut document,
+            "active_border",
+            toml_edit::Value::from(self.active_border.as_str()),
+            &mut deferred_prefix,
+        );
+        set_document_value(
+            &mut document,
+            "inactive_border",
+            toml_edit::Value::from(self.inactive_border.as_str()),
+            &mut deferred_prefix,
+        );
+        let on_close = match self.on_close {
+            OnClose::Detach => "detach",
+            OnClose::Quit => "quit",
+        };
+        set_document_value(
+            &mut document,
+            "on_close",
+            toml_edit::Value::from(on_close),
+            &mut deferred_prefix,
+        );
+
+        if deferred_prefix.is_some() {
+            // No key was appended: keep the original trailing comments untouched.
+            document.set_trailing(original_trailing);
+        }
+
+        let rendered = document.to_string();
+        let tmp = tmp_sibling(path);
+        atomic_write(path, &tmp, rendered.as_bytes())
+            .map_err(|error| format!("failed to write config {}: {error}", path.display()))
+    }
+}
+
+/// Prefix placed before an appended key that follows comment text: keeps a blank line between
+/// the comments and the key.
+fn leading_prefix(trailing: &str) -> String {
+    if trailing.is_empty() {
+        return "\n".to_string();
+    }
+    if trailing.ends_with("\n\n") {
+        trailing.to_string()
+    } else if trailing.ends_with('\n') {
+        format!("{trailing}\n")
+    } else {
+        format!("{trailing}\n\n")
+    }
+}
+
+/// Sets `key` to `value` in `document`, keeping the existing key's position and decorations
+/// (leading comments) and the existing value's decorations (inline comments) when present.
+///
+/// Missing keys are appended at the end of the root table; the first appended key consumes
+/// `deferred_prefix` (previously trailing comments) when present, later ones get a blank line.
+fn set_document_value(
+    document: &mut toml_edit::DocumentMut,
+    key: &str,
+    mut value: toml_edit::Value,
+    deferred_prefix: &mut Option<String>,
+) {
+    let old_decor = document
+        .get(key)
+        .and_then(|item| item.as_value())
+        .map(|existing| existing.decor().clone());
+    match old_decor {
+        Some(decor) => {
+            *value.decor_mut() = decor;
+            // Replace only the value: `Table::insert` would reformat the key and drop its
+            // leading comments.
+            if let Some(item) = document.get_mut(key) {
+                *item = toml_edit::Item::Value(value);
+            }
+        }
+        None => {
+            let prefix = deferred_prefix.take().unwrap_or_else(|| "\n".to_string());
+            let decorated =
+                toml_edit::Key::new(key).with_leaf_decor(toml_edit::Decor::new(prefix, " "));
+            document.insert_formatted(&decorated, toml_edit::Item::Value(value));
+        }
+    }
+}
+
+/// Temporary path next to `path` (`config.toml` -> `config.toml.tmp`).
+fn tmp_sibling(path: &Path) -> std::path::PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(".tmp");
+    path.with_file_name(name)
+}
+
+/// Writes `bytes` to `tmp` (creating the parent directory), syncs it and renames it to `path`.
+fn atomic_write(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let write_result = (|| -> io::Result<()> {
+        let mut file = fs::File::create(tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp, path)
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    write_result
 }
 
 /// Parses a TOML document while keeping comments and formatting intact.
@@ -472,6 +676,162 @@ mod tests {
 
         let document = parse_document_preserving(CONFIG_TEMPLATE).expect("template is valid TOML");
         assert!(document.to_string().contains("# fram configuration"));
+    }
+
+    fn sample_config() -> Config {
+        Config {
+            language: Lang::Ru,
+            default_shell: "/bin/bash".to_string(),
+            prefix: "C-a".to_string(),
+            min_pane_width: 26,
+            min_pane_height: 7,
+            sidebar_width: 32,
+            show_paths: false,
+            active_border: "#ff8800".to_string(),
+            inactive_border: "blue".to_string(),
+            on_close: OnClose::Quit,
+        }
+    }
+
+    fn assert_document_has_values(text: &str, config: &Config) {
+        let document = parse_document_preserving(text).expect("saved config is valid TOML");
+        assert_eq!(document["language"].as_str(), Some("ru"));
+        assert_eq!(document["default_shell"].as_str(), Some("/bin/bash"));
+        assert_eq!(document["prefix"].as_str(), Some("C-a"));
+        assert_eq!(document["min_pane_width"].as_integer(), Some(26));
+        assert_eq!(document["min_pane_height"].as_integer(), Some(7));
+        assert_eq!(document["sidebar_width"].as_integer(), Some(32));
+        assert_eq!(document["show_paths"].as_bool(), Some(false));
+        assert_eq!(document["active_border"].as_str(), Some("#ff8800"));
+        assert_eq!(document["inactive_border"].as_str(), Some("blue"));
+        assert_eq!(document["on_close"].as_str(), Some("quit"));
+        assert_eq!(Config::from_toml_str(text).expect("parses"), *config);
+    }
+
+    #[test]
+    fn save_preserving_over_template_keeps_comments_and_updates_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, CONFIG_TEMPLATE).expect("write template");
+        let config = sample_config();
+
+        config.save_preserving(&path).expect("save config");
+        let text = fs::read_to_string(&path).expect("read config");
+
+        assert!(text.contains("# fram configuration"));
+        assert!(text.contains("# Interface language: \"en\" or \"ru\""));
+        assert!(text.contains("# Prefix key chord, for example"));
+        assert!(text.contains("# Border colors of the focused"));
+        assert!(text.contains("# What happens when the client closes"));
+        assert_document_has_values(&text, &config);
+        assert_eq!(Config::load(&path), (config, None));
+    }
+
+    #[test]
+    fn save_preserving_creates_missing_file_from_template() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nested").join("config.toml");
+        let config = sample_config();
+
+        config.save_preserving(&path).expect("save config");
+        let text = fs::read_to_string(&path).expect("read config");
+
+        assert!(text.contains("# fram configuration"));
+        assert!(text.contains("# Default shell program"));
+        assert_document_has_values(&text, &config);
+        assert_eq!(
+            Config::load(&path),
+            (config, None),
+            "sanitized saved values load back cleanly"
+        );
+    }
+
+    #[test]
+    fn save_preserving_keeps_inline_comments_order_and_unknown_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let original = "\
+# top header comment
+prefix = \"C-x\" # keep prefix comment
+
+# sidebar section
+sidebar_width = 30 # sidebar note
+custom_key = \"keep-me\" # custom inline
+language = \"en\" # language note
+";
+        fs::write(&path, original).expect("write config");
+        let config = sample_config();
+
+        config.save_preserving(&path).expect("save config");
+        let text = fs::read_to_string(&path).expect("read config");
+
+        assert!(
+            text.contains("prefix = \"C-a\" # keep prefix comment"),
+            "prefix line lost its comment:\n{text}"
+        );
+        assert!(
+            text.contains("sidebar_width = 32 # sidebar note"),
+            "sidebar line lost its comment:\n{text}"
+        );
+        assert!(
+            text.contains("custom_key = \"keep-me\" # custom inline"),
+            "unknown key was not preserved:\n{text}"
+        );
+        assert!(text.contains("# top header comment"));
+        assert!(text.contains("# sidebar section"));
+        assert!(text.contains("# language note"));
+        // Existing keys keep their relative order; missing keys are appended after them.
+        let find = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        assert!(find("prefix =") < find("sidebar_width ="));
+        assert!(find("sidebar_width =") < find("custom_key ="));
+        assert!(find("custom_key =") < find("language ="));
+        assert!(find("language =") < find("min_pane_width ="));
+        assert_document_has_values(&text, &config);
+    }
+
+    #[test]
+    fn save_preserving_rewrites_invalid_file_from_template() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "language = [ this is not toml").expect("write broken config");
+        let config = sample_config();
+
+        config
+            .save_preserving(&path)
+            .expect("invalid file is replaced, not fatal");
+        let text = fs::read_to_string(&path).expect("read config");
+
+        assert!(text.contains("# fram configuration"));
+        assert_document_has_values(&text, &config);
+        assert!(!dir.path().join("config.toml.tmp").exists());
+    }
+
+    #[test]
+    fn save_preserving_roundtrips_through_load_with_sanitized_values() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let mut config = Config {
+            default_shell: "  /bin/sh  ".to_string(),
+            min_pane_width: 1,
+            min_pane_height: 500,
+            sidebar_width: 2,
+            prefix: "bogus-".to_string(),
+            active_border: "neon".to_string(),
+            inactive_border: String::new(),
+            ..Config::default()
+        };
+        assert!(!config.sanitize().is_empty());
+
+        config.save_preserving(&path).expect("save config");
+        let (loaded, warning) = Config::load(&path);
+
+        assert_eq!(warning, None);
+        assert_eq!(loaded, config);
+        assert_eq!(loaded.default_shell, "/bin/sh");
+        assert_eq!(loaded.min_pane_width, 4);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use fram::config::{Config, Lang};
 use fram::i18n;
 use fram::layout::{Rect, compute_layout};
-use fram::model::{Axis, Dir, PaneId, SplitNode, SplitPath};
+use fram::model::{Axis, Dir, PaneId, PersistedState, STATE_SCHEMA_VERSION, SplitNode, SplitPath};
 use fram::paths::Paths;
 use fram::protocol::*;
 use interprocess::local_socket::Stream as LocalSocketStream;
@@ -146,6 +146,17 @@ impl Screen {
 
     fn has_exact_row(&self, needle: &str) -> bool {
         self.lines.iter().any(|row| row.concat().trim() == needle)
+    }
+
+    /// True when `needle` appears in the screen cell stream, even if it wraps across rows.
+    fn contains_wrapped(&self, needle: &str) -> bool {
+        let mut stream = String::new();
+        for row in &self.lines {
+            for cell in row {
+                stream.push_str(cell);
+            }
+        }
+        stream.contains(needle)
     }
 }
 
@@ -721,10 +732,15 @@ impl TestClient {
                     .map(Screen::text)
                     .unwrap_or_default()
             );
-            let message = self
-                .conn
-                .recv(remaining)
-                .unwrap_or_else(|| panic!("timed out waiting for {what}"));
+            let message = self.conn.recv(remaining).unwrap_or_else(|| {
+                panic!(
+                    "timed out waiting for {what}; screen:\n{}",
+                    self.screens
+                        .get(&pane)
+                        .map(Screen::text)
+                        .unwrap_or_default()
+                )
+            });
             self.process(message);
         }
     }
@@ -740,6 +756,13 @@ impl TestClient {
         let what = format!("row {needle:?} on pane {pane}");
         self.wait_screen(pane, FRAME_TIMEOUT, &what, |screen| {
             screen.has_exact_row(needle)
+        });
+    }
+
+    fn wait_screen_text(&mut self, pane: PaneId, needle: &str) {
+        let what = format!("text {needle:?} on pane {pane}");
+        self.wait_screen(pane, FRAME_TIMEOUT, &what, |screen| {
+            screen.contains_wrapped(needle)
         });
     }
 
@@ -1447,4 +1470,711 @@ fn cli_without_server_reports_not_running() {
         !help_text.contains("__server"),
         "hidden subcommand must not be listed:\n{help_text}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// M2: persistence, settings/config and recovery
+// ---------------------------------------------------------------------------------------------
+
+fn temp_config_dir(prefix: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in("/tmp")
+        .expect("create temp config dir in /tmp")
+}
+
+fn read_server_log(paths: &Paths) -> String {
+    let path = paths.logs_dir().join("fram-server.log");
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| format!("<cannot read {}: {e}>", path.display()))
+}
+
+fn read_saved_state(paths: &Paths) -> Option<PersistedState> {
+    let text = std::fs::read_to_string(paths.state_file()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn pane_cwd(state: &PersistedState, pane: PaneId) -> Option<std::path::PathBuf> {
+    state
+        .workspaces
+        .iter()
+        .flat_map(|ws| ws.tabs.iter())
+        .find_map(|tab| tab.panes.get(&pane))
+        .map(|meta| meta.cwd.clone())
+}
+
+fn sleep_until(deadline: Instant, mut condition: impl FnMut() -> bool, what: &str) {
+    loop {
+        if condition() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// A directly spawned `fram __server` child that is always killed on drop.
+struct ServerChild {
+    paths: Paths,
+    child: Child,
+}
+
+impl ServerChild {
+    fn spawn(paths: &Paths) -> ServerChild {
+        let child = ProcessCommand::new(FRAM_BIN)
+            .arg("__server")
+            .env("FRAM_CONFIG_DIR", paths.config_dir())
+            .env("SHELL", "/bin/sh")
+            .env("FRAM_LOG", "info")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn fram __server");
+        ServerChild {
+            paths: paths.clone(),
+            child,
+        }
+    }
+
+    fn wait_ready(&self) {
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        loop {
+            if let Ok(stream) = fram::platform::connect_sync(&self.paths) {
+                drop(stream);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "server did not start listening; log:\n{}",
+                self.log()
+            );
+            thread::sleep(RETRY_DELAY);
+        }
+    }
+
+    fn log(&self) -> String {
+        read_server_log(&self.paths)
+    }
+
+    fn wait_exit(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.child.try_wait().expect("try_wait on server child") {
+                Some(status) => return status,
+                None => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "server did not exit in time; log:\n{}",
+                        self.log()
+                    );
+                    thread::sleep(RETRY_DELAY);
+                }
+            }
+        }
+    }
+
+    /// Kills the server without giving it a chance to flush state (simulates a crash/power loss).
+    fn kill_hard(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for ServerChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Receives the next frame that is not a pane delta (shell prompts may arrive at any time).
+fn recv_non_pane(conn: &TestConn, timeout: Duration) -> ServerMsg {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for a non-pane frame"
+        );
+        match conn.recv(remaining) {
+            Some(ServerMsg::Pane(_)) => continue,
+            Some(other) => return other,
+            None => {}
+        }
+    }
+}
+
+#[test]
+fn m2_state_persists_osc7_cwd_and_restores_after_server_kill() {
+    let dir = temp_config_dir("fram-m2-persist-");
+    let paths = Paths::from_config_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("create config dirs");
+    let dir_a = dir.path().join("proj-alpha");
+    std::fs::create_dir_all(&dir_a).expect("create project dir");
+
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    assert_eq!(client.view.state.workspaces.len(), 1);
+    let ws0 = client.view.state.workspaces[0].id;
+
+    // Extra workspace with a split, renamed tab.
+    client.command(Command::AddWorkspace {
+        name: Some("alpha".to_string()),
+        path: dir_a.display().to_string(),
+    });
+    client.wait_view(FRAME_TIMEOUT, "add alpha workspace", |view| {
+        view.state.workspaces.len() == 2
+            && view
+                .state
+                .active_workspace()
+                .is_some_and(|ws| ws.name == "alpha")
+            && view.focused.is_some()
+    });
+    let alpha_ws = client
+        .view
+        .state
+        .active_workspace()
+        .expect("alpha workspace")
+        .id;
+    let alpha_tab = client.view.state.active_tab().expect("alpha tab").id;
+    let alpha_pane = client.view.focused.expect("alpha pane");
+
+    client.command(Command::SplitPane {
+        pane: Some(alpha_pane),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split alpha pane", |view| {
+        view.state
+            .active_tab()
+            .is_some_and(|tab| tab.pane_ids().len() == 2)
+            && view.focused.is_some_and(|pane| pane != alpha_pane)
+    });
+    let split_pane = client.view.focused.expect("split pane");
+
+    client.command(Command::RenameTab {
+        tab: alpha_tab,
+        title: Some("logs".to_string()),
+    });
+    client.wait_view(FRAME_TIMEOUT, "rename alpha tab", |view| {
+        view.state
+            .active_tab()
+            .is_some_and(|tab| tab.title.as_deref() == Some("logs"))
+    });
+
+    // OSC 7: report /tmp as the cwd of the original alpha pane.
+    client.command(Command::FocusPane {
+        pane: Some(alpha_pane),
+    });
+    client.wait_view(FRAME_TIMEOUT, "focus alpha pane", |view| {
+        view.focused == Some(alpha_pane)
+    });
+    client.paste(None, "printf '\\033]7;file://host/tmp\\007'\n");
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let saved = loop {
+        if let Some(state) = read_saved_state(&paths)
+            && pane_cwd(&state, alpha_pane).as_deref() == Some(Path::new("/tmp"))
+        {
+            break state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "state.json did not record the OSC 7 cwd; log:\n{}",
+            read_server_log(&paths)
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        !paths.state_tmp_file().exists(),
+        "temp state file left behind"
+    );
+    assert_eq!(saved.schema_version, STATE_SCHEMA_VERSION);
+    assert_eq!(saved.workspaces.len(), 2);
+    assert_eq!(saved.active_workspace, Some(alpha_ws));
+    let alpha_saved = saved
+        .workspaces
+        .iter()
+        .find(|ws| ws.id == alpha_ws)
+        .expect("alpha in state.json");
+    assert_eq!(alpha_saved.path, dir_a);
+    assert_eq!(alpha_saved.active_tab, Some(alpha_tab));
+    let tab_saved = alpha_saved
+        .tabs
+        .iter()
+        .find(|tab| tab.id == alpha_tab)
+        .expect("alpha tab in state.json");
+    assert_eq!(tab_saved.title.as_deref(), Some("logs"));
+    assert_eq!(
+        tab_saved.root,
+        SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: fram::model::RATIO_EVEN,
+            first: Box::new(SplitNode::leaf(alpha_pane)),
+            second: Box::new(SplitNode::leaf(split_pane)),
+        }
+    );
+    assert_eq!(tab_saved.pane_ids(), vec![alpha_pane, split_pane]);
+    assert_eq!(tab_saved.active_pane, Some(alpha_pane));
+    assert_eq!(
+        pane_cwd(&saved, alpha_pane).as_deref(),
+        Some(Path::new("/tmp"))
+    );
+    assert_eq!(
+        pane_cwd(&saved, split_pane).as_deref(),
+        Some(dir_a.as_path())
+    );
+    assert!(saved.workspaces.iter().any(|ws| ws.id == ws0));
+
+    // Detach, kill the server hard (SIGKILL) and start a fresh server on the same config dir.
+    client.send(ClientMsg::Detach);
+    match client.conn.recv_until(FRAME_TIMEOUT, |msg| {
+        matches!(msg, ServerMsg::Detached { .. })
+    }) {
+        ServerMsg::Detached { reason } => assert_eq!(reason, DetachReason::ClientRequest),
+        other => panic!("expected Detached, got {other:?}"),
+    }
+    drop(client);
+    server.kill_hard();
+
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut restored = TestClient::attach(&paths, 100, 30);
+    assert_eq!(
+        restored.view.state, saved,
+        "restored state must match the persisted state (workspaces, tabs, splits, ids, active elements)"
+    );
+    assert_eq!(restored.view.config, Config::default());
+    assert!(matches!(restored.view.state.active_workspace, Some(id) if id == alpha_ws));
+    assert!(matches!(restored.view.state.active_tab().map(|t| t.id), Some(id) if id == alpha_tab));
+    let layout_tab = restored
+        .view
+        .state
+        .active_tab()
+        .expect("restored active tab");
+    assert_eq!(layout_tab.active_pane, Some(alpha_pane));
+
+    // The pane whose cwd was reported through OSC 7 was relaunched in /tmp.
+    restored.command(Command::FocusPane {
+        pane: Some(alpha_pane),
+    });
+    restored.wait_view(FRAME_TIMEOUT, "focus restored alpha pane", |view| {
+        view.focused == Some(alpha_pane)
+    });
+    restored.paste(None, "pwd\n");
+    let canonical_tmp = std::fs::canonicalize("/tmp").expect("canonical /tmp");
+    restored.wait_screen_text(alpha_pane, &canonical_tmp.display().to_string());
+
+    // The split pane was relaunched in the workspace directory.
+    restored.command(Command::FocusPane {
+        pane: Some(split_pane),
+    });
+    restored.wait_view(FRAME_TIMEOUT, "focus restored split pane", |view| {
+        view.focused == Some(split_pane)
+    });
+    restored.paste(None, "pwd\n");
+    let dir_a_text = std::fs::canonicalize(&dir_a)
+        .expect("canonical workspace dir")
+        .display()
+        .to_string();
+    restored.wait_screen_text(split_pane, &dir_a_text);
+
+    drop(restored);
+    server.kill_hard();
+}
+
+#[test]
+fn m2_set_config_preserves_comments_and_applies_immediately() {
+    let dir = temp_config_dir("fram-m2-config-");
+    let paths = Paths::from_config_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("create config dirs");
+    let config_path = paths.config_file();
+    let original = format!(
+        "# my custom header\n{}\n# custom trailing comment\nunknown_key = \"keep-me\" # inline unknown\n",
+        fram::config::CONFIG_TEMPLATE
+    );
+    std::fs::write(&config_path, &original).expect("write config");
+
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    assert_eq!(client.view.config, Config::default());
+    assert_eq!(client.view.layout.sidebar, Rect::new(0, 0, 24, 30));
+
+    let new_config = Config {
+        language: Lang::Ru,
+        default_shell: "/bin/sh".to_string(),
+        prefix: "C-a".to_string(),
+        min_pane_width: 24,
+        min_pane_height: 6,
+        sidebar_width: 30,
+        show_paths: false,
+        active_border: "#ff8800".to_string(),
+        inactive_border: "blue".to_string(),
+        on_close: fram::config::OnClose::Detach,
+    };
+    client.send(ClientMsg::SetConfig(Box::new(new_config.clone())));
+
+    // The View carrying the new config arrives first, immediately followed by the localized toast.
+    let view = match recv_non_pane(&client.conn, FRAME_TIMEOUT) {
+        ServerMsg::View(view) => *view,
+        other => panic!("expected View after SetConfig, got {other:?}"),
+    };
+    assert_eq!(view.config, new_config);
+    assert_eq!(view.config_warning, None);
+    assert_eq!(view.layout.sidebar, Rect::new(0, 0, 30, 30));
+    assert_eq!(view.layout.tab_bar, Rect::new(30, 0, 70, 1));
+    client.view = view;
+    let toast = match recv_non_pane(&client.conn, FRAME_TIMEOUT) {
+        ServerMsg::Toast(toast) => toast,
+        other => panic!("expected Toast right after View, got {other:?}"),
+    };
+    assert_eq!(toast.level, ToastLevel::Info);
+    assert_eq!(toast.message, i18n::t(Lang::Ru, "toast.config_saved"));
+
+    let saved = std::fs::read_to_string(&config_path).expect("read saved config");
+    for needle in [
+        "# my custom header",
+        "# fram configuration",
+        "# Interface language: \"en\" or \"ru\"",
+        "# custom trailing comment",
+        "unknown_key = \"keep-me\" # inline unknown",
+        "language = \"ru\"",
+        "default_shell = \"/bin/sh\"",
+        "prefix = \"C-a\"",
+        "min_pane_width = 24",
+        "min_pane_height = 6",
+        "sidebar_width = 30",
+        "show_paths = false",
+        "active_border = \"#ff8800\"",
+        "inactive_border = \"blue\"",
+        "on_close = \"detach\"",
+    ] {
+        assert!(
+            saved.contains(needle),
+            "saved config is missing {needle:?}:\n{saved}"
+        );
+    }
+    assert!(
+        saved.find("# my custom header").expect("header")
+            < saved.find("language =").expect("language key"),
+        "header comments moved below the keys:\n{saved}"
+    );
+    assert!(!config_path.with_file_name("config.toml.tmp").exists());
+    let (reloaded, warning) = Config::load(&config_path);
+    assert_eq!(warning, None);
+    assert_eq!(reloaded, new_config);
+
+    // Invalid values are sanitized by the server, warned about and never crash it.
+    let bad_config = Config {
+        language: Lang::Ru,
+        default_shell: String::new(),
+        prefix: "not-a-chord-".to_string(),
+        min_pane_width: 0,
+        min_pane_height: 1000,
+        sidebar_width: 1,
+        show_paths: true,
+        active_border: "neon".to_string(),
+        inactive_border: String::new(),
+        on_close: fram::config::OnClose::Detach,
+    };
+    client.send(ClientMsg::SetConfig(Box::new(bad_config)));
+    client.wait_view(FRAME_TIMEOUT, "sanitized config view", |view| {
+        view.config.prefix == "C-b" && view.config.min_pane_width == 4
+    });
+    let sanitized = client.view.config.clone();
+    assert_eq!(sanitized.language, Lang::Ru);
+    assert_eq!(sanitized.min_pane_height, 100);
+    assert_eq!(sanitized.sidebar_width, 8);
+    assert_eq!(sanitized.active_border, "cyan");
+    assert_eq!(sanitized.inactive_border, "darkgray");
+    assert!(sanitized.show_paths);
+    let warning = client
+        .view
+        .config_warning
+        .clone()
+        .expect("sanitize warning is reported");
+    for key in [
+        "prefix",
+        "min_pane_width",
+        "min_pane_height",
+        "sidebar_width",
+        "active_border",
+        "inactive_border",
+    ] {
+        assert!(warning.contains(key), "warning missing {key}: {warning}");
+    }
+    assert_eq!(
+        client.view.layout.sidebar.w,
+        fram::layout::SIDEBAR_MIN_WIDTH,
+        "layout clamps the sidebar to its minimum visible width"
+    );
+    match recv_non_pane(&client.conn, FRAME_TIMEOUT) {
+        ServerMsg::Toast(toast) => {
+            assert_eq!(toast.message, i18n::t(Lang::Ru, "toast.config_saved"))
+        }
+        other => panic!("expected config-saved toast, got {other:?}"),
+    }
+    let saved = std::fs::read_to_string(&config_path).expect("read saved config");
+    for needle in [
+        "# my custom header",
+        "unknown_key = \"keep-me\" # inline unknown",
+        "prefix = \"C-b\"",
+        "min_pane_width = 4",
+        "min_pane_height = 100",
+        "sidebar_width = 8",
+        "active_border = \"cyan\"",
+        "inactive_border = \"darkgray\"",
+        "on_close = \"detach\"",
+    ] {
+        assert!(
+            saved.contains(needle),
+            "sanitized config is missing {needle:?}:\n{saved}"
+        );
+    }
+    let (reloaded, warning) = Config::load(&config_path);
+    assert_eq!(warning, None, "sanitized config saves into a clean file");
+    assert_eq!(reloaded, sanitized);
+
+    drop(client);
+    server.kill_hard();
+}
+
+#[test]
+fn m2_on_close_detach_keeps_server_and_quit_stops_it() {
+    // on_close = "detach": server survives, state is flushed on detach, reattach works.
+    let dir = temp_config_dir("fram-m2-detach-");
+    let paths = Paths::from_config_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("create config dirs");
+    std::fs::write(paths.config_file(), "on_close = \"detach\"\n").expect("write config");
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+
+    let client = TestClient::attach(&paths, 80, 24);
+    assert_eq!(client.view.config.on_close, fram::config::OnClose::Detach);
+    let ws_id = client.view.state.workspaces[0].id;
+    // Remove state.json, then mutate and detach back-to-back so the pending debounce is skipped
+    // and the detach flush has to write the renamed workspace itself.
+    let _ = std::fs::remove_file(paths.state_file());
+    client.command(Command::RenameWorkspace {
+        workspace: ws_id,
+        name: "renamed".to_string(),
+    });
+    client.send(ClientMsg::Detach);
+    match client.conn.recv_until(FRAME_TIMEOUT, |msg| {
+        matches!(msg, ServerMsg::Detached { .. })
+    }) {
+        ServerMsg::Detached { reason } => assert_eq!(reason, DetachReason::ClientRequest),
+        other => panic!("expected Detached, got {other:?}"),
+    }
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let saved = loop {
+        if let Some(state) = read_saved_state(&paths) {
+            break state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "state.json was not flushed when the client detached; log:\n{}",
+            server.log()
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(
+        saved.active_workspace().map(|ws| ws.name.as_str()),
+        Some("renamed")
+    );
+    thread::sleep(Duration::from_millis(150));
+    assert!(
+        server.child.try_wait().expect("try_wait").is_none(),
+        "server exited after detach with on_close=detach; log:\n{}",
+        server.log()
+    );
+    let again = TestClient::attach(&paths, 80, 24);
+    assert_eq!(
+        again
+            .view
+            .state
+            .active_workspace()
+            .map(|ws| ws.name.as_str()),
+        Some("renamed")
+    );
+    drop(again);
+    server.kill_hard();
+
+    // on_close = "quit": detaching saves state and stops the server.
+    let dir = temp_config_dir("fram-m2-quit-");
+    let paths = Paths::from_config_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("create config dirs");
+    std::fs::write(paths.config_file(), "on_close = \"quit\"\n").expect("write config");
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let client = TestClient::attach(&paths, 80, 24);
+    assert_eq!(client.view.config.on_close, fram::config::OnClose::Quit);
+    client.send(ClientMsg::Detach);
+    match client.conn.recv_until(FRAME_TIMEOUT, |msg| {
+        matches!(msg, ServerMsg::Detached { .. })
+    }) {
+        ServerMsg::Detached { reason } => assert_eq!(reason, DetachReason::ClientRequest),
+        other => panic!("expected Detached, got {other:?}"),
+    }
+    drop(client);
+    let status = server.wait_exit(EXIT_TIMEOUT);
+    assert!(
+        status.success(),
+        "quit-on-detach server failed: {status:?}; log:\n{}",
+        server.log()
+    );
+    let log = server.log();
+    assert!(log.contains("state saved on shutdown"), "log:\n{log}");
+    assert!(
+        !paths.socket_file().exists(),
+        "socket file remains after quit"
+    );
+    assert!(
+        read_saved_state(&paths).is_some(),
+        "state.json must exist after quit-on-detach"
+    );
+
+    // Abrupt disconnect (connection dropped without Detach) also quits when on_close = "quit".
+    let dir = temp_config_dir("fram-m2-quit-drop-");
+    let paths = Paths::from_config_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("create config dirs");
+    std::fs::write(paths.config_file(), "on_close = \"quit\"\n").expect("write config");
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let stream = fram::platform::connect_sync(&paths).expect("connect raw client");
+    {
+        let mut writer: &LocalSocketStream = &stream;
+        write_frame_sync(
+            &mut writer,
+            &ClientMsg::Hello(hello(ClientKind::Attach { cols: 80, rows: 24 })),
+        )
+        .expect("write hello");
+    }
+    let mut reader = BufReader::new(&stream);
+    match read_frame_sync::<_, ServerMsg>(&mut reader).expect("read welcome") {
+        ServerMsg::Welcome { .. } => {}
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+    match read_frame_sync::<_, ServerMsg>(&mut reader).expect("read snapshot") {
+        ServerMsg::Snapshot(_) => {}
+        other => panic!("expected Snapshot, got {other:?}"),
+    }
+    // Drop the connection without sending Detach: the server sees EOF on the socket.
+    drop(reader);
+    drop(stream);
+    let status = server.wait_exit(EXIT_TIMEOUT);
+    assert!(
+        status.success(),
+        "server did not quit after the client connection dropped: {status:?}; log:\n{}",
+        server.log()
+    );
+}
+
+#[test]
+fn m2_corrupt_old_and_repaired_state_start_safely() {
+    // ---- 1) Corrupt JSON: moved aside to state.json.bak, clean default state, warning toast.
+    let dir = temp_config_dir("fram-m2-corrupt-");
+    let paths = Paths::from_config_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("create config dirs");
+    let garbage = "{ this is not valid state json";
+    std::fs::write(paths.state_file(), garbage).expect("write corrupt state");
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut client = TestClient::attach(&paths, 80, 24);
+    assert_eq!(client.view.state.schema_version, STATE_SCHEMA_VERSION);
+    assert_eq!(client.view.state.workspaces.len(), 1);
+    assert_eq!(client.view.state.workspaces[0].tabs.len(), 1);
+    assert_eq!(client.view.state.workspaces[0].tabs[0].panes.len(), 1);
+    let toast = client.wait_toast(FRAME_TIMEOUT, "state reset toast", |toast| {
+        toast.level == ToastLevel::Warn && toast.message == i18n::t(Lang::En, "toast.state_reset")
+    });
+    assert_eq!(toast.message, i18n::t(Lang::En, "toast.state_reset"));
+    assert_eq!(
+        std::fs::read_to_string(paths.state_file().with_file_name("state.json.bak"))
+            .expect("state.json.bak exists"),
+        garbage
+    );
+    // The fresh server is fully functional and rewrites a valid state.json.
+    let pane = client.view.focused.expect("default pane");
+    client.paste(None, "echo fresh_ok\n");
+    client.wait_screen_row(pane, "fresh_ok");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    sleep_until(
+        deadline,
+        || read_saved_state(&paths).is_some(),
+        "state.json rewritten after a clean start",
+    );
+    drop(client);
+    server.kill_hard();
+    let log = read_server_log(&paths);
+    assert!(
+        log.contains("state reset:"),
+        "server log lacks the corrupt-state warning:\n{log}"
+    );
+
+    // ---- 2) Unsupported schema version: backed up and replaced by a clean default state.
+    let dir = temp_config_dir("fram-m2-oldschema-");
+    let paths = Paths::from_config_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("create config dirs");
+    let (mut old, _) = PersistedState::single_pane("oldws", Path::new("/tmp"), Path::new("/tmp"));
+    old.schema_version = 0;
+    let old_json = serde_json::to_string(&old).expect("serialize old state");
+    std::fs::write(paths.state_file(), &old_json).expect("write old state");
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut client = TestClient::attach(&paths, 80, 24);
+    assert_ne!(client.view.state.workspaces[0].name, "oldws");
+    assert_eq!(client.view.state.schema_version, STATE_SCHEMA_VERSION);
+    let toast = client.wait_toast(FRAME_TIMEOUT, "schema reset toast", |toast| {
+        toast.level == ToastLevel::Warn && toast.message == i18n::t(Lang::En, "toast.state_reset")
+    });
+    assert_eq!(toast.message, i18n::t(Lang::En, "toast.state_reset"));
+    assert_eq!(
+        std::fs::read_to_string(paths.state_file().with_file_name("state.json.bak"))
+            .expect("state.json.bak exists for old schema"),
+        old_json
+    );
+    drop(client);
+    server.kill_hard();
+
+    // ---- 3) Valid state with invariant violations: repaired in memory, no backup, info toast.
+    let dir = temp_config_dir("fram-m2-repair-");
+    let paths = Paths::from_config_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("create config dirs");
+    let cwd = std::env::current_dir().expect("current dir");
+    let (mut broken, _) = PersistedState::single_pane("proj", &cwd, &cwd);
+    broken.next_id = 1;
+    broken.active_workspace = Some(999);
+    let broken_json = serde_json::to_string(&broken).expect("serialize broken state");
+    std::fs::write(paths.state_file(), &broken_json).expect("write broken state");
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut client = TestClient::attach(&paths, 80, 24);
+    assert_eq!(client.view.state.active_workspace, Some(1));
+    assert!(client.view.state.next_id >= 4);
+    let toast = client.wait_toast(FRAME_TIMEOUT, "state repaired toast", |toast| {
+        toast.level == ToastLevel::Warn
+            && toast.message == i18n::t(Lang::En, "toast.state_repaired")
+    });
+    assert_eq!(toast.message, i18n::t(Lang::En, "toast.state_repaired"));
+    assert!(
+        !paths.state_file().with_file_name("state.json.bak").exists(),
+        "a repairable state must not be moved aside"
+    );
+    // The repaired state is persisted after the debounce.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    sleep_until(
+        deadline,
+        || {
+            read_saved_state(&paths)
+                .is_some_and(|state| state.next_id >= 4 && state.active_workspace == Some(1))
+        },
+        "repaired state.json to be written",
+    );
+    drop(client);
+    server.kill_hard();
 }

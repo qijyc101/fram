@@ -6,6 +6,7 @@
 //! replies for `fram ls`.
 
 pub mod core;
+pub mod persist;
 pub mod session;
 pub mod status;
 
@@ -19,9 +20,10 @@ use tracing_subscriber::EnvFilter;
 use crate::config::Config;
 use crate::i18n;
 use crate::model::PersistedState;
+use crate::model::persist as state_persist;
 use crate::paths::Paths;
 use crate::platform::{self, BindError};
-use crate::terminal::{self, PaneEvent, SpawnSpec};
+use crate::terminal::PaneEvent;
 
 pub use crate::terminal::{DEFAULT_COLS, DEFAULT_ROWS};
 
@@ -95,54 +97,34 @@ pub async fn run_server(paths: Paths) -> Result<(), String> {
         "fram server starting"
     );
 
-    let (workspace_name, workspace_path, cwd) = initial_location(config.language);
-    let (state, active_pane) = PersistedState::single_pane(&workspace_name, &workspace_path, &cwd);
-
-    let shell = platform::default_shell();
-    let configured = config.default_shell.trim();
-    let program = if configured.is_empty() {
-        shell.program
-    } else {
-        configured.to_string()
-    };
-    let spec = SpawnSpec {
-        pane: active_pane,
-        program: program.clone(),
-        args: shell.args,
-        cwd,
-    };
+    let fallback_cwd = current_dir_or_home();
+    let (mut state, state_warnings) =
+        state_persist::load_or_default(&paths.state_file(), fallback_cwd);
+    if state.workspaces.is_empty() {
+        // Defensive: `load_or_default` already substitutes a default state, but never start
+        // without a workspace.
+        let (workspace_name, workspace_path, cwd) = initial_location(config.language);
+        let (fresh, _pane) = PersistedState::single_pane(&workspace_name, &workspace_path, &cwd);
+        state = fresh;
+        tracing::warn!("loaded state had no workspaces; created a default workspace");
+    }
 
     let (core_tx, core_rx) = mpsc::channel::<core::ServerEvent>(EVENT_QUEUE_CAPACITY);
     // Pane threads use an unbounded channel (they must never block on a full queue); a
     // forwarder task moves those events into the bounded core queue, preserving their order.
     // New panes spawned later reuse the same sender stored in `ServerState`.
     let (pane_tx, mut pane_rx) = mpsc::unbounded_channel::<PaneEvent>();
-    let runtime = match terminal::spawn_pane(
-        spec,
-        (DEFAULT_COLS, DEFAULT_ROWS),
-        FIRST_GENERATION,
-        pane_tx.clone(),
-    ) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            tracing::error!(pane = active_pane, error = %error, program = %program, "failed to start initial shell");
-            return Err(error.to_string());
-        }
-    };
-    tracing::info!(pane = active_pane, pid = ?runtime.pid, program = %program, "initial shell started");
-
-    let mut runtime_map = BTreeMap::new();
-    runtime_map.insert(active_pane, runtime);
-    let server_state = core::ServerState::new(
+    let mut server_state = core::ServerState::new(
         paths.clone(),
         config,
         config_warning,
         state,
-        runtime_map,
-        FIRST_GENERATION.saturating_add(1),
+        BTreeMap::new(),
+        FIRST_GENERATION,
         core_tx.clone(),
         pane_tx,
     );
+    core::initialize_runtime(&mut server_state, state_warnings);
 
     let pane_forwarder = tokio::spawn({
         let tx = core_tx.clone();
@@ -183,16 +165,21 @@ pub async fn run_server(paths: Paths) -> Result<(), String> {
     }
 }
 
-/// Workspace name, workspace path and cwd of the initial pane: the current directory, or the
-/// home directory if the current directory cannot be determined.
-fn initial_location(lang: crate::config::Lang) -> (String, PathBuf, PathBuf) {
-    let dir = match std::env::current_dir() {
+/// The server's working directory, or the home directory (then `.`) as a fallback.
+fn current_dir_or_home() -> PathBuf {
+    match std::env::current_dir() {
         Ok(dir) => dir,
         Err(error) => {
             tracing::warn!(error = %error, "cannot determine current directory; using home");
             platform::home_dir().unwrap_or_else(|_| PathBuf::from("."))
         }
-    };
+    }
+}
+
+/// Workspace name, workspace path and cwd of the initial pane: the current directory, or the
+/// home directory if the current directory cannot be determined.
+fn initial_location(lang: crate::config::Lang) -> (String, PathBuf, PathBuf) {
+    let dir = current_dir_or_home();
     let name = dir
         .file_name()
         .and_then(|name| name.to_str())

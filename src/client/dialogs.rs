@@ -7,8 +7,14 @@ use crate::i18n;
 use crate::layout::display_width;
 use crate::model::{PaneId, TabId, WorkspaceId};
 
+use super::settings::{FIELD_COUNT, SettingsForm};
+
 /// Maximum dialog width in cells.
 pub const DIALOG_MAX_WIDTH: u16 = 60;
+/// Maximum width of the settings dialog in cells.
+pub const SETTINGS_MAX_WIDTH: u16 = 64;
+/// Width of the label column inside the settings dialog (fits the longest Russian label).
+pub const SETTINGS_LABEL_WIDTH: u16 = 30;
 
 /// A single-line text input with a byte-index cursor kept on a character boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -153,6 +159,7 @@ pub struct RenameDialog {
 pub enum DialogState {
     NewWorkspace(NewWorkspaceDialog),
     Rename(RenameDialog),
+    Settings(SettingsForm),
 }
 
 impl DialogState {
@@ -165,21 +172,24 @@ impl DialogState {
                 RenameTarget::Tab(_) => "dialog.rename_tab.title",
                 RenameTarget::Pane(_) => "dialog.rename_pane.title",
             },
+            DialogState::Settings(_) => "settings.title",
         }
     }
 
-    /// The input currently receiving typed characters.
-    pub fn active_input_mut(&mut self) -> &mut TextInput {
+    /// The text input currently receiving typed characters, if the active field is a text
+    /// input (the settings screen focuses toggles as well).
+    pub fn active_input_mut(&mut self) -> Option<&mut TextInput> {
         match self {
             DialogState::NewWorkspace(dialog) => {
                 let field = usize::from(dialog.active_field != 0);
                 if field == 0 {
-                    &mut dialog.path
+                    Some(&mut dialog.path)
                 } else {
-                    &mut dialog.name
+                    Some(&mut dialog.name)
                 }
             }
-            DialogState::Rename(dialog) => &mut dialog.input,
+            DialogState::Rename(dialog) => Some(&mut dialog.input),
+            DialogState::Settings(form) => form.active_text_mut(),
         }
     }
 
@@ -187,6 +197,7 @@ impl DialogState {
         match self {
             DialogState::NewWorkspace(dialog) => dialog.error = None,
             DialogState::Rename(dialog) => dialog.error = None,
+            DialogState::Settings(form) => form.clear_error(),
         }
     }
 
@@ -194,8 +205,20 @@ impl DialogState {
         match self {
             DialogState::NewWorkspace(dialog) => dialog.error.as_deref(),
             DialogState::Rename(dialog) => dialog.error.as_deref(),
+            DialogState::Settings(form) => form.error.as_ref().map(|(_, text)| text.as_str()),
         }
     }
+}
+
+/// Screen rectangles of the settings rows and buttons (shared by render and hit-testing).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SettingsLayout {
+    /// One full-width interior row per settings field, in [`FIELD_COUNT`] order.
+    pub rows: Vec<Rect>,
+    pub error: Option<Rect>,
+    pub hint: Rect,
+    pub save_button: Rect,
+    pub cancel_button: Rect,
 }
 
 /// Screen rectangles of an open dialog, shared by rendering and mouse hit-testing.
@@ -212,6 +235,7 @@ pub struct DialogLayout {
     pub hint: Rect,
     pub save: Rect,
     pub cancel: Rect,
+    pub settings: Option<SettingsLayout>,
 }
 
 fn row_rect(rect: Rect, offset: u16) -> Rect {
@@ -242,9 +266,14 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
                 4
             }
         }
+        DialogState::Settings(_) => (FIELD_COUNT as u16) + 2 + u16::from(has_error),
+    };
+    let max_dialog_width = match dialog {
+        DialogState::Settings(_) => SETTINGS_MAX_WIDTH,
+        _ => DIALOG_MAX_WIDTH,
     };
     let max_width = if cols > 2 {
-        DIALOG_MAX_WIDTH.min(cols - 2)
+        max_dialog_width.min(cols - 2)
     } else {
         cols
     };
@@ -304,9 +333,20 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
             layout.field_title = Some(row_rect(rect, offset));
             offset += 1;
         }
+        DialogState::Settings(_) => {
+            let mut settings = SettingsLayout::default();
+            for _ in 0..FIELD_COUNT {
+                settings.rows.push(row_rect(rect, offset));
+                offset += 1;
+            }
+            layout.settings = Some(settings);
+        }
     }
     if has_error {
         layout.error = Some(row_rect(rect, offset));
+        if let Some(settings) = &mut layout.settings {
+            settings.error = layout.error;
+        }
         offset += 1;
     }
     layout.hint = row_rect(rect, offset);
@@ -319,6 +359,11 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
         cancel_w,
         1,
     );
+    if let Some(settings) = &mut layout.settings {
+        settings.hint = layout.hint;
+        settings.save_button = layout.save;
+        settings.cancel_button = layout.cancel;
+    }
     layout
 }
 
@@ -501,7 +546,10 @@ mod tests {
     #[test]
     fn active_field_switches_input_targets() {
         let mut dialog = new_ws_dialog(None);
-        dialog.active_input_mut().insert_str("x");
+        dialog
+            .active_input_mut()
+            .expect("text input")
+            .insert_str("x");
         assert_eq!(dialog.error(), None);
         match &dialog {
             DialogState::NewWorkspace(ws) => {
@@ -514,10 +562,60 @@ mod tests {
         if let DialogState::NewWorkspace(ws) = &mut dialog {
             ws.active_field = 1;
         }
-        dialog.active_input_mut().insert_str("name");
+        dialog
+            .active_input_mut()
+            .expect("text input")
+            .insert_str("name");
         if let DialogState::NewWorkspace(ws) = &dialog {
             assert_eq!(ws.name.value, "name");
         }
         dialog.clear_error();
+    }
+
+    #[test]
+    fn settings_dialog_layout_places_all_rows_and_buttons_inside_the_box() {
+        use super::super::settings::{FIELD_COUNT, SettingsForm};
+        use crate::config::Config;
+
+        let dialog = DialogState::Settings(SettingsForm::from_config(&Config::default()));
+        let layout = dialog_layout(&dialog, Lang::En, (80, 24));
+        assert_eq!(layout.rect, Rect::new(8, 5, 64, 14));
+        let settings = layout.settings.expect("settings layout");
+        assert_eq!(settings.rows.len(), FIELD_COUNT);
+        for (index, row) in settings.rows.iter().enumerate() {
+            assert_eq!(row.x, layout.rect.x + 1);
+            assert_eq!(row.width, layout.rect.width - 2);
+            assert_eq!(row.y, layout.rect.y + 1 + index as u16);
+        }
+        let last_row = settings.rows[FIELD_COUNT - 1];
+        assert_eq!(layout.hint.y, last_row.y + 1);
+        assert_eq!(layout.save.y, last_row.y + 2);
+        assert_eq!(settings.save_button, layout.save);
+        assert_eq!(settings.cancel_button, layout.cancel);
+        assert!(layout.error.is_none());
+        assert_eq!(dialog.title_key(), "settings.title");
+
+        // With an error the box grows by one row and stays centered.
+        let mut form = SettingsForm::from_config(&Config::default());
+        form.error = Some((2, "bad".to_string()));
+        let errored = DialogState::Settings(form);
+        let with_error = dialog_layout(&errored, Lang::Ru, (80, 24));
+        assert_eq!(with_error.rect.height, layout.rect.height + 1);
+        let settings = with_error.settings.expect("settings layout");
+        assert!(settings.error.is_some());
+        assert_eq!(settings.error, with_error.error);
+        assert_eq!(
+            with_error.error.expect("error row").y,
+            settings.rows[FIELD_COUNT - 1].y + 1
+        );
+        assert_eq!(settings.rows.len(), FIELD_COUNT);
+        assert_eq!(with_error.hint.y, settings.rows[FIELD_COUNT - 1].y + 2);
+
+        // Small and tiny screens keep the box inside the screen.
+        let tiny = dialog_layout(&dialog, Lang::En, (30, 10));
+        assert!(tiny.rect.x + tiny.rect.width <= 30);
+        assert!(tiny.rect.y + tiny.rect.height <= 10);
+        let single = dialog_layout(&dialog, Lang::En, (1, 1));
+        assert_eq!(single.rect, Rect::new(0, 0, 1, 1));
     }
 }

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use super::ids::{FIRST_ID, IdGen, PaneId, TabId, WorkspaceId};
 use super::state::{
-    Axis, FloatingPane, Pane, PersistedState, RATIO_EVEN, RATIO_MAX, RATIO_MIN,
-    STATE_SCHEMA_VERSION, SplitNode, SplitPath, Tab, Workspace,
+    Axis, FLOATING_MIN_HEIGHT, FLOATING_MIN_WIDTH, FloatingPane, Pane, PersistedState, RATIO_EVEN,
+    RATIO_MAX, RATIO_MIN, STATE_SCHEMA_VERSION, SplitNode, SplitPath, Tab, Workspace,
 };
 
 /// Allocates a fresh global id from the persisted counter.
@@ -62,21 +62,19 @@ pub fn new_workspace(
     workspace_id
 }
 
-fn next_tab_id(ws: &Workspace) -> TabId {
-    ws.tabs
-        .iter()
-        .map(|tab| tab.id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1)
+/// Allocates a fresh global id from an explicit persisted counter.
+fn alloc_from(next_id: &mut u64) -> u64 {
+    let mut ids = IdGen::new(*next_id);
+    let id = ids.alloc();
+    *next_id = ids.peek();
+    id
 }
 
-/// Adds a new single-pane tab to `ws` and makes it the active tab.
+/// Adds a new single-pane tab with the globally allocated `id` to `ws` and makes it active.
 ///
-/// Tab ids are allocated per workspace (`max + 1`); commands address tabs of the active
-/// workspace only, so ids never need to be globally unique.
-pub fn new_tab(ws: &mut Workspace, title: Option<String>, first_pane: PaneId) -> TabId {
-    let id = next_tab_id(ws);
+/// Tab ids come from the shared persisted counter ([`alloc_id`]) so every tab id is unique
+/// across all workspaces of a state.
+pub fn new_tab(ws: &mut Workspace, id: TabId, title: Option<String>, first_pane: PaneId) -> TabId {
     let tab = build_tab(id, title, first_pane, ws.path.clone());
     ws.tabs.push(tab);
     ws.active_tab = Some(id);
@@ -394,6 +392,8 @@ pub fn validate_and_repair(state: &mut PersistedState) -> Vec<String> {
         }
     }
 
+    // Tab ids are globally unique across all workspaces.
+    let mut seen_tabs = BTreeSet::new();
     for ws_index in 0..state.workspaces.len() {
         let ws_id = state.workspaces[ws_index].id;
         let ws_path = state.workspaces[ws_index].path.clone();
@@ -409,36 +409,36 @@ pub fn validate_and_repair(state: &mut PersistedState) -> Vec<String> {
             state.workspaces[ws_index].active_tab = Some(tab_id);
         }
 
-        let mut seen_tabs = BTreeSet::new();
-        for tab_index in 0..state.workspaces[ws_index].tabs.len() {
-            let id = state.workspaces[ws_index].tabs[tab_index].id;
+        let ws = &mut state.workspaces[ws_index];
+        let mut ws_tabs = BTreeSet::new();
+        for tab_index in 0..ws.tabs.len() {
+            let id = ws.tabs[tab_index].id;
             if !seen_tabs.insert(id) {
-                let new_id = alloc_id(state);
+                let new_id = alloc_from(&mut state.next_id);
                 issues.push(format!(
                     "workspace {ws_id} has duplicate tab id {id}; reassigned to {new_id}"
                 ));
-                state.workspaces[ws_index].tabs[tab_index].id = new_id;
+                ws.tabs[tab_index].id = new_id;
                 seen_tabs.insert(new_id);
             }
+            ws_tabs.insert(ws.tabs[tab_index].id);
         }
 
-        match state.workspaces[ws_index].active_tab {
-            Some(id) if seen_tabs.contains(&id) => {}
+        match ws.active_tab {
+            Some(id) if ws_tabs.contains(&id) => {}
             other => {
-                let replacement = state.workspaces[ws_index].tabs.first().map(|tab| tab.id);
+                let replacement = ws.tabs.first().map(|tab| tab.id);
                 issues.push(format!(
                     "workspace {ws_id} active tab {other:?} does not exist; selected {replacement:?}"
                 ));
-                state.workspaces[ws_index].active_tab = replacement;
+                ws.active_tab = replacement;
             }
         }
 
-        for tab_index in 0..state.workspaces[ws_index].tabs.len() {
-            repair_tab(
-                &mut state.workspaces[ws_index].tabs[tab_index],
-                &ws_path,
-                &mut issues,
-            );
+        let next_id = &mut state.next_id;
+        let ws = &mut state.workspaces[ws_index];
+        for tab_index in 0..ws.tabs.len() {
+            repair_tab(&mut ws.tabs[tab_index], &ws_path, next_id, &mut issues);
         }
     }
 
@@ -455,7 +455,7 @@ pub fn validate_and_repair(state: &mut PersistedState) -> Vec<String> {
     issues
 }
 
-fn repair_tab(tab: &mut Tab, ws_path: &Path, issues: &mut Vec<String>) {
+fn repair_tab(tab: &mut Tab, ws_path: &Path, next_id: &mut u64, issues: &mut Vec<String>) {
     let tab_id = tab.id;
 
     // A pane cannot be both floating and tiled: the floating entry wins.
@@ -494,6 +494,17 @@ fn repair_tab(tab: &mut Tab, ws_path: &Path, issues: &mut Vec<String>) {
                 title: None,
             }
         });
+        let floating = &mut tab.floating[index];
+        if floating.w < FLOATING_MIN_WIDTH || floating.h < FLOATING_MIN_HEIGHT {
+            let w = floating.w.max(FLOATING_MIN_WIDTH);
+            let h = floating.h.max(FLOATING_MIN_HEIGHT);
+            issues.push(format!(
+                "floating pane {pane} in tab {tab_id} has size {}x{}; clamped to {w}x{h}",
+                floating.w, floating.h
+            ));
+            floating.w = w;
+            floating.h = h;
+        }
         index += 1;
     }
 
@@ -510,6 +521,25 @@ fn repair_tab(tab: &mut Tab, ws_path: &Path, issues: &mut Vec<String>) {
             "tab {tab_id} has orphaned pane metadata {pane}; removed"
         ));
         tab.panes.remove(&pane);
+    }
+
+    // A tab with no tiled and no floating panes gets a fresh pane so it can never render empty.
+    if tab.root == SplitNode::Empty && tab.floating.is_empty() {
+        let new_pane = alloc_from(next_id);
+        issues.push(format!(
+            "tab {tab_id} has no panes; created pane {new_pane}"
+        ));
+        tab.panes.insert(
+            new_pane,
+            Pane {
+                id: new_pane,
+                cwd: ws_path.to_path_buf(),
+                argv: Vec::new(),
+                title: None,
+            },
+        );
+        tab.root = SplitNode::leaf(new_pane);
+        tab.active_pane = Some(new_pane);
     }
 
     // Floating z-order: distinct and positive, preserving the relative order.
@@ -529,6 +559,8 @@ fn repair_tab(tab: &mut Tab, ws_path: &Path, issues: &mut Vec<String>) {
         }
     }
 
+    // A fresh pane created above is a valid focus target too.
+    let valid_panes: BTreeSet<PaneId> = tab.pane_ids().into_iter().collect();
     if let Some(active) = tab.active_pane
         && !valid_panes.contains(&active)
     {
@@ -679,12 +711,13 @@ mod tests {
     fn new_tab_adds_a_single_pane_tab_and_selects_it() {
         let (mut state, first, ws_id) = single_workspace();
         let second = alloc_id(&mut state);
+        let tab_id = alloc_id(&mut state);
         let ws = state
             .workspaces
             .iter_mut()
             .find(|w| w.id == ws_id)
             .expect("ws");
-        let tab_id = new_tab(ws, Some("logs".to_string()), second);
+        new_tab(ws, tab_id, Some("logs".to_string()), second);
 
         assert_ne!(tab_id, ws.tabs[0].id);
         assert_eq!(ws.active_tab, Some(tab_id));
@@ -702,14 +735,16 @@ mod tests {
         let (mut state, first, ws_id) = single_workspace();
         let pane2 = alloc_id(&mut state);
         let pane3 = alloc_id(&mut state);
+        let tab2_id = alloc_id(&mut state);
+        let tab3_id = alloc_id(&mut state);
         let (tab1, tab2, tab3) = {
             let ws = state
                 .workspaces
                 .iter_mut()
                 .find(|w| w.id == ws_id)
                 .expect("ws");
-            let tab2 = new_tab(ws, None, pane2);
-            let tab3 = new_tab(ws, None, pane3);
+            let tab2 = new_tab(ws, tab2_id, None, pane2);
+            let tab3 = new_tab(ws, tab3_id, None, pane3);
             (ws.tabs[0].id, tab2, tab3)
         };
 
@@ -738,13 +773,14 @@ mod tests {
     fn close_tab_keeps_active_when_closing_another_tab() {
         let (mut state, first, ws_id) = single_workspace();
         let pane2 = alloc_id(&mut state);
+        let tab2_id = alloc_id(&mut state);
         let (tab1, tab2) = {
             let ws = state
                 .workspaces
                 .iter_mut()
                 .find(|w| w.id == ws_id)
                 .expect("ws");
-            let tab2 = new_tab(ws, None, pane2);
+            let tab2 = new_tab(ws, tab2_id, None, pane2);
             (ws.tabs[0].id, tab2)
         };
         // tab2 is active now; close tab1 (inactive).
@@ -782,6 +818,7 @@ mod tests {
         let p2 = alloc_id(&mut state);
         let w2 = new_workspace(&mut state, "two".to_string(), PathBuf::from("/two"), p2);
         let p2t = alloc_id(&mut state);
+        let p2t_tab = alloc_id(&mut state);
         {
             let ws = state
                 .workspaces
@@ -789,7 +826,7 @@ mod tests {
                 .find(|w| w.id == w2)
                 .expect("w2");
             let t2 = ws.tabs[0].id;
-            new_tab(ws, None, p2t);
+            new_tab(ws, p2t_tab, None, p2t);
             let _ = t2;
             let pane = ws.tabs[0].panes.get_mut(&p2).expect("pane");
             pane.title = Some("x".to_string());
@@ -1292,5 +1329,87 @@ mod tests {
         assert_eq!(ws.active_tab, Some(ws.tabs[0].id));
         assert!(issues.iter().any(|i| i.contains("duplicate tab id")));
         assert!(issues.iter().any(|i| i.contains("active tab")));
+    }
+
+    #[test]
+    fn validate_dedupes_tab_ids_across_workspaces() {
+        let mut state = empty_state();
+        let p1 = alloc_id(&mut state);
+        let w1 = new_workspace(&mut state, "one".to_string(), PathBuf::from("/one"), p1);
+        let p2 = alloc_id(&mut state);
+        let w2 = new_workspace(&mut state, "two".to_string(), PathBuf::from("/two"), p2);
+        // Force two tabs in different workspaces to share an id.
+        let tab1 = state.workspaces[0].tabs[0].id;
+        {
+            let ws2 = state
+                .workspaces
+                .iter_mut()
+                .find(|ws| ws.id == w2)
+                .expect("ws2");
+            ws2.tabs[0].id = tab1;
+            ws2.active_tab = Some(tab1);
+        }
+        assert_eq!(state.workspaces[0].id, w1);
+
+        let issues = validate_and_repair(&mut state);
+
+        let second_tab = state.workspaces[1].tabs[0].id;
+        assert_ne!(second_tab, tab1);
+        assert_eq!(state.workspaces[1].active_tab, Some(second_tab));
+        assert!(issues.iter().any(|i| i.contains("duplicate tab id")));
+        assert!(validate_and_repair(&mut state.clone()).is_empty());
+    }
+
+    #[test]
+    fn validate_creates_fresh_pane_for_empty_tab() {
+        let (mut state, _first, _ws_id) = single_workspace();
+        let tab = &mut state.workspaces[0].tabs[0];
+        tab.root = SplitNode::Empty;
+        tab.floating.clear();
+        tab.panes.clear();
+        tab.active_pane = None;
+        let next_before = state.next_id;
+
+        let issues = validate_and_repair(&mut state);
+
+        let tab = &state.workspaces[0].tabs[0];
+        let pane = tab.active_pane.expect("fresh pane is focused");
+        assert!(pane >= next_before, "fresh pane id comes from next_id");
+        assert_eq!(tab.root, SplitNode::leaf(pane));
+        assert_eq!(tab.panes.len(), 1);
+        let meta = tab.panes.get(&pane).expect("pane metadata");
+        assert_eq!(meta.id, pane);
+        assert_eq!(meta.cwd, PathBuf::from("/work/proj"));
+        assert!(issues.iter().any(|i| i.contains("has no panes")));
+        assert!(state.next_id > pane);
+        assert!(validate_and_repair(&mut state.clone()).is_empty());
+    }
+
+    #[test]
+    fn validate_clamps_floating_geometry() {
+        let (mut state, first, _ws_id) = single_workspace();
+        {
+            let tab = &mut state.workspaces[0].tabs[0];
+            tab.floating.push(FloatingPane {
+                pane: first,
+                x: 2,
+                y: 3,
+                w: 0,
+                h: 1,
+                z: 1,
+            });
+        }
+
+        let issues = validate_and_repair(&mut state);
+
+        let tab = &state.workspaces[0].tabs[0];
+        assert_eq!(tab.root, SplitNode::Empty, "floating wins over tiled");
+        assert_eq!(tab.floating.len(), 1);
+        assert_eq!(tab.floating[0].w, FLOATING_MIN_WIDTH);
+        assert_eq!(tab.floating[0].h, FLOATING_MIN_HEIGHT);
+        assert_eq!(tab.floating[0].x, 2);
+        assert_eq!(tab.floating[0].y, 3);
+        assert!(issues.iter().any(|i| i.contains("clamped to 4x2")));
+        assert!(validate_and_repair(&mut state.clone()).is_empty());
     }
 }

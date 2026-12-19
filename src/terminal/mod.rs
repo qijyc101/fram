@@ -7,6 +7,7 @@
 //! [`extract`].
 
 pub mod extract;
+pub mod osc7;
 
 use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
@@ -258,6 +259,8 @@ pub struct PaneRuntime {
     pub last_offset: u32,
     pub osc_title: Option<String>,
     pub cwd: PathBuf,
+    /// Portable OSC 7 working-directory sniffer fed with every PTY output chunk.
+    pub osc7: osc7::Osc7Sniffer,
     pub exited: Option<ExitInfo>,
     /// Deadline of a pending synchronized update (DCS 2026), if any.
     pub sync_deadline: Option<Instant>,
@@ -546,6 +549,7 @@ pub fn spawn_pane(
         last_offset: 0,
         osc_title: None,
         cwd: spec.cwd,
+        osc7: osc7::Osc7Sniffer::new(),
         exited: None,
         sync_deadline: None,
         sync_scheduled: None,
