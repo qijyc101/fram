@@ -1,0 +1,165 @@
+//! Windows platform adapters.
+//!
+//! Interprocess uses named pipes (`\\.\pipe\fram-<user>`) for local sockets and `portable-pty`
+//! uses ConPTY. The single-instance lock is a session-local named mutex.
+
+use std::ffi::OsStr;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use interprocess::local_socket::tokio::Listener as TokioListener;
+use interprocess::local_socket::{
+    GenericNamespaced, ListenerOptions, Name, Stream as LocalSocketStream, ToNsName,
+};
+use portable_pty::ChildKiller;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, SetLastError,
+};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+
+use super::{BindError, SERVER_ARG, ShellSpec};
+use crate::paths::Paths;
+
+const PIPE_PREFIX: &str = r"\\.\pipe\fram-";
+const PIPE_NAME_PREFIX: &str = "fram-";
+const MUTEX_NAME_PREFIX: &str = r"Local\fram-server-";
+const PWSH: &str = "pwsh.exe";
+const POWERSHELL: &str = "powershell.exe";
+const CMD: &str = "cmd.exe";
+const NO_LOGO_ARG: &str = "-NoLogo";
+
+// CreateProcess creation flags:
+// DETACHED_PROCESS         0x0000_0008
+// CREATE_NEW_PROCESS_GROUP 0x0000_0200
+// CREATE_NO_WINDOW         0x0800_0000
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Holds the `Local\fram-server-<user>` mutex handle.
+#[derive(Debug)]
+pub struct InstanceLock {
+    handle: HANDLE,
+}
+
+// SAFETY: a Win32 mutex handle is a kernel object usable from any thread; ownership of the handle
+// is unique to this struct and it is closed exactly once in `Drop`.
+unsafe impl Send for InstanceLock {}
+unsafe impl Sync for InstanceLock {}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: the handle was returned by CreateMutexW and is closed only here.
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    OsStr::new(value)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn find_in_path(file_name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| dir.join(file_name).is_file())
+}
+
+pub fn default_shell() -> ShellSpec {
+    if find_in_path(PWSH) {
+        return ShellSpec {
+            program: PWSH.to_string(),
+            args: vec![NO_LOGO_ARG.to_string()],
+        };
+    }
+    if find_in_path(POWERSHELL) {
+        return ShellSpec {
+            program: POWERSHELL.to_string(),
+            args: vec![NO_LOGO_ARG.to_string()],
+        };
+    }
+    ShellSpec {
+        program: CMD.to_string(),
+        args: Vec::new(),
+    }
+}
+
+pub fn socket_display(_paths: &Paths) -> String {
+    format!("{PIPE_PREFIX}{}", crate::platform::username())
+}
+
+pub fn socket_address(_paths: &Paths) -> Result<Name<'static>, String> {
+    let name = format!("{PIPE_NAME_PREFIX}{}", crate::platform::username());
+    let display = name.clone();
+    name.to_ns_name::<GenericNamespaced>()
+        .map_err(|e| format!("invalid pipe name {display:?}: {e}"))
+}
+
+pub fn connect_sync(paths: &Paths) -> io::Result<LocalSocketStream> {
+    let name = socket_address(paths).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    interprocess::local_socket::traits::Stream::connect(name)
+}
+
+pub fn bind_server_listener(paths: &Paths) -> Result<(InstanceLock, TokioListener), BindError> {
+    paths.ensure_dirs().map_err(BindError::Io)?;
+
+    let mutex_name = format!("{MUTEX_NAME_PREFIX}{}", crate::platform::username());
+    let mutex_wide = wide(&mutex_name);
+    // SAFETY: `mutex_wide` is a NUL-terminated UTF-16 string that outlives the call.
+    let handle = unsafe {
+        SetLastError(0);
+        CreateMutexW(std::ptr::null(), 0, mutex_wide.as_ptr())
+    };
+    if handle.is_null() {
+        return Err(BindError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: GetLastError reads the calling thread's last error code set by CreateMutexW.
+    let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if already_exists {
+        // SAFETY: the mutex handle is valid and not owned by anybody else.
+        unsafe {
+            CloseHandle(handle);
+        }
+        return Err(BindError::AlreadyRunning);
+    }
+
+    let lock = InstanceLock { handle };
+    let name = socket_address(paths).map_err(BindError::Message)?;
+    match ListenerOptions::new().name(name).create_tokio() {
+        Ok(listener) => Ok((lock, listener)),
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => Err(BindError::AlreadyRunning),
+        Err(e) => Err(BindError::Io(e)),
+    }
+}
+
+pub fn spawn_detached_server(exe: &Path) -> io::Result<()> {
+    Command::new(exe)
+        .arg(SERVER_ARG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_child| ())
+}
+
+pub fn terminate_pane(killer: &mut dyn ChildKiller, _pid: Option<u32>) {
+    if let Err(e) = killer.kill() {
+        tracing::debug!(error = %e, "failed to kill pane process");
+    }
+}
+
+pub fn secure_dir(_path: &Path) -> io::Result<()> {
+    // Windows named pipes and per-user profile directories are already user-scoped.
+    Ok(())
+}

@@ -1,0 +1,585 @@
+//! Pane runtime: PTY process + alacritty terminal emulator.
+//!
+//! [`spawn_pane`] starts a shell inside a portable PTY, wires up reader/writer/waiter threads and
+//! creates a [`Term`](alacritty_terminal::term::Term) that consumes the PTY output. All
+//! asynchronous notifications (output, exit, title changes, terminal replies, clipboard) are
+//! delivered through one unbounded [`PaneEvent`] channel. Screen extraction lives in
+//! [`extract`].
+
+pub mod extract;
+
+use std::io::{ErrorKind, Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Processor, Rgb};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::model::PaneId;
+use crate::protocol::{CursorView, ExitInfo, PaneModes};
+
+/// Smallest supported terminal width in cells.
+pub const MIN_COLS: u16 = 2;
+/// Smallest supported terminal height in cells.
+pub const MIN_ROWS: u16 = 1;
+/// Initial width used before a client attaches.
+pub const DEFAULT_COLS: u16 = 80;
+/// Initial height used before a client attaches.
+pub const DEFAULT_ROWS: u16 = 24;
+
+const SCROLLBACK_LINES: usize = 10_000;
+const READ_BUFFER_BYTES: usize = 32 * 1024;
+const CELL_WIDTH_PX: u16 = 8;
+const CELL_HEIGHT_PX: u16 = 16;
+const TERM_NAME: &str = "xterm-256color";
+const COLORTERM_VALUE: &str = "truecolor";
+const TERM_PROGRAM_VALUE: &str = "fram";
+const FRAM_ENV_VALUE: &str = "1";
+
+static THREAD_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Terminal dimensions for alacritty's [`Dimensions`] trait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneSize {
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl Dimensions for PaneSize {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+/// Exit status of a pane's child process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitStatusInfo {
+    pub code: Option<u32>,
+    pub signal: Option<String>,
+}
+
+/// Everything a pane runtime reports back to the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneEvent {
+    /// Raw bytes read from the PTY.
+    Output {
+        pane: PaneId,
+        generation: u64,
+        bytes: Vec<u8>,
+    },
+    /// The child process exited.
+    Exited {
+        pane: PaneId,
+        generation: u64,
+        status: ExitStatusInfo,
+    },
+    /// Writing input to the PTY failed; the writer thread stopped.
+    WriteFailed {
+        pane: PaneId,
+        generation: u64,
+        message: String,
+    },
+    /// OSC title change (`None` when the title was reset).
+    Title {
+        pane: PaneId,
+        generation: u64,
+        title: Option<String>,
+    },
+    /// Bytes the terminal wants to send back to the PTY (device attributes, color replies, ...).
+    PtyWrite {
+        pane: PaneId,
+        generation: u64,
+        bytes: Vec<u8>,
+    },
+    /// OSC 52 clipboard store request.
+    ClipboardStore {
+        pane: PaneId,
+        generation: u64,
+        text: String,
+    },
+}
+
+/// alacritty event listener that forwards terminal events into the pane event channel.
+pub struct TermListener {
+    pane: PaneId,
+    generation: u64,
+    tx: UnboundedSender<PaneEvent>,
+    /// Shared `(cols, rows)` of the pane, updated on resize.
+    size_shared: Arc<Mutex<(u16, u16)>>,
+}
+
+impl TermListener {
+    fn emit(&self, event: PaneEvent) {
+        if let Err(e) = self.tx.send(event) {
+            tracing::debug!(pane = self.pane, error = %e, "pane event receiver is gone");
+        }
+    }
+
+    fn current_size(&self) -> (u16, u16) {
+        match self.size_shared.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+}
+
+impl EventListener for TermListener {
+    fn send_event(&self, event: TermEvent) {
+        match event {
+            TermEvent::Title(title) => {
+                self.emit(PaneEvent::Title {
+                    pane: self.pane,
+                    generation: self.generation,
+                    title: Some(title),
+                });
+            }
+            TermEvent::ResetTitle => {
+                self.emit(PaneEvent::Title {
+                    pane: self.pane,
+                    generation: self.generation,
+                    title: None,
+                });
+            }
+            TermEvent::PtyWrite(text) => {
+                self.emit(PaneEvent::PtyWrite {
+                    pane: self.pane,
+                    generation: self.generation,
+                    bytes: text.into_bytes(),
+                });
+            }
+            TermEvent::ClipboardStore(_, text) => {
+                self.emit(PaneEvent::ClipboardStore {
+                    pane: self.pane,
+                    generation: self.generation,
+                    text,
+                });
+            }
+            TermEvent::ColorRequest(index, formatter) => {
+                let rgb = default_rgb_for_request(index);
+                let reply = formatter(rgb);
+                self.emit(PaneEvent::PtyWrite {
+                    pane: self.pane,
+                    generation: self.generation,
+                    bytes: reply.into_bytes(),
+                });
+            }
+            TermEvent::TextAreaSizeRequest(formatter) => {
+                let (cols, rows) = self.current_size();
+                let reply = formatter(WindowSize {
+                    num_lines: rows,
+                    num_cols: cols,
+                    cell_width: CELL_WIDTH_PX,
+                    cell_height: CELL_HEIGHT_PX,
+                });
+                self.emit(PaneEvent::PtyWrite {
+                    pane: self.pane,
+                    generation: self.generation,
+                    bytes: reply.into_bytes(),
+                });
+            }
+            // Bell, Wakeup, cursor blinking, mouse cursor, clipboard load, exit: nothing to do.
+            _ => {}
+        }
+    }
+}
+
+fn default_rgb_for_request(index: usize) -> Rgb {
+    match index {
+        256 => extract::rgb_from_u32(extract::DEFAULT_FG),
+        257 => extract::rgb_from_u32(extract::DEFAULT_BG),
+        258 => extract::rgb_from_u32(extract::DEFAULT_CURSOR),
+        0..=255 => extract::rgb_from_u32(extract::xterm_256(index as u8)),
+        _ => extract::rgb_from_u32(extract::DEFAULT_FG),
+    }
+}
+
+/// Description of a pane process to spawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnSpec {
+    pub pane: PaneId,
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+}
+
+/// Errors returned by [`spawn_pane`].
+#[derive(Debug)]
+pub enum PaneError {
+    OpenPty(String),
+    Spawn(String),
+    Reader(String),
+    Writer(String),
+    Waiter(String),
+}
+
+impl std::fmt::Display for PaneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PaneError::OpenPty(e) => write!(f, "failed to open pty: {e}"),
+            PaneError::Spawn(e) => write!(f, "failed to spawn shell: {e}"),
+            PaneError::Reader(e) => write!(f, "failed to start pty reader: {e}"),
+            PaneError::Writer(e) => write!(f, "failed to start pty writer: {e}"),
+            PaneError::Waiter(e) => write!(f, "failed to start pty waiter: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for PaneError {}
+
+/// A running pane: child process, PTY handles and the terminal emulator.
+pub struct PaneRuntime {
+    pub pane: PaneId,
+    pub generation: u64,
+    pub term: Term<TermListener>,
+    pub parser: Processor,
+    pub master: Box<dyn MasterPty + Send>,
+    pub killer: Box<dyn ChildKiller + Send + Sync>,
+    pub pid: Option<u32>,
+    pub writer_tx: UnboundedSender<Vec<u8>>,
+    /// Current `(cols, rows)`.
+    pub size: (u16, u16),
+    pub sent_rev: u64,
+    pub last_cursor: CursorView,
+    pub last_modes: PaneModes,
+    pub last_offset: u32,
+    pub osc_title: Option<String>,
+    pub cwd: PathBuf,
+    pub exited: Option<ExitInfo>,
+    /// Deadline of a pending synchronized update (DCS 2026), if any.
+    pub sync_deadline: Option<Instant>,
+    /// Deadline for which a flush timer was already scheduled by the server.
+    pub sync_scheduled: Option<Instant>,
+    /// Set when a previously computed delta could not be queued; the next delta is forced full.
+    pub force_full: bool,
+    size_shared: Arc<Mutex<(u16, u16)>>,
+}
+
+impl PaneRuntime {
+    /// Queues input bytes for the PTY writer thread.
+    pub fn write_input(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Err(e) = self.writer_tx.send(bytes.to_vec()) {
+            tracing::warn!(pane = self.pane, error = %e, "pty writer is closed; input dropped");
+        }
+    }
+
+    /// Resizes both the terminal emulator and the PTY.
+    ///
+    /// Returns `Ok(true)` when the size actually changed.
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<bool, String> {
+        let cols = cols.max(MIN_COLS);
+        let rows = rows.max(MIN_ROWS);
+        if (cols, rows) == self.size {
+            return Ok(false);
+        }
+
+        // Resize the PTY first so that a PTY failure leaves the cached size and the emulator
+        // grid consistent.
+        self.master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| format!("pty resize failed: {e}"))?;
+        self.term.resize(PaneSize {
+            cols: cols as usize,
+            rows: rows as usize,
+        });
+        self.size = (cols, rows);
+        match self.size_shared.lock() {
+            Ok(mut guard) => *guard = (cols, rows),
+            Err(poisoned) => *poisoned.into_inner() = (cols, rows),
+        }
+        Ok(true)
+    }
+
+    /// Feeds PTY output into the terminal emulator.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.parser.advance(&mut self.term, bytes);
+        self.sync_deadline = if self.parser.sync_bytes_count() > 0 {
+            self.parser.sync_timeout().sync_timeout()
+        } else {
+            None
+        };
+    }
+
+    /// Returns and clears the pending synchronized-update deadline.
+    pub fn take_sync_deadline(&mut self) -> Option<Instant> {
+        self.sync_deadline.take()
+    }
+
+    /// Returns `true` while a synchronized update (DEC 2026) is buffering output.
+    pub fn sync_pending(&self) -> bool {
+        self.parser.sync_bytes_count() > 0
+    }
+
+    /// Ends a pending synchronized update, applying all buffered bytes.
+    pub fn flush_sync(&mut self) {
+        if self.parser.sync_bytes_count() > 0 {
+            self.parser.stop_sync(&mut self.term);
+        }
+        self.sync_deadline = None;
+        self.sync_scheduled = None;
+    }
+
+    /// Whether the application enabled application cursor keys (DECCKM).
+    pub fn app_cursor(&self) -> bool {
+        self.term.mode().contains(TermMode::APP_CURSOR)
+    }
+
+    /// Whether the application enabled bracketed paste mode (DECSET 2004).
+    pub fn bracketed_paste(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// Whether the application asked for focus in/out events (DECSET 1004).
+    pub fn focus_events(&self) -> bool {
+        self.term.mode().contains(TermMode::FOCUS_IN_OUT)
+    }
+}
+
+/// Spawns a pane: opens a PTY, starts `spec.program`, and creates the terminal emulator.
+pub fn spawn_pane(
+    spec: SpawnSpec,
+    size: (u16, u16),
+    generation: u64,
+    tx: UnboundedSender<PaneEvent>,
+) -> Result<PaneRuntime, PaneError> {
+    let cols = size.0.max(MIN_COLS);
+    let rows = size.1.max(MIN_ROWS);
+    let pty_size = PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(pty_size)
+        .map_err(|e| PaneError::OpenPty(e.to_string()))?;
+
+    let mut command = CommandBuilder::new(spec.program.as_str());
+    for arg in &spec.args {
+        command.arg(arg.as_str());
+    }
+    command.cwd(&spec.cwd);
+    command.env("TERM", TERM_NAME);
+    command.env("COLORTERM", COLORTERM_VALUE);
+    command.env("TERM_PROGRAM", TERM_PROGRAM_VALUE);
+    command.env("FRAM", FRAM_ENV_VALUE);
+
+    let mut child = pair
+        .slave
+        .spawn_command(command)
+        .map_err(|e| PaneError::Spawn(e.to_string()))?;
+    // Closing the slave side makes the reader observe EOF once the child exits.
+    drop(pair.slave);
+
+    let pid = child.process_id();
+    let killer = child.clone_killer();
+    let mut reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|e| PaneError::Reader(e.to_string()))?;
+    let mut writer = pair
+        .master
+        .take_writer()
+        .map_err(|e| PaneError::Writer(e.to_string()))?;
+
+    let pane = spec.pane;
+
+    // Reader thread: PTY output -> PaneEvent::Output.
+    let reader_tx = tx.clone();
+    let reader_name = thread_name("pty-read", pane);
+    std::thread::Builder::new()
+        .name(reader_name)
+        .spawn(move || {
+            let mut buf = vec![0u8; READ_BUFFER_BYTES];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let bytes = buf[..n].to_vec();
+                        if reader_tx
+                            .send(PaneEvent::Output {
+                                pane,
+                                generation,
+                                bytes,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        tracing::debug!(pane, error = %e, "pty read ended");
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|e| PaneError::Reader(e.to_string()))?;
+
+    // Writer thread: channel -> PTY input.
+    let (writer_tx, mut writer_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let writer_events = tx.clone();
+    let writer_name = thread_name("pty-write", pane);
+    std::thread::Builder::new()
+        .name(writer_name)
+        .spawn(move || {
+            while let Some(bytes) = writer_rx.blocking_recv() {
+                let result = writer.write_all(&bytes).and_then(|()| writer.flush());
+                if let Err(e) = result {
+                    let _ = writer_events.send(PaneEvent::WriteFailed {
+                        pane,
+                        generation,
+                        message: e.to_string(),
+                    });
+                    break;
+                }
+            }
+        })
+        .map_err(|e| PaneError::Writer(e.to_string()))?;
+
+    // Waiter thread: child exit -> PaneEvent::Exited.
+    let waiter_tx = tx.clone();
+    let waiter_name = thread_name("pty-wait", pane);
+    std::thread::Builder::new()
+        .name(waiter_name)
+        .spawn(move || {
+            let status = match child.wait() {
+                Ok(status) => ExitStatusInfo {
+                    code: Some(status.exit_code()),
+                    signal: status.signal().map(str::to_owned),
+                },
+                Err(e) => {
+                    tracing::warn!(pane, error = %e, "failed to wait for pane shell");
+                    ExitStatusInfo {
+                        code: None,
+                        signal: None,
+                    }
+                }
+            };
+            let _ = waiter_tx.send(PaneEvent::Exited {
+                pane,
+                generation,
+                status,
+            });
+        })
+        .map_err(|e| PaneError::Waiter(e.to_string()))?;
+
+    let size_shared = Arc::new(Mutex::new((cols, rows)));
+    let listener = TermListener {
+        pane,
+        generation,
+        tx: tx.clone(),
+        size_shared: Arc::clone(&size_shared),
+    };
+    let term_config = TermConfig {
+        scrolling_history: SCROLLBACK_LINES,
+        ..TermConfig::default()
+    };
+    let term = Term::new(
+        term_config,
+        &PaneSize {
+            cols: cols as usize,
+            rows: rows as usize,
+        },
+        listener,
+    );
+    let parser = Processor::new();
+
+    let runtime = PaneRuntime {
+        pane,
+        generation,
+        term,
+        parser,
+        master: pair.master,
+        killer,
+        pid,
+        writer_tx,
+        size: (cols, rows),
+        sent_rev: 0,
+        last_cursor: CursorView::default(),
+        last_modes: PaneModes::default(),
+        last_offset: 0,
+        osc_title: None,
+        cwd: spec.cwd,
+        exited: None,
+        sync_deadline: None,
+        sync_scheduled: None,
+        force_full: false,
+        size_shared,
+    };
+
+    Ok(runtime)
+}
+
+fn thread_name(prefix: &str, pane: PaneId) -> String {
+    let unique = THREAD_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("fram-{prefix}-{pane}-{unique}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_size_reports_viewport_dimensions() {
+        let size = PaneSize { cols: 80, rows: 24 };
+
+        assert_eq!(size.columns(), 80);
+        assert_eq!(size.screen_lines(), 24);
+        assert_eq!(size.total_lines(), 24);
+        assert_eq!(size.history_size(), 0);
+    }
+
+    #[test]
+    fn default_color_requests_resolve_to_rgb() {
+        assert_eq!(default_rgb_for_request(0), Rgb { r: 0, g: 0, b: 0 });
+        assert_eq!(
+            default_rgb_for_request(256),
+            extract::rgb_from_u32(extract::DEFAULT_FG)
+        );
+        assert_eq!(
+            default_rgb_for_request(257),
+            extract::rgb_from_u32(extract::DEFAULT_BG)
+        );
+        assert_eq!(
+            default_rgb_for_request(258),
+            extract::rgb_from_u32(extract::DEFAULT_CURSOR)
+        );
+        assert_eq!(
+            default_rgb_for_request(9999),
+            extract::rgb_from_u32(extract::DEFAULT_FG)
+        );
+    }
+
+    #[test]
+    fn spawn_errors_display_with_context() {
+        let message = PaneError::Spawn("boom".to_string()).to_string();
+
+        assert!(message.contains("spawn"));
+        assert!(message.contains("boom"));
+    }
+}

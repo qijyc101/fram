@@ -1,0 +1,79 @@
+//! Terminal setup and teardown for the TUI client.
+
+use std::io;
+
+use crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture,
+};
+use crossterm::execute;
+use ratatui::DefaultTerminal;
+
+/// Owns the raw-mode terminal and restores it on drop (and explicitly via [`finish`]).
+///
+/// Entering enables raw mode, the alternate screen, a panic hook that restores the terminal
+/// (installed by `ratatui::try_init`), mouse capture, bracketed paste and focus events.
+///
+/// [`finish`]: TerminalGuard::finish
+pub struct TerminalGuard {
+    terminal: DefaultTerminal,
+    active: bool,
+}
+
+impl TerminalGuard {
+    pub fn enter() -> Result<TerminalGuard, String> {
+        let terminal =
+            ratatui::try_init().map_err(|e| format!("failed to initialize terminal: {e}"))?;
+        let mut guard = TerminalGuard {
+            terminal,
+            active: true,
+        };
+        if let Err(error) = enable_capture_modes() {
+            guard.finish();
+            return Err(format!("failed to enable terminal capture modes: {error}"));
+        }
+        Ok(guard)
+    }
+
+    pub fn terminal_mut(&mut self) -> &mut DefaultTerminal {
+        &mut self.terminal
+    }
+
+    /// Restores the terminal state. Safe to call multiple times.
+    pub fn finish(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Err(error) = disable_capture_modes() {
+            tracing::warn!(error = %error, "failed to disable terminal capture modes");
+        }
+        if let Err(error) = ratatui::try_restore() {
+            tracing::warn!(error = %error, "failed to restore the terminal");
+        }
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn enable_capture_modes() -> io::Result<()> {
+    execute!(
+        io::stdout(),
+        EnableMouseCapture,
+        EnableBracketedPaste,
+        EnableFocusChange
+    )
+}
+
+fn disable_capture_modes() -> io::Result<()> {
+    execute!(
+        io::stdout(),
+        DisableFocusChange,
+        DisableBracketedPaste,
+        DisableMouseCapture
+    )
+}

@@ -1,0 +1,43 @@
+[package]
+name = "fram"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Cross-platform terminal multiplexer with a background server and TUI client"
+default-run = "fram"
+
+[lib]
+name = "fram"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fram"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "sync", "time", "signal", "io-util", "process", "macros"] }
+interprocess = { version = "2.4", features = ["tokio"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+portable-pty = "0.9"
+alacritty_terminal = { version = "0.26", default-features = false }
+ratatui = { version = "0.30", features = ["crossterm_0_29"] }
+crossterm = "0.29"
+clap = { version = "4.6", features = ["derive"] }
+directories = "6.0"
+toml = "1.2"
+toml_edit = "0.25"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+unicode-width = "0.2"
+unicode-segmentation = "1.14"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = "3"

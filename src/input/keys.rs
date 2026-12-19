@@ -1,0 +1,651 @@
+//! Key event translation (crossterm → wire chord) and xterm key encoding.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::protocol::{KeyChord, KeyCodeDto, Mods};
+
+const ESC: u8 = 0x1b;
+const BACKSPACE_DEL: u8 = 0x7f;
+const BACKSPACE_BS: u8 = 0x08;
+
+/// Converts a crossterm key event into the protocol chord.
+///
+/// The character carried by `KeyCode::Char` is kept exactly as reported by the terminal (so
+/// Shift+a arrives as `Char('A')` with the Shift modifier).
+pub fn key_event_to_chord(event: &KeyEvent) -> KeyChord {
+    let code = match event.code {
+        KeyCode::Char(c) => KeyCodeDto::Char(c),
+        KeyCode::Enter => KeyCodeDto::Enter,
+        KeyCode::Tab => KeyCodeDto::Tab,
+        KeyCode::BackTab => KeyCodeDto::BackTab,
+        KeyCode::Backspace => KeyCodeDto::Backspace,
+        KeyCode::Esc => KeyCodeDto::Esc,
+        KeyCode::Delete => KeyCodeDto::Delete,
+        KeyCode::Insert => KeyCodeDto::Insert,
+        KeyCode::Up => KeyCodeDto::Up,
+        KeyCode::Down => KeyCodeDto::Down,
+        KeyCode::Left => KeyCodeDto::Left,
+        KeyCode::Right => KeyCodeDto::Right,
+        KeyCode::Home => KeyCodeDto::Home,
+        KeyCode::End => KeyCodeDto::End,
+        KeyCode::PageUp => KeyCodeDto::PageUp,
+        KeyCode::PageDown => KeyCodeDto::PageDown,
+        KeyCode::F(number) => KeyCodeDto::F(number),
+        _ => KeyCodeDto::Unknown,
+    };
+
+    let mods = Mods {
+        shift: event.modifiers.contains(KeyModifiers::SHIFT),
+        ctrl: event.modifiers.contains(KeyModifiers::CONTROL),
+        alt: event.modifiers.contains(KeyModifiers::ALT),
+        super_key: event.modifiers.contains(KeyModifiers::SUPER),
+    };
+
+    KeyChord { code, mods }
+}
+
+/// Encodes a key chord into the byte sequence an xterm-compatible application expects.
+///
+/// `app_cursor` selects SS3 cursor keys (`ESC O A`) instead of CSI (`ESC [ A`) for unmodified
+/// cursor/Home/End keys. Returns `None` for keys that cannot be encoded (`Unknown`, unsupported
+/// Ctrl+symbol combinations, function keys outside `F1..=F12`).
+pub fn encode_key(chord: &KeyChord, app_cursor: bool) -> Option<Vec<u8>> {
+    let mods = chord.mods;
+    let modified = has_modifiers(&mods);
+    let param = modifier_param(&mods);
+    let mut out = Vec::new();
+
+    match &chord.code {
+        KeyCodeDto::Unknown => None,
+        KeyCodeDto::Char(c) => {
+            if mods.ctrl {
+                let byte = control_byte(*c)?;
+                if mods.alt {
+                    out.push(ESC);
+                }
+                out.push(byte);
+                return Some(out);
+            }
+            if mods.alt {
+                out.push(ESC);
+            }
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            Some(out)
+        }
+        KeyCodeDto::Enter => {
+            if mods.alt {
+                out.push(ESC);
+            }
+            out.push(b'\r');
+            Some(out)
+        }
+        KeyCodeDto::Tab => {
+            if mods.alt {
+                out.push(ESC);
+            }
+            out.push(b'\t');
+            Some(out)
+        }
+        KeyCodeDto::BackTab => {
+            out.extend_from_slice(b"\x1b[Z");
+            Some(out)
+        }
+        KeyCodeDto::Backspace => {
+            if mods.alt {
+                out.push(ESC);
+            }
+            out.push(if mods.ctrl {
+                BACKSPACE_BS
+            } else {
+                BACKSPACE_DEL
+            });
+            Some(out)
+        }
+        KeyCodeDto::Esc => {
+            if mods.alt {
+                out.push(ESC);
+            }
+            out.push(ESC);
+            Some(out)
+        }
+        KeyCodeDto::Up => Some(cursor_key(b'A', app_cursor, modified, param)),
+        KeyCodeDto::Down => Some(cursor_key(b'B', app_cursor, modified, param)),
+        KeyCodeDto::Right => Some(cursor_key(b'C', app_cursor, modified, param)),
+        KeyCodeDto::Left => Some(cursor_key(b'D', app_cursor, modified, param)),
+        KeyCodeDto::Home => Some(home_end_key(b'H', app_cursor, modified, param)),
+        KeyCodeDto::End => Some(home_end_key(b'F', app_cursor, modified, param)),
+        KeyCodeDto::Insert => Some(tilde_key(2, modified, param)),
+        KeyCodeDto::Delete => Some(tilde_key(3, modified, param)),
+        KeyCodeDto::PageUp => Some(tilde_key(5, modified, param)),
+        KeyCodeDto::PageDown => Some(tilde_key(6, modified, param)),
+        KeyCodeDto::F(number) => encode_function_key(*number, modified, param),
+    }
+}
+
+fn encode_function_key(number: u8, modified: bool, param: u8) -> Option<Vec<u8>> {
+    if (1..=4).contains(&number) {
+        let final_byte = b'P' + (number - 1);
+        let mut out = Vec::with_capacity(8);
+        if modified {
+            out.extend_from_slice(b"\x1b[1;");
+            out.extend_from_slice(param.to_string().as_bytes());
+            out.push(final_byte);
+        } else {
+            out.extend_from_slice(b"\x1bO");
+            out.push(final_byte);
+        }
+        return Some(out);
+    }
+
+    let code: u8 = match number {
+        5 => 15,
+        6 => 17,
+        7 => 18,
+        8 => 19,
+        9 => 20,
+        10 => 21,
+        11 => 23,
+        12 => 24,
+        _ => return None,
+    };
+    Some(tilde_key(code, modified, param))
+}
+
+fn cursor_key(final_byte: u8, app_cursor: bool, modified: bool, param: u8) -> Vec<u8> {
+    if !modified {
+        let mut out = vec![ESC];
+        out.push(if app_cursor { b'O' } else { b'[' });
+        out.push(final_byte);
+        return out;
+    }
+    csi_param_key(1, param, final_byte)
+}
+
+fn home_end_key(final_byte: u8, app_cursor: bool, modified: bool, param: u8) -> Vec<u8> {
+    if !modified {
+        let mut out = vec![ESC];
+        out.push(if app_cursor { b'O' } else { b'[' });
+        out.push(final_byte);
+        return out;
+    }
+    csi_param_key(1, param, final_byte)
+}
+
+fn tilde_key(code: u8, modified: bool, param: u8) -> Vec<u8> {
+    if !modified {
+        format!("\x1b[{code}~").into_bytes()
+    } else {
+        format!("\x1b[{code};{param}~").into_bytes()
+    }
+}
+
+fn csi_param_key(code: u8, param: u8, final_byte: u8) -> Vec<u8> {
+    let mut out = format!("\x1b[{code};{param}").into_bytes();
+    out.push(final_byte);
+    out
+}
+
+fn has_modifiers(mods: &Mods) -> bool {
+    mods.shift || mods.alt || mods.ctrl || mods.super_key
+}
+
+/// xterm modifier parameter: `1 + Shift(1) + Alt(2) + Ctrl(4) + Super(8)`.
+fn modifier_param(mods: &Mods) -> u8 {
+    1 + u8::from(mods.shift)
+        + 2 * u8::from(mods.alt)
+        + 4 * u8::from(mods.ctrl)
+        + 8 * u8::from(mods.super_key)
+}
+
+fn control_byte(c: char) -> Option<u8> {
+    match c {
+        'a'..='z' => Some((c as u8) - b'a' + 1),
+        'A'..='Z' => Some((c as u8) - b'A' + 1),
+        '@' | ' ' | '2' => Some(0x00),
+        '[' | '3' => Some(0x1b),
+        '\\' | '4' => Some(0x1c),
+        ']' | '5' => Some(0x1d),
+        '^' | '6' => Some(0x1e),
+        '_' | '7' => Some(0x1f),
+        '?' => Some(0x7f),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chord(code: KeyCodeDto, shift: bool, ctrl: bool, alt: bool) -> KeyChord {
+        KeyChord {
+            code,
+            mods: Mods {
+                shift,
+                ctrl,
+                alt,
+                super_key: false,
+            },
+        }
+    }
+
+    fn plain(code: KeyCodeDto) -> KeyChord {
+        chord(code, false, false, false)
+    }
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn encodes_characters() {
+        let cases: &[(KeyChord, Option<&[u8]>)] = &[
+            (plain(KeyCodeDto::Char('a')), Some(b"a")),
+            (chord(KeyCodeDto::Char('A'), true, false, false), Some(b"A")),
+            (plain(KeyCodeDto::Char('1')), Some(b"1")),
+            (plain(KeyCodeDto::Char(',')), Some(b",")),
+            (plain(KeyCodeDto::Char('é')), Some("é".as_bytes())),
+            (plain(KeyCodeDto::Char('中')), Some("中".as_bytes())),
+            (
+                chord(KeyCodeDto::Char('a'), false, true, false),
+                Some(&[0x01]),
+            ),
+            (
+                chord(KeyCodeDto::Char('c'), false, true, false),
+                Some(&[0x03]),
+            ),
+            (
+                chord(KeyCodeDto::Char('z'), false, true, false),
+                Some(&[0x1a]),
+            ),
+            (
+                chord(KeyCodeDto::Char('A'), false, true, false),
+                Some(&[0x01]),
+            ),
+            (
+                chord(KeyCodeDto::Char('Z'), true, true, false),
+                Some(&[0x1a]),
+            ),
+            (
+                chord(KeyCodeDto::Char('@'), false, true, false),
+                Some(&[0x00]),
+            ),
+            (
+                chord(KeyCodeDto::Char(' '), false, true, false),
+                Some(&[0x00]),
+            ),
+            (
+                chord(KeyCodeDto::Char('2'), false, true, false),
+                Some(&[0x00]),
+            ),
+            (
+                chord(KeyCodeDto::Char('3'), false, true, false),
+                Some(&[0x1b]),
+            ),
+            (
+                chord(KeyCodeDto::Char('4'), false, true, false),
+                Some(&[0x1c]),
+            ),
+            (
+                chord(KeyCodeDto::Char('5'), false, true, false),
+                Some(&[0x1d]),
+            ),
+            (
+                chord(KeyCodeDto::Char('6'), false, true, false),
+                Some(&[0x1e]),
+            ),
+            (
+                chord(KeyCodeDto::Char('7'), false, true, false),
+                Some(&[0x1f]),
+            ),
+            (
+                chord(KeyCodeDto::Char('['), false, true, false),
+                Some(&[0x1b]),
+            ),
+            (
+                chord(KeyCodeDto::Char('\\'), false, true, false),
+                Some(&[0x1c]),
+            ),
+            (
+                chord(KeyCodeDto::Char(']'), false, true, false),
+                Some(&[0x1d]),
+            ),
+            (
+                chord(KeyCodeDto::Char('^'), false, true, false),
+                Some(&[0x1e]),
+            ),
+            (
+                chord(KeyCodeDto::Char('_'), false, true, false),
+                Some(&[0x1f]),
+            ),
+            (
+                chord(KeyCodeDto::Char('?'), false, true, false),
+                Some(&[0x7f]),
+            ),
+            (chord(KeyCodeDto::Char('1'), false, true, false), None),
+            (chord(KeyCodeDto::Char('0'), false, true, false), None),
+            (chord(KeyCodeDto::Char('8'), false, true, false), None),
+            (chord(KeyCodeDto::Char('.'), false, true, false), None),
+            (
+                chord(KeyCodeDto::Char('a'), false, false, true),
+                Some(b"\x1ba"),
+            ),
+            (
+                chord(KeyCodeDto::Char('a'), false, true, true),
+                Some(&[0x1b, 0x01]),
+            ),
+            (
+                chord(KeyCodeDto::Char('é'), false, false, true),
+                Some("\x1bé".as_bytes()),
+            ),
+            (
+                KeyChord {
+                    code: KeyCodeDto::Char('a'),
+                    mods: Mods {
+                        super_key: true,
+                        ..Mods::default()
+                    },
+                },
+                Some(b"a"),
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(
+                encode_key(input, false).as_deref(),
+                *expected,
+                "chord {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn encodes_control_keys() {
+        let cases: &[(KeyChord, Option<&[u8]>)] = &[
+            (plain(KeyCodeDto::Enter), Some(b"\r")),
+            (
+                chord(KeyCodeDto::Enter, false, false, true),
+                Some(b"\x1b\r"),
+            ),
+            (plain(KeyCodeDto::Tab), Some(b"\t")),
+            (chord(KeyCodeDto::Tab, false, false, true), Some(b"\x1b\t")),
+            (plain(KeyCodeDto::BackTab), Some(b"\x1b[Z")),
+            (
+                chord(KeyCodeDto::BackTab, true, false, false),
+                Some(b"\x1b[Z"),
+            ),
+            (plain(KeyCodeDto::Backspace), Some(&[0x7f])),
+            (
+                chord(KeyCodeDto::Backspace, false, false, true),
+                Some(&[0x1b, 0x7f]),
+            ),
+            (
+                chord(KeyCodeDto::Backspace, false, true, false),
+                Some(&[0x08]),
+            ),
+            (
+                chord(KeyCodeDto::Backspace, false, true, true),
+                Some(&[0x1b, 0x08]),
+            ),
+            (plain(KeyCodeDto::Esc), Some(&[0x1b])),
+            (
+                chord(KeyCodeDto::Esc, false, false, true),
+                Some(&[0x1b, 0x1b]),
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(
+                encode_key(input, false).as_deref(),
+                *expected,
+                "chord {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn encodes_arrow_keys() {
+        let cases: &[(KeyChord, bool, &[u8])] = &[
+            (plain(KeyCodeDto::Up), false, b"\x1b[A"),
+            (plain(KeyCodeDto::Up), true, b"\x1bOA"),
+            (plain(KeyCodeDto::Down), false, b"\x1b[B"),
+            (plain(KeyCodeDto::Down), true, b"\x1bOB"),
+            (plain(KeyCodeDto::Right), false, b"\x1b[C"),
+            (plain(KeyCodeDto::Right), true, b"\x1bOC"),
+            (plain(KeyCodeDto::Left), false, b"\x1b[D"),
+            (plain(KeyCodeDto::Left), true, b"\x1bOD"),
+            (
+                chord(KeyCodeDto::Up, true, false, false),
+                false,
+                b"\x1b[1;2A",
+            ),
+            (
+                chord(KeyCodeDto::Up, false, false, true),
+                false,
+                b"\x1b[1;3A",
+            ),
+            (
+                chord(KeyCodeDto::Up, false, true, false),
+                false,
+                b"\x1b[1;5A",
+            ),
+            (
+                chord(KeyCodeDto::Up, true, true, false),
+                false,
+                b"\x1b[1;6A",
+            ),
+            (
+                chord(KeyCodeDto::Up, false, true, true),
+                false,
+                b"\x1b[1;7A",
+            ),
+            (chord(KeyCodeDto::Up, true, true, true), false, b"\x1b[1;8A"),
+            (
+                chord(KeyCodeDto::Up, true, false, false),
+                true,
+                b"\x1b[1;2A",
+            ),
+            (
+                chord(KeyCodeDto::Down, false, true, false),
+                false,
+                b"\x1b[1;5B",
+            ),
+            (
+                chord(KeyCodeDto::Right, false, false, true),
+                false,
+                b"\x1b[1;3C",
+            ),
+            (
+                chord(KeyCodeDto::Left, false, false, true),
+                false,
+                b"\x1b[1;3D",
+            ),
+            (
+                chord(KeyCodeDto::Left, false, true, false),
+                true,
+                b"\x1b[1;5D",
+            ),
+        ];
+
+        for (input, app_cursor, expected) in cases {
+            assert_eq!(
+                encode_key(input, *app_cursor).as_deref(),
+                Some(*expected),
+                "chord {input:?} app_cursor={app_cursor}"
+            );
+        }
+    }
+
+    #[test]
+    fn encodes_home_end_and_tilde_keys() {
+        let cases: &[(KeyChord, bool, &[u8])] = &[
+            (plain(KeyCodeDto::Home), false, b"\x1b[H"),
+            (plain(KeyCodeDto::Home), true, b"\x1bOH"),
+            (plain(KeyCodeDto::End), false, b"\x1b[F"),
+            (plain(KeyCodeDto::End), true, b"\x1bOF"),
+            (
+                chord(KeyCodeDto::Home, false, true, false),
+                false,
+                b"\x1b[1;5H",
+            ),
+            (
+                chord(KeyCodeDto::End, false, false, true),
+                true,
+                b"\x1b[1;3F",
+            ),
+            (plain(KeyCodeDto::Insert), false, b"\x1b[2~"),
+            (plain(KeyCodeDto::Delete), false, b"\x1b[3~"),
+            (plain(KeyCodeDto::PageUp), false, b"\x1b[5~"),
+            (plain(KeyCodeDto::PageDown), false, b"\x1b[6~"),
+            (
+                chord(KeyCodeDto::Delete, false, true, false),
+                false,
+                b"\x1b[3;5~",
+            ),
+            (
+                chord(KeyCodeDto::PageUp, true, false, false),
+                false,
+                b"\x1b[5;2~",
+            ),
+            (
+                chord(KeyCodeDto::Insert, false, false, true),
+                true,
+                b"\x1b[2;3~",
+            ),
+            (
+                chord(KeyCodeDto::PageDown, false, true, true),
+                false,
+                b"\x1b[6;7~",
+            ),
+        ];
+
+        for (input, app_cursor, expected) in cases {
+            assert_eq!(
+                encode_key(input, *app_cursor).as_deref(),
+                Some(*expected),
+                "chord {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn encodes_function_keys() {
+        let cases: &[(KeyChord, &[u8])] = &[
+            (plain(KeyCodeDto::F(1)), b"\x1bOP"),
+            (plain(KeyCodeDto::F(2)), b"\x1bOQ"),
+            (plain(KeyCodeDto::F(3)), b"\x1bOR"),
+            (plain(KeyCodeDto::F(4)), b"\x1bOS"),
+            (chord(KeyCodeDto::F(1), true, false, false), b"\x1b[1;2P"),
+            (chord(KeyCodeDto::F(4), false, true, false), b"\x1b[1;5S"),
+            (plain(KeyCodeDto::F(5)), b"\x1b[15~"),
+            (plain(KeyCodeDto::F(6)), b"\x1b[17~"),
+            (plain(KeyCodeDto::F(7)), b"\x1b[18~"),
+            (plain(KeyCodeDto::F(8)), b"\x1b[19~"),
+            (plain(KeyCodeDto::F(9)), b"\x1b[20~"),
+            (plain(KeyCodeDto::F(10)), b"\x1b[21~"),
+            (plain(KeyCodeDto::F(11)), b"\x1b[23~"),
+            (plain(KeyCodeDto::F(12)), b"\x1b[24~"),
+            (chord(KeyCodeDto::F(5), false, true, false), b"\x1b[15;5~"),
+            (chord(KeyCodeDto::F(12), false, false, true), b"\x1b[24;3~"),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(
+                encode_key(input, false).as_deref(),
+                Some(*expected),
+                "chord {input:?}"
+            );
+            assert_eq!(
+                encode_key(input, true).as_deref(),
+                Some(*expected),
+                "chord {input:?} app"
+            );
+        }
+    }
+
+    #[test]
+    fn unencodable_keys_return_none() {
+        assert_eq!(encode_key(&plain(KeyCodeDto::F(0)), false), None);
+        assert_eq!(encode_key(&plain(KeyCodeDto::F(13)), false), None);
+        assert_eq!(encode_key(&plain(KeyCodeDto::F(255)), false), None);
+        assert_eq!(encode_key(&plain(KeyCodeDto::Unknown), false), None);
+        assert_eq!(
+            encode_key(&chord(KeyCodeDto::Unknown, false, true, false), true),
+            None
+        );
+    }
+
+    #[test]
+    fn key_events_map_to_chords() {
+        assert_eq!(
+            key_event_to_chord(&key(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            chord(KeyCodeDto::Char('b'), false, true, false)
+        );
+        assert_eq!(
+            key_event_to_chord(&key(KeyCode::Char('B'), KeyModifiers::SHIFT)),
+            chord(KeyCodeDto::Char('B'), true, false, false)
+        );
+        assert_eq!(
+            key_event_to_chord(&key(
+                KeyCode::Char('X'),
+                KeyModifiers::ALT | KeyModifiers::SHIFT
+            )),
+            chord(KeyCodeDto::Char('X'), true, false, true)
+        );
+        assert_eq!(
+            key_event_to_chord(&key(KeyCode::F(5), KeyModifiers::NONE)),
+            plain(KeyCodeDto::F(5))
+        );
+        assert_eq!(
+            key_event_to_chord(&key(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            chord(KeyCodeDto::BackTab, true, false, false)
+        );
+        assert_eq!(
+            key_event_to_chord(&key(
+                KeyCode::PageDown,
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )),
+            chord(KeyCodeDto::PageDown, false, true, true)
+        );
+        assert_eq!(
+            key_event_to_chord(&key(KeyCode::Enter, KeyModifiers::NONE)),
+            plain(KeyCodeDto::Enter)
+        );
+        assert_eq!(
+            key_event_to_chord(&key(KeyCode::Char(' '), KeyModifiers::SUPER)),
+            KeyChord {
+                code: KeyCodeDto::Char(' '),
+                mods: Mods {
+                    super_key: true,
+                    ..Mods::default()
+                },
+            }
+        );
+        assert_eq!(
+            key_event_to_chord(&key(KeyCode::CapsLock, KeyModifiers::NONE)),
+            plain(KeyCodeDto::Unknown)
+        );
+    }
+
+    #[test]
+    fn parse_then_encode_roundtrip_for_common_bindings() {
+        let cases = [
+            ("C-b", &[0x02][..]),
+            ("C-c", &[0x03][..]),
+            ("Tab", b"\t"),
+            ("BackTab", b"\x1b[Z"),
+            ("Enter", b"\r"),
+            ("Esc", &[0x1b][..]),
+            ("A-x", b"\x1bx"),
+        ];
+
+        for (text, expected) in cases {
+            let parsed = super::super::parse_chord(text).expect("parse");
+            assert_eq!(
+                encode_key(&parsed, false).as_deref(),
+                Some(expected),
+                "{text}"
+            );
+        }
+    }
+}

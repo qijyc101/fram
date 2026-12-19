@@ -1,0 +1,597 @@
+//! Protocol framing and wire-format tests (sync + async).
+
+use std::io::BufReader;
+use std::path::Path;
+
+use fram::config::{Config, Lang, OnClose};
+use fram::model::{
+    Axis, Dir, Edge, FloatingPane, Pane, PersistedState, Pos, SplitNode, Tab, Workspace,
+};
+use fram::protocol::*;
+
+fn hello(kind: ClientKind) -> Hello {
+    Hello {
+        protocol: PROTOCOL_VERSION,
+        version: "0.1.0".to_string(),
+        pid: 4242,
+        kind,
+    }
+}
+
+fn sample_snapshot() -> Snapshot {
+    let (state, pane_id) =
+        PersistedState::single_pane("proj", Path::new("/work/proj"), Path::new("/work/proj"));
+    let view = SessionView {
+        config: Config {
+            language: Lang::Ru,
+            default_shell: "/bin/zsh".to_string(),
+            prefix: "C-a".to_string(),
+            min_pane_width: 24,
+            min_pane_height: 6,
+            sidebar_width: 30,
+            show_paths: true,
+            active_border: "#00ffcc".to_string(),
+            inactive_border: "darkgray".to_string(),
+            on_close: OnClose::Quit,
+        },
+        config_warning: Some("example warning".to_string()),
+        state,
+        runtime: vec![PaneRuntimeView {
+            pane: pane_id,
+            osc_title: Some("vim".to_string()),
+            exited: Some(ExitInfo {
+                code: Some(0),
+                signal: None,
+            }),
+        }],
+        focused: Some(pane_id),
+    };
+    let cells: Vec<CellWire> = vec![
+        CellWire("a".to_string(), 0x00D4D4D4, 0x001C1C1C, ATTR_BOLD),
+        CellWire(String::new(), 0x00D4D4D4, 0x001C1C1C, 0),
+        CellWire(
+            "中".to_string(),
+            0x00FF0000,
+            0x00000000,
+            ATTR_UNDERLINE | ATTR_ITALIC,
+        ),
+    ];
+    let delta = PaneDelta {
+        pane: pane_id,
+        rev: 1,
+        cols: 3,
+        rows: 1,
+        body: DeltaBody::Full {
+            lines: vec![LineView { cells }],
+        },
+        cursor: CursorView {
+            row: 0,
+            col: 2,
+            visible: true,
+            shape: CursorShapeView::Beam,
+        },
+        modes: PaneModes {
+            mouse_reporting: MouseReporting::Drag,
+            mouse_sgr: true,
+            mouse_utf8: false,
+            alt_screen: true,
+            bracketed_paste: true,
+            app_cursor: true,
+            alternate_scroll: false,
+            focus_events: true,
+        },
+        display_offset: 0,
+    };
+    Snapshot {
+        view,
+        panes: vec![delta],
+    }
+}
+
+fn sample_status() -> StatusInfo {
+    StatusInfo {
+        pid: 77,
+        version: "0.1.0".to_string(),
+        protocol: PROTOCOL_VERSION,
+        uptime_secs: 12,
+        attached: Some(AttachedInfo {
+            pid: 88,
+            cols: 100,
+            rows: 30,
+            version: "0.1.0".to_string(),
+        }),
+        workspaces: vec![WorkspaceStatus {
+            name: "proj".to_string(),
+            path: "/work/proj".to_string(),
+            active: true,
+            active_tab: Some("main".to_string()),
+            tabs: 2,
+            panes: vec![PaneStatus {
+                id: 3,
+                title: "Shell".to_string(),
+                cwd: "/work/proj".to_string(),
+                floating: false,
+                exited: false,
+                pid: Some(1234),
+            }],
+        }],
+        state_path: "/home/u/.config/fram/state.json".to_string(),
+        log_dir: "/home/u/.config/fram/logs".to_string(),
+    }
+}
+
+fn sample_client_messages() -> Vec<ClientMsg> {
+    let mods = Mods {
+        shift: true,
+        super_key: true,
+        ..Mods::default()
+    };
+
+    vec![
+        ClientMsg::Hello(hello(ClientKind::Attach { cols: 80, rows: 24 })),
+        ClientMsg::Hello(hello(ClientKind::Status)),
+        ClientMsg::Hello(hello(ClientKind::Kill)),
+        ClientMsg::Input(InputEvent::Key(KeyChord {
+            code: KeyCodeDto::Char('a'),
+            mods,
+        })),
+        ClientMsg::Input(InputEvent::Key(KeyChord {
+            code: KeyCodeDto::F(12),
+            mods: Mods::default(),
+        })),
+        ClientMsg::Input(InputEvent::Key(KeyChord {
+            code: KeyCodeDto::PageDown,
+            mods: Mods {
+                ctrl: true,
+                alt: true,
+                ..Mods::default()
+            },
+        })),
+        ClientMsg::Input(InputEvent::Key(KeyChord {
+            code: KeyCodeDto::Unknown,
+            mods: Mods::default(),
+        })),
+        ClientMsg::Input(InputEvent::Mouse(MouseInput {
+            kind: MouseKindDto::WheelUp,
+            button: Some(MouseButtonDto::Left),
+            col: 10,
+            row: 5,
+            mods: Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        })),
+        ClientMsg::Input(InputEvent::Paste {
+            pane: Some(3),
+            text: "echo привет\n".to_string(),
+        }),
+        ClientMsg::Input(InputEvent::Focus { focused: false }),
+        ClientMsg::Resize {
+            cols: 132,
+            rows: 43,
+        },
+        ClientMsg::Command(Command::AddWorkspace {
+            name: Some("proj".to_string()),
+            path: "/work/proj".to_string(),
+        }),
+        ClientMsg::Command(Command::RemoveWorkspace { workspace: 1 }),
+        ClientMsg::Command(Command::RenameWorkspace {
+            workspace: 1,
+            name: "renamed".to_string(),
+        }),
+        ClientMsg::Command(Command::SelectWorkspace { workspace: 1 }),
+        ClientMsg::Command(Command::NewTab {
+            workspace: None,
+            cwd: Some("/tmp".to_string()),
+        }),
+        ClientMsg::Command(Command::CloseTab { tab: 2 }),
+        ClientMsg::Command(Command::SelectTab { tab: 2 }),
+        ClientMsg::Command(Command::RenameTab {
+            tab: 2,
+            title: Some("logs".to_string()),
+        }),
+        ClientMsg::Command(Command::SplitPane {
+            pane: Some(3),
+            axis: Axis::Vertical,
+            cwd: None,
+        }),
+        ClientMsg::Command(Command::ClosePane { pane: 3 }),
+        ClientMsg::Command(Command::FocusPane { pane: None }),
+        ClientMsg::Command(Command::FocusDir { dir: Dir::Left }),
+        ClientMsg::Command(Command::RenamePane {
+            pane: 3,
+            title: Some("editor".to_string()),
+        }),
+        ClientMsg::Command(Command::NewFloating {
+            workspace: Some(1),
+            at: Some(Pos { x: 4, y: 6 }),
+            cwd: None,
+        }),
+        ClientMsg::Command(Command::MakeFloating {
+            pane: 3,
+            at: Some(Pos { x: 1, y: 2 }),
+        }),
+        ClientMsg::Command(Command::TileBack {
+            pane: 3,
+            zone: Some(Edge::Left),
+        }),
+        ClientMsg::Command(Command::CopySelection { pane: 3 }),
+        ClientMsg::Command(Command::Quit),
+        ClientMsg::SetConfig(Box::default()),
+        ClientMsg::ResyncPane { pane: 3 },
+        ClientMsg::Detach,
+    ]
+}
+
+fn sample_server_messages() -> Vec<ServerMsg> {
+    vec![
+        ServerMsg::Welcome {
+            protocol: PROTOCOL_VERSION,
+            version: "0.1.0".to_string(),
+            session: 9,
+        },
+        ServerMsg::Snapshot(Box::new(sample_snapshot())),
+        ServerMsg::View(Box::new(sample_snapshot().view)),
+        ServerMsg::Pane(Box::new(sample_snapshot().panes.remove(0))),
+        ServerMsg::Pane(Box::new(PaneDelta {
+            pane: 3,
+            rev: 2,
+            cols: 3,
+            rows: 1,
+            body: DeltaBody::Partial {
+                lines: vec![LineUpdate {
+                    row: 0,
+                    line: LineView {
+                        cells: vec![CellWire(
+                            "x".to_string(),
+                            0x112233,
+                            0x445566,
+                            ATTR_DIM | ATTR_STRIKE,
+                        )],
+                    },
+                }],
+            },
+            cursor: CursorView::default(),
+            modes: PaneModes::default(),
+            display_offset: 0,
+        })),
+        ServerMsg::Toast(Toast {
+            level: ToastLevel::Warn,
+            message: "careful".to_string(),
+        }),
+        ServerMsg::ClipboardSet {
+            text: "copied".to_string(),
+        },
+        ServerMsg::Status(Box::new(sample_status())),
+        ServerMsg::Detached {
+            reason: DetachReason::ClientRequest,
+        },
+        ServerMsg::Detached {
+            reason: DetachReason::Shutdown,
+        },
+        ServerMsg::Detached {
+            reason: DetachReason::Killed,
+        },
+        ServerMsg::Detached {
+            reason: DetachReason::Replaced,
+        },
+        ServerMsg::Fatal {
+            code: ErrorCode::ProtocolMismatch,
+            message: "mismatch".to_string(),
+        },
+        ServerMsg::Fatal {
+            code: ErrorCode::AlreadyAttached,
+            message: "busy".to_string(),
+        },
+        ServerMsg::Fatal {
+            code: ErrorCode::BadRequest,
+            message: "bad".to_string(),
+        },
+        ServerMsg::Fatal {
+            code: ErrorCode::Internal,
+            message: "oops".to_string(),
+        },
+    ]
+}
+
+#[test]
+fn sync_framing_roundtrip_for_all_client_messages() {
+    let messages = sample_client_messages();
+    let mut wire = Vec::new();
+    for message in &messages {
+        write_frame_sync(&mut wire, message).expect("write frame");
+    }
+
+    let mut reader = BufReader::new(&wire[..]);
+    for expected in &messages {
+        let decoded: ClientMsg = read_frame_sync(&mut reader).expect("read frame");
+        assert_eq!(&decoded, expected);
+        let roundtrip: ClientMsg =
+            decode_frame(&encode_frame(expected).expect("encode")).expect("decode");
+        assert_eq!(&roundtrip, expected);
+    }
+    assert!(matches!(
+        read_frame_sync::<_, ClientMsg>(&mut reader),
+        Err(FrameError::Eof)
+    ));
+}
+
+#[test]
+fn sync_framing_roundtrip_for_all_server_messages() {
+    let messages = sample_server_messages();
+    let mut wire = Vec::new();
+    for message in &messages {
+        write_frame_sync(&mut wire, message).expect("write frame");
+    }
+
+    let mut reader = BufReader::new(&wire[..]);
+    for expected in &messages {
+        let decoded: ServerMsg = read_frame_sync(&mut reader).expect("read frame");
+        assert_eq!(&decoded, expected);
+        let roundtrip: ServerMsg =
+            decode_frame(&encode_frame(expected).expect("encode")).expect("decode");
+        assert_eq!(&roundtrip, expected);
+    }
+    assert!(matches!(
+        read_frame_sync::<_, ServerMsg>(&mut reader),
+        Err(FrameError::Eof)
+    ));
+}
+
+#[tokio::test]
+async fn async_framing_roundtrip_for_all_messages() {
+    let mut wire: Vec<u8> = Vec::new();
+    let client_messages = sample_client_messages();
+    for message in &client_messages {
+        write_frame_async(&mut wire, message)
+            .await
+            .expect("write client frame");
+    }
+    let mut reader = tokio::io::BufReader::new(&wire[..]);
+    for expected in &client_messages {
+        let decoded: ClientMsg = read_frame_async(&mut reader)
+            .await
+            .expect("read client frame");
+        assert_eq!(&decoded, expected);
+    }
+    assert!(matches!(
+        read_frame_async::<_, ClientMsg>(&mut reader).await,
+        Err(FrameError::Eof)
+    ));
+
+    let mut wire: Vec<u8> = Vec::new();
+    let server_messages = sample_server_messages();
+    for message in &server_messages {
+        write_frame_async(&mut wire, message)
+            .await
+            .expect("write server frame");
+    }
+    let mut reader = tokio::io::BufReader::new(&wire[..]);
+    for expected in &server_messages {
+        let decoded: ServerMsg = read_frame_async(&mut reader)
+            .await
+            .expect("read server frame");
+        assert_eq!(&decoded, expected);
+    }
+    assert!(matches!(
+        read_frame_async::<_, ServerMsg>(&mut reader).await,
+        Err(FrameError::Eof)
+    ));
+}
+
+#[test]
+fn async_and_sync_framing_produce_identical_bytes() {
+    let message = ServerMsg::Pane(Box::new(sample_snapshot().panes.remove(0)));
+    let sync = encode_frame(&message).expect("encode");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let mut wire = Vec::new();
+    runtime
+        .block_on(write_frame_async(&mut wire, &message))
+        .expect("async write");
+
+    assert_eq!(wire, sync);
+    assert!(wire.ends_with(b"\n"));
+    let text = String::from_utf8(wire).expect("utf8");
+    assert_eq!(text.matches('\n').count(), 1, "frame must be a single line");
+}
+
+#[test]
+fn invalid_and_empty_frames_are_reported() {
+    assert!(matches!(
+        decode_frame::<ClientMsg>(b""),
+        Err(FrameError::Empty)
+    ));
+    assert!(matches!(
+        decode_frame::<ClientMsg>(b"\r\n"),
+        Err(FrameError::Empty)
+    ));
+    assert!(matches!(
+        decode_frame::<ClientMsg>(b"{oops}\n"),
+        Err(FrameError::Json(_))
+    ));
+    assert!(matches!(
+        decode_frame::<ClientMsg>(b"{\"t\":\"nope\"}\n"),
+        Err(FrameError::Json(_))
+    ));
+
+    // Unknown input event tag.
+    assert!(matches!(
+        decode_frame::<ClientMsg>(b"{\"t\":\"input\",\"e\":\"bogus\"}\n"),
+        Err(FrameError::Json(_))
+    ));
+}
+
+#[test]
+fn sync_reader_handles_empty_line() {
+    let mut reader = BufReader::new(&b"\n{\"t\":\"detach\"}\n"[..]);
+
+    assert!(matches!(
+        read_frame_sync::<_, ClientMsg>(&mut reader),
+        Err(FrameError::Empty)
+    ));
+    let next: ClientMsg = read_frame_sync(&mut reader).expect("second frame");
+    assert_eq!(next, ClientMsg::Detach);
+}
+
+#[tokio::test]
+async fn async_reader_handles_empty_line() {
+    let data = b"\n{\"t\":\"detach\"}\n";
+    let mut reader = tokio::io::BufReader::new(&data[..]);
+
+    assert!(matches!(
+        read_frame_async::<_, ClientMsg>(&mut reader).await,
+        Err(FrameError::Empty)
+    ));
+    let next: ClientMsg = read_frame_async(&mut reader).await.expect("second frame");
+    assert_eq!(next, ClientMsg::Detach);
+}
+
+#[tokio::test]
+async fn oversize_frames_are_rejected_without_unbounded_buffering() {
+    let oversize = MAX_FRAME_BYTES + 1024;
+
+    use std::io::Read;
+
+    // sync reader over an endless stream of 'a' without a newline
+    let repeat = std::io::repeat(b'a').take(oversize as u64);
+    let mut reader = BufReader::new(repeat);
+    assert!(matches!(
+        read_frame_sync::<_, ClientMsg>(&mut reader),
+        Err(FrameError::TooLarge)
+    ));
+
+    // async reader over the same oversized line
+    let data = vec![b'a'; oversize];
+    let mut reader = tokio::io::BufReader::new(&data[..]);
+    assert!(matches!(
+        read_frame_async::<_, ClientMsg>(&mut reader).await,
+        Err(FrameError::TooLarge)
+    ));
+}
+
+#[test]
+fn frame_error_display_is_descriptive() {
+    assert!(FrameError::Eof.to_string().contains("closed"));
+    assert!(FrameError::TooLarge.to_string().contains("exceeds"));
+    assert!(FrameError::Empty.to_string().contains("empty"));
+    let io_error = FrameError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe"));
+    assert!(io_error.to_string().contains("pipe"));
+    let _: &dyn std::error::Error = &io_error;
+}
+
+#[test]
+fn json_keys_are_stable_for_external_tools() {
+    let snapshot = ServerMsg::Snapshot(Box::new(sample_snapshot()));
+    let value = serde_json::to_value(&snapshot).expect("json");
+    assert_eq!(value["t"], "snapshot");
+    assert_eq!(value["view"]["config"]["language"], "ru");
+    assert_eq!(value["view"]["config"]["on_close"], "quit");
+    assert_eq!(value["view"]["runtime"][0]["exited"]["code"], 0);
+    assert_eq!(value["view"]["focused"], 3);
+    assert_eq!(value["panes"][0]["pane"], 3);
+    assert_eq!(value["panes"][0]["body"]["kind"], "full");
+    assert_eq!(value["panes"][0]["cursor"]["shape"], "beam");
+    assert_eq!(value["panes"][0]["modes"]["mouse_reporting"], "drag");
+    assert_eq!(value["panes"][0]["body"]["lines"][0]["cells"][2][0], "中");
+    // fg/bg/attrs are positional in CellWire: [symbol, fg, bg, attrs].
+    assert_eq!(
+        value["panes"][0]["body"]["lines"][0]["cells"][0][1],
+        0x00D4D4D4
+    );
+    assert_eq!(
+        value["panes"][0]["body"]["lines"][0]["cells"][0][3],
+        ATTR_BOLD
+    );
+
+    let partial = ServerMsg::Pane(Box::new(PaneDelta {
+        pane: 3,
+        rev: 2,
+        cols: 3,
+        rows: 1,
+        body: DeltaBody::Partial { lines: vec![] },
+        cursor: CursorView::default(),
+        modes: PaneModes::default(),
+        display_offset: 0,
+    }));
+    let value = serde_json::to_value(&partial).expect("json");
+    assert_eq!(value["t"], "pane");
+    assert_eq!(value["body"]["kind"], "partial");
+    assert!(
+        value["body"]["lines"]
+            .as_array()
+            .expect("lines array")
+            .is_empty()
+    );
+
+    let command = ClientMsg::Command(Command::SplitPane {
+        pane: Some(3),
+        axis: Axis::Horizontal,
+        cwd: Some("/tmp".to_string()),
+    });
+    let value = serde_json::to_value(&command).expect("json");
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "t": "command",
+            "c": "split_pane",
+            "pane": 3,
+            "axis": "horizontal",
+            "cwd": "/tmp"
+        })
+    );
+
+    let status = ServerMsg::Status(Box::new(sample_status()));
+    let value = serde_json::to_value(&status).expect("json");
+    assert_eq!(value["t"], "status");
+    assert_eq!(value["attached"]["cols"], 100);
+}
+
+#[test]
+fn model_types_used_by_protocol_serialize_inside_state() {
+    let state = PersistedState {
+        schema_version: 1,
+        next_id: 10,
+        workspaces: vec![Workspace {
+            id: 1,
+            name: "ws".to_string(),
+            path: "/ws".into(),
+            tabs: vec![Tab {
+                id: 2,
+                title: Some("main".to_string()),
+                root: SplitNode::Split {
+                    axis: Axis::Vertical,
+                    ratio: 50,
+                    first: Box::new(SplitNode::Leaf { pane: 3 }),
+                    second: Box::new(SplitNode::Empty),
+                },
+                floating: vec![FloatingPane {
+                    pane: 4,
+                    x: 1,
+                    y: 2,
+                    w: 30,
+                    h: 10,
+                    z: 1,
+                }],
+                panes: [(
+                    3,
+                    Pane {
+                        id: 3,
+                        cwd: "/ws".into(),
+                        argv: vec!["/bin/sh".to_string()],
+                        title: None,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                active_pane: Some(3),
+            }],
+            active_tab: Some(2),
+        }],
+        active_workspace: Some(1),
+    };
+    let json = serde_json::to_string(&state).expect("serialize");
+    let parsed: PersistedState = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(parsed, state);
+}
