@@ -15,7 +15,9 @@ use crate::input::{
 };
 use crate::layout::{self, Hit};
 use crate::model::view::pane_title_custom;
-use crate::model::{Axis, PaneId, Pos, StartupCommandError, normalize_startup_command};
+use crate::model::{
+    Axis, PaneId, Pos, STARTUP_COMMAND_DELAY_MAX_MS, StartupCommandError, normalize_startup_command,
+};
 use crate::protocol::{
     CellWire, ClientMsg, Command, CursorShapeView, CursorView, DEFAULT_COLOR, DeltaBody, ErrorCode,
     InputEvent, KeyChord, LineView, Mods, MouseButtonDto, MouseInput, MouseKindDto, MouseReporting,
@@ -26,8 +28,8 @@ use crate::theme::Theme;
 
 use super::connect::Conn;
 use super::dialogs::{
-    DialogState, NewWorkspaceDialog, RenameDialog, RenameTarget, StartupCommandDialog, TextInput,
-    dialog_layout, select_popup_layout,
+    DialogState, NewWorkspaceDialog, RenameDialog, RenameTarget, STARTUP_COMMAND_FIELD,
+    STARTUP_DELAY_FIELD, StartupCommandDialog, TextInput, dialog_layout, select_popup_layout,
 };
 use super::hints::{FocusArea, HintContext};
 use super::menu::{
@@ -1176,6 +1178,8 @@ impl ClientApp {
                 DialogState::StartupCommand(StartupCommandDialog {
                     pane: id,
                     input: TextInput::new(pane.startup_command.clone().unwrap_or_default()),
+                    delay_input: TextInput::new(pane.startup_command_delay_ms.to_string()),
+                    active_field: STARTUP_COMMAND_FIELD,
                     error: None,
                 })
             }
@@ -1217,8 +1221,18 @@ impl ClientApp {
                 return;
             }
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
-                if let Some(DialogState::NewWorkspace(dialog)) = self.dialog.as_mut() {
-                    dialog.active_field = usize::from(dialog.active_field == 0);
+                match self.dialog.as_mut() {
+                    Some(DialogState::NewWorkspace(dialog)) => {
+                        dialog.active_field = usize::from(dialog.active_field == 0);
+                    }
+                    Some(DialogState::StartupCommand(dialog)) => {
+                        dialog.active_field = if dialog.active_field == STARTUP_COMMAND_FIELD {
+                            STARTUP_DELAY_FIELD
+                        } else {
+                            STARTUP_COMMAND_FIELD
+                        };
+                    }
+                    _ => {}
                 }
                 self.dirty = true;
                 return;
@@ -1577,6 +1591,29 @@ impl ClientApp {
                 self.dirty = true;
             }
         }
+        if let Some(DialogState::StartupCommand(startup)) = self.dialog.as_mut() {
+            if layout
+                .field_title
+                .is_some_and(|rect| rect_contains(rect, m.col, m.row))
+                || layout
+                    .label_startup
+                    .is_some_and(|rect| rect_contains(rect, m.col, m.row))
+            {
+                startup.active_field = STARTUP_COMMAND_FIELD;
+                startup.error = None;
+                self.dirty = true;
+            } else if layout
+                .field_startup_delay
+                .is_some_and(|rect| rect_contains(rect, m.col, m.row))
+                || layout
+                    .label_startup_delay
+                    .is_some_and(|rect| rect_contains(rect, m.col, m.row))
+            {
+                startup.active_field = STARTUP_DELAY_FIELD;
+                startup.error = None;
+                self.dirty = true;
+            }
+        }
     }
 
     fn submit_dialog(&mut self) {
@@ -1634,13 +1671,8 @@ impl ClientApp {
                 }
             }
             DialogState::StartupCommand(mut startup) => {
-                match normalize_startup_command(&startup.input.value) {
-                    Ok(command) => {
-                        self.send(ClientMsg::Command(Command::SetStartupCommand {
-                            pane: startup.pane,
-                            command,
-                        }));
-                    }
+                let command = match normalize_startup_command(&startup.input.value) {
+                    Ok(command) => command,
                     Err(error) => {
                         let key = match error {
                             StartupCommandError::ControlCharacter => {
@@ -1653,7 +1685,27 @@ impl ClientApp {
                         self.dirty = true;
                         return;
                     }
-                }
+                };
+                let delay_text = startup.delay_input.value.trim();
+                let delay_ms = if delay_text.is_empty() {
+                    0
+                } else {
+                    match delay_text.parse::<u32>() {
+                        Ok(value) if value <= STARTUP_COMMAND_DELAY_MAX_MS => value,
+                        _ => {
+                            startup.error =
+                                Some(i18n::t(lang, "error.startup_command_delay").to_string());
+                            self.dialog = Some(DialogState::StartupCommand(startup));
+                            self.dirty = true;
+                            return;
+                        }
+                    }
+                };
+                self.send(ClientMsg::Command(Command::SetStartupCommand {
+                    pane: startup.pane,
+                    command,
+                    delay_ms,
+                }));
             }
             DialogState::Settings(_) => {}
         }
@@ -1850,6 +1902,16 @@ mod tests {
             for tab in &mut workspace.tabs {
                 if let Some(metadata) = tab.panes.get_mut(&pane) {
                     metadata.startup_command = command.map(str::to_string);
+                }
+            }
+        }
+    }
+
+    fn set_startup_command_delay(app: &mut ClientApp, pane: PaneId, delay_ms: u32) {
+        for workspace in &mut app.view.state.workspaces {
+            for tab in &mut workspace.tabs {
+                if let Some(metadata) = tab.panes.get_mut(&pane) {
+                    metadata.startup_command_delay_ms = delay_ms;
                 }
             }
         }
@@ -4299,6 +4361,8 @@ mod tests {
             Some(DialogState::StartupCommand(dialog)) => {
                 assert_eq!(dialog.pane, 3);
                 assert_eq!(dialog.input.value, "cargo test");
+                assert_eq!(dialog.delay_input.value, "0");
+                assert_eq!(dialog.active_field, 0);
                 assert_eq!(dialog.error, None);
             }
             other => panic!("expected startup command dialog, got {other:?}"),
@@ -4363,6 +4427,7 @@ mod tests {
             Some(DialogState::StartupCommand(dialog)) => {
                 assert_eq!(dialog.pane, 3);
                 assert_eq!(dialog.input.value, "old --flag");
+                assert_eq!(dialog.delay_input.value, "0");
                 assert_eq!(dialog.error, None);
             }
             other => panic!("expected startup command dialog, got {other:?}"),
@@ -4375,6 +4440,17 @@ mod tests {
             other => panic!("expected startup command dialog, got {other:?}"),
         }
         type_text(&mut app, "  cargo test -- --nocapture  ");
+        // Tab moves to the delay field, where a trimmed per-pane delay is entered.
+        press_key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            match app.dialog.as_ref() {
+                Some(DialogState::StartupCommand(dialog)) => dialog.active_field,
+                other => panic!("expected startup command dialog, got {other:?}"),
+            },
+            STARTUP_DELAY_FIELD
+        );
+        press_key(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        type_text(&mut app, " 750 ");
         press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.dialog.is_none());
         {
@@ -4385,6 +4461,7 @@ mod tests {
                 ClientMsg::Command(Command::SetStartupCommand {
                     pane: 3,
                     command: Some("cargo test -- --nocapture".to_string()),
+                    delay_ms: 750,
                 })
             );
         }
@@ -4399,6 +4476,7 @@ mod tests {
             Some(&ClientMsg::Command(Command::SetStartupCommand {
                 pane: 3,
                 command: None,
+                delay_ms: 0,
             }))
         );
 
@@ -4413,6 +4491,7 @@ mod tests {
             Some(&ClientMsg::Command(Command::SetStartupCommand {
                 pane: 3,
                 command: None,
+                delay_ms: 0,
             }))
         );
         assert_eq!(transport.sent.borrow().len(), 3);
@@ -4512,6 +4591,7 @@ mod tests {
             Some(&ClientMsg::Command(Command::SetStartupCommand {
                 pane: 3,
                 command: Some("echo ok".to_string()),
+                delay_ms: 0,
             }))
         );
 
@@ -4532,6 +4612,132 @@ mod tests {
             other => panic!("expected startup command dialog to stay open, got {other:?}"),
         }
         assert_eq!(transport.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn startup_command_dialog_saves_per_pane_delay_and_rejects_invalid_values() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        set_startup_command(&mut app, 3, Some("run"));
+        set_startup_command_delay(&mut app, 3, 250);
+        app.open_dialog(DialogKind::StartupCommand(3));
+        match app.dialog.as_ref() {
+            Some(DialogState::StartupCommand(dialog)) => {
+                assert_eq!(dialog.input.value, "run");
+                assert_eq!(dialog.delay_input.value, "250");
+                assert_eq!(dialog.active_field, STARTUP_COMMAND_FIELD);
+            }
+            other => panic!("expected startup command dialog, got {other:?}"),
+        }
+
+        // Tab/Up/Down switch focus between the command and delay inputs.
+        press_key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        if let Some(DialogState::StartupCommand(dialog)) = app.dialog.as_ref() {
+            assert_eq!(dialog.active_field, STARTUP_DELAY_FIELD);
+        }
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        if let Some(DialogState::StartupCommand(dialog)) = app.dialog.as_ref() {
+            assert_eq!(dialog.active_field, STARTUP_COMMAND_FIELD);
+        }
+        press_key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+
+        // Invalid delay text or out-of-range values keep the dialog open with a localized error.
+        for bad in ["abc", "-1", "1.5", "60001", "99999999999999999999"] {
+            if let Some(DialogState::StartupCommand(dialog)) = app.dialog.as_mut() {
+                dialog.delay_input = TextInput::new(bad);
+            }
+            press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+            match app.dialog.as_ref() {
+                Some(DialogState::StartupCommand(dialog)) => {
+                    assert_eq!(dialog.delay_input.value, bad);
+                    assert_eq!(
+                        dialog.error.as_deref(),
+                        Some(i18n::t(Lang::En, "error.startup_command_delay")),
+                        "delay {bad:?}"
+                    );
+                }
+                other => panic!("expected startup command dialog to stay open, got {other:?}"),
+            }
+            assert!(transport.sent.borrow().is_empty());
+        }
+
+        // Ctrl+U clears the invalid delay and its error; a valid delay is saved with the command.
+        press_key(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        if let Some(DialogState::StartupCommand(dialog)) = app.dialog.as_ref() {
+            assert_eq!(dialog.delay_input.value, "");
+            assert!(dialog.error.is_none());
+        }
+        type_text(&mut app, " 1500 ");
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::SetStartupCommand {
+                pane: 3,
+                command: Some("run".to_string()),
+                delay_ms: 1500,
+            }))
+        );
+
+        // An empty delay input saves as 0 ms.
+        app.open_dialog(DialogKind::StartupCommand(3));
+        press_key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::SetStartupCommand {
+                pane: 3,
+                command: Some("run".to_string()),
+                delay_ms: 0,
+            }))
+        );
+
+        // Mouse clicks focus either input directly and clear any error.
+        app.open_dialog(DialogKind::StartupCommand(3));
+        let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        let delay = layout.field_startup_delay.expect("delay field");
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                delay.x + 1,
+                delay.y,
+            ),
+        );
+        if let Some(DialogState::StartupCommand(dialog)) = app.dialog.as_ref() {
+            assert_eq!(dialog.active_field, STARTUP_DELAY_FIELD);
+        }
+        let command = layout.field_title.expect("command field");
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                command.x + 1,
+                command.y,
+            ),
+        );
+        if let Some(DialogState::StartupCommand(dialog)) = app.dialog.as_ref() {
+            assert_eq!(dialog.active_field, STARTUP_COMMAND_FIELD);
+        }
+        // Switching back to the delay field and clicking the command label focuses the command.
+        press_key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        let command_label = layout.label_startup.expect("command label");
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                command_label.x,
+                command_label.y,
+            ),
+        );
+        if let Some(DialogState::StartupCommand(dialog)) = app.dialog.as_ref() {
+            assert_eq!(dialog.active_field, STARTUP_COMMAND_FIELD);
+        }
     }
 
     #[test]
@@ -4569,6 +4775,7 @@ mod tests {
             3,
             crate::model::Pane {
                 startup_command: Some("make serve".to_string()),
+                startup_command_delay_ms: 325,
                 ..metadata
             },
         );
@@ -4579,6 +4786,7 @@ mod tests {
             Some(DialogState::StartupCommand(dialog)) => {
                 assert_eq!(dialog.pane, 3);
                 assert_eq!(dialog.input.value, "make serve");
+                assert_eq!(dialog.delay_input.value, "325");
             }
             other => panic!("expected startup command dialog, got {other:?}"),
         }
@@ -4698,6 +4906,7 @@ mod tests {
                 cwd: std::path::PathBuf::from("/tmp/ws"),
                 argv: Vec::new(),
                 startup_command: None,
+                startup_command_delay_ms: 0,
                 title: None,
             },
         );
@@ -4736,6 +4945,7 @@ mod tests {
                 cwd: std::path::PathBuf::from("/tmp/ws"),
                 argv: Vec::new(),
                 startup_command: None,
+                startup_command_delay_ms: 0,
                 title: None,
             },
         );

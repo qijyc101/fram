@@ -26,6 +26,12 @@ pub const FLOATING_MIN_WIDTH: u16 = 4;
 pub const FLOATING_MIN_HEIGHT: u16 = 2;
 /// Maximum size in bytes of a persisted pane startup command.
 pub const STARTUP_COMMAND_MAX_BYTES: usize = 4096;
+/// Maximum delay in milliseconds before a restored pane runs its startup command.
+pub const STARTUP_COMMAND_DELAY_MAX_MS: u32 = 60_000;
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
 
 /// Path from the split-tree root to a node: `false` takes `first`, `true` takes `second`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -122,6 +128,9 @@ pub struct Pane {
     /// Optional shell command executed when this pane is restored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_command: Option<String>,
+    /// Delay in milliseconds before this pane's startup command runs on restore (`0` immediate).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub startup_command_delay_ms: u32,
     pub title: Option<String>,
 }
 
@@ -300,6 +309,7 @@ impl PersistedState {
             cwd: cwd.to_path_buf(),
             argv: Vec::new(),
             startup_command: None,
+            startup_command_delay_ms: 0,
             title: None,
         };
         let mut panes = BTreeMap::new();
@@ -562,19 +572,24 @@ mod tests {
             cwd: PathBuf::from("/work/proj"),
             argv: Vec::new(),
             startup_command: Some("opencode".to_string()),
+            startup_command_delay_ms: 1500,
             title: None,
         };
         let json = serde_json::to_string(&pane).expect("serialize");
         assert!(json.contains("\"startup_command\":\"opencode\""));
+        assert!(json.contains("\"startup_command_delay_ms\":1500"));
         let parsed: Pane = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed, pane);
 
         let mut plain = pane;
         plain.startup_command = None;
+        plain.startup_command_delay_ms = 0;
         let value = serde_json::to_value(&plain).expect("serialize");
         assert!(value.get("startup_command").is_none());
+        assert!(value.get("startup_command_delay_ms").is_none());
         let reparsed: Pane = serde_json::from_value(value).expect("deserialize");
         assert_eq!(reparsed.startup_command, None);
+        assert_eq!(reparsed.startup_command_delay_ms, 0);
     }
 
     #[test]
@@ -589,5 +604,6 @@ mod tests {
 
         assert_eq!(pane.id, 3);
         assert_eq!(pane.startup_command, None);
+        assert_eq!(pane.startup_command_delay_ms, 0);
     }
 }

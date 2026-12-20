@@ -936,6 +936,7 @@ mod tests {
                     .unwrap_or_default(),
                 argv: Vec::new(),
                 startup_command: None,
+                startup_command_delay_ms: 0,
                 title: None,
             },
         );

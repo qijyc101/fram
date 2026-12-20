@@ -169,11 +169,20 @@ pub struct RenameDialog {
     pub error: Option<String>,
 }
 
+/// Field index of the command input in [`StartupCommandDialog`].
+pub const STARTUP_COMMAND_FIELD: usize = 0;
+/// Field index of the delay input in [`StartupCommandDialog`].
+pub const STARTUP_DELAY_FIELD: usize = 1;
+
 /// Fields of the pane startup command dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupCommandDialog {
     pub pane: PaneId,
     pub input: TextInput,
+    /// Delay in milliseconds before the command runs on restore (empty means `0`).
+    pub delay_input: TextInput,
+    /// `STARTUP_COMMAND_FIELD` (command) or `STARTUP_DELAY_FIELD` (delay).
+    pub active_field: usize,
     pub error: Option<String>,
 }
 
@@ -214,7 +223,10 @@ impl DialogState {
                 }
             }
             DialogState::Rename(dialog) => Some(&mut dialog.input),
-            DialogState::StartupCommand(dialog) => Some(&mut dialog.input),
+            DialogState::StartupCommand(dialog) => Some(match dialog.active_field {
+                STARTUP_DELAY_FIELD => &mut dialog.delay_input,
+                _ => &mut dialog.input,
+            }),
             DialogState::Settings(form) => form.active_text_mut(),
         }
     }
@@ -270,6 +282,8 @@ pub struct DialogLayout {
     pub field_name: Option<Rect>,
     pub label_startup: Option<Rect>,
     pub field_title: Option<Rect>,
+    pub label_startup_delay: Option<Rect>,
+    pub field_startup_delay: Option<Rect>,
     pub error: Option<Rect>,
     /// Footer separator row (`├───┤`) between the content and the buttons.
     pub separator: Option<Rect>,
@@ -297,7 +311,7 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
     let (max_dialog_width, field_rows, group_breaks) = match dialog {
         DialogState::NewWorkspace(_) => (DIALOG_MAX_WIDTH, 4u16, 1u16),
         DialogState::Rename(_) => (DIALOG_MAX_WIDTH, 1, 0),
-        DialogState::StartupCommand(_) => (DIALOG_MAX_WIDTH, 2, 0),
+        DialogState::StartupCommand(_) => (DIALOG_MAX_WIDTH, 4, 1),
         DialogState::Settings(_) => (
             SETTINGS_MAX_WIDTH,
             FIELD_COUNT as u16,
@@ -471,6 +485,10 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
             layout.label_startup = Some(row_rect_at(offset));
             offset = offset.saturating_add(1);
             layout.field_title = Some(row_rect_at(offset));
+            offset = offset.saturating_add(1).saturating_add(group_gap);
+            layout.label_startup_delay = Some(row_rect_at(offset));
+            offset = offset.saturating_add(1);
+            layout.field_startup_delay = Some(row_rect_at(offset));
             offset = offset.saturating_add(1);
         }
         DialogState::Settings(_) => {
@@ -696,6 +714,8 @@ mod tests {
         DialogState::StartupCommand(StartupCommandDialog {
             pane: 3,
             input: TextInput::new(value),
+            delay_input: TextInput::new("0"),
+            active_field: STARTUP_COMMAND_FIELD,
             error: error.map(str::to_string),
         })
     }
@@ -915,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_command_dialog_has_label_field_buttons_and_error_row() {
+    fn startup_command_dialog_has_command_delay_fields_buttons_and_error_row() {
         let mut dialog = startup_dialog("cargo test", None);
         assert_eq!(dialog.title_key(), "dialog.startup_command.title");
         assert_eq!(
@@ -929,26 +949,58 @@ mod tests {
             .insert_str(" --lib");
         if let DialogState::StartupCommand(startup) = &dialog {
             assert_eq!(startup.input.value, "cargo test --lib");
+            assert_eq!(startup.delay_input.value, "0");
             assert_eq!(startup.pane, 3);
+            assert_eq!(startup.active_field, STARTUP_COMMAND_FIELD);
             assert_eq!(startup.error, None);
+        }
+        if let DialogState::StartupCommand(startup) = &mut dialog {
+            startup.active_field = STARTUP_DELAY_FIELD;
+        }
+        let delay_input = dialog.active_input_mut().expect("delay input");
+        delay_input.clear();
+        delay_input.insert_str("1500");
+        if let DialogState::StartupCommand(startup) = &dialog {
+            assert_eq!(startup.input.value, "cargo test --lib");
+            assert_eq!(startup.delay_input.value, "1500");
+            assert_eq!(startup.active_field, STARTUP_DELAY_FIELD);
         }
         dialog.clear_error();
         assert_eq!(dialog.error(), None);
 
         let layout = dialog_layout(&dialog, Lang::En, (80, 24));
-        // Height 8: label + field rows + 2 body padding rows + separator + buttons + 2 borders;
-        // with the outside hint row the pair is 9 rows -> centered y = 7.
-        assert_eq!(layout.rect, Rect::new(10, 7, 60, 8));
-        let label = layout.label_startup.expect("startup label");
-        let field = layout.field_title.expect("startup field");
-        assert_eq!(label, Rect::new(12, 9, 56, 1));
-        assert_eq!(field, Rect::new(12, 10, 56, 1));
-        assert_eq!(field.y, label.y + 1, "label and field are consecutive rows");
+        // Height 11: command label + command field, blank group gap, delay label + delay field,
+        // 2 body padding rows, separator, buttons and 2 borders; with the outside hint row the
+        // pair is 12 rows -> centered y = 6.
+        assert_eq!(layout.rect, Rect::new(10, 6, 60, 11));
+        let command_label = layout.label_startup.expect("startup label");
+        let command = layout.field_title.expect("startup command field");
+        let label = layout.label_startup_delay.expect("delay label");
+        let delay = layout.field_startup_delay.expect("delay field");
+        assert_eq!(command_label, Rect::new(12, 8, 56, 1));
+        assert_eq!(command, Rect::new(12, 9, 56, 1));
+        assert_eq!(label, Rect::new(12, 11, 56, 1));
+        assert_eq!(delay, Rect::new(12, 12, 56, 1));
+        assert_eq!(
+            command_label.y + 1,
+            command.y,
+            "command label and command field are consecutive rows"
+        );
+        assert_eq!(
+            label.y,
+            command.y + 2,
+            "blank group gap after command field"
+        );
+        assert_eq!(
+            delay.y,
+            label.y + 1,
+            "label and delay field are consecutive rows"
+        );
         assert!(layout.field_path.is_none());
         assert!(layout.label_name.is_none());
         assert!(layout.error.is_none());
         assert_eq!(layout.hint.y, layout.rect.bottom());
-        assert_eq!(layout.hint.y, 15);
+        assert_eq!(layout.hint.y, 17);
         assert!(layout.save.y < layout.rect.bottom());
         assert_eq!(
             layout.save.y + 1,
@@ -957,8 +1009,8 @@ mod tests {
         );
         assert_eq!(
             layout.separator.expect("separator").y,
-            field.y + 1 + DIALOG_VPAD,
-            "one body padding row between the field and the separator"
+            delay.y + 1 + DIALOG_VPAD,
+            "one body padding row between the delay field and the separator"
         );
 
         let errored = startup_dialog("cargo test", Some("Command is too long"));
@@ -966,13 +1018,19 @@ mod tests {
         let with_error = dialog_layout(&errored, Lang::En, (80, 24));
         let error_rect = with_error.error.expect("error row");
         assert_eq!(with_error.rect.height, layout.rect.height + 2);
-        assert_eq!(with_error.rect.y + with_error.rect.height, 16);
+        assert_eq!(with_error.rect.y, 5);
+        assert_eq!(with_error.rect.y + with_error.rect.height, 18);
         assert_eq!(with_error.hint.y, with_error.rect.bottom());
         assert!(with_error.hint.y < 24);
-        let label = with_error.label_startup.expect("startup label");
-        let field = with_error.field_title.expect("startup field");
-        assert_eq!(field.y, label.y + 1);
-        assert_eq!(error_rect.y, field.y + 2, "error row after body gap");
+        let command_label = with_error.label_startup.expect("startup label");
+        let command = with_error.field_title.expect("startup command field");
+        let label = with_error.label_startup_delay.expect("delay label");
+        let delay = with_error.field_startup_delay.expect("delay field");
+        assert_eq!(command_label.y, 7);
+        assert_eq!(command.y, command_label.y + 1);
+        assert_eq!(label.y, command.y + 2);
+        assert_eq!(delay.y, label.y + 1);
+        assert_eq!(error_rect.y, delay.y + 2, "error row after body gap");
         assert_eq!(
             error_rect.y + 1 + DIALOG_VPAD,
             with_error.separator.expect("separator").y,
@@ -1236,7 +1294,9 @@ mod tests {
                 layout.label_name,
                 layout.field_name,
                 layout.label_startup,
+                layout.label_startup_delay,
                 layout.field_title,
+                layout.field_startup_delay,
                 layout.error,
             ]
             .into_iter()
@@ -1287,8 +1347,9 @@ mod tests {
                     layout.field_path,
                     layout.label_name,
                     layout.field_name,
-                    layout.label_startup,
+                    layout.label_startup_delay,
                     layout.field_title,
+                    layout.field_startup_delay,
                     layout.error,
                 ]
                 .into_iter()

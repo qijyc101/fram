@@ -22,6 +22,10 @@ pub static EN: &[(&str, &str)] = &[
         "dialog.field.startup_command",
         "Runs when the pane is restored",
     ),
+    (
+        "dialog.field.startup_command_delay",
+        "Delay before running (ms)",
+    ),
     ("dialog.field.title", "Title"),
     (
         "dialog.hint",
@@ -31,7 +35,7 @@ pub static EN: &[(&str, &str)] = &[
     ("dialog.rename_pane.title", "Rename pane"),
     ("dialog.rename_tab.title", "Rename tab"),
     ("dialog.rename_workspace.title", "Rename workspace"),
-    ("dialog.startup_command.placeholder", "Not set"),
+    ("dialog.startup_command.placeholder", "e.g. npm run dev"),
     ("dialog.startup_command.title", "Startup command"),
     (
         "error.already_attached",
@@ -55,6 +59,10 @@ pub static EN: &[(&str, &str)] = &[
     (
         "error.startup_command_control",
         "Command must be a single line without control characters",
+    ),
+    (
+        "error.startup_command_delay",
+        "Delay must be from 0 to 60000 milliseconds",
     ),
     (
         "error.startup_command_too_long",
@@ -222,6 +230,10 @@ pub static RU: &[(&str, &str)] = &[
         "dialog.field.startup_command",
         "Выполнится при восстановлении панели",
     ),
+    (
+        "dialog.field.startup_command_delay",
+        "Задержка перед запуском (мс)",
+    ),
     ("dialog.field.title", "Заголовок"),
     (
         "dialog.hint",
@@ -231,7 +243,10 @@ pub static RU: &[(&str, &str)] = &[
     ("dialog.rename_pane.title", "Переименовать панель"),
     ("dialog.rename_tab.title", "Переименовать вкладку"),
     ("dialog.rename_workspace.title", "Переименовать воркспейс"),
-    ("dialog.startup_command.placeholder", "Не задана"),
+    (
+        "dialog.startup_command.placeholder",
+        "например: npm run dev",
+    ),
     ("dialog.startup_command.title", "Команда запуска"),
     ("error.already_attached", "Уже подключён другой клиент"),
     ("error.config_save_failed", "Не удалось сохранить настройки"),
@@ -255,6 +270,10 @@ pub static RU: &[(&str, &str)] = &[
     (
         "error.startup_command_control",
         "Команда должна быть одной строкой без управляющих символов",
+    ),
+    (
+        "error.startup_command_delay",
+        "Задержка должна быть от 0 до 60000 мс",
     ),
     (
         "error.startup_command_too_long",
@@ -518,7 +537,16 @@ mod tests {
                 "Runs when the pane is restored",
                 "Выполнится при восстановлении панели",
             ),
-            ("dialog.startup_command.placeholder", "Not set", "Не задана"),
+            (
+                "dialog.field.startup_command_delay",
+                "Delay before running (ms)",
+                "Задержка перед запуском (мс)",
+            ),
+            (
+                "dialog.startup_command.placeholder",
+                "e.g. npm run dev",
+                "например: npm run dev",
+            ),
             (
                 "dialog.startup_command.title",
                 "Startup command",
@@ -528,6 +556,11 @@ mod tests {
                 "error.startup_command_control",
                 "Command must be a single line without control characters",
                 "Команда должна быть одной строкой без управляющих символов",
+            ),
+            (
+                "error.startup_command_delay",
+                "Delay must be from 0 to 60000 milliseconds",
+                "Задержка должна быть от 0 до 60000 мс",
             ),
             (
                 "error.startup_command_too_long",

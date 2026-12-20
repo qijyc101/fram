@@ -5653,6 +5653,7 @@ fn startup_command_runs_on_restore_not_when_set_and_can_be_cleared() {
     client.command(Command::SetStartupCommand {
         pane: pane_a,
         command: Some(startup_a.to_string()),
+        delay_ms: 0,
     });
     wait_saved_state(&paths, "pane A startup_command saved", |state| {
         saved_pane(state, pane_a).is_some_and(|pane| {
@@ -5680,6 +5681,7 @@ fn startup_command_runs_on_restore_not_when_set_and_can_be_cleared() {
     client.command(Command::SetStartupCommand {
         pane: pane_b,
         command: Some(startup_b.to_string()),
+        delay_ms: 0,
     });
     client.wait_view(FRAME_TIMEOUT, "pane B startup_command in view", |view| {
         saved_pane(&view.state, pane_b)
@@ -5711,6 +5713,7 @@ fn startup_command_runs_on_restore_not_when_set_and_can_be_cleared() {
     client.command(Command::SetStartupCommand {
         pane: pane_c,
         command: Some(startup_c.to_string()),
+        delay_ms: 0,
     });
     client.wait_view(FRAME_TIMEOUT, "pane C startup_command in view", |view| {
         saved_pane(&view.state, pane_c)
@@ -5782,6 +5785,7 @@ fn startup_command_runs_on_restore_not_when_set_and_can_be_cleared() {
     restored.command(Command::SetStartupCommand {
         pane: pane_a,
         command: None,
+        delay_ms: 0,
     });
     let saved = wait_saved_state(&paths, "pane A startup_command cleared", |state| {
         saved_pane(state, pane_a).is_some_and(|pane| pane.startup_command.is_none())
@@ -5874,6 +5878,7 @@ fn restart_shell_kills_process_preserves_pane_and_skips_startup_command() {
     client.command(Command::SetStartupCommand {
         pane,
         command: Some(startup_marker.to_string()),
+        delay_ms: 0,
     });
     client.wait_view(
         FRAME_TIMEOUT,
@@ -6035,6 +6040,7 @@ fn explicit_argv_wins_over_startup_command_on_restore() {
             .expect("fixture pane");
         meta.argv = argv.clone();
         meta.startup_command = Some(hidden_startup.to_string());
+        meta.startup_command_delay_ms = 600;
     }
     assert_eq!(state.schema_version, STATE_SCHEMA_VERSION);
     std::fs::write(
@@ -6070,11 +6076,117 @@ fn explicit_argv_wins_over_startup_command_on_restore() {
         saved_pane(state, pane).is_some_and(|meta| {
             meta.argv.as_slice() == argv.as_slice()
                 && meta.startup_command.as_deref() == Some(hidden_startup)
+                && meta.startup_command_delay_ms == 600
         })
     });
     assert_eq!(saved.schema_version, STATE_SCHEMA_VERSION);
     let meta = saved_pane(&saved, pane).expect("persisted pane");
     assert_eq!(meta.argv.as_slice(), argv.as_slice());
     assert_eq!(meta.startup_command.as_deref(), Some(hidden_startup));
+    assert_eq!(meta.startup_command_delay_ms, 600);
+    server.kill_hard();
+}
+
+#[test]
+fn startup_command_delay_is_per_pane_and_defaults_to_zero() {
+    let dir = temp_config_dir("fram-startup-per-pane-delay-");
+    let paths = Paths::from_config_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("create config dirs");
+    std::fs::write(paths.config_file(), "sidebar_width = 20\n").expect("write config");
+
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let pane_a = client.view.focused.expect("initial pane");
+    let startup_a = "printf 'delayed_a_ok\\n'";
+    let startup_b = "printf 'delayed_b_ok\\n'";
+    let pane_b_delay_ms: u32 = 2_000;
+
+    client.command(Command::SetStartupCommand {
+        pane: pane_a,
+        command: Some(startup_a.to_string()),
+        delay_ms: 0,
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane A startup command saved", |view| {
+        saved_pane(&view.state, pane_a).is_some_and(|pane| {
+            pane.startup_command.as_deref() == Some(startup_a) && pane.startup_command_delay_ms == 0
+        })
+    });
+
+    client.command(Command::SplitPane {
+        pane: Some(pane_a),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split pane for delayed B", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane_a)
+    });
+    let pane_b = client.view.focused.expect("split pane");
+    client.command(Command::SetStartupCommand {
+        pane: pane_b,
+        command: Some(startup_b.to_string()),
+        delay_ms: pane_b_delay_ms,
+    });
+    let saved = wait_saved_state(&paths, "different per-pane delays saved", |state| {
+        saved_pane(state, pane_a).is_some_and(|pane| {
+            pane.startup_command.as_deref() == Some(startup_a) && pane.startup_command_delay_ms == 0
+        }) && saved_pane(state, pane_b).is_some_and(|pane| {
+            pane.startup_command.as_deref() == Some(startup_b)
+                && pane.startup_command_delay_ms == pane_b_delay_ms
+        })
+    });
+    assert_eq!(
+        saved_pane(&saved, pane_a)
+            .expect("pane A")
+            .startup_command_delay_ms,
+        0
+    );
+    let saved_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(paths.state_file()).expect("read state.json"),
+    )
+    .expect("state.json JSON");
+    let pane_a_json = pane_json_value(&saved_json, pane_a).expect("pane A in state.json");
+    let pane_b_json = pane_json_value(&saved_json, pane_b).expect("pane B in state.json");
+    assert!(
+        pane_a_json.get("startup_command_delay_ms").is_none(),
+        "zero delay is omitted from state.json: {pane_a_json}"
+    );
+    assert_eq!(
+        pane_b_json
+            .get("startup_command_delay_ms")
+            .and_then(serde_json::Value::as_u64),
+        Some(u64::from(pane_b_delay_ms))
+    );
+
+    // Hard-kill and restore: A's default-zero command runs promptly while B waits its delay.
+    server.kill_hard();
+    drop(client);
+    let started = Instant::now();
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut restored = TestClient::attach(&paths, 100, 30);
+    assert_eq!(
+        saved_pane(&restored.view.state, pane_a).map(|pane| pane.startup_command_delay_ms),
+        Some(0)
+    );
+    assert_eq!(
+        saved_pane(&restored.view.state, pane_b).map(|pane| pane.startup_command_delay_ms),
+        Some(pane_b_delay_ms)
+    );
+
+    restored.wait_screen_row(pane_a, "delayed_a_ok");
+    assert!(
+        !restored.screens[&pane_b].text().contains("delayed_b_ok"),
+        "pane B must wait for its own delay:\n{}",
+        restored.screens[&pane_b].text()
+    );
+    restored.wait_screen_row(pane_b, "delayed_b_ok");
+    assert!(
+        started.elapsed() >= Duration::from_millis(u64::from(pane_b_delay_ms)),
+        "pane B startup command ran before its per-pane delay elapsed: {:?}",
+        started.elapsed()
+    );
+
+    drop(restored);
     server.kill_hard();
 }

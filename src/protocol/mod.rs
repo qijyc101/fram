@@ -573,6 +573,10 @@ pub struct Toast {
     pub message: String,
 }
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 /// High-level commands. Workspace, tab, pane, split and floating-pane commands are executed by
 /// the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -627,6 +631,8 @@ pub enum Command {
     SetStartupCommand {
         pane: PaneId,
         command: Option<String>,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        delay_ms: u32,
     },
     RestartPane {
         pane: PaneId,

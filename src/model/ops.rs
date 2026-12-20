@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use super::ids::{FIRST_ID, IdGen, PaneId, TabId, WorkspaceId};
 use super::state::{
     Axis, Edge, FLOATING_MIN_HEIGHT, FLOATING_MIN_WIDTH, FloatingPane, Pane, PersistedState,
-    RATIO_EVEN, RATIO_MAX, RATIO_MIN, STATE_SCHEMA_VERSION, SplitNode, SplitPath, Tab, Workspace,
-    normalize_startup_command,
+    RATIO_EVEN, RATIO_MAX, RATIO_MIN, STARTUP_COMMAND_DELAY_MAX_MS, STATE_SCHEMA_VERSION,
+    SplitNode, SplitPath, Tab, Workspace, normalize_startup_command,
 };
 
 /// Allocates a fresh global id from the persisted counter.
@@ -27,6 +27,7 @@ fn build_tab(id: TabId, title: Option<String>, first_pane: PaneId, cwd: PathBuf)
         cwd,
         argv: Vec::new(),
         startup_command: None,
+        startup_command_delay_ms: 0,
         title: None,
     };
     let mut panes = BTreeMap::new();
@@ -601,6 +602,7 @@ fn repair_tab(tab: &mut Tab, ws_path: &Path, next_id: &mut u64, issues: &mut Vec
                 cwd: ws_path.to_path_buf(),
                 argv: Vec::new(),
                 startup_command: None,
+                startup_command_delay_ms: 0,
                 title: None,
             }
         });
@@ -647,6 +649,7 @@ fn repair_tab(tab: &mut Tab, ws_path: &Path, next_id: &mut u64, issues: &mut Vec
                 cwd: ws_path.to_path_buf(),
                 argv: Vec::new(),
                 startup_command: None,
+                startup_command_delay_ms: 0,
                 title: None,
             },
         );
@@ -690,6 +693,13 @@ fn repair_tab(tab: &mut Tab, ws_path: &Path, next_id: &mut u64, issues: &mut Vec
 
     // Normalize or clear persisted startup commands, never logging their contents.
     for (&pane_id, pane) in &mut tab.panes {
+        if pane.startup_command_delay_ms > STARTUP_COMMAND_DELAY_MAX_MS {
+            let raw = pane.startup_command_delay_ms;
+            pane.startup_command_delay_ms = STARTUP_COMMAND_DELAY_MAX_MS;
+            issues.push(format!(
+                "pane {pane_id} in tab {tab_id} startup_command_delay_ms {raw} was out of range; clamped to {STARTUP_COMMAND_DELAY_MAX_MS}"
+            ));
+        }
         let Some(raw) = pane.startup_command.clone() else {
             continue;
         };
@@ -750,6 +760,7 @@ fn repair_node(
                     cwd: ws_path.to_path_buf(),
                     argv: Vec::new(),
                     startup_command: None,
+                    startup_command_delay_ms: 0,
                     title: None,
                 });
             }
@@ -1280,6 +1291,7 @@ mod tests {
                     cwd: PathBuf::from("/"),
                     argv: Vec::new(),
                     startup_command: None,
+                    startup_command_delay_ms: 0,
                     title: None,
                 },
             );
@@ -1374,6 +1386,7 @@ mod tests {
                 cwd: PathBuf::from("/work/proj"),
                 argv: Vec::new(),
                 startup_command: None,
+                startup_command_delay_ms: 0,
                 title: None,
             },
         );
@@ -1410,6 +1423,7 @@ mod tests {
                 cwd: PathBuf::from("/w"),
                 argv: Vec::new(),
                 startup_command: None,
+                startup_command_delay_ms: 0,
                 title: None,
             },
         );
@@ -1611,6 +1625,7 @@ mod tests {
                     cwd: PathBuf::from("/float-a"),
                     argv: vec!["sh".to_string()],
                     startup_command: None,
+                    startup_command_delay_ms: 0,
                     title: Some("A".to_string()),
                 },
             );
@@ -1621,6 +1636,7 @@ mod tests {
                     cwd: PathBuf::from("/float-b"),
                     argv: Vec::new(),
                     startup_command: None,
+                    startup_command_delay_ms: 0,
                     title: None,
                 },
             );
@@ -1718,6 +1734,7 @@ mod tests {
                     cwd: PathBuf::from("/w"),
                     argv: Vec::new(),
                     startup_command: None,
+                    startup_command_delay_ms: 0,
                     title: Some("float".to_string()),
                 },
             );
@@ -1788,6 +1805,7 @@ mod tests {
                         cwd: PathBuf::from("/w"),
                         argv: Vec::new(),
                         startup_command: None,
+                        startup_command_delay_ms: 0,
                         title: None,
                     },
                 );
@@ -1969,6 +1987,7 @@ mod tests {
                 cwd: PathBuf::from("/w"),
                 argv: Vec::new(),
                 startup_command: None,
+                startup_command_delay_ms: 0,
                 title: None,
             },
         );
@@ -1979,6 +1998,7 @@ mod tests {
                 cwd: PathBuf::from("/w"),
                 argv: Vec::new(),
                 startup_command: None,
+                startup_command_delay_ms: 0,
                 title: None,
             },
         );
@@ -1989,6 +2009,7 @@ mod tests {
                 cwd: PathBuf::from("/w"),
                 argv: Vec::new(),
                 startup_command: None,
+                startup_command_delay_ms: 0,
                 title: None,
             },
         );
@@ -2045,6 +2066,7 @@ mod tests {
                         cwd: PathBuf::from("/w"),
                         argv: Vec::new(),
                         startup_command: None,
+                        startup_command_delay_ms: 0,
                         title: None,
                     },
                 );
@@ -2065,26 +2087,42 @@ mod tests {
     #[test]
     fn validate_keeps_clean_startup_command_unchanged() {
         let (mut state, first, _ws_id) = single_workspace();
-        state.workspaces[0].tabs[0]
+        let pane = state.workspaces[0].tabs[0]
             .panes
             .get_mut(&first)
-            .expect("pane")
-            .startup_command = Some("cargo test".to_string());
+            .expect("pane");
+        pane.startup_command = Some("cargo test".to_string());
+        pane.startup_command_delay_ms = 250;
         let before = state.clone();
 
         let issues = validate_and_repair(&mut state);
 
         assert!(issues.is_empty(), "unexpected issues: {issues:?}");
         assert_eq!(state, before);
-        assert_eq!(
-            state.workspaces[0].tabs[0]
-                .panes
-                .get(&first)
-                .expect("pane")
-                .startup_command
-                .as_deref(),
-            Some("cargo test")
+        let pane = state.workspaces[0].tabs[0].panes.get(&first).expect("pane");
+        assert_eq!(pane.startup_command.as_deref(), Some("cargo test"));
+        assert_eq!(pane.startup_command_delay_ms, 250);
+    }
+
+    #[test]
+    fn validate_clamps_out_of_range_startup_command_delay() {
+        let (mut state, first, _ws_id) = single_workspace();
+        state.workspaces[0].tabs[0]
+            .panes
+            .get_mut(&first)
+            .expect("pane")
+            .startup_command_delay_ms = STARTUP_COMMAND_DELAY_MAX_MS + 250;
+
+        let issues = validate_and_repair(&mut state);
+
+        let pane = state.workspaces[0].tabs[0].panes.get(&first).expect("pane");
+        assert_eq!(pane.startup_command_delay_ms, STARTUP_COMMAND_DELAY_MAX_MS);
+        assert_eq!(issues.len(), 1, "issues: {issues:?}");
+        assert!(
+            issues[0].contains("startup_command_delay_ms"),
+            "issues: {issues:?}"
         );
+        assert!(validate_and_repair(&mut state.clone()).is_empty());
     }
 
     #[test]

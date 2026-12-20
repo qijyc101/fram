@@ -410,6 +410,7 @@ mod tests {
                     cwd: PathBuf::from("/work/proj"),
                     argv: Vec::new(),
                     startup_command: None,
+                    startup_command_delay_ms: 0,
                     title: None,
                 },
             );
@@ -466,6 +467,7 @@ mod tests {
             .as_object()
             .expect("pane object");
         assert!(!pane.contains_key("startup_command"));
+        assert!(!pane.contains_key("startup_command_delay_ms"));
     }
 
     #[test]
@@ -479,19 +481,18 @@ mod tests {
             .as_object_mut()
             .expect("pane object");
         assert!(pane.remove("startup_command").is_none());
+        assert!(pane.remove("startup_command_delay_ms").is_none());
         fs::write(&path, serde_json::to_string(&value).expect("json")).expect("write state");
 
         let (loaded, warnings) = load_or_default(&path, PathBuf::from("/fallback"));
 
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
-        assert_eq!(
-            loaded.workspaces[0].tabs[0]
-                .panes
-                .get(&pane_id)
-                .expect("pane")
-                .startup_command,
-            None
-        );
+        let pane = loaded.workspaces[0].tabs[0]
+            .panes
+            .get(&pane_id)
+            .expect("pane");
+        assert_eq!(pane.startup_command, None);
+        assert_eq!(pane.startup_command_delay_ms, 0);
     }
 
     #[test]
@@ -500,29 +501,30 @@ mod tests {
         let path = dir.path().join("state.json");
         let (mut state, pane_id) =
             PersistedState::single_pane("proj", Path::new("/work/proj"), Path::new("/work/proj"));
-        state.workspaces[0].tabs[0]
-            .panes
-            .get_mut(&pane_id)
-            .expect("pane")
-            .startup_command = Some("npm run dev".to_string());
+        {
+            let pane = state.workspaces[0].tabs[0]
+                .panes
+                .get_mut(&pane_id)
+                .expect("pane");
+            pane.startup_command = Some("npm run dev".to_string());
+            pane.startup_command_delay_ms = 750;
+        }
 
         save_atomic(&path, &state).expect("save");
         let text = fs::read_to_string(&path).expect("read state");
         assert!(text.contains("\"startup_command\": \"npm run dev\""));
+        assert!(text.contains("\"startup_command_delay_ms\": 750"));
 
         let (loaded, warnings) = load_or_default(&path, PathBuf::from("/fallback"));
 
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         assert_eq!(loaded, state);
-        assert_eq!(
-            loaded.workspaces[0].tabs[0]
-                .panes
-                .get(&pane_id)
-                .expect("pane")
-                .startup_command
-                .as_deref(),
-            Some("npm run dev")
-        );
+        let pane = loaded.workspaces[0].tabs[0]
+            .panes
+            .get(&pane_id)
+            .expect("pane");
+        assert_eq!(pane.startup_command.as_deref(), Some("npm run dev"));
+        assert_eq!(pane.startup_command_delay_ms, 750);
     }
 
     #[test]

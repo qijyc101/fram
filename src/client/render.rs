@@ -982,6 +982,7 @@ mod tests {
                     cwd: PathBuf::from("/work/proj"),
                     argv: Vec::new(),
                     startup_command: None,
+                    startup_command_delay_ms: 0,
                     title: Some("editor".to_string()),
                 },
             );
@@ -1882,6 +1883,7 @@ mod tests {
                     cwd: PathBuf::from("/work/proj"),
                     argv: Vec::new(),
                     startup_command: None,
+                    startup_command_delay_ms: 0,
                     title: None,
                 },
             );
@@ -2520,6 +2522,7 @@ mod tests {
                 cwd: PathBuf::from("/work/proj"),
                 argv: Vec::new(),
                 startup_command: None,
+                startup_command_delay_ms: 0,
                 title: None,
             },
         );

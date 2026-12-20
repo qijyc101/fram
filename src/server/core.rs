@@ -30,8 +30,9 @@ use crate::model::ops;
 use crate::model::persist as state_persist;
 use crate::model::view::{find_tab_mut, pane_display_title, pane_owner, pane_title_custom};
 use crate::model::{
-    Axis, Dir, Edge, FloatingPane, Pane, PaneId, PersistedState, Pos, RATIO_EVEN, SplitNode,
-    SplitPath, StartupCommandError, Tab, TabId, WorkspaceId, normalize_startup_command,
+    Axis, Dir, Edge, FloatingPane, Pane, PaneId, PersistedState, Pos, RATIO_EVEN,
+    STARTUP_COMMAND_DELAY_MAX_MS, SplitNode, SplitPath, StartupCommandError, Tab, TabId,
+    WorkspaceId, normalize_startup_command,
 };
 use crate::paths::Paths;
 use crate::platform;
@@ -177,6 +178,12 @@ pub enum ServerEvent {
         reply: oneshot::Sender<()>,
     },
     Pane(PaneEvent),
+    /// Delayed restore-time startup command for a pane runtime generation.
+    StartupCommand {
+        pane: PaneId,
+        generation: u64,
+        command: String,
+    },
     SyncFlush {
         pane: PaneId,
         generation: u64,
@@ -823,7 +830,7 @@ fn with_pane_meta(
 fn pane_spawn_info(
     state: &PersistedState,
     pane: PaneId,
-) -> Option<(PathBuf, Vec<String>, Option<String>)> {
+) -> Option<(PathBuf, Vec<String>, Option<String>, u32)> {
     for ws in &state.workspaces {
         for tab in &ws.tabs {
             if let Some(meta) = tab.panes.get(&pane) {
@@ -831,7 +838,15 @@ fn pane_spawn_info(
                     .startup_command
                     .as_deref()
                     .and_then(|raw| normalize_startup_command(raw).ok().flatten());
-                return Some((meta.cwd.clone(), meta.argv.clone(), startup_command));
+                let delay_ms = meta
+                    .startup_command_delay_ms
+                    .min(STARTUP_COMMAND_DELAY_MAX_MS);
+                return Some((
+                    meta.cwd.clone(),
+                    meta.argv.clone(),
+                    startup_command,
+                    delay_ms,
+                ));
             }
         }
     }
@@ -876,18 +891,59 @@ fn startup_command_after_spawn(
     }
 }
 
-/// Queues a pane's startup command for its freshly spawned interactive shell.
-fn inject_startup_command(state: &ServerState, pane: PaneId, command: Option<String>) {
+/// Queues a restored pane's startup command for the still-current interactive shell.
+fn write_startup_command(state: &ServerState, pane: PaneId, generation: u64, command: String) {
+    let Some(rt) = state.runtime.get(&pane) else {
+        tracing::debug!(pane, "startup command dropped: pane runtime is gone");
+        return;
+    };
+    if rt.generation != generation {
+        tracing::debug!(pane, "startup command dropped: pane runtime was replaced");
+        return;
+    }
+    if rt.exited.is_some() {
+        tracing::debug!(pane, "startup command dropped: pane shell already exited");
+        return;
+    }
+    let mut bytes = command.into_bytes();
+    bytes.push(b'\r');
+    rt.write_input(&bytes);
+    tracing::info!(pane, "queued pane startup command");
+}
+
+/// Schedules a restored pane's startup command after its configured per-pane delay. A delay of
+/// zero queues it immediately; otherwise a timer event injects it only if the same pane runtime
+/// generation is still alive.
+fn schedule_startup_command(
+    state: &ServerState,
+    pane: PaneId,
+    command: Option<String>,
+    delay_ms: u32,
+) {
     let Some(command) = command else {
         return;
     };
     let Some(rt) = state.runtime.get(&pane) else {
         return;
     };
-    let mut bytes = command.into_bytes();
-    bytes.push(b'\r');
-    rt.write_input(&bytes);
-    tracing::info!(pane, "queued pane startup command");
+    let generation = rt.generation;
+    if delay_ms == 0 {
+        write_startup_command(state, pane, generation, command);
+        return;
+    }
+    tracing::debug!(pane, delay_ms, "scheduled pane startup command");
+    let tx = state.core_tx.clone();
+    let delay = Duration::from_millis(u64::from(delay_ms));
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let _ = tx
+            .send(ServerEvent::StartupCommand {
+                pane,
+                generation,
+                command,
+            })
+            .await;
+    });
 }
 
 /// Restores pane runtimes for a loaded state and queues startup toasts.
@@ -934,7 +990,9 @@ pub fn initialize_runtime(state: &mut ServerState, warnings: Vec<String>) {
 }
 
 fn spawn_restored_pane(state: &mut ServerState, pane_id: PaneId, ws_path: &Path) {
-    let Some((saved_cwd, argv, startup_command)) = pane_spawn_info(&state.state, pane_id) else {
+    let Some((saved_cwd, argv, startup_command, startup_delay_ms)) =
+        pane_spawn_info(&state.state, pane_id)
+    else {
         return;
     };
 
@@ -988,10 +1046,11 @@ fn spawn_restored_pane(state: &mut ServerState, pane_id: PaneId, ws_path: &Path)
             );
             return;
         }
-        inject_startup_command(
+        schedule_startup_command(
             state,
             pane_id,
             startup_command_after_spawn(false, startup_command),
+            startup_delay_ms,
         );
         return;
     }
@@ -1006,10 +1065,11 @@ fn spawn_restored_pane(state: &mut ServerState, pane_id: PaneId, ws_path: &Path)
         tracing::error!(pane = pane_id, "pane has no runtime after its shell failed");
         return;
     }
-    inject_startup_command(
+    schedule_startup_command(
         state,
         pane_id,
         startup_command_after_spawn(false, startup_command),
+        startup_delay_ms,
     );
 }
 
@@ -1309,6 +1369,11 @@ async fn handle_event(state: &mut ServerState, event: ServerEvent) {
             }
         }
         ServerEvent::Pane(event) => handle_pane_event(state, event),
+        ServerEvent::StartupCommand {
+            pane,
+            generation,
+            command,
+        } => write_startup_command(state, pane, generation, command),
         ServerEvent::SyncFlush {
             pane,
             generation,
@@ -2523,9 +2588,11 @@ fn handle_command(state: &mut ServerState, cmd: Command) {
         Command::FocusPane { pane } => cmd_focus_pane(state, pane),
         Command::FocusDir { dir } => cmd_focus_dir(state, dir),
         Command::RenamePane { pane, title } => cmd_rename_pane(state, pane, title),
-        Command::SetStartupCommand { pane, command } => {
-            cmd_set_startup_command(state, pane, command)
-        }
+        Command::SetStartupCommand {
+            pane,
+            command,
+            delay_ms,
+        } => cmd_set_startup_command(state, pane, command, delay_ms),
         Command::RestartPane { pane } => cmd_restart_pane(state, pane),
         Command::NewFloating { workspace, at, cwd } => cmd_new_floating(state, workspace, at, cwd),
         Command::MakeFloating { pane, at } => cmd_make_floating(state, pane, at),
@@ -2795,6 +2862,7 @@ fn cmd_split_pane(state: &mut ServerState, pane: Option<PaneId>, axis: Axis, cwd
             cwd: pane_cwd.clone(),
             argv: Vec::new(),
             startup_command: None,
+            startup_command_delay_ms: 0,
             title: None,
         },
     );
@@ -2926,6 +2994,7 @@ fn cmd_new_floating(
             cwd: pane_cwd.clone(),
             argv: Vec::new(),
             startup_command: None,
+            startup_command_delay_ms: 0,
             title: None,
         },
     );
@@ -3056,9 +3125,18 @@ fn cmd_rename_pane(state: &mut ServerState, pane: PaneId, title: Option<String>)
     }
 }
 
-fn cmd_set_startup_command(state: &mut ServerState, pane: PaneId, command: Option<String>) {
+fn cmd_set_startup_command(
+    state: &mut ServerState,
+    pane: PaneId,
+    command: Option<String>,
+    delay_ms: u32,
+) {
     if pane_owner(&state.state, pane).is_none() {
         toast_key(state, ToastLevel::Error, "error.pane_not_found");
+        return;
+    }
+    if delay_ms > STARTUP_COMMAND_DELAY_MAX_MS {
+        toast_key(state, ToastLevel::Error, "error.startup_command_delay");
         return;
     }
     let normalized = match command {
@@ -3078,8 +3156,16 @@ fn cmd_set_startup_command(state: &mut ServerState, pane: PaneId, command: Optio
     let has_command = normalized.is_some();
     let mut changed = false;
     if with_pane_meta(&mut state.state, pane, |meta| {
+        let mut pane_changed = false;
         if meta.startup_command != normalized {
             meta.startup_command = normalized;
+            pane_changed = true;
+        }
+        if meta.startup_command_delay_ms != delay_ms {
+            meta.startup_command_delay_ms = delay_ms;
+            pane_changed = true;
+        }
+        if pane_changed {
             changed = true;
         }
     }) && changed
@@ -3089,6 +3175,7 @@ fn cmd_set_startup_command(state: &mut ServerState, pane: PaneId, command: Optio
         tracing::info!(
             pane,
             status = if has_command { "set" } else { "cleared" },
+            delay_ms,
             "pane startup command updated"
         );
     }
@@ -3626,12 +3713,18 @@ mod tests {
         let pane = single_pane_id(&state);
         state.view_dirty = false;
 
-        cmd_set_startup_command(&mut state, pane, Some("  cargo test --lib  ".to_string()));
+        cmd_set_startup_command(
+            &mut state,
+            pane,
+            Some("  cargo test --lib  ".to_string()),
+            250,
+        );
 
         assert_eq!(
             pane_meta(&state, pane).startup_command.as_deref(),
             Some("cargo test --lib")
         );
+        assert_eq!(pane_meta(&state, pane).startup_command_delay_ms, 250);
         assert!(state.view_dirty);
         assert!(state.persist.is_dirty());
         assert!(state.persist.deadline().is_some());
@@ -3642,7 +3735,7 @@ mod tests {
         let deadline = state.persist.deadline();
         let generation = state.persist_generation;
         let scheduled = state.persist_timer_scheduled;
-        cmd_set_startup_command(&mut state, pane, Some("cargo test --lib".to_string()));
+        cmd_set_startup_command(&mut state, pane, Some("cargo test --lib".to_string()), 250);
         assert!(!state.view_dirty);
         assert_eq!(state.persist.deadline(), deadline);
         assert_eq!(state.persist_generation, generation);
@@ -3650,8 +3743,9 @@ mod tests {
 
         state.persist.mark_clean();
         state.persist_timer_scheduled = None;
-        cmd_set_startup_command(&mut state, pane, None);
+        cmd_set_startup_command(&mut state, pane, None, 0);
         assert_eq!(pane_meta(&state, pane).startup_command, None);
+        assert_eq!(pane_meta(&state, pane).startup_command_delay_ms, 0);
         assert!(state.view_dirty);
         assert!(state.persist.is_dirty());
         assert!(state.runtime.is_empty());
@@ -3663,7 +3757,7 @@ mod tests {
         let mut state = test_state(temp.path());
         let pane = single_pane_id(&state);
         let mut rx = attach_test_client(&mut state, 8);
-        cmd_set_startup_command(&mut state, pane, Some("echo ok".to_string()));
+        cmd_set_startup_command(&mut state, pane, Some("echo ok".to_string()), 400);
         assert_eq!(
             pane_meta(&state, pane).startup_command.as_deref(),
             Some("echo ok")
@@ -3672,7 +3766,7 @@ mod tests {
         state.persist_timer_scheduled = None;
         state.view_dirty = false;
 
-        cmd_set_startup_command(&mut state, pane, Some("echo hi\necho bye".to_string()));
+        cmd_set_startup_command(&mut state, pane, Some("echo hi\necho bye".to_string()), 0);
         assert_eq!(
             pane_meta(&state, pane).startup_command.as_deref(),
             Some("echo ok")
@@ -3688,7 +3782,7 @@ mod tests {
         );
 
         let long = "x".repeat(crate::model::STARTUP_COMMAND_MAX_BYTES + 1);
-        cmd_set_startup_command(&mut state, pane, Some(long));
+        cmd_set_startup_command(&mut state, pane, Some(long), 0);
         assert_eq!(
             pane_meta(&state, pane).startup_command.as_deref(),
             Some("echo ok")
@@ -3703,6 +3797,38 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn cmd_set_startup_command_rejects_out_of_range_delay_without_mutation() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let pane = single_pane_id(&state);
+        let mut rx = attach_test_client(&mut state, 8);
+        cmd_set_startup_command(&mut state, pane, Some("echo ok".to_string()), 120);
+        state.persist.mark_clean();
+        state.persist_timer_scheduled = None;
+        state.view_dirty = false;
+
+        cmd_set_startup_command(
+            &mut state,
+            pane,
+            Some("echo changed".to_string()),
+            STARTUP_COMMAND_DELAY_MAX_MS + 1,
+        );
+        assert_eq!(
+            pane_meta(&state, pane).startup_command.as_deref(),
+            Some("echo ok")
+        );
+        assert_eq!(pane_meta(&state, pane).startup_command_delay_ms, 120);
+        assert!(!state.persist.is_dirty());
+        assert!(!state.view_dirty);
+        let toast = next_toast(&mut rx);
+        assert_eq!(toast.level, ToastLevel::Error);
+        assert_eq!(
+            toast.message,
+            i18n::t(state.config.language, "error.startup_command_delay")
+        );
+    }
+
     #[test]
     fn cmd_set_startup_command_missing_pane_toasts_error_without_mutation() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -3710,7 +3836,7 @@ mod tests {
         let mut rx = attach_test_client(&mut state, 4);
         let before = state.state.clone();
 
-        cmd_set_startup_command(&mut state, 999, Some("echo hi".to_string()));
+        cmd_set_startup_command(&mut state, 999, Some("echo hi".to_string()), 0);
 
         assert_eq!(state.state, before);
         assert!(state.runtime.is_empty());
@@ -3771,13 +3897,21 @@ mod tests {
                 "echo explicit".to_string(),
             ];
             meta.startup_command = Some("  cargo run  ".to_string());
+            meta.startup_command_delay_ms = 750;
         }
 
-        let (cwd, argv, startup_command) = pane_spawn_info(&state.state, pane).expect("pane info");
+        let (cwd, argv, startup_command, delay_ms) =
+            pane_spawn_info(&state.state, pane).expect("pane info");
         assert_eq!(cwd, temp.path().to_path_buf());
         assert_eq!(argv, vec!["/bin/sh", "-lc", "echo explicit"]);
         assert_eq!(startup_command.as_deref(), Some("cargo run"));
+        assert_eq!(delay_ms, 750);
         assert!(pane_spawn_info(&state.state, 999).is_none());
+
+        pane_meta_mut(&mut state, pane).startup_command_delay_ms =
+            STARTUP_COMMAND_DELAY_MAX_MS + 500;
+        let (_, _, _, delay_ms) = pane_spawn_info(&state.state, pane).expect("pane info");
+        assert_eq!(delay_ms, STARTUP_COMMAND_DELAY_MAX_MS);
 
         for raw in [
             "   ".to_string(),
@@ -3785,12 +3919,13 @@ mod tests {
             "x".repeat(crate::model::STARTUP_COMMAND_MAX_BYTES + 1),
         ] {
             pane_meta_mut(&mut state, pane).startup_command = Some(raw);
-            let (_, _, startup_command) = pane_spawn_info(&state.state, pane).expect("pane info");
+            let (_, _, startup_command, _) =
+                pane_spawn_info(&state.state, pane).expect("pane info");
             assert_eq!(startup_command, None);
         }
 
         pane_meta_mut(&mut state, pane).startup_command = None;
-        let (_, _, startup_command) = pane_spawn_info(&state.state, pane).expect("pane info");
+        let (_, _, startup_command, _) = pane_spawn_info(&state.state, pane).expect("pane info");
         assert_eq!(startup_command, None);
     }
 

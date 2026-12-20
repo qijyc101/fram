@@ -530,7 +530,7 @@ pub fn draw_dialog(
                 buf,
                 layout.label_startup,
                 i18n::t(lang, "dialog.field.startup_command"),
-                true,
+                dlg.active_field == super::dialogs::STARTUP_COMMAND_FIELD,
                 active_label,
                 dim,
             );
@@ -539,9 +539,28 @@ pub fn draw_dialog(
                     buf,
                     field,
                     &dlg.input,
-                    true,
+                    dlg.active_field == super::dialogs::STARTUP_COMMAND_FIELD,
                     theme,
                     i18n::t(lang, "dialog.startup_command.placeholder"),
+                    cursor,
+                );
+            }
+            draw_label(
+                buf,
+                layout.label_startup_delay,
+                i18n::t(lang, "dialog.field.startup_command_delay"),
+                dlg.active_field == super::dialogs::STARTUP_DELAY_FIELD,
+                active_label,
+                dim,
+            );
+            if let Some(field) = layout.field_startup_delay {
+                draw_input(
+                    buf,
+                    field,
+                    &dlg.delay_input,
+                    dlg.active_field == super::dialogs::STARTUP_DELAY_FIELD,
+                    theme,
+                    "0",
                     cursor,
                 );
             }
@@ -1105,7 +1124,8 @@ mod tests {
     use super::*;
     use crate::client::cursor::BEAM_CURSOR_GLYPH;
     use crate::client::dialogs::{
-        DIALOG_VPAD, NewWorkspaceDialog, RenameDialog, RenameTarget, StartupCommandDialog,
+        DIALOG_VPAD, NewWorkspaceDialog, RenameDialog, RenameTarget, STARTUP_COMMAND_FIELD,
+        STARTUP_DELAY_FIELD, StartupCommandDialog,
     };
     use crate::client::menu::{MenuContext, MenuEntry, MenuKind, MenuState, build_menu, menu_size};
     use crate::client::settings::{
@@ -1629,20 +1649,24 @@ mod tests {
     }
 
     #[test]
-    fn startup_command_dialog_renders_label_prefill_placeholder_and_error() {
+    fn startup_command_dialog_renders_title_prefill_delay_placeholder_and_error() {
         let screen = (80, 24);
         let theme = theme();
 
-        // Prefilled command: localized label, title and field text with a focused cursor.
+        // Prefilled command and delay: title and descriptive command label restored, both
+        // inputs visible, command active with a cursor and delay label dimmed.
         let dialog = DialogState::StartupCommand(StartupCommandDialog {
             pane: 7,
             input: TextInput::new("cargo test --lib"),
+            delay_input: TextInput::new("1500"),
+            active_field: STARTUP_COMMAND_FIELD,
             error: None,
         });
         let layout = dialog_layout(&dialog, Lang::En, screen);
-        let label = layout.label_startup.expect("startup label");
-        let field = layout.field_title.expect("startup field");
-        assert_eq!(field.y, label.y + 1);
+        let command_label = layout.label_startup.expect("startup label");
+        let command = layout.field_title.expect("startup command field");
+        let delay_label = layout.label_startup_delay.expect("delay label");
+        let delay = layout.field_startup_delay.expect("delay field");
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         draw_dialog(
             &mut buf,
@@ -1655,54 +1679,116 @@ mod tests {
         );
         let title = row_text(&buf, layout.rect.y, 80);
         assert!(title.contains("Startup command"), "title: {title:?}");
-        let label_row = row_text(&buf, label.y, 80);
+        let command_label_row = row_text(&buf, command_label.y, 80);
         assert!(
-            label_row.contains("Runs when the pane is restored"),
-            "label: {label_row:?}"
+            command_label_row.contains("Runs when the pane is restored"),
+            "command label: {command_label_row:?}"
         );
-        let field_row = row_text(&buf, field.y, 80);
-        assert!(
-            field_row.contains("cargo test --lib"),
-            "field: {field_row:?}"
+        assert_eq!(
+            buf[(command_label.x, command_label.y)].fg,
+            theme.text_accent
         );
-        // Label uses the active accent style and the input clears the field background.
-        assert_eq!(buf[(label.x, label.y)].fg, theme.text_accent);
-        assert!(buf[(label.x, label.y)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buf[(field.x + 1, field.y)].bg, theme.dialog_field_active_bg);
-        let cursor_x = field.x + 1 + "cargo test --lib".len() as u16;
-        assert_eq!(buf[(cursor_x, field.y)].bg, Color::Reset);
         assert!(
-            buf[(cursor_x, field.y)]
+            buf[(command_label.x, command_label.y)]
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+        let command_row = row_text(&buf, command.y, 80);
+        assert!(
+            command_row.contains("cargo test --lib"),
+            "command field: {command_row:?}"
+        );
+        let delay_label_row = row_text(&buf, delay_label.y, 80);
+        assert!(
+            delay_label_row.contains("Delay before running (ms)"),
+            "delay label: {delay_label_row:?}"
+        );
+        let delay_row = row_text(&buf, delay.y, 80);
+        assert!(delay_row.contains("1500"), "delay field: {delay_row:?}");
+        // Active command field uses the active field background and shows the cursor.
+        assert_eq!(
+            buf[(command.x + 1, command.y)].bg,
+            theme.dialog_field_active_bg
+        );
+        let cursor_x = command.x + 1 + "cargo test --lib".len() as u16;
+        assert_eq!(buf[(cursor_x, command.y)].bg, Color::Reset);
+        assert!(
+            buf[(cursor_x, command.y)]
                 .modifier
                 .contains(Modifier::REVERSED)
         );
+        // Inactive delay label is dim and the inactive delay input keeps the plain field bg.
+        assert_eq!(buf[(delay_label.x, delay_label.y)].fg, theme.text_dim);
+        assert!(
+            !buf[(delay_label.x, delay_label.y)]
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+        assert_eq!(buf[(delay.x + 1, delay.y)].bg, theme.dialog_field_bg);
         let buttons = row_text(&buf, layout.save.y, 80);
         assert!(buttons.contains("Save"), "buttons: {buttons:?}");
         assert!(buttons.contains("Cancel"), "buttons: {buttons:?}");
         assert!(layout.error.is_none());
 
-        // Empty input shows the localized placeholder and title in both languages.
-        for (lang, title_text, label_text, placeholder) in [
+        // Switching focus to the delay field moves the active background/cursor there.
+        let mut delay_dialog = dialog.clone();
+        if let DialogState::StartupCommand(startup) = &mut delay_dialog {
+            startup.active_field = STARTUP_DELAY_FIELD;
+        }
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &delay_dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        assert_eq!(buf[(command.x + 1, command.y)].bg, theme.dialog_field_bg);
+        assert_eq!(buf[(delay.x + 1, delay.y)].bg, theme.dialog_field_active_bg);
+        assert_eq!(buf[(command_label.x, command_label.y)].fg, theme.text_dim);
+        assert!(
+            !buf[(command_label.x, command_label.y)]
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+        assert_eq!(buf[(delay_label.x, delay_label.y)].fg, theme.text_accent);
+        assert!(
+            buf[(delay_label.x, delay_label.y)]
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+
+        // Empty command input shows the localized example placeholder, title, command label and
+        // delay label in both languages.
+        for (lang, title_text, command_label_text, delay_label_text, placeholder) in [
             (
                 Lang::En,
                 "Startup command",
                 "Runs when the pane is restored",
-                "Not set",
+                "Delay before running (ms)",
+                "e.g. npm run dev",
             ),
             (
                 Lang::Ru,
                 "Команда запуска",
                 "Выполнится при восстановлении панели",
-                "Не задана",
+                "Задержка перед запуском (мс)",
+                "например: npm run dev",
             ),
         ] {
             let dialog = DialogState::StartupCommand(StartupCommandDialog {
                 pane: 7,
                 input: TextInput::new(""),
+                delay_input: TextInput::new("0"),
+                active_field: STARTUP_COMMAND_FIELD,
                 error: None,
             });
             let layout = dialog_layout(&dialog, lang, screen);
-            let field = layout.field_title.expect("startup field");
+            let command_label = layout.label_startup.expect("startup label");
+            let command = layout.field_title.expect("startup command field");
+            let delay_label = layout.label_startup_delay.expect("delay label");
             let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
             draw_dialog(
                 &mut buf,
@@ -1715,32 +1801,39 @@ mod tests {
             );
             let title = row_text(&buf, layout.rect.y, 80);
             assert!(title.contains(title_text), "title ({lang:?}): {title:?}");
-            let label_row = row_text(&buf, layout.label_startup.expect("label").y, 80);
+            let command_label_row = row_text(&buf, command_label.y, 80);
             assert!(
-                label_row.contains(label_text),
-                "label ({lang:?}): {label_row:?}"
+                command_label_row.contains(command_label_text),
+                "command label ({lang:?}): {command_label_row:?}"
             );
-            let field_row = row_text(&buf, field.y, 80);
+            let delay_label_row = row_text(&buf, delay_label.y, 80);
             assert!(
-                field_row.contains(placeholder),
-                "placeholder ({lang:?}): {field_row:?}"
+                delay_label_row.contains(delay_label_text),
+                "delay label ({lang:?}): {delay_label_row:?}"
             );
-            let placeholder_cell = &buf[(field.x + 1, field.y)];
+            let command_row = row_text(&buf, command.y, 80);
+            assert!(
+                command_row.contains(placeholder),
+                "placeholder ({lang:?}): {command_row:?}"
+            );
+            let placeholder_cell = &buf[(command.x + 1, command.y)];
             assert_eq!(placeholder_cell.fg, theme.text_dim);
             assert_eq!(placeholder_cell.bg, Color::Reset);
             assert!(placeholder_cell.modifier.contains(Modifier::REVERSED));
         }
 
-        // Invalid input shows the localized inline error below the field.
+        // Invalid input shows the localized inline error below the fields.
         let dialog = DialogState::StartupCommand(StartupCommandDialog {
             pane: 7,
             input: TextInput::new("x".repeat(4097)),
+            delay_input: TextInput::new("0"),
+            active_field: STARTUP_COMMAND_FIELD,
             error: Some(i18n::t(Lang::En, "error.startup_command_too_long").to_string()),
         });
         let layout = dialog_layout(&dialog, Lang::En, screen);
         let error_rect = layout.error.expect("error row");
-        let field = layout.field_title.expect("startup field");
-        assert!(error_rect.y > field.y);
+        let delay = layout.field_startup_delay.expect("delay field");
+        assert!(error_rect.y > delay.y);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         draw_dialog(
             &mut buf,
@@ -2338,6 +2431,8 @@ mod tests {
             DialogState::StartupCommand(StartupCommandDialog {
                 pane: 3,
                 input: TextInput::new("cargo test"),
+                delay_input: TextInput::new("0"),
+                active_field: STARTUP_COMMAND_FIELD,
                 error: None,
             }),
         ];

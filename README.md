@@ -112,18 +112,20 @@ on every OS.
   bindings; menus open at the click point, flip/clamp at screen edges, and may overlap pane
   content.
 * **Per-pane startup commands & shell restart** — an optional explicit single-line
-  `startup_command` per pane (max 4096 UTF-8 bytes, no control characters) set or cleared from
+  `startup_command` per pane (max 4096 UTF-8 bytes, no control characters) plus a per-pane
+  `startup_command_delay_ms` delay (default `0`, range `0..=60000` ms), set from
   **Set startup command…** in the tiled/floating pane context menu and stored unencrypted in
-  `state.json` (mode `0600` on Unix). Setting or clearing it on a live pane, or detaching and
-  reattaching a client without a server restart, never runs it. On server start/restore every
-  restored pane with a saved command (including inactive tabs and workspaces) runs it in its
-  fresh interactive shell; explicit `argv` takes precedence when it starts successfully, and if
-  it fails the server clears `argv`, falls back to the default shell and runs the startup
-  command there. After the command exits the shell stays at its prompt. **Restart shell** kills
-  the pane's current process and starts a clean default/configured interactive shell in the same
-  pane with a fresh terminal grid (old screen content and scrollback cleared), preserving pane
-  id, layout, focus, cwd, title, argv, startup command (kept for future restores, not replayed)
-  and floating geometry.
+  `state.json` (mode `0600` on Unix). Different panes can have different delays. Setting or
+  clearing a command on a live pane, or detaching and reattaching a client without a server
+  restart, never runs it. On server start/restore every restored pane with a saved command
+  (including inactive tabs and workspaces) runs it in its fresh interactive shell after that
+  pane's own delay (immediately when `0`); explicit `argv` takes precedence when it starts
+  successfully, and if it fails the server clears `argv`, falls back to the default shell and
+  runs the startup command there. After the command exits the shell stays at its prompt.
+  **Restart shell** kills the pane's current process and starts a clean default/configured
+  interactive shell in the same pane with a fresh terminal grid (old screen content and
+  scrollback cleared), preserving pane id, layout, focus, cwd, title, argv, startup command and
+  its delay (kept for future restores, not replayed) and floating geometry.
 * **Settings screen + TOML config** — fields grouped into General (language, default shell,
   prefix key, close behavior), Layout (minimum pane size, sidebar width, optional floating pane
   width and height, path visibility, auto-focus on hover) and Appearance (text, border and accent base colors, six
@@ -151,8 +153,8 @@ on every OS.
 * **Persistence & recovery** — debounced atomic `state.json` (a failed debounced write stays
   dirty and is retried after 5 seconds); detaching or losing the client keeps the server and
   shells alive; after a crash or reboot the layout, floating geometry, z-order, titles, active
-  workspace/tab/pane, pane working directories and optional pane startup commands are restored
-  with fresh shells.
+  workspace/tab/pane, pane working directories and optional pane startup commands (with their
+  per-pane delays) are restored with fresh shells.
 * **Contextual hint bar** — a one-row bar at the bottom of the screen shows localized shortcut
   hints for the current context (focused pane, sidebar, tab bar, workspace or menu); shortcut
   key chords use the base text color while descriptive labels and separators use dim text
@@ -184,7 +186,7 @@ All milestones **M0–M4** are implemented:
 | **UI/UX polish 4** | Smart floating-pane docking based on drag direction and the pane's outer edge proximity to the workspace boundary (no more pointer-in-edge-band accidental top docking), plus a live empty dashed-frame docking preview showing the exact destination rectangle until release. |
 | **UI/UX polish 5** | Live docking preview now also reflows existing tiled panes to their exact final post-dock geometry alongside the dashed frame for the incoming pane; optional `floating_width`/`floating_height` config sets standard sizes for new/made-floating panes and title-drag detaches so full-width/full-height panes shrink and can be moved freely (omitted/`0` keeps prior behavior), and both fields are editable in the settings screen's Layout group (empty/`0` disables). |
 | **Audit & hardening** | Bounded transport and runtime queues (64 KiB handshake, 1 MiB client frames, 32 MiB server frames, 64 connections, bounded pane/client event and PTY input queues), private `0700`/`0600` config/state/socket/lock permissions, Unix `fram.lock` instance lock with safe stale-socket cleanup (never removing non-sockets, symlinks or foreign sockets), config and state backups (`config.toml.bak`, atomic `state.json.bak`), 5 s retry of failed debounced state saves, screen-size clamping to 1024×512, the documented 8-cell minimum sidebar width, fresh tiled pane repair for floating-only malformed tabs, localized configuration-warning toasts, and range errors for overflowing settings numbers. |
-| **Startup commands & restart shell** | Per-pane optional persisted `startup_command` (explicit only, trimmed single-line UTF-8 up to 4096 bytes, control characters rejected, omitted from `state.json` when unset, legacy files load cleanly, invalid saved values repaired with text-free warnings), tiled/floating context-menu **Set startup command…** dialog (prefilled, empty Save clears, `Ctrl+U` clears, inline validation) and **Restart shell**, restore-time execution in fresh interactive shells across all panes/tabs/workspaces with explicit `argv` precedence and default-shell fallback, clean-grid shell restart preserving pane metadata/focus/geometry without replaying the stored command while keeping it for later restores, additive `SetStartupCommand`/`RestartPane` protocol commands, and unit, protocol and real-server smoke tests. |
+| **Startup commands & restart shell** | Per-pane optional persisted `startup_command` (explicit only, trimmed single-line UTF-8 up to 4096 bytes, control characters rejected, omitted from `state.json` when unset, legacy files load cleanly, invalid saved values repaired with text-free warnings) and `startup_command_delay_ms` (default `0`, range `0..=60000`, omitted from `state.json` when `0`, out-of-range saved values clamped during repair), tiled/floating context-menu **Set startup command…** dialog titled **Startup command** / **Команда запуска** with a command input under the restored **Runs when the pane is restored** / **Выполнится при восстановлении панели** label (example placeholder), a localized per-pane delay input, field switching, empty Save clears, `Ctrl+U` clears the active field, inline validation, and **Restart shell**, restore-time execution in fresh interactive shells across all panes/tabs/workspaces after each pane's delay with explicit `argv` precedence and default-shell fallback, clean-grid shell restart preserving pane metadata/focus/geometry without replaying the stored command while keeping it and its delay for later restores, additive `SetStartupCommand`/`RestartPane` protocol commands, and unit, protocol and real-server smoke tests. |
 | **Auto-focus, sidebar collapse button & Shift+Enter** | Opt-in `auto_focus` config/settings switch (default off) focusing panes on hover, tab-bar `‹` collapse button mirroring the `›` expand button, and kitty keyboard protocol propagation so `Shift+Enter` reaches inner applications as `CSI 13;2u` (outer client enables keyboard disambiguation on Unix; inner emulator tracks request flags). |
 
 ## Requirements
@@ -416,15 +418,23 @@ the hint line is drawn outside the dialog, directly below its bottom border (the
 stays empty while a dialog is open).
 Clipboard paste is not available in dialogs either.
 
-The **Set startup command…** dialog (from the tiled or floating pane menu) has a single
-prefilled text field containing the pane's stored command, or an empty field showing the dim
-**Not set** placeholder. `Ctrl+U` clears the field; **Save** / `Enter` trims surrounding
-whitespace, sends `SetStartupCommand` with the normalized command (or `None` when empty, clearing
-the stored command) and closes the dialog; control characters or commands over 4096 UTF-8 bytes
-show a localized inline error next to the field and keep the dialog open. The command is saved
-for the next full server start/restore only — saving never runs (or stops) anything in the live
-pane. **Cancel** / `Esc` closes without changing the stored command. **Restart shell** from the
-pane menu has no dialog: it sends `RestartPane` immediately and starts a clean shell in the pane.
+The **Set startup command…** dialog (from the tiled or floating pane menu) is titled
+**Startup command** / **Команда запуска**. It contains a prefilled command input under the
+label **Runs when the pane is restored** / **Выполнится при восстановлении панели** (empty when
+unset, showing the dim example placeholder **e.g. npm run dev** / **например: npm run dev**)
+and a prefilled delay input labelled **Delay before running (ms)** /
+**Задержка перед запуском (мс)** (showing the pane's stored delay, `0` by default). `Tab`,
+`Shift+Tab`, `↑`/`↓` and clicking an input or its label switch the active field; `Ctrl+U`
+clears the active field. **Save** / `Enter` trims surrounding whitespace, parses
+the delay (empty means `0`, otherwise an integer from `0` to `60000`), sends
+`SetStartupCommand` with the normalized command (or `None` when empty, clearing the stored
+command) and `delay_ms`, and closes the dialog. Control characters or commands over 4096 UTF-8
+bytes show a localized inline command error; non-numeric, negative or over-60000 delays show a
+localized inline delay error, and either error keeps the dialog open. The command and delay are
+saved for the next full server start/restore only — saving never runs (or stops) anything in the
+live pane. **Cancel** / `Esc` closes without changing the stored command or delay. **Restart
+shell** from the pane menu has no dialog: it sends `RestartPane` immediately and starts a clean
+shell in the pane.
 
 The settings screen (`F2` / `Ctrl+,`) edits fields grouped into three sections (separated by a
 blank row on tall screens):
@@ -644,7 +654,7 @@ No `~/Library/Application Support`, no `%APPDATA%`.
 | --- | --- |
 | `~/.config/fram/config.toml` | configuration (optional; atomic, comment-preserving saves from the settings screen; mode `0600` on Unix) |
 | `~/.config/fram/config.toml.bak` | previous unusable `config.toml` (invalid TOML or unreadable) moved aside before rewriting from the template |
-| `~/.config/fram/state.json` | persisted layout, panes (including optional `startup_command`), floating geometry/z-order, sidebar collapsed flag and active workspace/tab/pane (atomic, debounced writes; mode `0600` on Unix) |
+| `~/.config/fram/state.json` | persisted layout, panes (including optional `startup_command` and `startup_command_delay_ms`), floating geometry/z-order, sidebar collapsed flag and active workspace/tab/pane (atomic, debounced writes; mode `0600` on Unix) |
 | `~/.config/fram/state.json.bak` | previous `state.json` moved aside (atomic rename where possible) when it was corrupt, unreadable or had an unsupported schema version |
 | `~/.config/fram/logs/fram-server.log` | server log (`tracing`) |
 | `~/.config/fram/logs/fram-client.log` | client log (`tracing`) |
@@ -669,11 +679,12 @@ quietly; a second attached client is rejected with a localized `AlreadyAttached`
 
 The server owns all state and serializes it to `state.json` (schema version `1`): workspaces (id,
 name, path), tabs (id, title, split tree with per-mille ratios, pane metadata, active pane),
-per-pane metadata (saved `cwd`, optional explicit `argv`, optional `startup_command`, title),
-floating panes (pane id, workspace-relative `x`/`y`/`w`/`h`, stacking `z`), sidebar collapsed
-flag, active workspace, active tab and active pane. The optional pane `startup_command` is
-omitted from `state.json` when unset; older schema-v1 files without the key load cleanly as
-`None` without warnings.
+per-pane metadata (saved `cwd`, optional explicit `argv`, optional `startup_command`,
+`startup_command_delay_ms`, title), floating panes (pane id, workspace-relative
+`x`/`y`/`w`/`h`, stacking `z`), sidebar collapsed flag, active workspace, active tab and active
+pane. The optional pane `startup_command` is omitted from `state.json` when unset and
+`startup_command_delay_ms` is omitted when `0`; older schema-v1 files without either key load
+cleanly as `None` / `0` without warnings.
 Every mutation marks the state dirty and schedules an atomic write (temp file in the same
 directory, sync, rename) after a ~500 ms debounce. Detach and shutdown flush pending state
 immediately; a clean shutdown writes it before terminating the shells. A failed debounced write
@@ -692,9 +703,10 @@ Two levels of survival:
    to start falls back to the default shell with `argv` cleared and then runs its saved
    `startup_command` if one is set; an explicit `argv` that starts successfully takes precedence
    and skips the `startup_command`. Every restored pane with a startup command — including panes
-   in inactive tabs and workspaces — runs it in its fresh interactive shell; setting or clearing
-   a command on a live pane, or detaching/reattaching a client without a server restart, never
-   runs it. Workspaces, tabs, split trees, floating panes (geometry and z-order), titles, active
+   in inactive tabs and workspaces — runs it in its fresh interactive shell after that pane's
+   `startup_command_delay_ms` delay (`0` runs immediately); setting or clearing a command on a
+   live pane, or detaching/reattaching a client without a server restart, never runs it.
+   Workspaces, tabs, split trees, floating panes (geometry and z-order), titles, active
    workspace/tab/pane and ids match the saved state; the old processes are naturally gone.
 
 Corrupt, unreadable or outdated state never crashes the server: invalid JSON, a read error or an
@@ -705,46 +717,56 @@ active selections, missing pane references, empty split nodes, tabs with no tile
 tiled pane is added while floating panes, metadata, focus and z-order are preserved),
 out-of-range floating geometry or z-order, empty workspace list, invalid pane `startup_command`
 values (surrounding whitespace is trimmed, empty or control-character/over-4096-byte values are
-cleared with text-free repair warnings that never echo the command text)) are repaired in place,
+cleared with text-free repair warnings that never echo the command text), out-of-range
+`startup_command_delay_ms` values (clamped to `60000` ms with a text-free repair warning)) are
+repaired in place,
 logged and reported with a localized warning toast, and the repaired state is persisted again (no
 backup is made for repairable states).
 
 ### Startup commands and restarting a shell
 
 Each pane's `startup_command` is explicit: fram never captures commands from live input, shell
-history or the running process. Set or clear it from **Set startup command…** in the tiled or
-floating pane context menu (`Command::SetStartupCommand`), which opens a prefilled one-field
-dialog with inline validation. Commands are single-line UTF-8 strings of at most 4096 bytes;
-surrounding whitespace is trimmed, an empty value clears the stored command (and the key is
-omitted from `state.json`), and control characters (including newlines and tabs) or oversized
-values are rejected with a localized error (inline in the dialog and as an error toast when sent
-directly over the protocol). Commands are persisted to `state.json` (mode `0600` on Unix) but
-stored **unencrypted**: commands containing secrets are readable by anyone who can read your
-config directory. Hand-edited invalid values in `state.json` are cleared during state repair with
-text-free warnings; the command text is never echoed in those warnings or logs.
+history or the running process. Set or clear it, and set the pane's
+`startup_command_delay_ms`, from **Set startup command…** in the tiled or floating pane context
+menu (`Command::SetStartupCommand`), which opens a two-input dialog titled **Startup command** /
+**Команда запуска** with inline validation. Commands are single-line UTF-8 strings of at most
+4096 bytes; surrounding whitespace is trimmed, an empty value clears the stored command (and the
+key is omitted from `state.json`), and control characters (including newlines and tabs) or
+oversized values are rejected with a localized error (inline in the dialog and as an error toast
+when sent directly over the protocol). The per-pane delay is an integer from `0` to `60000`
+milliseconds (default `0`, stored per pane so different panes can use different delays); it is
+omitted from `state.json` when `0`, and out-of-range protocol values are rejected with a
+localized error toast. Commands and delays are persisted to `state.json` (mode `0600` on Unix)
+but stored **unencrypted**: commands containing secrets are readable by anyone who can read your
+config directory. Hand-edited invalid command values in `state.json` are cleared during state
+repair with text-free warnings, and delays above `60000` are clamped to `60000` with a text-free
+warning; the command text is never echoed in those warnings or logs.
 
 A startup command is executed only when the server starts and restores panes (after a crash,
-`fram kill`, reboot or restart), including panes in inactive tabs and workspaces. The server
-queues the command plus a carriage return into the pane's PTY input immediately after spawning
-the fresh interactive shell; when the command finishes, the shell remains interactive at its
-prompt. This immediate injection has a limitation: a shell rc file or startup script that reads
-stdin or auto-launches a full-screen program can consume (part of) the injected command before
-the prompt appears. An explicit non-empty pane `argv` takes precedence when it starts
-successfully and skips the startup command; if spawning that `argv` fails, the server clears
-`argv`, falls back to the configured/default interactive shell and runs the startup command
-there. Explicit startup commands are not filtered for `exit` or similar: a restored command like
-`exit` can end the pane's shell and leave the pane exited, so choose such commands knowingly.
-**Restart shell** (`Command::RestartPane` in the tiled/floating pane menu, no dialog) kills the
-pane's current process group and immediately starts a clean default/configured interactive shell
-in the same pane: the screen and scrollback reset to a fresh blank grid, while pane id, layout,
-focus, saved `cwd`, title, explicit `argv`, stored `startup_command` and floating geometry are
-preserved. It intentionally does not replay `argv` or `startup_command`; the stored command
-stays saved for the next full server restore, and restart works even when the pane had already
-exited. Because restart terminates the pane's session/process group, daemons that escaped into
-another session or process group may survive. The feature lives in shared code and is tested on
-macOS; the Windows target is cross-compiled and lint-checked but not runtime-tested. State writes
-are debounced (~500 ms): a hard crash immediately after setting or clearing a startup command
-may lose that change unless the state was flushed by detaching or a clean shutdown.
+`fram kill`, reboot or restart), including panes in inactive tabs and workspaces. After spawning
+the fresh interactive shell, the server waits that pane's saved `startup_command_delay_ms` (or
+injects immediately when `0`), then queues the command plus a carriage return into the pane's
+PTY input; when the command finishes, the shell remains interactive at its prompt. This
+injection has a limitation: a shell rc file or startup script that reads stdin or auto-launches
+a full-screen program can consume (part of) the injected command before the prompt appears.
+Delayed commands are generation-checked and skipped if the pane's runtime is replaced, removed
+or its shell exits before the delay elapses. An explicit non-empty pane `argv` takes precedence
+when it starts successfully and skips the startup command; if spawning that `argv` fails, the
+server clears `argv`, falls back to the configured/default interactive shell and runs the
+startup command there after the pane's delay. Explicit startup commands are not filtered for
+`exit` or similar: a restored command like `exit` can end the pane's shell and leave the pane
+exited, so choose such commands knowingly. **Restart shell** (`Command::RestartPane` in the
+tiled/floating pane menu, no dialog) kills the pane's current process group and immediately
+starts a clean default/configured interactive shell in the same pane: the screen and scrollback
+reset to a fresh blank grid, while pane id, layout, focus, saved `cwd`, title, explicit `argv`,
+stored `startup_command`, its `startup_command_delay_ms` and floating geometry are preserved. It
+intentionally does not replay `argv` or `startup_command`; the stored command and delay stay
+saved for the next full server restore, and restart works even when the pane had already exited.
+Because restart terminates the pane's session/process group, daemons that escaped into another
+session or process group may survive. The feature lives in shared code and is tested on macOS;
+the Windows target is cross-compiled and lint-checked but not runtime-tested. State writes are
+debounced (~500 ms): a hard crash immediately after setting or clearing a startup command or
+delay may lose that change unless the state was flushed by detaching or a clean shutdown.
 
 ### Working-directory tracking (OSC 7)
 
@@ -883,7 +905,9 @@ Tests:
 * **Unit tests** cover the layout engine and hit-testing (including divider-ignoring hit
   resolution), menu placement at the click point, model ops and state
   persistence/migration/repair (including optional `startup_command` validation, omission and
-  text-free repair warnings), config parsing/sanitizing/comment-preserving saves, OSC 7 parsing,
+  text-free repair warnings, and per-pane `startup_command_delay_ms` validation, zero-delay
+  omission, clamping and legacy decoding), config parsing/sanitizing/comment-preserving saves,
+  OSC 7 parsing,
   keyboard/focus encoding, prefix machine and prefix display formatting, mouse encoding matrix
   (SGR/UTF-8/X10, buttons,
   modifiers, coordinates, reporting-mode filtering, alternate-scroll arrows), kitty keyboard
@@ -913,10 +937,12 @@ Tests:
   alternate-screen wheel arrows, bracketed-paste mode reporting, focus-gated inactive clicks,
   title-text-only drag detach and non-title lower-border adjacent-divider resizing, extreme
   screen-size clamping and attach recovery, per-pane startup commands (set/clear persistence
-  with the omitted JSON key, no live execution, restore execution in active and inactive tabs,
-  cleared commands staying off across restarts), **Restart shell** (fresh grid, pid replacement,
-  preserved metadata/focus/cwd and startup command skipped yet kept for a later full restore),
-  explicit `argv` precedence over startup commands, sidebar collapse/expand toggle clicks,
+  with the omitted JSON keys, no live execution, restore execution in active and inactive tabs,
+  cleared commands staying off across restarts), per-pane differing startup delays defaulting to
+  `0` (JSON omission and delayed restore ordering), **Restart shell** (fresh grid, pid
+  replacement, preserved metadata/focus/cwd and startup command/delay skipped yet kept for a
+  later full restore), explicit `argv` precedence over startup commands, sidebar collapse/expand
+  toggle clicks,
   kitty-aware `Shift+Enter` forwarding, and ignored OSC 52 stores. Clipboard/paste
   features are intentionally absent.
 * **Socket and filesystem security tests** (`tests/net_security.rs`, Unix only) cover the

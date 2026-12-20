@@ -210,10 +210,17 @@ fn sample_client_messages() -> Vec<ClientMsg> {
         ClientMsg::Command(Command::SetStartupCommand {
             pane: 3,
             command: Some("npm run dev".to_string()),
+            delay_ms: 0,
+        }),
+        ClientMsg::Command(Command::SetStartupCommand {
+            pane: 3,
+            command: Some("npm run dev".to_string()),
+            delay_ms: 1200,
         }),
         ClientMsg::Command(Command::SetStartupCommand {
             pane: 3,
             command: None,
+            delay_ms: 0,
         }),
         ClientMsg::Command(Command::RestartPane { pane: 3 }),
         ClientMsg::Command(Command::NewFloating {
@@ -917,6 +924,7 @@ fn model_types_used_by_protocol_serialize_inside_state() {
                         cwd: "/ws".into(),
                         argv: vec!["/bin/sh".to_string()],
                         startup_command: None,
+                        startup_command_delay_ms: 0,
                         title: None,
                     },
                 )]
@@ -935,18 +943,36 @@ fn model_types_used_by_protocol_serialize_inside_state() {
 
 #[test]
 fn startup_command_and_restart_pane_wire_shapes_are_stable() {
+    // A zero delay keeps the legacy wire shape; legacy payloads without delay_ms still decode.
     let set = ClientMsg::Command(Command::SetStartupCommand {
         pane: 3,
         command: Some("npm run dev".to_string()),
+        delay_ms: 0,
     });
     assert_eq!(
         serde_json::to_string(&set).expect("json"),
         r#"{"t":"command","c":"set_startup_command","pane":3,"command":"npm run dev"}"#
     );
+    let legacy_set: ClientMsg = serde_json::from_str(
+        r#"{"t":"command","c":"set_startup_command","pane":3,"command":"npm run dev"}"#,
+    )
+    .expect("legacy set startup command");
+    assert_eq!(legacy_set, set);
+
+    let delayed = ClientMsg::Command(Command::SetStartupCommand {
+        pane: 3,
+        command: Some("npm run dev".to_string()),
+        delay_ms: 1500,
+    });
+    assert_eq!(
+        serde_json::to_string(&delayed).expect("json"),
+        r#"{"t":"command","c":"set_startup_command","pane":3,"command":"npm run dev","delay_ms":1500}"#
+    );
 
     let clear = ClientMsg::Command(Command::SetStartupCommand {
         pane: 3,
         command: None,
+        delay_ms: 0,
     });
     assert_eq!(
         serde_json::to_string(&clear).expect("json"),
@@ -959,7 +985,7 @@ fn startup_command_and_restart_pane_wire_shapes_are_stable() {
         r#"{"t":"command","c":"restart_pane","pane":3}"#
     );
 
-    for message in [set, clear, restart] {
+    for message in [set, delayed, clear, restart] {
         let decoded: ClientMsg =
             decode_frame(&encode_frame(&message).expect("encode")).expect("decode");
         assert_eq!(decoded, message);
@@ -975,12 +1001,15 @@ fn startup_command_roundtrips_through_snapshot_and_view() {
     let pane_id = snapshot.view.state.active_tab_pane_ids()[0];
     {
         let tab = snapshot.view.state.active_tab_mut().expect("active tab");
-        tab.panes.get_mut(&pane_id).expect("pane").startup_command = Some("opencode".to_string());
+        let pane = tab.panes.get_mut(&pane_id).expect("pane");
+        pane.startup_command = Some("opencode".to_string());
+        pane.startup_command_delay_ms = 1250;
     }
 
     let snapshot_value = serde_json::to_value(&snapshot).expect("snapshot json");
     let pane = &snapshot_value["view"]["state"]["workspaces"][0]["tabs"][0]["panes"][0][1];
     assert_eq!(pane["startup_command"], "opencode");
+    assert_eq!(pane["startup_command_delay_ms"], 1250);
 
     let encoded = encode_frame(&ServerMsg::Snapshot(Box::new(snapshot.clone()))).expect("encode");
     let decoded: ServerMsg = decode_frame(&encoded).expect("decode");
@@ -999,6 +1028,18 @@ fn startup_command_roundtrips_through_snapshot_and_view() {
                     .as_deref(),
                 Some("opencode")
             );
+            assert_eq!(
+                decoded
+                    .view
+                    .state
+                    .active_tab()
+                    .expect("tab")
+                    .panes
+                    .get(&pane_id)
+                    .expect("pane")
+                    .startup_command_delay_ms,
+                1250
+            );
             assert_eq!(*decoded, snapshot);
         }
         other => panic!("expected snapshot, got {other:?}"),
@@ -1015,15 +1056,14 @@ fn startup_command_roundtrips_through_snapshot_and_view() {
     let state_value = serde_json::to_value(&state).expect("state json");
     let pane = &state_value["workspaces"][0]["tabs"][0]["panes"][0][1];
     assert!(pane.get("startup_command").is_none());
+    assert!(pane.get("startup_command_delay_ms").is_none());
     let legacy: PersistedState = serde_json::from_value(state_value).expect("legacy state");
-    assert_eq!(
-        legacy
-            .active_tab()
-            .expect("tab")
-            .panes
-            .get(&plain_pane)
-            .expect("pane")
-            .startup_command,
-        None
-    );
+    let legacy_pane = legacy
+        .active_tab()
+        .expect("tab")
+        .panes
+        .get(&plain_pane)
+        .expect("pane");
+    assert_eq!(legacy_pane.startup_command, None);
+    assert_eq!(legacy_pane.startup_command_delay_ms, 0);
 }

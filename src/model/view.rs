@@ -176,6 +176,7 @@ mod tests {
                         cwd: PathBuf::from("/two"),
                         argv: Vec::new(),
                         startup_command: None,
+                        startup_command_delay_ms: 0,
                         title: None,
                     },
                 );
