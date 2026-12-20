@@ -15,7 +15,7 @@ use crate::input::{
 };
 use crate::layout::{self, Hit};
 use crate::model::view::pane_title_custom;
-use crate::model::{Axis, PaneId, Pos};
+use crate::model::{Axis, PaneId, Pos, StartupCommandError, normalize_startup_command};
 use crate::protocol::{
     CellWire, ClientMsg, Command, CursorShapeView, CursorView, DEFAULT_COLOR, DeltaBody, ErrorCode,
     InputEvent, KeyChord, LineView, Mods, MouseButtonDto, MouseInput, MouseKindDto, MouseReporting,
@@ -26,8 +26,8 @@ use crate::theme::Theme;
 
 use super::connect::Conn;
 use super::dialogs::{
-    DialogState, NewWorkspaceDialog, RenameDialog, RenameTarget, TextInput, dialog_layout,
-    select_popup_layout,
+    DialogState, NewWorkspaceDialog, RenameDialog, RenameTarget, StartupCommandDialog, TextInput,
+    dialog_layout, select_popup_layout,
 };
 use super::hints::{FocusArea, HintContext};
 use super::menu::{
@@ -326,7 +326,9 @@ impl ClientApp {
                         form.open_select == Some(settings::FIELD_CURSOR_STYLE);
                     closed_preview_blinks || open_cursor_preview
                 }
-                DialogState::NewWorkspace(_) | DialogState::Rename(_) => false,
+                DialogState::NewWorkspace(_)
+                | DialogState::Rename(_)
+                | DialogState::StartupCommand(_) => false,
             };
             return text_cursor || preview;
         }
@@ -1142,6 +1144,16 @@ impl ClientApp {
                     error: None,
                 })
             }
+            DialogKind::StartupCommand(id) => {
+                let Some(pane) = find_pane(&self.view, id) else {
+                    return;
+                };
+                DialogState::StartupCommand(StartupCommandDialog {
+                    pane: id,
+                    input: TextInput::new(pane.startup_command.clone().unwrap_or_default()),
+                    error: None,
+                })
+            }
         };
         self.menu = None;
         self.dialog = Some(dialog);
@@ -1192,12 +1204,21 @@ impl ClientApp {
         let blocked = key.modifiers.contains(KeyModifiers::CONTROL)
             || key.modifiers.contains(KeyModifiers::ALT)
             || key.modifiers.contains(KeyModifiers::SUPER);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let sup = key.modifiers.contains(KeyModifiers::SUPER);
         let mut edited = false;
         let mut moved = false;
         let Some(dialog) = self.dialog.as_mut() else {
             return;
         };
         match key.code {
+            KeyCode::Char('u') | KeyCode::Char('U') if ctrl && !alt && !sup => {
+                if let Some(input) = dialog.active_input_mut() {
+                    input.clear();
+                    edited = true;
+                }
+            }
             KeyCode::Char(c) if !blocked => {
                 if let Some(input) = dialog.active_input_mut() {
                     input.insert_char(c);
@@ -1587,6 +1608,28 @@ impl ClientApp {
                     }
                 }
             }
+            DialogState::StartupCommand(mut startup) => {
+                match normalize_startup_command(&startup.input.value) {
+                    Ok(command) => {
+                        self.send(ClientMsg::Command(Command::SetStartupCommand {
+                            pane: startup.pane,
+                            command,
+                        }));
+                    }
+                    Err(error) => {
+                        let key = match error {
+                            StartupCommandError::ControlCharacter => {
+                                "error.startup_command_control"
+                            }
+                            StartupCommandError::TooLong => "error.startup_command_too_long",
+                        };
+                        startup.error = Some(i18n::t(lang, key).to_string());
+                        self.dialog = Some(DialogState::StartupCommand(startup));
+                        self.dirty = true;
+                        return;
+                    }
+                }
+            }
             DialogState::Settings(_) => {}
         }
         self.dirty = true;
@@ -1614,23 +1657,33 @@ pub fn active_tab_panes(view: &SessionView) -> BTreeSet<PaneId> {
     panes
 }
 
-/// Returns `true` when a rename dialog's target still exists in the view.
+/// Finds pane metadata (tiled or floating) in any workspace and tab of `view`.
+fn find_pane(view: &SessionView, id: PaneId) -> Option<&crate::model::Pane> {
+    view.state
+        .workspaces
+        .iter()
+        .flat_map(|workspace| workspace.tabs.iter())
+        .find_map(|tab| tab.panes.get(&id))
+}
+
+/// Returns `true` when a modal dialog's target still exists in the view.
 fn dialog_target_exists(dialog: &DialogState, view: &SessionView) -> bool {
-    let DialogState::Rename(rename) = dialog else {
-        return true;
-    };
-    match rename.target {
-        RenameTarget::Workspace(id) => view.state.workspaces.iter().any(|ws| ws.id == id),
-        RenameTarget::Tab(id) => view
-            .state
-            .workspaces
-            .iter()
-            .any(|ws| ws.tabs.iter().any(|tab| tab.id == id)),
-        RenameTarget::Pane(id) => view
-            .state
-            .workspaces
-            .iter()
-            .any(|ws| ws.tabs.iter().any(|tab| tab.panes.contains_key(&id))),
+    match dialog {
+        DialogState::Rename(rename) => match rename.target {
+            RenameTarget::Workspace(id) => view.state.workspaces.iter().any(|ws| ws.id == id),
+            RenameTarget::Tab(id) => view
+                .state
+                .workspaces
+                .iter()
+                .any(|ws| ws.tabs.iter().any(|tab| tab.id == id)),
+            RenameTarget::Pane(id) => view
+                .state
+                .workspaces
+                .iter()
+                .any(|ws| ws.tabs.iter().any(|tab| tab.panes.contains_key(&id))),
+        },
+        DialogState::StartupCommand(startup) => find_pane(view, startup.pane).is_some(),
+        DialogState::NewWorkspace(_) | DialogState::Settings(_) => true,
     }
 }
 
@@ -1765,6 +1818,16 @@ mod tests {
         let content = layout.panes[0].content;
         let delta = full_delta(3, 1, content.w, content.h, &["h", "i"]);
         ClientApp::new(view, vec![delta], Box::new(transport.clone()), TEST_SIZE)
+    }
+
+    fn set_startup_command(app: &mut ClientApp, pane: PaneId, command: Option<&str>) {
+        for workspace in &mut app.view.state.workspaces {
+            for tab in &mut workspace.tabs {
+                if let Some(metadata) = tab.panes.get_mut(&pane) {
+                    metadata.startup_command = command.map(str::to_string);
+                }
+            }
+        }
     }
 
     fn key_event(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -4044,6 +4107,383 @@ mod tests {
     }
 
     #[test]
+    fn pane_menu_startup_command_opens_prefilled_dialog_and_restart_shell_sends_command() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        set_startup_command(&mut app, 3, Some("cargo test"));
+        let outer = app.view.layout.panes[0].outer;
+
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                outer.x,
+                outer.y,
+            ),
+        );
+        let menu = app.menu.clone().expect("menu open");
+        let startup_index = menu
+            .entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    MenuEntry::Item(item)
+                        if item.action == MenuAction::OpenDialog(DialogKind::StartupCommand(3))
+                )
+            })
+            .expect("set startup command item");
+        let restart_index = menu
+            .entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    MenuEntry::Item(item)
+                        if item.action == MenuAction::Command(Command::RestartPane { pane: 3 })
+                )
+            })
+            .expect("restart shell item");
+        assert_eq!(restart_index, startup_index + 1);
+        let startup_item = menu.entries[startup_index].as_item().expect("startup item");
+        assert_eq!(startup_item.label, "Set startup command…");
+        assert_eq!(startup_item.hint, None);
+        let restart_item = menu.entries[restart_index].as_item().expect("restart item");
+        assert_eq!(restart_item.label, "Restart shell");
+        assert_eq!(restart_item.hint, None);
+
+        // Clicking "Set startup command…" opens the dialog prefilled from the pane metadata.
+        let row = menu.item_rect(startup_index);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                row.x + 1,
+                row.y,
+            ),
+        );
+        assert!(app.menu.is_none());
+        match app.dialog.as_ref() {
+            Some(DialogState::StartupCommand(dialog)) => {
+                assert_eq!(dialog.pane, 3);
+                assert_eq!(dialog.input.value, "cargo test");
+                assert_eq!(dialog.error, None);
+            }
+            other => panic!("expected startup command dialog, got {other:?}"),
+        }
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "opening the startup command dialog is client-side"
+        );
+
+        app.handle_term(Event::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(app.dialog.is_none());
+        assert!(transport.sent.borrow().is_empty());
+
+        // Clicking "Restart shell" sends the command immediately without opening a dialog.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                outer.x,
+                outer.y,
+            ),
+        );
+        let menu = app.menu.clone().expect("menu open");
+        let restart_index = menu
+            .entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    MenuEntry::Item(item)
+                        if item.action == MenuAction::Command(Command::RestartPane { pane: 3 })
+                )
+            })
+            .expect("restart shell item");
+        let row = menu.item_rect(restart_index);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                row.x + 1,
+                row.y,
+            ),
+        );
+        assert!(app.menu.is_none());
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::RestartPane { pane: 3 }))
+        );
+        assert_eq!(transport.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn startup_command_dialog_saves_trimmed_command_overwrites_and_clears() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        set_startup_command(&mut app, 3, Some("old --flag"));
+        app.open_dialog(DialogKind::StartupCommand(3));
+        match app.dialog.as_ref() {
+            Some(DialogState::StartupCommand(dialog)) => {
+                assert_eq!(dialog.pane, 3);
+                assert_eq!(dialog.input.value, "old --flag");
+                assert_eq!(dialog.error, None);
+            }
+            other => panic!("expected startup command dialog, got {other:?}"),
+        }
+
+        // Replace the prefilled value with a trimmed non-empty command.
+        press_key(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        match app.dialog.as_ref() {
+            Some(DialogState::StartupCommand(dialog)) => assert_eq!(dialog.input.value, ""),
+            other => panic!("expected startup command dialog, got {other:?}"),
+        }
+        type_text(&mut app, "  cargo test -- --nocapture  ");
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        {
+            let sent = transport.sent.borrow();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(
+                sent[0],
+                ClientMsg::Command(Command::SetStartupCommand {
+                    pane: 3,
+                    command: Some("cargo test -- --nocapture".to_string()),
+                })
+            );
+        }
+
+        // Saving an empty input clears the stored command.
+        app.open_dialog(DialogKind::StartupCommand(3));
+        press_key(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::SetStartupCommand {
+                pane: 3,
+                command: None,
+            }))
+        );
+
+        // Whitespace-only input also clears it.
+        app.open_dialog(DialogKind::StartupCommand(3));
+        press_key(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        type_text(&mut app, "   ");
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::SetStartupCommand {
+                pane: 3,
+                command: None,
+            }))
+        );
+        assert_eq!(transport.sent.borrow().len(), 3);
+        assert!(
+            transport.sent.borrow().iter().all(|message| matches!(
+                message,
+                ClientMsg::Command(Command::SetStartupCommand { .. })
+            )),
+            "setting or clearing never sends shell input"
+        );
+    }
+
+    #[test]
+    fn startup_command_dialog_rejects_invalid_input_and_editing_clears_error() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let too_long = "x".repeat(crate::model::STARTUP_COMMAND_MAX_BYTES + 1);
+        app.open_dialog(DialogKind::StartupCommand(3));
+        if let Some(DialogState::StartupCommand(dialog)) = app.dialog.as_mut() {
+            dialog.input = TextInput::new(too_long.clone());
+        }
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        match app.dialog.as_ref() {
+            Some(DialogState::StartupCommand(dialog)) => {
+                assert_eq!(dialog.input.value, too_long);
+                assert_eq!(
+                    dialog.error.as_deref(),
+                    Some(i18n::t(Lang::En, "error.startup_command_too_long"))
+                );
+            }
+            other => panic!("expected startup command dialog to stay open, got {other:?}"),
+        }
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "too-long command is not sent"
+        );
+
+        // Editing clears the inline error but keeps the dialog open.
+        press_char(&mut app, 'a');
+        match app.dialog.as_ref() {
+            Some(DialogState::StartupCommand(dialog)) => {
+                assert_eq!(dialog.input.value.len(), too_long.len() + 1);
+                assert!(dialog.error.is_none());
+            }
+            other => panic!("expected startup command dialog, got {other:?}"),
+        }
+
+        // Submitting again still reports the error; Ctrl+U clears both the input and error.
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        match app.dialog.as_ref() {
+            Some(DialogState::StartupCommand(dialog)) => {
+                assert!(dialog.error.is_some());
+            }
+            other => panic!("expected startup command dialog, got {other:?}"),
+        }
+        press_key(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        match app.dialog.as_ref() {
+            Some(DialogState::StartupCommand(dialog)) => {
+                assert_eq!(dialog.input.value, "");
+                assert!(dialog.error.is_none());
+            }
+            other => panic!("expected startup command dialog, got {other:?}"),
+        }
+        assert!(transport.sent.borrow().is_empty());
+
+        // Control characters are rejected with the localized control-character error.
+        if let Some(DialogState::StartupCommand(dialog)) = app.dialog.as_mut() {
+            dialog.input = TextInput::new("echo\thi");
+        }
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        match app.dialog.as_ref() {
+            Some(DialogState::StartupCommand(dialog)) => {
+                assert_eq!(dialog.input.value, "echo\thi");
+                assert_eq!(
+                    dialog.error.as_deref(),
+                    Some(i18n::t(Lang::En, "error.startup_command_control"))
+                );
+            }
+            other => panic!("expected startup command dialog to stay open, got {other:?}"),
+        }
+        assert!(transport.sent.borrow().is_empty());
+        press_key(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        match app.dialog.as_ref() {
+            Some(DialogState::StartupCommand(dialog)) => {
+                assert_eq!(dialog.input.value, "");
+                assert!(dialog.error.is_none());
+            }
+            other => panic!("expected startup command dialog, got {other:?}"),
+        }
+
+        // A valid command afterwards saves normally.
+        type_text(&mut app, " echo ok ");
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::SetStartupCommand {
+                pane: 3,
+                command: Some("echo ok".to_string()),
+            }))
+        );
+
+        // Localized Russian error text is used when the UI language is Russian.
+        app.view.config.language = Lang::Ru;
+        app.open_dialog(DialogKind::StartupCommand(3));
+        if let Some(DialogState::StartupCommand(dialog)) = app.dialog.as_mut() {
+            dialog.input = TextInput::new(too_long);
+        }
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        match app.dialog.as_ref() {
+            Some(DialogState::StartupCommand(dialog)) => {
+                assert_eq!(
+                    dialog.error.as_deref(),
+                    Some(i18n::t(Lang::Ru, "error.startup_command_too_long"))
+                );
+            }
+            other => panic!("expected startup command dialog to stay open, got {other:?}"),
+        }
+        assert_eq!(transport.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn startup_command_dialog_escape_cancels_without_sending() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        set_startup_command(&mut app, 3, Some("run me"));
+        app.open_dialog(DialogKind::StartupCommand(3));
+        type_text(&mut app, " --release");
+        match app.dialog.as_ref() {
+            Some(DialogState::StartupCommand(dialog)) => {
+                assert_eq!(dialog.input.value, "run me --release");
+            }
+            other => panic!("expected startup command dialog, got {other:?}"),
+        }
+        press_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert!(transport.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn startup_command_dialog_finds_pane_across_workspaces_and_ignores_missing_pane() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let metadata = app.view.state.workspaces[0].tabs[0]
+            .panes
+            .remove(&3)
+            .expect("pane metadata");
+        let mut other_workspace = app.view.state.workspaces[0].clone();
+        other_workspace.id = 99;
+        other_workspace.name = "other".to_string();
+        other_workspace.tabs[0].id = 100;
+        other_workspace.tabs[0].panes.clear();
+        other_workspace.tabs[0].panes.insert(
+            3,
+            crate::model::Pane {
+                startup_command: Some("make serve".to_string()),
+                ..metadata
+            },
+        );
+        app.view.state.workspaces.push(other_workspace);
+
+        app.open_dialog(DialogKind::StartupCommand(3));
+        match app.dialog.as_ref() {
+            Some(DialogState::StartupCommand(dialog)) => {
+                assert_eq!(dialog.pane, 3);
+                assert_eq!(dialog.input.value, "make serve");
+            }
+            other => panic!("expected startup command dialog, got {other:?}"),
+        }
+
+        app.dialog = None;
+        app.open_dialog(DialogKind::StartupCommand(12345));
+        assert!(app.dialog.is_none(), "missing pane opens no dialog");
+    }
+
+    #[test]
+    fn view_closes_startup_command_dialog_when_pane_disappears() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.open_dialog(DialogKind::StartupCommand(3));
+        assert!(matches!(app.dialog, Some(DialogState::StartupCommand(_))));
+
+        // A view that still contains the pane keeps the dialog open.
+        app.handle_server(ServerMsg::View(Box::new(session_view("C-b", TEST_SIZE))));
+        assert!(matches!(app.dialog, Some(DialogState::StartupCommand(_))));
+
+        // Removing the pane metadata closes the dialog.
+        let mut view = session_view("C-b", TEST_SIZE);
+        if let Some(tab) = view
+            .state
+            .workspaces
+            .first_mut()
+            .and_then(|workspace| workspace.tabs.first_mut())
+        {
+            tab.panes.remove(&3);
+        }
+        app.handle_server(ServerMsg::View(Box::new(view)));
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
     fn dialog_mouse_clicks_buttons_and_fields() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
@@ -4127,6 +4567,7 @@ mod tests {
                 id: pane,
                 cwd: std::path::PathBuf::from("/tmp/ws"),
                 argv: Vec::new(),
+                startup_command: None,
                 title: None,
             },
         );
@@ -4164,6 +4605,7 @@ mod tests {
                 id: new_pane,
                 cwd: std::path::PathBuf::from("/tmp/ws"),
                 argv: Vec::new(),
+                startup_command: None,
                 title: None,
             },
         );
@@ -4294,7 +4736,32 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            vec!["Tile back", "Rename…", "Close pane", "Settings"]
+            vec![
+                "Tile back",
+                "Rename…",
+                "Set startup command…",
+                "Restart shell",
+                "Close pane",
+                "Settings",
+            ]
+        );
+        let actions: Vec<&MenuAction> = menu
+            .entries
+            .iter()
+            .filter_map(MenuEntry::as_item)
+            .map(|item| &item.action)
+            .collect();
+        assert_eq!(
+            actions[2],
+            &MenuAction::OpenDialog(DialogKind::StartupCommand(floating))
+        );
+        assert_eq!(
+            actions[3],
+            &MenuAction::Command(Command::RestartPane { pane: floating })
+        );
+        assert_eq!(
+            actions[4],
+            &MenuAction::Command(Command::ClosePane { pane: floating })
         );
         assert_eq!((menu.rect.x, menu.rect.y), (header.0, header.1));
         assert!(menu.rect.x + menu.rect.width <= TEST_SIZE.0);

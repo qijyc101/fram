@@ -169,11 +169,20 @@ pub struct RenameDialog {
     pub error: Option<String>,
 }
 
+/// Fields of the pane startup command dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupCommandDialog {
+    pub pane: PaneId,
+    pub input: TextInput,
+    pub error: Option<String>,
+}
+
 /// An open modal dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogState {
     NewWorkspace(NewWorkspaceDialog),
     Rename(RenameDialog),
+    StartupCommand(StartupCommandDialog),
     Settings(SettingsForm),
 }
 
@@ -187,6 +196,7 @@ impl DialogState {
                 RenameTarget::Tab(_) => "dialog.rename_tab.title",
                 RenameTarget::Pane(_) => "dialog.rename_pane.title",
             },
+            DialogState::StartupCommand(_) => "dialog.startup_command.title",
             DialogState::Settings(_) => "settings.title",
         }
     }
@@ -204,6 +214,7 @@ impl DialogState {
                 }
             }
             DialogState::Rename(dialog) => Some(&mut dialog.input),
+            DialogState::StartupCommand(dialog) => Some(&mut dialog.input),
             DialogState::Settings(form) => form.active_text_mut(),
         }
     }
@@ -212,7 +223,9 @@ impl DialogState {
     /// settings select field is not a text input).
     pub fn has_text_cursor(&self) -> bool {
         match self {
-            DialogState::NewWorkspace(_) | DialogState::Rename(_) => true,
+            DialogState::NewWorkspace(_)
+            | DialogState::Rename(_)
+            | DialogState::StartupCommand(_) => true,
             DialogState::Settings(form) => form.active_is_text(),
         }
     }
@@ -221,6 +234,7 @@ impl DialogState {
         match self {
             DialogState::NewWorkspace(dialog) => dialog.error = None,
             DialogState::Rename(dialog) => dialog.error = None,
+            DialogState::StartupCommand(dialog) => dialog.error = None,
             DialogState::Settings(form) => form.clear_error(),
         }
     }
@@ -229,6 +243,7 @@ impl DialogState {
         match self {
             DialogState::NewWorkspace(dialog) => dialog.error.as_deref(),
             DialogState::Rename(dialog) => dialog.error.as_deref(),
+            DialogState::StartupCommand(dialog) => dialog.error.as_deref(),
             DialogState::Settings(form) => form.error.as_ref().map(|(_, text)| text.as_str()),
         }
     }
@@ -253,6 +268,7 @@ pub struct DialogLayout {
     pub field_path: Option<Rect>,
     pub label_name: Option<Rect>,
     pub field_name: Option<Rect>,
+    pub label_startup: Option<Rect>,
     pub field_title: Option<Rect>,
     pub error: Option<Rect>,
     /// Footer separator row (`├───┤`) between the content and the buttons.
@@ -281,6 +297,7 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
     let (max_dialog_width, field_rows, group_breaks) = match dialog {
         DialogState::NewWorkspace(_) => (DIALOG_MAX_WIDTH, 4u16, 1u16),
         DialogState::Rename(_) => (DIALOG_MAX_WIDTH, 1, 0),
+        DialogState::StartupCommand(_) => (DIALOG_MAX_WIDTH, 2, 0),
         DialogState::Settings(_) => (
             SETTINGS_MAX_WIDTH,
             FIELD_COUNT as u16,
@@ -449,6 +466,12 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
         }
         DialogState::Rename(_) => {
             layout.field_title = Some(row_rect_at(offset));
+        }
+        DialogState::StartupCommand(_) => {
+            layout.label_startup = Some(row_rect_at(offset));
+            offset = offset.saturating_add(1);
+            layout.field_title = Some(row_rect_at(offset));
+            offset = offset.saturating_add(1);
         }
         DialogState::Settings(_) => {
             let mut settings = SettingsLayout::default();
@@ -669,6 +692,14 @@ mod tests {
         })
     }
 
+    fn startup_dialog(value: &str, error: Option<&str>) -> DialogState {
+        DialogState::StartupCommand(StartupCommandDialog {
+            pane: 3,
+            input: TextInput::new(value),
+            error: error.map(str::to_string),
+        })
+    }
+
     #[test]
     fn text_input_edits_at_the_cursor() {
         let mut input = TextInput::new("hello");
@@ -881,6 +912,83 @@ mod tests {
         assert_eq!(ru_save_w, 9, "Сохранить");
         assert_eq!(en_layout.save.width, 4, "Save");
         assert!(layout.cancel.x > layout.save.x);
+    }
+
+    #[test]
+    fn startup_command_dialog_has_label_field_buttons_and_error_row() {
+        let mut dialog = startup_dialog("cargo test", None);
+        assert_eq!(dialog.title_key(), "dialog.startup_command.title");
+        assert_eq!(
+            i18n::t(Lang::Ru, "dialog.startup_command.title"),
+            "Команда запуска"
+        );
+        assert!(dialog.has_text_cursor());
+        dialog
+            .active_input_mut()
+            .expect("text input")
+            .insert_str(" --lib");
+        if let DialogState::StartupCommand(startup) = &dialog {
+            assert_eq!(startup.input.value, "cargo test --lib");
+            assert_eq!(startup.pane, 3);
+            assert_eq!(startup.error, None);
+        }
+        dialog.clear_error();
+        assert_eq!(dialog.error(), None);
+
+        let layout = dialog_layout(&dialog, Lang::En, (80, 24));
+        // Height 8: label + field rows + 2 body padding rows + separator + buttons + 2 borders;
+        // with the outside hint row the pair is 9 rows -> centered y = 7.
+        assert_eq!(layout.rect, Rect::new(10, 7, 60, 8));
+        let label = layout.label_startup.expect("startup label");
+        let field = layout.field_title.expect("startup field");
+        assert_eq!(label, Rect::new(12, 9, 56, 1));
+        assert_eq!(field, Rect::new(12, 10, 56, 1));
+        assert_eq!(field.y, label.y + 1, "label and field are consecutive rows");
+        assert!(layout.field_path.is_none());
+        assert!(layout.label_name.is_none());
+        assert!(layout.error.is_none());
+        assert_eq!(layout.hint.y, layout.rect.bottom());
+        assert_eq!(layout.hint.y, 15);
+        assert!(layout.save.y < layout.rect.bottom());
+        assert_eq!(
+            layout.save.y + 1,
+            layout.rect.bottom() - 1,
+            "buttons sit directly above the bottom border"
+        );
+        assert_eq!(
+            layout.separator.expect("separator").y,
+            field.y + 1 + DIALOG_VPAD,
+            "one body padding row between the field and the separator"
+        );
+
+        let errored = startup_dialog("cargo test", Some("Command is too long"));
+        assert_eq!(errored.error(), Some("Command is too long"));
+        let with_error = dialog_layout(&errored, Lang::En, (80, 24));
+        let error_rect = with_error.error.expect("error row");
+        assert_eq!(with_error.rect.height, layout.rect.height + 2);
+        assert_eq!(with_error.rect.y + with_error.rect.height, 16);
+        assert_eq!(with_error.hint.y, with_error.rect.bottom());
+        assert!(with_error.hint.y < 24);
+        let label = with_error.label_startup.expect("startup label");
+        let field = with_error.field_title.expect("startup field");
+        assert_eq!(field.y, label.y + 1);
+        assert_eq!(error_rect.y, field.y + 2, "error row after body gap");
+        assert_eq!(
+            error_rect.y + 1 + DIALOG_VPAD,
+            with_error.separator.expect("separator").y,
+            "body padding row before the footer separator"
+        );
+        // Fits both 80x24 languages with or without an error row.
+        for lang in [Lang::En, Lang::Ru] {
+            for dialog in [startup_dialog("x", None), startup_dialog("x", Some("err"))] {
+                let layout = dialog_layout(&dialog, lang, (80, 24));
+                assert!(layout.rect.x + layout.rect.width <= 80);
+                assert!(layout.rect.y + layout.rect.height <= 24);
+                assert_eq!(layout.hint.y, layout.rect.bottom());
+                assert!(layout.hint.y < 24);
+                assert_eq!(layout.rect.width, DIALOG_MAX_WIDTH);
+            }
+        }
     }
 
     #[test]
@@ -1122,6 +1230,7 @@ mod tests {
             DialogState::Settings(SettingsForm::from_config(&Config::default())),
             new_ws_dialog(None),
             rename_dialog(RenameTarget::Pane(3), None),
+            startup_dialog("cargo test", None),
         ];
         for dialog in &dialogs {
             let layout = dialog_layout(dialog, Lang::En, screen);
@@ -1138,6 +1247,7 @@ mod tests {
                 layout.field_path,
                 layout.label_name,
                 layout.field_name,
+                layout.label_startup,
                 layout.field_title,
                 layout.error,
             ]
@@ -1189,6 +1299,7 @@ mod tests {
                     layout.field_path,
                     layout.label_name,
                     layout.field_name,
+                    layout.label_startup,
                     layout.field_title,
                     layout.error,
                 ]

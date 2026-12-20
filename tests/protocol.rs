@@ -206,6 +206,15 @@ fn sample_client_messages() -> Vec<ClientMsg> {
             pane: 3,
             title: Some("editor".to_string()),
         }),
+        ClientMsg::Command(Command::SetStartupCommand {
+            pane: 3,
+            command: Some("npm run dev".to_string()),
+        }),
+        ClientMsg::Command(Command::SetStartupCommand {
+            pane: 3,
+            command: None,
+        }),
+        ClientMsg::Command(Command::RestartPane { pane: 3 }),
         ClientMsg::Command(Command::NewFloating {
             workspace: Some(1),
             at: Some(Pos { x: 4, y: 6 }),
@@ -901,6 +910,7 @@ fn model_types_used_by_protocol_serialize_inside_state() {
                         id: 3,
                         cwd: "/ws".into(),
                         argv: vec!["/bin/sh".to_string()],
+                        startup_command: None,
                         title: None,
                     },
                 )]
@@ -915,4 +925,99 @@ fn model_types_used_by_protocol_serialize_inside_state() {
     let json = serde_json::to_string(&state).expect("serialize");
     let parsed: PersistedState = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(parsed, state);
+}
+
+#[test]
+fn startup_command_and_restart_pane_wire_shapes_are_stable() {
+    let set = ClientMsg::Command(Command::SetStartupCommand {
+        pane: 3,
+        command: Some("npm run dev".to_string()),
+    });
+    assert_eq!(
+        serde_json::to_string(&set).expect("json"),
+        r#"{"t":"command","c":"set_startup_command","pane":3,"command":"npm run dev"}"#
+    );
+
+    let clear = ClientMsg::Command(Command::SetStartupCommand {
+        pane: 3,
+        command: None,
+    });
+    assert_eq!(
+        serde_json::to_string(&clear).expect("json"),
+        r#"{"t":"command","c":"set_startup_command","pane":3,"command":null}"#
+    );
+
+    let restart = ClientMsg::Command(Command::RestartPane { pane: 3 });
+    assert_eq!(
+        serde_json::to_string(&restart).expect("json"),
+        r#"{"t":"command","c":"restart_pane","pane":3}"#
+    );
+
+    for message in [set, clear, restart] {
+        let decoded: ClientMsg =
+            decode_frame(&encode_frame(&message).expect("encode")).expect("decode");
+        assert_eq!(decoded, message);
+        let decoded_json: ClientMsg =
+            serde_json::from_str(&serde_json::to_string(&message).expect("json")).expect("decode");
+        assert_eq!(decoded_json, message);
+    }
+}
+
+#[test]
+fn startup_command_roundtrips_through_snapshot_and_view() {
+    let mut snapshot = sample_snapshot();
+    let pane_id = snapshot.view.state.active_tab_pane_ids()[0];
+    {
+        let tab = snapshot.view.state.active_tab_mut().expect("active tab");
+        tab.panes.get_mut(&pane_id).expect("pane").startup_command = Some("opencode".to_string());
+    }
+
+    let snapshot_value = serde_json::to_value(&snapshot).expect("snapshot json");
+    let pane = &snapshot_value["view"]["state"]["workspaces"][0]["tabs"][0]["panes"][0][1];
+    assert_eq!(pane["startup_command"], "opencode");
+
+    let encoded = encode_frame(&ServerMsg::Snapshot(Box::new(snapshot.clone()))).expect("encode");
+    let decoded: ServerMsg = decode_frame(&encoded).expect("decode");
+    match decoded {
+        ServerMsg::Snapshot(decoded) => {
+            assert_eq!(
+                decoded
+                    .view
+                    .state
+                    .active_tab()
+                    .expect("tab")
+                    .panes
+                    .get(&pane_id)
+                    .expect("pane")
+                    .startup_command
+                    .as_deref(),
+                Some("opencode")
+            );
+            assert_eq!(*decoded, snapshot);
+        }
+        other => panic!("expected snapshot, got {other:?}"),
+    }
+
+    let view_message = ServerMsg::View(Box::new(snapshot.view.clone()));
+    let encoded = encode_frame(&view_message).expect("encode");
+    let decoded: ServerMsg = decode_frame(&encoded).expect("decode");
+    assert_eq!(decoded, view_message);
+
+    // None omits the field, and legacy JSON without the field decodes to None.
+    let (state, plain_pane) =
+        PersistedState::single_pane("proj", Path::new("/work/proj"), Path::new("/work/proj"));
+    let state_value = serde_json::to_value(&state).expect("state json");
+    let pane = &state_value["workspaces"][0]["tabs"][0]["panes"][0][1];
+    assert!(pane.get("startup_command").is_none());
+    let legacy: PersistedState = serde_json::from_value(state_value).expect("legacy state");
+    assert_eq!(
+        legacy
+            .active_tab()
+            .expect("tab")
+            .panes
+            .get(&plain_pane)
+            .expect("pane")
+            .startup_command,
+        None
+    );
 }

@@ -18,6 +18,10 @@ pub static EN: &[(&str, &str)] = &[
     ("dialog.button.save", "Save"),
     ("dialog.field.name_optional", "Name (optional)"),
     ("dialog.field.path", "Path"),
+    (
+        "dialog.field.startup_command",
+        "Runs when the pane is restored",
+    ),
     ("dialog.field.title", "Title"),
     (
         "dialog.hint",
@@ -27,6 +31,8 @@ pub static EN: &[(&str, &str)] = &[
     ("dialog.rename_pane.title", "Rename pane"),
     ("dialog.rename_tab.title", "Rename tab"),
     ("dialog.rename_workspace.title", "Rename workspace"),
+    ("dialog.startup_command.placeholder", "Not set"),
+    ("dialog.startup_command.title", "Startup command"),
     (
         "error.already_attached",
         "Another client is already attached",
@@ -46,6 +52,14 @@ pub static EN: &[(&str, &str)] = &[
         "Protocol version mismatch; restart the server",
     ),
     ("error.spawn_failed", "Failed to start shell"),
+    (
+        "error.startup_command_control",
+        "Command must be a single line without control characters",
+    ),
+    (
+        "error.startup_command_too_long",
+        "Command is too long (maximum 4096 bytes)",
+    ),
     ("error.state_save_failed", "Failed to save state"),
     ("error.tab_not_found", "Tab not found"),
     ("error.workspace_not_found", "Workspace not found"),
@@ -92,6 +106,8 @@ pub static EN: &[(&str, &str)] = &[
     ("menu.pane.close", "Close pane"),
     ("menu.pane.make_floating", "Make floating"),
     ("menu.pane.rename", "Rename…"),
+    ("menu.pane.restart_shell", "Restart shell"),
+    ("menu.pane.set_startup_command", "Set startup command…"),
     ("menu.pane.split_down", "Split down"),
     ("menu.pane.split_right", "Split right"),
     ("menu.pane.tile_back", "Tile back"),
@@ -201,6 +217,10 @@ pub static RU: &[(&str, &str)] = &[
     ("dialog.button.save", "Сохранить"),
     ("dialog.field.name_optional", "Имя (необязательно)"),
     ("dialog.field.path", "Путь"),
+    (
+        "dialog.field.startup_command",
+        "Выполнится при восстановлении панели",
+    ),
     ("dialog.field.title", "Заголовок"),
     (
         "dialog.hint",
@@ -210,6 +230,8 @@ pub static RU: &[(&str, &str)] = &[
     ("dialog.rename_pane.title", "Переименовать панель"),
     ("dialog.rename_tab.title", "Переименовать вкладку"),
     ("dialog.rename_workspace.title", "Переименовать воркспейс"),
+    ("dialog.startup_command.placeholder", "Не задана"),
+    ("dialog.startup_command.title", "Команда запуска"),
     ("error.already_attached", "Уже подключён другой клиент"),
     ("error.config_save_failed", "Не удалось сохранить настройки"),
     ("error.fatal", "Ошибка сервера"),
@@ -229,6 +251,14 @@ pub static RU: &[(&str, &str)] = &[
         "Несовместимая версия протокола; перезапустите сервер",
     ),
     ("error.spawn_failed", "Не удалось запустить оболочку"),
+    (
+        "error.startup_command_control",
+        "Команда должна быть одной строкой без управляющих символов",
+    ),
+    (
+        "error.startup_command_too_long",
+        "Слишком длинная команда (максимум 4096 байт)",
+    ),
     ("error.state_save_failed", "Не удалось сохранить состояние"),
     ("error.tab_not_found", "Вкладка не найдена"),
     ("error.workspace_not_found", "Воркспейс не найден"),
@@ -278,6 +308,8 @@ pub static RU: &[(&str, &str)] = &[
     ("menu.pane.close", "Закрыть панель"),
     ("menu.pane.make_floating", "Сделать плавающей"),
     ("menu.pane.rename", "Переименовать…"),
+    ("menu.pane.restart_shell", "Перезапустить оболочку"),
+    ("menu.pane.set_startup_command", "Задать команду запуска…"),
     ("menu.pane.split_down", "Разделить вниз"),
     ("menu.pane.split_right", "Разделить вправо"),
     ("menu.pane.tile_back", "Вернуть в тайлинг"),
@@ -474,6 +506,47 @@ mod tests {
             "Соединение с сервером потеряно"
         );
         assert_ne!(t(Lang::En, "error.fatal"), t(Lang::Ru, "error.fatal"));
+    }
+
+    #[test]
+    fn startup_command_keys_are_translated() {
+        let keys = [
+            (
+                "dialog.field.startup_command",
+                "Runs when the pane is restored",
+                "Выполнится при восстановлении панели",
+            ),
+            ("dialog.startup_command.placeholder", "Not set", "Не задана"),
+            (
+                "dialog.startup_command.title",
+                "Startup command",
+                "Команда запуска",
+            ),
+            (
+                "error.startup_command_control",
+                "Command must be a single line without control characters",
+                "Команда должна быть одной строкой без управляющих символов",
+            ),
+            (
+                "error.startup_command_too_long",
+                "Command is too long (maximum 4096 bytes)",
+                "Слишком длинная команда (максимум 4096 байт)",
+            ),
+            (
+                "menu.pane.restart_shell",
+                "Restart shell",
+                "Перезапустить оболочку",
+            ),
+            (
+                "menu.pane.set_startup_command",
+                "Set startup command…",
+                "Задать команду запуска…",
+            ),
+        ];
+        for (key, en, ru) in keys {
+            assert_eq!(t(Lang::En, key), en, "{key}");
+            assert_eq!(t(Lang::Ru, key), ru, "{key}");
+        }
     }
 
     #[test]

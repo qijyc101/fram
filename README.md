@@ -100,11 +100,25 @@ on every OS.
   mouse events (including pointer motion) only reach the focused pane.
 * **No clipboard by design** — fram intentionally has no copy/paste or OS clipboard integration:
   no clipboard dependency, no paste events, no OSC 52 forwarding. Text selection is visual only.
-* **Context menus everywhere** — panes, floating panes, tabs, sidebar and empty workspace. Every
+* **Context menus everywhere** — panes, floating panes, tabs, sidebar and empty workspace; the
+  tiled and floating pane menus include **Set startup command…** and **Restart shell**. Every
   menu has a localized title in its top border, semantic separators between item groups, a
   **Settings** item (`F2`), and right-aligned shortcut hints in the base text color for existing
   bindings; menus open at the click point, flip/clamp at screen edges, and may overlap pane
   content.
+* **Per-pane startup commands & shell restart** — an optional explicit single-line
+  `startup_command` per pane (max 4096 UTF-8 bytes, no control characters) set or cleared from
+  **Set startup command…** in the tiled/floating pane context menu and stored unencrypted in
+  `state.json` (mode `0600` on Unix). Setting or clearing it on a live pane, or detaching and
+  reattaching a client without a server restart, never runs it. On server start/restore every
+  restored pane with a saved command (including inactive tabs and workspaces) runs it in its
+  fresh interactive shell; explicit `argv` takes precedence when it starts successfully, and if
+  it fails the server clears `argv`, falls back to the default shell and runs the startup
+  command there. After the command exits the shell stays at its prompt. **Restart shell** kills
+  the pane's current process and starts a clean default/configured interactive shell in the same
+  pane with a fresh terminal grid (old screen content and scrollback cleared), preserving pane
+  id, layout, focus, cwd, title, argv, startup command (kept for future restores, not replayed)
+  and floating geometry.
 * **Settings screen + TOML config** — fields grouped into General (language, default shell,
   prefix key, close behavior), Layout (minimum pane size, sidebar width, optional floating pane
   width and height, path visibility) and Appearance (text, border and accent base colors, six
@@ -132,7 +146,8 @@ on every OS.
 * **Persistence & recovery** — debounced atomic `state.json` (a failed debounced write stays
   dirty and is retried after 5 seconds); detaching or losing the client keeps the server and
   shells alive; after a crash or reboot the layout, floating geometry, z-order, titles, active
-  workspace/tab/pane and pane working directories are restored with fresh shells.
+  workspace/tab/pane, pane working directories and optional pane startup commands are restored
+  with fresh shells.
 * **Contextual hint bar** — a one-row bar at the bottom of the screen shows localized shortcut
   hints for the current context (focused pane, sidebar, tab bar, workspace or menu); shortcut
   key chords use the base text color while descriptive labels and separators use dim text
@@ -164,6 +179,7 @@ All milestones **M0–M4** are implemented:
 | **UI/UX polish 4** | Smart floating-pane docking based on drag direction and the pane's outer edge proximity to the workspace boundary (no more pointer-in-edge-band accidental top docking), plus a live empty dashed-frame docking preview showing the exact destination rectangle until release. |
 | **UI/UX polish 5** | Live docking preview now also reflows existing tiled panes to their exact final post-dock geometry alongside the dashed frame for the incoming pane; optional `floating_width`/`floating_height` config sets standard sizes for new/made-floating panes and title-drag detaches so full-width/full-height panes shrink and can be moved freely (omitted/`0` keeps prior behavior), and both fields are editable in the settings screen's Layout group (empty/`0` disables). |
 | **Audit & hardening** | Bounded transport and runtime queues (64 KiB handshake, 1 MiB client frames, 32 MiB server frames, 64 connections, bounded pane/client event and PTY input queues), private `0700`/`0600` config/state/socket/lock permissions, Unix `fram.lock` instance lock with safe stale-socket cleanup (never removing non-sockets, symlinks or foreign sockets), config and state backups (`config.toml.bak`, atomic `state.json.bak`), 5 s retry of failed debounced state saves, screen-size clamping to 1024×512, the documented 8-cell minimum sidebar width, fresh tiled pane repair for floating-only malformed tabs, localized configuration-warning toasts, and range errors for overflowing settings numbers. |
+| **Startup commands & restart shell** | Per-pane optional persisted `startup_command` (explicit only, trimmed single-line UTF-8 up to 4096 bytes, control characters rejected, omitted from `state.json` when unset, legacy files load cleanly, invalid saved values repaired with text-free warnings), tiled/floating context-menu **Set startup command…** dialog (prefilled, empty Save clears, `Ctrl+U` clears, inline validation) and **Restart shell**, restore-time execution in fresh interactive shells across all panes/tabs/workspaces with explicit `argv` precedence and default-shell fallback, clean-grid shell restart preserving pane metadata/focus/geometry without replaying the stored command while keeping it for later restores, additive `SetStartupCommand`/`RestartPane` protocol commands, and unit, protocol and real-server smoke tests. |
 
 ## Requirements
 
@@ -252,8 +268,8 @@ paste shortcut does nothing in fram (there is no clipboard integration; see belo
 | left drag a tab | reorder tabs in the active workspace |
 | middle click tab | close that tab (closing the last tab of a workspace shows an error toast) |
 | left click `+` on the tab bar | menu: new tab, new floating pane |
-| right click tiled pane border (including a lower pane's title text in a vertical split) | pane menu: split right, split down / make floating / rename…, close pane / settings |
-| right click floating header or border | floating pane menu: tile back / rename…, close pane / settings |
+| right click tiled pane border (including a lower pane's title text in a vertical split) | pane menu: split right, split down / make floating / rename…, set startup command…, restart shell, close pane / settings |
+| right click floating header or border | floating pane menu: tile back / rename…, set startup command…, restart shell, close pane / settings |
 | right click tab, sidebar workspace/empty area, empty workspace | context menu for that region; the empty-workspace menu creates a split pane or a floating pane at the click point |
 | right click focused pane content | forwarded to the application inside the pane when mouse reporting is enabled and Alt is not held; otherwise nothing happens (no fram menu, not forwarded) |
 | right click inactive pane content | opens that pane's context menu (pane or floating pane) without focusing it and without forwarding |
@@ -359,12 +375,13 @@ English/Russian dictionaries, and the line truncates cleanly on narrow terminals
 
 ### Dialogs and settings screen
 
-Workspace, tab and pane rename dialogs and the new-workspace dialog have text fields with typing,
-cursor movement, `Tab` to switch fields, `Enter` to submit and `Esc` to cancel; invalid input
-shows a localized message next to the field and keeps the dialog open. Every active text input
-draws the configured cursor style (block, underline or beam, static or blinking) via the same
-shared cursor renderer as terminal panes; placeholder text shows the cursor on its first cell
-(block/underline over the placeholder glyph, beam replacing it with `▏`), and a select field
+Workspace, tab and pane rename dialogs, the new-workspace dialog and the pane startup-command
+dialog have text fields with typing, cursor movement, `Tab` to switch fields, `Enter` to submit
+and `Esc` to cancel; invalid input shows a localized message next to the field and keeps the
+dialog open. Every active text input draws the configured cursor style (block, underline or beam,
+static or blinking) via the same shared cursor renderer as terminal panes; placeholder text shows
+the cursor on its first cell (block/underline over the placeholder glyph, beam replacing it with
+`▏`), and a select field
 shows no text cursor. While any dialog is open the entire screen behind it is uniformly dimmed
 (explicit/ANSI colors scaled toward black plus SGR dim, transparent `Color::Reset` backgrounds
 preserved) so the full-brightness dialog, its hint line and any open dropdown clearly stand out;
@@ -382,6 +399,16 @@ screens group gaps and body padding collapse adaptively) and clamps cleanly on s
 the hint line is drawn outside the dialog, directly below its bottom border (the bottom hint bar
 stays empty while a dialog is open).
 Clipboard paste is not available in dialogs either.
+
+The **Set startup command…** dialog (from the tiled or floating pane menu) has a single
+prefilled text field containing the pane's stored command, or an empty field showing the dim
+**Not set** placeholder. `Ctrl+U` clears the field; **Save** / `Enter` trims surrounding
+whitespace, sends `SetStartupCommand` with the normalized command (or `None` when empty, clearing
+the stored command) and closes the dialog; control characters or commands over 4096 UTF-8 bytes
+show a localized inline error next to the field and keep the dialog open. The command is saved
+for the next full server start/restore only — saving never runs (or stops) anything in the live
+pane. **Cancel** / `Esc` closes without changing the stored command. **Restart shell** from the
+pane menu has no dialog: it sends `RestartPane` immediately and starts a clean shell in the pane.
 
 The settings screen (`F2` / `Ctrl+,`) edits fields grouped into three sections (separated by a
 blank row on tall screens):
@@ -596,7 +623,7 @@ No `~/Library/Application Support`, no `%APPDATA%`.
 | --- | --- |
 | `~/.config/fram/config.toml` | configuration (optional; atomic, comment-preserving saves from the settings screen; mode `0600` on Unix) |
 | `~/.config/fram/config.toml.bak` | previous unusable `config.toml` (invalid TOML or unreadable) moved aside before rewriting from the template |
-| `~/.config/fram/state.json` | persisted layout, panes, floating geometry/z-order, sidebar collapsed flag and active workspace/tab/pane (atomic, debounced writes; mode `0600` on Unix) |
+| `~/.config/fram/state.json` | persisted layout, panes (including optional `startup_command`), floating geometry/z-order, sidebar collapsed flag and active workspace/tab/pane (atomic, debounced writes; mode `0600` on Unix) |
 | `~/.config/fram/state.json.bak` | previous `state.json` moved aside (atomic rename where possible) when it was corrupt, unreadable or had an unsupported schema version |
 | `~/.config/fram/logs/fram-server.log` | server log (`tracing`) |
 | `~/.config/fram/logs/fram-client.log` | client log (`tracing`) |
@@ -621,9 +648,11 @@ quietly; a second attached client is rejected with a localized `AlreadyAttached`
 
 The server owns all state and serializes it to `state.json` (schema version `1`): workspaces (id,
 name, path), tabs (id, title, split tree with per-mille ratios, pane metadata, active pane),
-per-pane metadata (saved `cwd`, optional explicit `argv`, title), floating panes (pane id,
-workspace-relative `x`/`y`/`w`/`h`, stacking `z`), sidebar collapsed flag, active workspace,
-active tab and active pane.
+per-pane metadata (saved `cwd`, optional explicit `argv`, optional `startup_command`, title),
+floating panes (pane id, workspace-relative `x`/`y`/`w`/`h`, stacking `z`), sidebar collapsed
+flag, active workspace, active tab and active pane. The optional pane `startup_command` is
+omitted from `state.json` when unset; older schema-v1 files without the key load cleanly as
+`None` without warnings.
 Every mutation marks the state dirty and schedules an atomic write (temp file in the same
 directory, sync, rename) after a ~500 ms debounce. Detach and shutdown flush pending state
 immediately; a clean shutdown writes it before terminating the shells. A failed debounced write
@@ -639,9 +668,13 @@ Two levels of survival:
 2. **Server killed / computer restarted** — at the next start the saved state is loaded and each
    pane gets a fresh shell in its saved `cwd`. If that directory no longer exists the workspace
    directory is used, then the home directory. A pane with an explicit `argv` whose program fails
-   to start falls back to the default shell with `argv` cleared. Workspaces, tabs, split trees,
-   floating panes (geometry and z-order), titles, active workspace/tab/pane and ids match the
-   saved state; the old processes are naturally gone.
+   to start falls back to the default shell with `argv` cleared and then runs its saved
+   `startup_command` if one is set; an explicit `argv` that starts successfully takes precedence
+   and skips the `startup_command`. Every restored pane with a startup command — including panes
+   in inactive tabs and workspaces — runs it in its fresh interactive shell; setting or clearing
+   a command on a live pane, or detaching/reattaching a client without a server restart, never
+   runs it. Workspaces, tabs, split trees, floating panes (geometry and z-order), titles, active
+   workspace/tab/pane and ids match the saved state; the old processes are naturally gone.
 
 Corrupt, unreadable or outdated state never crashes the server: invalid JSON, a read error or an
 unsupported `schema_version` moves the file aside to `state.json.bak` (atomic rename where
@@ -649,9 +682,48 @@ possible), starts a clean default single-workspace state, logs a warning and sho
 warning toast on attach. Repairable invariant violations (duplicate/out-of-range ids, invalid
 active selections, missing pane references, empty split nodes, tabs with no tiled pane (a fresh
 tiled pane is added while floating panes, metadata, focus and z-order are preserved),
-out-of-range floating geometry or z-order, empty workspace list) are repaired in place, logged
-and reported with a localized warning toast, and the repaired state is persisted again (no
+out-of-range floating geometry or z-order, empty workspace list, invalid pane `startup_command`
+values (surrounding whitespace is trimmed, empty or control-character/over-4096-byte values are
+cleared with text-free repair warnings that never echo the command text)) are repaired in place,
+logged and reported with a localized warning toast, and the repaired state is persisted again (no
 backup is made for repairable states).
+
+### Startup commands and restarting a shell
+
+Each pane's `startup_command` is explicit: fram never captures commands from live input, shell
+history or the running process. Set or clear it from **Set startup command…** in the tiled or
+floating pane context menu (`Command::SetStartupCommand`), which opens a prefilled one-field
+dialog with inline validation. Commands are single-line UTF-8 strings of at most 4096 bytes;
+surrounding whitespace is trimmed, an empty value clears the stored command (and the key is
+omitted from `state.json`), and control characters (including newlines and tabs) or oversized
+values are rejected with a localized error (inline in the dialog and as an error toast when sent
+directly over the protocol). Commands are persisted to `state.json` (mode `0600` on Unix) but
+stored **unencrypted**: commands containing secrets are readable by anyone who can read your
+config directory. Hand-edited invalid values in `state.json` are cleared during state repair with
+text-free warnings; the command text is never echoed in those warnings or logs.
+
+A startup command is executed only when the server starts and restores panes (after a crash,
+`fram kill`, reboot or restart), including panes in inactive tabs and workspaces. The server
+queues the command plus a carriage return into the pane's PTY input immediately after spawning
+the fresh interactive shell; when the command finishes, the shell remains interactive at its
+prompt. This immediate injection has a limitation: a shell rc file or startup script that reads
+stdin or auto-launches a full-screen program can consume (part of) the injected command before
+the prompt appears. An explicit non-empty pane `argv` takes precedence when it starts
+successfully and skips the startup command; if spawning that `argv` fails, the server clears
+`argv`, falls back to the configured/default interactive shell and runs the startup command
+there. Explicit startup commands are not filtered for `exit` or similar: a restored command like
+`exit` can end the pane's shell and leave the pane exited, so choose such commands knowingly.
+**Restart shell** (`Command::RestartPane` in the tiled/floating pane menu, no dialog) kills the
+pane's current process group and immediately starts a clean default/configured interactive shell
+in the same pane: the screen and scrollback reset to a fresh blank grid, while pane id, layout,
+focus, saved `cwd`, title, explicit `argv`, stored `startup_command` and floating geometry are
+preserved. It intentionally does not replay `argv` or `startup_command`; the stored command
+stays saved for the next full server restore, and restart works even when the pane had already
+exited. Because restart terminates the pane's session/process group, daemons that escaped into
+another session or process group may survive. The feature lives in shared code and is tested on
+macOS; the Windows target is cross-compiled and lint-checked but not runtime-tested. State writes
+are debounced (~500 ms): a hard crash immediately after setting or clearing a startup command
+may lose that change unless the state was flushed by detaching or a clean shutdown.
 
 ### Working-directory tracking (OSC 7)
 
@@ -785,13 +857,15 @@ Tests:
 
 * **Unit tests** cover the layout engine and hit-testing (including divider-ignoring hit
   resolution), menu placement at the click point, model ops and state
-  persistence/migration/repair, config parsing/sanitizing/comment-preserving saves, OSC 7 parsing,
+  persistence/migration/repair (including optional `startup_command` validation, omission and
+  text-free repair warnings), config parsing/sanitizing/comment-preserving saves, OSC 7 parsing,
   keyboard/focus encoding, prefix machine and prefix display formatting, mouse encoding matrix
   (SGR/UTF-8/X10, buttons,
   modifiers, coordinates, reporting-mode filtering, alternate-scroll arrows), input routing
   (including Alt override), terminal extraction (cursor, modes, scrollback, wide chars,
   synchronized updates, selection highlight), protocol framing/serde compatibility, i18n
-  dictionary parity/sorting, client menu model/placement/rendering, dialog/settings/right-click
+  dictionary parity/sorting, client menu model/placement/rendering (including **Set startup
+  command…** and **Restart shell** pane-menu items), dialog/settings/right-click
   routing, settings grouping, select dropdown state/geometry/rendering and color palette labels,
   true-color swatches for palette/custom colors, theme derivation from three bases, backdrop
   dimming behind dialogs, focus-area/hint contexts, focus-aware border hover rendering, dialog
@@ -799,7 +873,8 @@ Tests:
   placeholders, top-right multi-row wrapped toasts, tab geometry/close hit rects and mandatory
   space + dash + close titles, six cursor shapes/styles and blink phase transitions applied to
   panes and dialog inputs, cursor previews, rounded/square border glyphs, adaptive dialog layout
-  with outside hints, and title-text-only dragging vs. adjacent divider dragging.
+  with outside hints (including the prefilled startup-command dialog with inline validation),
+  and title-text-only dragging vs. adjacent divider dragging.
 * **Integration smoke tests** (`tests/server_smoke.rs`, Unix only) spawn the real `fram __server`
   binary with an isolated config directory, a real PTY and a real socket, and drive the protocol
   directly: attach/I/O/resize/detach/reattach/status/kill, layout/tabs/workspaces/mouse, state
@@ -810,8 +885,12 @@ Tests:
   selection highlight/replace/clear on typing, mouse reporting passthrough + Alt override,
   alternate-screen wheel arrows, bracketed-paste mode reporting, focus-gated inactive clicks,
   title-text-only drag detach and non-title lower-border adjacent-divider resizing, extreme
-  screen-size clamping and attach recovery, and ignored OSC 52 stores. Clipboard/paste features
-  are intentionally absent.
+  screen-size clamping and attach recovery, per-pane startup commands (set/clear persistence
+  with the omitted JSON key, no live execution, restore execution in active and inactive tabs,
+  cleared commands staying off across restarts), **Restart shell** (fresh grid, pid replacement,
+  preserved metadata/focus/cwd and startup command skipped yet kept for a later full restore),
+  explicit `argv` precedence over startup commands, and ignored OSC 52 stores. Clipboard/paste
+  features are intentionally absent.
 * **Socket and filesystem security tests** (`tests/net_security.rs`, Unix only) cover the
   `fram.lock` instance lock, stale-socket cleanup, refusing to remove non-socket, symlink or
   foreign paths, and `0700`/`0600` directory/file permissions.

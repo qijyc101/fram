@@ -20,6 +20,7 @@ pub enum DialogKind {
     RenameWorkspace(WorkspaceId),
     RenameTab(TabId),
     RenamePane(PaneId),
+    StartupCommand(PaneId),
 }
 
 /// What activating a menu item does.
@@ -164,6 +165,16 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
                 MenuAction::OpenDialog(DialogKind::RenamePane(*pane)),
             ),
             item(
+                "menu.pane.set_startup_command",
+                None,
+                MenuAction::OpenDialog(DialogKind::StartupCommand(*pane)),
+            ),
+            item(
+                "menu.pane.restart_shell",
+                None,
+                MenuAction::Command(Command::RestartPane { pane: *pane }),
+            ),
+            item(
                 "menu.pane.close",
                 binding("x"),
                 MenuAction::Command(Command::ClosePane { pane: *pane }),
@@ -185,6 +196,16 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
                 "menu.pane.rename",
                 None,
                 MenuAction::OpenDialog(DialogKind::RenamePane(*pane)),
+            ),
+            item(
+                "menu.pane.set_startup_command",
+                None,
+                MenuAction::OpenDialog(DialogKind::StartupCommand(*pane)),
+            ),
+            item(
+                "menu.pane.restart_shell",
+                None,
+                MenuAction::Command(Command::RestartPane { pane: *pane }),
             ),
             item(
                 "menu.pane.close",
@@ -492,6 +513,8 @@ mod tests {
                 Some("Make floating"),
                 None,
                 Some("Rename…"),
+                Some("Set startup command…"),
+                Some("Restart shell"),
                 Some("Close pane"),
                 None,
                 Some("Settings"),
@@ -506,6 +529,8 @@ mod tests {
                 Some("Ctrl+b f"),
                 None,
                 None,
+                None,
+                None,
                 Some("Ctrl+b x"),
                 None,
                 Some("F2"),
@@ -517,6 +542,7 @@ mod tests {
             .filter_map(MenuEntry::as_item)
             .map(|item| &item.action)
             .collect();
+        assert_eq!(actions.len(), 8);
         assert_eq!(
             actions[0],
             &MenuAction::Command(Command::SplitPane {
@@ -543,9 +569,34 @@ mod tests {
         );
         assert_eq!(
             actions[4],
+            &MenuAction::OpenDialog(DialogKind::StartupCommand(7))
+        );
+        assert_eq!(
+            actions[5],
+            &MenuAction::Command(Command::RestartPane { pane: 7 })
+        );
+        assert_eq!(
+            actions[6],
             &MenuAction::Command(Command::ClosePane { pane: 7 })
         );
-        assert_eq!(actions[5], &MenuAction::OpenSettings);
+        assert_eq!(actions[7], &MenuAction::OpenSettings);
+        // New items have no shortcut hint and are localized in both languages.
+        let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
+        assert_eq!(
+            items[4].label,
+            i18n::t(Lang::En, "menu.pane.set_startup_command")
+        );
+        assert_eq!(items[5].label, i18n::t(Lang::En, "menu.pane.restart_shell"));
+        assert_eq!(items[4].hint, None);
+        assert_eq!(items[5].hint, None);
+        let (_, ru_entries) = build_menu(&MenuKind::PaneBorder { pane: 7 }, Lang::Ru, &ctx());
+        let ru_items: Vec<&MenuItem> = ru_entries.iter().filter_map(MenuEntry::as_item).collect();
+        assert_eq!(ru_items[4].label, "Задать команду запуска…");
+        assert_eq!(ru_items[5].label, "Перезапустить оболочку");
+        assert_eq!(ru_items[4].hint, None);
+        assert_eq!(ru_items[5].hint, None);
+        assert_eq!(ru_items[4].action, items[4].action);
+        assert_eq!(ru_items[5].action, items[5].action);
     }
 
     #[test]
@@ -558,6 +609,8 @@ mod tests {
                 Some("Tile back"),
                 None,
                 Some("Rename…"),
+                Some("Set startup command…"),
+                Some("Restart shell"),
                 Some("Close pane"),
                 None,
                 Some("Settings"),
@@ -569,12 +622,25 @@ mod tests {
                 Some("Ctrl+b f"),
                 None,
                 None,
+                None,
+                None,
                 Some("Ctrl+b x"),
                 None,
                 Some("F2"),
             ]
         );
         assert!(has_leading_settings(&entries));
+        let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
+        assert_eq!(
+            items[2].action,
+            MenuAction::OpenDialog(DialogKind::StartupCommand(4))
+        );
+        assert_eq!(
+            items[3].action,
+            MenuAction::Command(Command::RestartPane { pane: 4 })
+        );
+        assert_eq!(items[2].hint, None);
+        assert_eq!(items[3].hint, None);
 
         let (ru_title, ru) = build_menu(&MenuKind::FloatingPane { pane: 4 }, Lang::Ru, &ctx());
         assert_eq!(ru_title, "Плавающая панель");
@@ -587,7 +653,9 @@ mod tests {
             assert_eq!(en_item.hint, ru_item.hint);
         }
         assert_eq!(ru_items[0].label, "Вернуть в тайлинг");
-        assert_eq!(ru_items[2].label, "Закрыть панель");
+        assert_eq!(ru_items[2].label, "Задать команду запуска…");
+        assert_eq!(ru_items[3].label, "Перезапустить оболочку");
+        assert_eq!(ru_items[4].label, "Закрыть панель");
     }
 
     #[test]
@@ -780,6 +848,10 @@ mod tests {
             assert_eq!(en_item.hint, ru_item.hint);
         }
         assert_eq!(ru_items[2].label, "Сделать плавающей");
+        assert_eq!(ru_items[4].label, "Задать команду запуска…");
+        assert_eq!(ru_items[5].label, "Перезапустить оболочку");
+        assert_eq!(ru_items[4].action, en_items[4].action);
+        assert_eq!(ru_items[5].action, en_items[5].action);
         assert_eq!(
             ru.1.last()
                 .and_then(MenuEntry::as_item)
@@ -809,10 +881,13 @@ mod tests {
 
     #[test]
     fn menu_size_accounts_for_title_hints_gap_and_borders() {
-        // Pane border menu at prefix Ctrl+b: "Split right" (11) + " " gap 2 + "Ctrl+b %" (8)
-        // + 2 padding + 2 borders = 25 wide; 8 entries (5 items + 3 separators) + 2 = 10 high.
+        // Pane border menu at prefix Ctrl+b: widest item is "Make floating" (13) + gap 2 +
+        // "Ctrl+b f" (8) + 2 padding + 2 borders = 27 wide; 11 entries (8 items + 3 separators)
+        // + 2 = 13 high.
         let (title, entries) = build_menu(&MenuKind::PaneBorder { pane: 3 }, Lang::En, &ctx());
         let (w, h) = menu_size(&title, &entries);
+        assert_eq!(entries.len(), 11);
+        assert_eq!(h, 13);
         let widest = entries
             .iter()
             .filter_map(MenuEntry::as_item)
@@ -860,33 +935,35 @@ mod tests {
             MenuKind::PaneBorder { pane: 3 },
             title,
             entries,
-            Rect::new(10, 5, 25, 11),
+            Rect::new(10, 5, 25, 13),
         );
-        // Border: x 10..35, y 5..16; interior x 11..34, y 6..15.
+        // Border: x 10..35, y 5..18; interior x 11..34, y 6..17.
         assert_eq!(menu.item_at(11, 6), Some(0));
         assert_eq!(menu.item_at(33, 6), Some(0));
         assert_eq!(menu.item_at(11, 7), Some(1));
-        // Row 8 is the first semantic separator; row 10 and row 13 are the others.
+        // Row 8 is the first semantic separator; row 10 and row 15 are the others.
         assert_eq!(menu.item_at(11, 8), None);
         assert_eq!(menu.item_at(11, 9), Some(3));
         assert_eq!(menu.item_at(11, 10), None);
         assert_eq!(menu.item_at(11, 11), Some(5));
         assert_eq!(menu.item_at(11, 12), Some(6));
-        assert_eq!(menu.item_at(11, 13), None);
+        assert_eq!(menu.item_at(11, 13), Some(7));
         assert_eq!(menu.item_at(11, 14), Some(8));
+        assert_eq!(menu.item_at(11, 15), None);
+        assert_eq!(menu.item_at(11, 16), Some(10));
         // Border cells and beyond the last entry are not items.
         assert_eq!(menu.item_at(10, 6), None);
         assert_eq!(menu.item_at(34, 6), None);
         assert_eq!(menu.item_at(11, 5), None);
-        assert_eq!(menu.item_at(11, 15), None);
+        assert_eq!(menu.item_at(11, 17), None);
         assert!(!menu.is_inside(9, 6));
         assert!(!menu.is_inside(35, 6));
         assert!(!menu.is_inside(10, 4));
-        assert!(!menu.is_inside(10, 16));
+        assert!(!menu.is_inside(10, 18));
         assert!(menu.is_inside(10, 5));
-        assert!(menu.is_inside(34, 15));
+        assert!(menu.is_inside(34, 16));
         assert_eq!(menu.item_rect(0), Rect::new(11, 6, 23, 1));
-        assert_eq!(menu.item_rect(8), Rect::new(11, 14, 23, 1));
+        assert_eq!(menu.item_rect(10), Rect::new(11, 16, 23, 1));
     }
 
     #[test]

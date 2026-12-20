@@ -975,6 +975,7 @@ mod tests {
                     id: p_split,
                     cwd: PathBuf::from("/work/proj"),
                     argv: Vec::new(),
+                    startup_command: None,
                     title: Some("editor".to_string()),
                 },
             );
@@ -1864,6 +1865,7 @@ mod tests {
                     id: pane,
                     cwd: PathBuf::from("/work/proj"),
                     argv: Vec::new(),
+                    startup_command: None,
                     title: None,
                 },
             );
@@ -2492,6 +2494,7 @@ mod tests {
                 id: new_pane,
                 cwd: PathBuf::from("/work/proj"),
                 argv: Vec::new(),
+                startup_command: None,
                 title: None,
             },
         );

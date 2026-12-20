@@ -31,7 +31,7 @@ use crate::model::persist as state_persist;
 use crate::model::view::{find_tab_mut, pane_display_title, pane_owner, pane_title_custom};
 use crate::model::{
     Axis, Dir, Edge, FloatingPane, Pane, PaneId, PersistedState, Pos, RATIO_EVEN, SplitNode,
-    SplitPath, Tab, TabId, WorkspaceId,
+    SplitPath, StartupCommandError, Tab, TabId, WorkspaceId, normalize_startup_command,
 };
 use crate::paths::Paths;
 use crate::platform;
@@ -820,15 +820,74 @@ fn with_pane_meta(
     false
 }
 
-fn pane_spawn_info(state: &PersistedState, pane: PaneId) -> Option<(PathBuf, Vec<String>)> {
+fn pane_spawn_info(
+    state: &PersistedState,
+    pane: PaneId,
+) -> Option<(PathBuf, Vec<String>, Option<String>)> {
     for ws in &state.workspaces {
         for tab in &ws.tabs {
             if let Some(meta) = tab.panes.get(&pane) {
-                return Some((meta.cwd.clone(), meta.argv.clone()));
+                let startup_command = meta
+                    .startup_command
+                    .as_deref()
+                    .and_then(|raw| normalize_startup_command(raw).ok().flatten());
+                return Some((meta.cwd.clone(), meta.argv.clone(), startup_command));
             }
         }
     }
     None
+}
+
+/// Resolves the working directory of a pane restored from saved state or restarted by the
+/// user. A missing saved directory falls back to the owning workspace path, then home.
+fn resolve_restored_cwd(pane: PaneId, saved_cwd: &Path, ws_path: &Path) -> PathBuf {
+    if saved_cwd.is_dir() {
+        saved_cwd.to_path_buf()
+    } else if ws_path.is_dir() {
+        tracing::warn!(
+            pane,
+            saved = %saved_cwd.display(),
+            fallback = %ws_path.display(),
+            "saved pane cwd is missing; using the workspace directory"
+        );
+        ws_path.to_path_buf()
+    } else {
+        let home = home_dir_or_dot();
+        tracing::warn!(
+            pane,
+            saved = %saved_cwd.display(),
+            fallback = %home.display(),
+            "saved pane and workspace directories are missing; using home"
+        );
+        home
+    }
+}
+
+/// Explicit `argv` takes precedence over a pane's startup command. The startup command only
+/// runs when the pane falls back to the default shell.
+fn startup_command_after_spawn(
+    used_explicit_argv: bool,
+    startup_command: Option<String>,
+) -> Option<String> {
+    if used_explicit_argv {
+        None
+    } else {
+        startup_command
+    }
+}
+
+/// Queues a pane's startup command for its freshly spawned interactive shell.
+fn inject_startup_command(state: &ServerState, pane: PaneId, command: Option<String>) {
+    let Some(command) = command else {
+        return;
+    };
+    let Some(rt) = state.runtime.get(&pane) else {
+        return;
+    };
+    let mut bytes = command.into_bytes();
+    bytes.push(b'\r');
+    rt.write_input(&bytes);
+    tracing::info!(pane, "queued pane startup command");
 }
 
 /// Restores pane runtimes for a loaded state and queues startup toasts.
@@ -836,7 +895,9 @@ fn pane_spawn_info(state: &PersistedState, pane: PaneId) -> Option<(PathBuf, Vec
 /// Called once before the core loop starts. Every persisted pane gets a fresh shell in its
 /// saved cwd (falling back to the workspace directory, then the home directory, when the saved
 /// directory is gone). If an explicit `argv` fails to start, the pane falls back to the default
-/// shell with `argv` cleared; a pane whose fallback also fails stays without a runtime.
+/// shell with `argv` cleared; a pane whose fallback also fails stays without a runtime. An
+/// explicit `argv` that starts normally takes precedence over the pane's startup command; the
+/// command is queued into the default shell (including the fallback shell) when one starts.
 pub fn initialize_runtime(state: &mut ServerState, warnings: Vec<String>) {
     let lang = state.config.language;
     if !warnings.is_empty() {
@@ -873,30 +934,11 @@ pub fn initialize_runtime(state: &mut ServerState, warnings: Vec<String>) {
 }
 
 fn spawn_restored_pane(state: &mut ServerState, pane_id: PaneId, ws_path: &Path) {
-    let Some((saved_cwd, argv)) = pane_spawn_info(&state.state, pane_id) else {
+    let Some((saved_cwd, argv, startup_command)) = pane_spawn_info(&state.state, pane_id) else {
         return;
     };
 
-    let resolved_cwd = if saved_cwd.is_dir() {
-        saved_cwd.clone()
-    } else if ws_path.is_dir() {
-        tracing::warn!(
-            pane = pane_id,
-            saved = %saved_cwd.display(),
-            fallback = %ws_path.display(),
-            "saved pane cwd is missing; using the workspace directory"
-        );
-        ws_path.to_path_buf()
-    } else {
-        let home = home_dir_or_dot();
-        tracing::warn!(
-            pane = pane_id,
-            saved = %saved_cwd.display(),
-            fallback = %home.display(),
-            "saved pane and workspace directories are missing; using home"
-        );
-        home
-    };
+    let resolved_cwd = resolve_restored_cwd(pane_id, &saved_cwd, ws_path);
     if resolved_cwd != saved_cwd
         && with_pane_meta(&mut state.state, pane_id, |meta| {
             meta.cwd = resolved_cwd.clone();
@@ -906,24 +948,24 @@ fn spawn_restored_pane(state: &mut ServerState, pane_id: PaneId, ws_path: &Path)
     }
 
     let target = (DEFAULT_COLS, DEFAULT_ROWS);
-    let (program, args) = if let Some((first, rest)) = argv.split_first() {
-        (first.clone(), rest.to_vec())
-    } else {
-        default_shell_command(&state.config)
-    };
-    if let Err(error) =
-        try_spawn_runtime(state, pane_id, program, args, resolved_cwd.clone(), target)
-    {
+    if let Some((first, rest)) = argv.split_first() {
+        let error = match try_spawn_runtime(
+            state,
+            pane_id,
+            first.clone(),
+            rest.to_vec(),
+            resolved_cwd.clone(),
+            target,
+        ) {
+            // The explicit program takes precedence over the pane startup command.
+            Ok(()) => return,
+            Err(error) => error,
+        };
         let message = format!(
             "{}: {error}",
             i18n::t(state.config.language, "error.spawn_failed")
         );
         queue_pending_toast(state, ToastLevel::Error, message);
-        if argv.is_empty() {
-            tracing::error!(pane = pane_id, "pane has no runtime after its shell failed");
-            return;
-        }
-
         tracing::warn!(
             pane = pane_id,
             "explicit pane argv failed; falling back to the default shell"
@@ -944,8 +986,31 @@ fn spawn_restored_pane(state: &mut ServerState, pane_id: PaneId, ws_path: &Path)
                 pane = pane_id,
                 "pane has no runtime after the fallback shell failed"
             );
+            return;
         }
+        inject_startup_command(
+            state,
+            pane_id,
+            startup_command_after_spawn(false, startup_command),
+        );
+        return;
     }
+
+    let (program, args) = default_shell_command(&state.config);
+    if let Err(error) = try_spawn_runtime(state, pane_id, program, args, resolved_cwd, target) {
+        let message = format!(
+            "{}: {error}",
+            i18n::t(state.config.language, "error.spawn_failed")
+        );
+        queue_pending_toast(state, ToastLevel::Error, message);
+        tracing::error!(pane = pane_id, "pane has no runtime after its shell failed");
+        return;
+    }
+    inject_startup_command(
+        state,
+        pane_id,
+        startup_command_after_spawn(false, startup_command),
+    );
 }
 
 fn kill_runtime(state: &mut ServerState, pane: PaneId) {
@@ -2452,6 +2517,10 @@ fn handle_command(state: &mut ServerState, cmd: Command) {
         Command::FocusPane { pane } => cmd_focus_pane(state, pane),
         Command::FocusDir { dir } => cmd_focus_dir(state, dir),
         Command::RenamePane { pane, title } => cmd_rename_pane(state, pane, title),
+        Command::SetStartupCommand { pane, command } => {
+            cmd_set_startup_command(state, pane, command)
+        }
+        Command::RestartPane { pane } => cmd_restart_pane(state, pane),
         Command::NewFloating { workspace, at, cwd } => cmd_new_floating(state, workspace, at, cwd),
         Command::MakeFloating { pane, at } => cmd_make_floating(state, pane, at),
         Command::TileBack { pane, zone } => cmd_tile_back(state, pane, zone),
@@ -2719,6 +2788,7 @@ fn cmd_split_pane(state: &mut ServerState, pane: Option<PaneId>, axis: Axis, cwd
             id: new_pane,
             cwd: pane_cwd.clone(),
             argv: Vec::new(),
+            startup_command: None,
             title: None,
         },
     );
@@ -2849,6 +2919,7 @@ fn cmd_new_floating(
             id: pane_id,
             cwd: pane_cwd.clone(),
             argv: Vec::new(),
+            startup_command: None,
             title: None,
         },
     );
@@ -2977,6 +3048,80 @@ fn cmd_rename_pane(state: &mut ServerState, pane: PaneId, title: Option<String>)
         state.view_dirty = true;
         mark_state_dirty(state);
     }
+}
+
+fn cmd_set_startup_command(state: &mut ServerState, pane: PaneId, command: Option<String>) {
+    if pane_owner(&state.state, pane).is_none() {
+        toast_key(state, ToastLevel::Error, "error.pane_not_found");
+        return;
+    }
+    let normalized = match command {
+        None => None,
+        Some(raw) => match normalize_startup_command(&raw) {
+            Ok(value) => value,
+            Err(StartupCommandError::ControlCharacter) => {
+                toast_key(state, ToastLevel::Error, "error.startup_command_control");
+                return;
+            }
+            Err(StartupCommandError::TooLong) => {
+                toast_key(state, ToastLevel::Error, "error.startup_command_too_long");
+                return;
+            }
+        },
+    };
+    let has_command = normalized.is_some();
+    let mut changed = false;
+    if with_pane_meta(&mut state.state, pane, |meta| {
+        if meta.startup_command != normalized {
+            meta.startup_command = normalized;
+            changed = true;
+        }
+    }) && changed
+    {
+        state.view_dirty = true;
+        mark_state_dirty(state);
+        tracing::info!(
+            pane,
+            status = if has_command { "set" } else { "cleared" },
+            "pane startup command updated"
+        );
+    }
+}
+
+fn cmd_restart_pane(state: &mut ServerState, pane: PaneId) {
+    let Some((ws_id, tab_id)) = pane_owner(&state.state, pane) else {
+        toast_key(state, ToastLevel::Error, "error.pane_not_found");
+        return;
+    };
+    let Some((saved_cwd, ws_path)) = state
+        .state
+        .workspaces
+        .iter()
+        .find(|ws| ws.id == ws_id)
+        .and_then(|ws| {
+            let tab = ws.tabs.iter().find(|tab| tab.id == tab_id)?;
+            let meta = tab.panes.get(&pane)?;
+            Some((meta.cwd.clone(), ws.path.clone()))
+        })
+    else {
+        toast_key(state, ToastLevel::Error, "error.pane_not_found");
+        return;
+    };
+
+    let resolved_cwd = resolve_restored_cwd(pane, &saved_cwd, &ws_path);
+    if resolved_cwd != saved_cwd
+        && with_pane_meta(&mut state.state, pane, |meta| {
+            meta.cwd = resolved_cwd.clone();
+        })
+    {
+        mark_state_dirty(state);
+    }
+
+    tracing::info!(pane, "restarting pane shell");
+    reset_drags(state);
+    kill_runtime(state, pane);
+    spawn_new_pane(state, pane, resolved_cwd, &[]);
+    state.view_dirty = true;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3416,5 +3561,262 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn attach_test_client(state: &mut ServerState, capacity: usize) -> mpsc::Receiver<ServerMsg> {
+        let (tx, rx) = mpsc::channel(capacity);
+        state.attached = Some(AttachedClient {
+            conn: 1,
+            pid: 1,
+            cols: 80,
+            rows: 24,
+            version: "test".to_string(),
+            tx,
+            closed: None,
+        });
+        rx
+    }
+
+    fn single_pane_id(state: &ServerState) -> PaneId {
+        state
+            .state
+            .active_tab()
+            .and_then(|tab| tab.active_pane)
+            .expect("active pane")
+    }
+
+    fn pane_meta(state: &ServerState, pane: PaneId) -> &Pane {
+        state
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|ws| ws.tabs.iter())
+            .find_map(|tab| tab.panes.get(&pane))
+            .expect("pane metadata")
+    }
+
+    fn pane_meta_mut(state: &mut ServerState, pane: PaneId) -> &mut Pane {
+        for ws in &mut state.state.workspaces {
+            for tab in &mut ws.tabs {
+                if let Some(meta) = tab.panes.get_mut(&pane) {
+                    return meta;
+                }
+            }
+        }
+        panic!("pane metadata");
+    }
+
+    fn next_toast(rx: &mut mpsc::Receiver<ServerMsg>) -> Toast {
+        match rx.try_recv() {
+            Ok(ServerMsg::Toast(toast)) => toast,
+            other => panic!("expected toast, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cmd_set_startup_command_sets_and_clears_command() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let pane = single_pane_id(&state);
+        state.view_dirty = false;
+
+        cmd_set_startup_command(&mut state, pane, Some("  cargo test --lib  ".to_string()));
+
+        assert_eq!(
+            pane_meta(&state, pane).startup_command.as_deref(),
+            Some("cargo test --lib")
+        );
+        assert!(state.view_dirty);
+        assert!(state.persist.is_dirty());
+        assert!(state.persist.deadline().is_some());
+        assert!(state.persist_timer_scheduled.is_some());
+        assert!(state.runtime.is_empty());
+
+        state.view_dirty = false;
+        let deadline = state.persist.deadline();
+        let generation = state.persist_generation;
+        let scheduled = state.persist_timer_scheduled;
+        cmd_set_startup_command(&mut state, pane, Some("cargo test --lib".to_string()));
+        assert!(!state.view_dirty);
+        assert_eq!(state.persist.deadline(), deadline);
+        assert_eq!(state.persist_generation, generation);
+        assert_eq!(state.persist_timer_scheduled, scheduled);
+
+        state.persist.mark_clean();
+        state.persist_timer_scheduled = None;
+        cmd_set_startup_command(&mut state, pane, None);
+        assert_eq!(pane_meta(&state, pane).startup_command, None);
+        assert!(state.view_dirty);
+        assert!(state.persist.is_dirty());
+        assert!(state.runtime.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cmd_set_startup_command_rejects_invalid_commands_without_changing_previous() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let pane = single_pane_id(&state);
+        let mut rx = attach_test_client(&mut state, 8);
+        cmd_set_startup_command(&mut state, pane, Some("echo ok".to_string()));
+        assert_eq!(
+            pane_meta(&state, pane).startup_command.as_deref(),
+            Some("echo ok")
+        );
+        state.persist.mark_clean();
+        state.persist_timer_scheduled = None;
+        state.view_dirty = false;
+
+        cmd_set_startup_command(&mut state, pane, Some("echo hi\necho bye".to_string()));
+        assert_eq!(
+            pane_meta(&state, pane).startup_command.as_deref(),
+            Some("echo ok")
+        );
+        assert!(!state.persist.is_dirty());
+        assert!(!state.view_dirty);
+        assert!(state.runtime.is_empty());
+        let toast = next_toast(&mut rx);
+        assert_eq!(toast.level, ToastLevel::Error);
+        assert_eq!(
+            toast.message,
+            i18n::t(state.config.language, "error.startup_command_control")
+        );
+
+        let long = "x".repeat(crate::model::STARTUP_COMMAND_MAX_BYTES + 1);
+        cmd_set_startup_command(&mut state, pane, Some(long));
+        assert_eq!(
+            pane_meta(&state, pane).startup_command.as_deref(),
+            Some("echo ok")
+        );
+        assert!(!state.persist.is_dirty());
+        assert!(!state.view_dirty);
+        let toast = next_toast(&mut rx);
+        assert_eq!(toast.level, ToastLevel::Error);
+        assert_eq!(
+            toast.message,
+            i18n::t(state.config.language, "error.startup_command_too_long")
+        );
+    }
+
+    #[test]
+    fn cmd_set_startup_command_missing_pane_toasts_error_without_mutation() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let mut rx = attach_test_client(&mut state, 4);
+        let before = state.state.clone();
+
+        cmd_set_startup_command(&mut state, 999, Some("echo hi".to_string()));
+
+        assert_eq!(state.state, before);
+        assert!(state.runtime.is_empty());
+        assert!(!state.persist.is_dirty());
+        assert!(!state.view_dirty);
+        let toast = next_toast(&mut rx);
+        assert_eq!(toast.level, ToastLevel::Error);
+        assert_eq!(
+            toast.message,
+            i18n::t(state.config.language, "error.pane_not_found")
+        );
+    }
+
+    #[test]
+    fn cmd_restart_pane_missing_pane_toasts_error_without_mutation() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let mut rx = attach_test_client(&mut state, 4);
+        let before = state.state.clone();
+        let drag = DragState::SidebarResize {
+            start_width: 20,
+            moved: true,
+        };
+        state.drag = drag.clone();
+        state.selection_drag = Some(SelectionAnchor {
+            pane: 999,
+            col: 0,
+            row: 0,
+            dragged: false,
+        });
+
+        cmd_restart_pane(&mut state, 999);
+
+        assert_eq!(state.state, before);
+        assert_eq!(state.drag, drag);
+        assert!(state.selection_drag.is_some());
+        assert!(state.runtime.is_empty());
+        assert!(!state.persist.is_dirty());
+        assert!(!state.view_dirty);
+        let toast = next_toast(&mut rx);
+        assert_eq!(toast.level, ToastLevel::Error);
+        assert_eq!(
+            toast.message,
+            i18n::t(state.config.language, "error.pane_not_found")
+        );
+    }
+
+    #[test]
+    fn pane_spawn_info_returns_normalized_startup_command_and_argv() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let pane = single_pane_id(&state);
+        {
+            let meta = pane_meta_mut(&mut state, pane);
+            meta.argv = vec![
+                "/bin/sh".to_string(),
+                "-lc".to_string(),
+                "echo explicit".to_string(),
+            ];
+            meta.startup_command = Some("  cargo run  ".to_string());
+        }
+
+        let (cwd, argv, startup_command) = pane_spawn_info(&state.state, pane).expect("pane info");
+        assert_eq!(cwd, temp.path().to_path_buf());
+        assert_eq!(argv, vec!["/bin/sh", "-lc", "echo explicit"]);
+        assert_eq!(startup_command.as_deref(), Some("cargo run"));
+        assert!(pane_spawn_info(&state.state, 999).is_none());
+
+        for raw in [
+            "   ".to_string(),
+            "echo hi\necho bye".to_string(),
+            "x".repeat(crate::model::STARTUP_COMMAND_MAX_BYTES + 1),
+        ] {
+            pane_meta_mut(&mut state, pane).startup_command = Some(raw);
+            let (_, _, startup_command) = pane_spawn_info(&state.state, pane).expect("pane info");
+            assert_eq!(startup_command, None);
+        }
+
+        pane_meta_mut(&mut state, pane).startup_command = None;
+        let (_, _, startup_command) = pane_spawn_info(&state.state, pane).expect("pane info");
+        assert_eq!(startup_command, None);
+    }
+
+    #[test]
+    fn explicit_argv_takes_precedence_over_startup_command() {
+        let command = Some("echo hi".to_string());
+        assert_eq!(startup_command_after_spawn(true, command.clone()), None);
+        assert_eq!(startup_command_after_spawn(true, None), None);
+        assert_eq!(
+            startup_command_after_spawn(false, command),
+            Some("echo hi".to_string())
+        );
+        assert_eq!(startup_command_after_spawn(false, None), None);
+    }
+
+    #[test]
+    fn resolve_restored_cwd_falls_back_from_missing_saved_directory() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let saved = temp.path().join("saved");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&saved).expect("saved dir");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+        assert_eq!(resolve_restored_cwd(1, &saved, &workspace), saved);
+
+        let missing = temp.path().join("missing");
+        assert_eq!(resolve_restored_cwd(1, &missing, &workspace), workspace);
+
+        let missing_workspace = temp.path().join("missing-workspace");
+        assert_eq!(
+            resolve_restored_cwd(1, &missing, &missing_workspace),
+            home_dir_or_dot()
+        );
     }
 }

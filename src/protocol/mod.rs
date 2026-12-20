@@ -624,6 +624,13 @@ pub enum Command {
         pane: PaneId,
         title: Option<String>,
     },
+    SetStartupCommand {
+        pane: PaneId,
+        command: Option<String>,
+    },
+    RestartPane {
+        pane: PaneId,
+    },
     NewFloating {
         workspace: Option<WorkspaceId>,
         at: Option<Pos>,

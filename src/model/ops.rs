@@ -10,6 +10,7 @@ use super::ids::{FIRST_ID, IdGen, PaneId, TabId, WorkspaceId};
 use super::state::{
     Axis, Edge, FLOATING_MIN_HEIGHT, FLOATING_MIN_WIDTH, FloatingPane, Pane, PersistedState,
     RATIO_EVEN, RATIO_MAX, RATIO_MIN, STATE_SCHEMA_VERSION, SplitNode, SplitPath, Tab, Workspace,
+    normalize_startup_command,
 };
 
 /// Allocates a fresh global id from the persisted counter.
@@ -25,6 +26,7 @@ fn build_tab(id: TabId, title: Option<String>, first_pane: PaneId, cwd: PathBuf)
         id: first_pane,
         cwd,
         argv: Vec::new(),
+        startup_command: None,
         title: None,
     };
     let mut panes = BTreeMap::new();
@@ -598,6 +600,7 @@ fn repair_tab(tab: &mut Tab, ws_path: &Path, next_id: &mut u64, issues: &mut Vec
                 id: pane,
                 cwd: ws_path.to_path_buf(),
                 argv: Vec::new(),
+                startup_command: None,
                 title: None,
             }
         });
@@ -643,6 +646,7 @@ fn repair_tab(tab: &mut Tab, ws_path: &Path, next_id: &mut u64, issues: &mut Vec
                 id: new_pane,
                 cwd: ws_path.to_path_buf(),
                 argv: Vec::new(),
+                startup_command: None,
                 title: None,
             },
         );
@@ -683,6 +687,34 @@ fn repair_tab(tab: &mut Tab, ws_path: &Path, next_id: &mut u64, issues: &mut Vec
         ));
         tab.active_pane = None;
     }
+
+    // Normalize or clear persisted startup commands, never logging their contents.
+    for (&pane_id, pane) in &mut tab.panes {
+        let Some(raw) = pane.startup_command.clone() else {
+            continue;
+        };
+        match normalize_startup_command(&raw) {
+            Ok(Some(normalized)) if normalized == raw => {}
+            Ok(Some(normalized)) => {
+                issues.push(format!(
+                    "pane {pane_id} in tab {tab_id} startup_command whitespace was trimmed"
+                ));
+                pane.startup_command = Some(normalized);
+            }
+            Ok(None) => {
+                issues.push(format!(
+                    "pane {pane_id} in tab {tab_id} startup_command was empty; cleared"
+                ));
+                pane.startup_command = None;
+            }
+            Err(error) => {
+                issues.push(format!(
+                    "pane {pane_id} in tab {tab_id} has invalid startup_command ({error}); cleared"
+                ));
+                pane.startup_command = None;
+            }
+        }
+    }
 }
 
 fn repair_node(
@@ -717,6 +749,7 @@ fn repair_node(
                     id: pane_id,
                     cwd: ws_path.to_path_buf(),
                     argv: Vec::new(),
+                    startup_command: None,
                     title: None,
                 });
             }
@@ -762,7 +795,7 @@ fn repair_node(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::state::Workspace;
+    use crate::model::state::{STARTUP_COMMAND_MAX_BYTES, Workspace};
 
     fn empty_state() -> PersistedState {
         PersistedState {
@@ -819,6 +852,7 @@ mod tests {
         let pane = tab.panes.get(&first).expect("pane");
         assert_eq!(pane.cwd, PathBuf::from("/work/proj"));
         assert!(pane.argv.is_empty());
+        assert_eq!(pane.startup_command, None);
         assert_eq!(state.next_id, 4);
     }
 
@@ -841,6 +875,7 @@ mod tests {
         assert_eq!(tab.title.as_deref(), Some("logs"));
         assert_eq!(tab.root, SplitNode::Leaf { pane: second });
         assert_eq!(tab.panes.get(&second).expect("pane").cwd, ws.path);
+        assert_eq!(tab.panes.get(&second).expect("pane").startup_command, None);
         assert_eq!(tab.active_pane, Some(second));
         assert_eq!(ws.tabs[0].active_pane, Some(first));
     }
@@ -1244,6 +1279,7 @@ mod tests {
                     id,
                     cwd: PathBuf::from("/"),
                     argv: Vec::new(),
+                    startup_command: None,
                     title: None,
                 },
             );
@@ -1337,6 +1373,7 @@ mod tests {
                 id: pane,
                 cwd: PathBuf::from("/work/proj"),
                 argv: Vec::new(),
+                startup_command: None,
                 title: None,
             },
         );
@@ -1372,6 +1409,7 @@ mod tests {
                 id: 60,
                 cwd: PathBuf::from("/w"),
                 argv: Vec::new(),
+                startup_command: None,
                 title: None,
             },
         );
@@ -1572,6 +1610,7 @@ mod tests {
                     id: float_a,
                     cwd: PathBuf::from("/float-a"),
                     argv: vec!["sh".to_string()],
+                    startup_command: None,
                     title: Some("A".to_string()),
                 },
             );
@@ -1581,6 +1620,7 @@ mod tests {
                     id: float_b,
                     cwd: PathBuf::from("/float-b"),
                     argv: Vec::new(),
+                    startup_command: None,
                     title: None,
                 },
             );
@@ -1677,6 +1717,7 @@ mod tests {
                     id: floating,
                     cwd: PathBuf::from("/w"),
                     argv: Vec::new(),
+                    startup_command: None,
                     title: Some("float".to_string()),
                 },
             );
@@ -1746,6 +1787,7 @@ mod tests {
                         id,
                         cwd: PathBuf::from("/w"),
                         argv: Vec::new(),
+                        startup_command: None,
                         title: None,
                     },
                 );
@@ -1926,6 +1968,7 @@ mod tests {
                 id: 4,
                 cwd: PathBuf::from("/w"),
                 argv: Vec::new(),
+                startup_command: None,
                 title: None,
             },
         );
@@ -1935,6 +1978,7 @@ mod tests {
                 id: 5,
                 cwd: PathBuf::from("/w"),
                 argv: Vec::new(),
+                startup_command: None,
                 title: None,
             },
         );
@@ -1944,6 +1988,7 @@ mod tests {
                 id: 6,
                 cwd: PathBuf::from("/w"),
                 argv: Vec::new(),
+                startup_command: None,
                 title: None,
             },
         );
@@ -1999,6 +2044,7 @@ mod tests {
                         id,
                         cwd: PathBuf::from("/w"),
                         argv: Vec::new(),
+                        startup_command: None,
                         title: None,
                     },
                 );
@@ -2014,5 +2060,161 @@ mod tests {
             validate_and_repair(&mut state.clone()).is_empty(),
             "second validation is clean"
         );
+    }
+
+    #[test]
+    fn validate_keeps_clean_startup_command_unchanged() {
+        let (mut state, first, _ws_id) = single_workspace();
+        state.workspaces[0].tabs[0]
+            .panes
+            .get_mut(&first)
+            .expect("pane")
+            .startup_command = Some("cargo test".to_string());
+        let before = state.clone();
+
+        let issues = validate_and_repair(&mut state);
+
+        assert!(issues.is_empty(), "unexpected issues: {issues:?}");
+        assert_eq!(state, before);
+        assert_eq!(
+            state.workspaces[0].tabs[0]
+                .panes
+                .get(&first)
+                .expect("pane")
+                .startup_command
+                .as_deref(),
+            Some("cargo test")
+        );
+    }
+
+    #[test]
+    fn validate_trims_startup_command_whitespace_without_leaking_contents() {
+        let (mut state, first, _ws_id) = single_workspace();
+        state.workspaces[0].tabs[0]
+            .panes
+            .get_mut(&first)
+            .expect("pane")
+            .startup_command = Some("  secret-command --flag  ".to_string());
+
+        let issues = validate_and_repair(&mut state);
+
+        let pane = state.workspaces[0].tabs[0].panes.get(&first).expect("pane");
+        assert_eq!(
+            pane.startup_command.as_deref(),
+            Some("secret-command --flag")
+        );
+        assert_eq!(issues.len(), 1, "issues: {issues:?}");
+        assert!(
+            issues[0].contains("startup_command whitespace was trimmed"),
+            "issues: {issues:?}"
+        );
+        assert!(
+            !issues[0].contains("secret-command"),
+            "warning leaked command: {}",
+            issues[0]
+        );
+        assert!(validate_and_repair(&mut state.clone()).is_empty());
+    }
+
+    #[test]
+    fn validate_clears_empty_and_invalid_startup_commands() {
+        let (base, first, _ws_id) = single_workspace();
+        let too_long = "x".repeat(STARTUP_COMMAND_MAX_BYTES + 1);
+        let cases = [
+            ("", "was empty"),
+            ("   ", "was empty"),
+            (
+                "echo secret\nrm -rf",
+                "invalid startup_command (contains control characters)",
+            ),
+            (
+                "echo secret\u{1b}[31m",
+                "invalid startup_command (contains control characters)",
+            ),
+            (too_long.as_str(), "invalid startup_command (too long)"),
+        ];
+        for (raw, expected) in cases {
+            let mut state = base.clone();
+            state.workspaces[0].tabs[0]
+                .panes
+                .get_mut(&first)
+                .expect("pane")
+                .startup_command = Some(raw.to_string());
+
+            let issues = validate_and_repair(&mut state);
+
+            let pane = state.workspaces[0].tabs[0].panes.get(&first).expect("pane");
+            assert_eq!(pane.startup_command, None, "raw={raw:?}");
+            assert_eq!(issues.len(), 1, "raw={raw:?} issues={issues:?}");
+            assert!(
+                issues[0].contains(expected),
+                "raw={raw:?} issues={issues:?}"
+            );
+            assert!(!issues[0].contains("secret"), "raw leaked: {:?}", issues);
+            assert!(!issues[0].contains("xxxx"), "raw leaked: {:?}", issues);
+            assert!(validate_and_repair(&mut state.clone()).is_empty());
+        }
+    }
+
+    #[test]
+    fn new_and_synthesized_panes_have_no_startup_command() {
+        let mut state = empty_state();
+        let first = alloc_id(&mut state);
+        let ws_id = new_workspace(
+            &mut state,
+            "proj".to_string(),
+            PathBuf::from("/work/proj"),
+            first,
+        );
+        assert_eq!(
+            state.workspaces[0].tabs[0]
+                .panes
+                .get(&first)
+                .expect("pane")
+                .startup_command,
+            None
+        );
+
+        let second = alloc_id(&mut state);
+        let tab_id = alloc_id(&mut state);
+        {
+            let ws = state
+                .workspaces
+                .iter_mut()
+                .find(|ws| ws.id == ws_id)
+                .expect("ws");
+            new_tab(ws, tab_id, Some("logs".to_string()), second);
+            let tab = ws.tabs.iter().find(|tab| tab.id == tab_id).expect("tab");
+            assert_eq!(tab.panes.get(&second).expect("pane").startup_command, None);
+
+            let first_tab = ws
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.id != tab_id)
+                .expect("first tab");
+            first_tab.root = SplitNode::Empty;
+            first_tab.floating.clear();
+            first_tab.panes.clear();
+            first_tab.active_pane = None;
+        }
+
+        let issues = validate_and_repair(&mut state);
+
+        let first_tab = state.workspaces[0]
+            .tabs
+            .iter()
+            .find(|tab| tab.id != tab_id)
+            .expect("first tab");
+        let synthesized = first_tab.active_pane.expect("fresh pane");
+        assert_eq!(
+            first_tab
+                .panes
+                .get(&synthesized)
+                .expect("pane")
+                .startup_command,
+            None
+        );
+        assert!(issues.iter().any(|i| i.contains("has no tiled panes")));
+        assert!(validate_and_repair(&mut state.clone()).is_empty());
     }
 }

@@ -409,6 +409,7 @@ mod tests {
                     id: second,
                     cwd: PathBuf::from("/work/proj"),
                     argv: Vec::new(),
+                    startup_command: None,
                     title: None,
                 },
             );
@@ -448,5 +449,117 @@ mod tests {
             loaded.workspaces[0].tabs[1].id
         );
         assert!(loaded.next_id > 4);
+    }
+
+    #[test]
+    fn saved_state_omits_startup_command_when_none() {
+        let dir = tmp_dir();
+        let path = dir.path().join("state.json");
+        let state = sample_state();
+
+        save_atomic(&path, &state).expect("save");
+
+        let text = fs::read_to_string(&path).expect("read state");
+        assert!(!text.contains("startup_command"));
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let pane = value["workspaces"][0]["tabs"][0]["panes"][0][1]
+            .as_object()
+            .expect("pane object");
+        assert!(!pane.contains_key("startup_command"));
+    }
+
+    #[test]
+    fn legacy_state_without_startup_command_loads_none_without_warnings() {
+        let dir = tmp_dir();
+        let path = dir.path().join("state.json");
+        let (state, pane_id) =
+            PersistedState::single_pane("proj", Path::new("/work/proj"), Path::new("/work/proj"));
+        let mut value = serde_json::to_value(&state).expect("json");
+        let pane = value["workspaces"][0]["tabs"][0]["panes"][0][1]
+            .as_object_mut()
+            .expect("pane object");
+        assert!(pane.remove("startup_command").is_none());
+        fs::write(&path, serde_json::to_string(&value).expect("json")).expect("write state");
+
+        let (loaded, warnings) = load_or_default(&path, PathBuf::from("/fallback"));
+
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(
+            loaded.workspaces[0].tabs[0]
+                .panes
+                .get(&pane_id)
+                .expect("pane")
+                .startup_command,
+            None
+        );
+    }
+
+    #[test]
+    fn save_and_load_roundtrip_startup_command() {
+        let dir = tmp_dir();
+        let path = dir.path().join("state.json");
+        let (mut state, pane_id) =
+            PersistedState::single_pane("proj", Path::new("/work/proj"), Path::new("/work/proj"));
+        state.workspaces[0].tabs[0]
+            .panes
+            .get_mut(&pane_id)
+            .expect("pane")
+            .startup_command = Some("npm run dev".to_string());
+
+        save_atomic(&path, &state).expect("save");
+        let text = fs::read_to_string(&path).expect("read state");
+        assert!(text.contains("\"startup_command\": \"npm run dev\""));
+
+        let (loaded, warnings) = load_or_default(&path, PathBuf::from("/fallback"));
+
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(loaded, state);
+        assert_eq!(
+            loaded.workspaces[0].tabs[0]
+                .panes
+                .get(&pane_id)
+                .expect("pane")
+                .startup_command
+                .as_deref(),
+            Some("npm run dev")
+        );
+    }
+
+    #[test]
+    fn hand_edited_invalid_startup_command_is_cleared_without_backup() {
+        let dir = tmp_dir();
+        let path = dir.path().join("state.json");
+        let (mut state, pane_id) =
+            PersistedState::single_pane("proj", Path::new("/work/proj"), Path::new("/work/proj"));
+        state.workspaces[0].tabs[0]
+            .panes
+            .get_mut(&pane_id)
+            .expect("pane")
+            .startup_command = Some("echo hi\necho secret".to_string());
+        fs::write(&path, serde_json::to_string(&state).expect("json")).expect("write state");
+
+        let (loaded, warnings) = load_or_default(&path, PathBuf::from("/fallback"));
+
+        assert!(!warnings.is_empty());
+        assert!(!state_was_reset(&warnings));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("invalid startup_command"))
+        );
+        assert!(
+            warnings.iter().all(|w| !w.contains("secret")),
+            "warning leaked command: {warnings:?}"
+        );
+        assert_eq!(
+            loaded.workspaces[0].tabs[0]
+                .panes
+                .get(&pane_id)
+                .expect("pane")
+                .startup_command,
+            None
+        );
+        assert!(path.exists(), "repaired in place, file is retained");
+        assert!(!backup_path(&path).exists(), "no backup reset");
     }
 }

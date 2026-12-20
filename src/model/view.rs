@@ -175,6 +175,7 @@ mod tests {
                         id,
                         cwd: PathBuf::from("/two"),
                         argv: Vec::new(),
+                        startup_command: None,
                         title: None,
                     },
                 );

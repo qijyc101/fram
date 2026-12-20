@@ -24,6 +24,8 @@ pub const RATIO_EVEN: u16 = 500;
 pub const FLOATING_MIN_WIDTH: u16 = 4;
 /// Smallest height a persisted floating pane is clamped to.
 pub const FLOATING_MIN_HEIGHT: u16 = 2;
+/// Maximum size in bytes of a persisted pane startup command.
+pub const STARTUP_COMMAND_MAX_BYTES: usize = 4096;
 
 /// Path from the split-tree root to a node: `false` takes `first`, `true` takes `second`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -117,7 +119,52 @@ pub struct Pane {
     /// Program and arguments to run; empty means the configured/default shell.
     #[serde(default)]
     pub argv: Vec<String>,
+    /// Optional shell command executed when this pane is restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_command: Option<String>,
     pub title: Option<String>,
+}
+
+/// Why a pane startup command is invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupCommandError {
+    /// The command contains a control character (including `\n`, `\r`, `\t`).
+    ControlCharacter,
+    /// The trimmed command exceeds [`STARTUP_COMMAND_MAX_BYTES`] UTF-8 bytes.
+    TooLong,
+}
+
+impl std::fmt::Display for StartupCommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StartupCommandError::ControlCharacter => f.write_str("contains control characters"),
+            StartupCommandError::TooLong => f.write_str("too long"),
+        }
+    }
+}
+
+impl std::error::Error for StartupCommandError {}
+
+/// Validates and normalizes a persisted pane startup command.
+///
+/// Control characters are rejected before trimming, so newlines, tabs and escape sequences
+/// cannot slip in through surrounding whitespace. Outer whitespace is trimmed; an empty result
+/// clears the command (`Ok(None)`) and oversized input is rejected rather than truncated.
+pub fn normalize_startup_command(raw: &str) -> Result<Option<String>, StartupCommandError> {
+    if raw.chars().any(char::is_control) {
+        return Err(StartupCommandError::ControlCharacter);
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    if trimmed.len() > STARTUP_COMMAND_MAX_BYTES {
+        return Err(StartupCommandError::TooLong);
+    }
+
+    Ok(Some(trimmed.to_string()))
 }
 
 /// A floating pane with its geometry inside the workspace area.
@@ -252,6 +299,7 @@ impl PersistedState {
             id: pane_id,
             cwd: cwd.to_path_buf(),
             argv: Vec::new(),
+            startup_command: None,
             title: None,
         };
         let mut panes = BTreeMap::new();
@@ -341,6 +389,7 @@ mod tests {
         assert_eq!(pane.id, pane_id);
         assert_eq!(pane.cwd, PathBuf::from("/work/proj"));
         assert!(pane.argv.is_empty());
+        assert_eq!(pane.startup_command, None);
         assert_eq!(pane.title, None);
         assert_eq!(state.active_tab_pane_ids(), vec![pane_id]);
     }
@@ -428,5 +477,117 @@ mod tests {
             serde_json::to_string(&Pos { x: 3, y: 4 }).expect("pos"),
             "{\"x\":3,\"y\":4}"
         );
+    }
+
+    #[test]
+    fn normalize_startup_command_trims_and_preserves_inner_text() {
+        assert_eq!(
+            normalize_startup_command("  cargo test -- --nocapture  "),
+            Ok(Some("cargo test -- --nocapture".to_string()))
+        );
+        assert_eq!(
+            normalize_startup_command("  echo  привет   мир  "),
+            Ok(Some("echo  привет   мир".to_string()))
+        );
+    }
+
+    #[test]
+    fn normalize_startup_command_empty_or_blank_is_none() {
+        assert_eq!(normalize_startup_command(""), Ok(None));
+        assert_eq!(normalize_startup_command("   "), Ok(None));
+        assert_eq!(normalize_startup_command(" \u{00A0} "), Ok(None));
+    }
+
+    #[test]
+    fn normalize_startup_command_rejects_control_characters_before_trim() {
+        let cases = [
+            "echo hi\n",
+            "\necho hi",
+            "echo\nhi",
+            "echo\thi",
+            "\techo hi",
+            "echo\rhi",
+            "echo\0hi",
+            "\u{1b}[31mred",
+            "echo hi\u{7f}",
+            "echo hi\u{0085}",
+            "echo\u{0085}hi",
+        ];
+        for raw in cases {
+            assert_eq!(
+                normalize_startup_command(raw),
+                Err(StartupCommandError::ControlCharacter),
+                "raw={raw:?}"
+            );
+        }
+        assert_eq!(
+            StartupCommandError::ControlCharacter.to_string(),
+            "contains control characters"
+        );
+        assert_eq!(StartupCommandError::TooLong.to_string(), "too long");
+    }
+
+    #[test]
+    fn normalize_startup_command_enforces_byte_limit() {
+        let exact = "a".repeat(STARTUP_COMMAND_MAX_BYTES);
+        assert_eq!(normalize_startup_command(&exact), Ok(Some(exact.clone())));
+        let padded = format!("  {exact}  ");
+        assert_eq!(normalize_startup_command(&padded), Ok(Some(exact.clone())));
+
+        let too_long = "a".repeat(STARTUP_COMMAND_MAX_BYTES + 1);
+        assert_eq!(
+            normalize_startup_command(&too_long),
+            Err(StartupCommandError::TooLong)
+        );
+
+        // Multibyte characters are counted in UTF-8 bytes, not scalar values.
+        let multibyte_exact = "я".repeat(STARTUP_COMMAND_MAX_BYTES / 2);
+        assert_eq!(multibyte_exact.len(), STARTUP_COMMAND_MAX_BYTES);
+        assert_eq!(
+            normalize_startup_command(&multibyte_exact),
+            Ok(Some(multibyte_exact.clone()))
+        );
+        let multibyte_over = format!("{multibyte_exact}я");
+        assert_eq!(multibyte_over.len(), STARTUP_COMMAND_MAX_BYTES + 2);
+        assert_eq!(
+            normalize_startup_command(&multibyte_over),
+            Err(StartupCommandError::TooLong)
+        );
+    }
+
+    #[test]
+    fn startup_command_serde_roundtrip_and_omission() {
+        let pane = Pane {
+            id: 3,
+            cwd: PathBuf::from("/work/proj"),
+            argv: Vec::new(),
+            startup_command: Some("opencode".to_string()),
+            title: None,
+        };
+        let json = serde_json::to_string(&pane).expect("serialize");
+        assert!(json.contains("\"startup_command\":\"opencode\""));
+        let parsed: Pane = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, pane);
+
+        let mut plain = pane;
+        plain.startup_command = None;
+        let value = serde_json::to_value(&plain).expect("serialize");
+        assert!(value.get("startup_command").is_none());
+        let reparsed: Pane = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(reparsed.startup_command, None);
+    }
+
+    #[test]
+    fn legacy_pane_json_without_startup_command_decodes_to_none() {
+        let legacy = serde_json::json!({
+            "id": 3,
+            "cwd": "/work/proj",
+            "argv": [],
+            "title": null
+        });
+        let pane: Pane = serde_json::from_value(legacy).expect("legacy pane");
+
+        assert_eq!(pane.id, 3);
+        assert_eq!(pane.startup_command, None);
     }
 }

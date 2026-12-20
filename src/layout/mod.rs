@@ -1019,6 +1019,7 @@ mod tests {
                     id: pane,
                     cwd: PathBuf::from("/work/proj"),
                     argv: Vec::new(),
+                    startup_command: None,
                     title: None,
                 },
             );
@@ -1059,6 +1060,7 @@ mod tests {
                     id: pane,
                     cwd: PathBuf::from("/work/proj"),
                     argv: Vec::new(),
+                    startup_command: None,
                     title: None,
                 },
             );
@@ -1086,6 +1088,7 @@ mod tests {
                     id: pane,
                     cwd: PathBuf::from("/work/proj"),
                     argv: Vec::new(),
+                    startup_command: None,
                     title: None,
                 },
             );
@@ -1108,6 +1111,7 @@ mod tests {
                     id: pane,
                     cwd: PathBuf::from("/work/proj"),
                     argv: Vec::new(),
+                    startup_command: None,
                     title: None,
                 },
             );
@@ -1140,6 +1144,7 @@ mod tests {
                     id: pane,
                     cwd: PathBuf::from("/work/proj"),
                     argv: Vec::new(),
+                    startup_command: None,
                     title: None,
                 },
             );
@@ -1181,6 +1186,7 @@ mod tests {
                         id,
                         cwd: PathBuf::from("/work/proj"),
                         argv: Vec::new(),
+                        startup_command: None,
                         title: None,
                     },
                 );
@@ -1219,6 +1225,7 @@ mod tests {
                     id: pane,
                     cwd: PathBuf::from("/work/proj"),
                     argv: Vec::new(),
+                    startup_command: None,
                     title: None,
                 },
             );
@@ -1251,6 +1258,7 @@ mod tests {
                     id: pane,
                     cwd: PathBuf::from("/work/proj"),
                     argv: Vec::new(),
+                    startup_command: None,
                     title: None,
                 },
             );
@@ -1295,6 +1303,7 @@ mod tests {
                 id: pane,
                 cwd: PathBuf::from("/work/proj"),
                 argv: Vec::new(),
+                startup_command: None,
                 title: None,
             },
         );
@@ -1446,6 +1455,7 @@ mod tests {
                     id: pane,
                     cwd: PathBuf::from("/work/proj"),
                     argv: Vec::new(),
+                    startup_command: None,
                     title: None,
                 },
             );

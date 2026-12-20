@@ -935,6 +935,7 @@ mod tests {
                     .map(|p| p.cwd.clone())
                     .unwrap_or_default(),
                 argv: Vec::new(),
+                startup_command: None,
                 title: None,
             },
         );

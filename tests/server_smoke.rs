@@ -15,8 +15,8 @@ use fram::config::{Config, Lang};
 use fram::i18n;
 use fram::layout::{DockPreview, PaneLayout, Rect, compute_layout};
 use fram::model::{
-    Axis, Dir, Edge, FloatingPane, PaneId, PersistedState, Pos, STATE_SCHEMA_VERSION, SplitNode,
-    SplitPath,
+    Axis, Dir, Edge, FloatingPane, Pane, PaneId, PersistedState, Pos, STATE_SCHEMA_VERSION,
+    SplitNode, SplitPath,
 };
 use fram::paths::Paths;
 use fram::protocol::*;
@@ -5529,4 +5529,499 @@ fn attach_recovers_after_a_client_drops_immediately_after_hello() {
             other => panic!("unexpected attach reply: {other:?}"),
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pane startup commands and shell restart
+// ---------------------------------------------------------------------------------------------
+
+fn saved_pane(state: &PersistedState, pane: PaneId) -> Option<&Pane> {
+    state
+        .workspaces
+        .iter()
+        .flat_map(|ws| ws.tabs.iter())
+        .find_map(|tab| tab.panes.get(&pane))
+}
+
+fn wait_saved_state(
+    paths: &Paths,
+    what: &str,
+    predicate: impl Fn(&PersistedState) -> bool,
+) -> PersistedState {
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    loop {
+        if let Some(state) = read_saved_state(paths)
+            && predicate(&state)
+        {
+            return state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}; state.json: {:?}",
+            read_saved_state(paths)
+        );
+        thread::sleep(RETRY_DELAY);
+    }
+}
+
+/// Finds a pane's raw JSON object inside the persisted `panes` pair list.
+fn pane_json_value(state: &serde_json::Value, pane: PaneId) -> Option<&serde_json::Value> {
+    let workspaces = state.get("workspaces")?.as_array()?;
+    for workspace in workspaces {
+        let tabs = workspace.get("tabs")?.as_array()?;
+        for tab in tabs {
+            let panes = tab.get("panes")?.as_array()?;
+            for entry in panes {
+                if entry.get(0).and_then(serde_json::Value::as_u64) == Some(pane) {
+                    return entry.get(1);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn startup_command_runs_on_restore_not_when_set_and_can_be_cleared() {
+    let dir = temp_config_dir("fram-startup-restore-");
+    let paths = Paths::from_config_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("create config dirs");
+    std::fs::write(paths.config_file(), "sidebar_width = 20\n").expect("write config");
+
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let pane_a = client.view.focused.expect("initial pane");
+    let startup_a = "printf 'startup_a_ok\\n'";
+    let startup_b = "printf 'startup_b_ok\\n'";
+    let startup_c = "printf 'startup_c_ok\\n'";
+
+    // Setting a startup command persists it but must not execute anything on the live pane.
+    client.command(Command::SetStartupCommand {
+        pane: pane_a,
+        command: Some(startup_a.to_string()),
+    });
+    wait_saved_state(&paths, "pane A startup_command saved", |state| {
+        saved_pane(state, pane_a).is_some_and(|pane| {
+            pane.startup_command.as_deref() == Some(startup_a) && pane.argv.is_empty()
+        })
+    });
+    client.type_text("echo live_probe_ok\n");
+    client.wait_screen_row(pane_a, "live_probe_ok");
+    assert!(
+        !client.screens[&pane_a].text().contains("startup_a_ok"),
+        "setting startup_command must not run it live:\n{}",
+        client.screens[&pane_a].text()
+    );
+
+    // Split pane A to create pane B in the same tab and give B its own startup command.
+    client.command(Command::SplitPane {
+        pane: Some(pane_a),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split pane for startup B", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane_a)
+    });
+    let pane_b = client.view.focused.expect("split pane");
+    client.command(Command::SetStartupCommand {
+        pane: pane_b,
+        command: Some(startup_b.to_string()),
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane B startup_command in view", |view| {
+        saved_pane(&view.state, pane_b)
+            .is_some_and(|pane| pane.startup_command.as_deref() == Some(startup_b))
+    });
+
+    // Create a new active tab with pane C so A and B live in an inactive tab at restore time.
+    let original_tab = client.view.state.active_tab().expect("original tab").id;
+    client.command(Command::NewTab {
+        workspace: None,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "new tab with startup C pane", |view| {
+        view.state
+            .active_workspace()
+            .is_some_and(|ws| ws.tabs.len() == 2)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.id != original_tab && tab.pane_ids().len() == 1)
+            && view
+                .focused
+                .is_some_and(|pane| pane != pane_a && pane != pane_b)
+    });
+    let new_tab = client.view.state.active_tab().expect("new tab").id;
+    let pane_c = client.view.focused.expect("new tab pane");
+    assert_ne!(pane_c, pane_a);
+    assert_ne!(pane_c, pane_b);
+    client.command(Command::SetStartupCommand {
+        pane: pane_c,
+        command: Some(startup_c.to_string()),
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane C startup_command in view", |view| {
+        saved_pane(&view.state, pane_c)
+            .is_some_and(|pane| pane.startup_command.as_deref() == Some(startup_c))
+    });
+
+    // Poll the debounced state.json until all three panes, argv emptiness and active tab persist.
+    wait_saved_state(&paths, "all pane startup commands saved", |state| {
+        state.schema_version == STATE_SCHEMA_VERSION
+            && state.active_tab().is_some_and(|tab| tab.id == new_tab)
+            && saved_pane(state, pane_a).is_some_and(|pane| {
+                pane.startup_command.as_deref() == Some(startup_a) && pane.argv.is_empty()
+            })
+            && saved_pane(state, pane_b).is_some_and(|pane| {
+                pane.startup_command.as_deref() == Some(startup_b) && pane.argv.is_empty()
+            })
+            && saved_pane(state, pane_c).is_some_and(|pane| {
+                pane.startup_command.as_deref() == Some(startup_c) && pane.argv.is_empty()
+            })
+    });
+
+    // Crash the server hard (no flush) and restart on the same config dir.
+    server.kill_hard();
+    drop(client);
+
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut restored = TestClient::attach(&paths, 100, 30);
+    assert_eq!(
+        saved_pane(&restored.view.state, pane_a).and_then(|pane| pane.startup_command.as_deref()),
+        Some(startup_a)
+    );
+    assert_eq!(
+        saved_pane(&restored.view.state, pane_b).and_then(|pane| pane.startup_command.as_deref()),
+        Some(startup_b)
+    );
+    assert_eq!(
+        saved_pane(&restored.view.state, pane_c).and_then(|pane| pane.startup_command.as_deref()),
+        Some(startup_c)
+    );
+    assert_eq!(
+        restored.view.state.active_tab().map(|tab| tab.id),
+        Some(new_tab)
+    );
+    assert_eq!(restored.view.focused, Some(pane_c));
+
+    // The restored active tab (C) runs its command without any key input.
+    restored.wait_screen_row(pane_c, "startup_c_ok");
+
+    // Inactive tab A/B also ran their commands on restore; select the original tab to see them.
+    restored.command(Command::SelectTab { tab: original_tab });
+    restored.wait_view(FRAME_TIMEOUT, "select original tab after restore", |view| {
+        view.state
+            .active_tab()
+            .is_some_and(|tab| tab.id == original_tab)
+    });
+    restored.wait_screen_row(pane_a, "startup_a_ok");
+    restored.wait_screen_row(pane_b, "startup_b_ok");
+
+    // After the startup command exits its shell remains interactive at the prompt.
+    restored.command(Command::FocusPane { pane: Some(pane_a) });
+    restored.wait_view(FRAME_TIMEOUT, "focus pane A after restore", |view| {
+        view.focused == Some(pane_a)
+    });
+    restored.type_text("echo after_restore_ok\n");
+    restored.wait_screen_row(pane_a, "after_restore_ok");
+
+    // Clear pane A's command; it is omitted from state.json and B stays untouched.
+    restored.command(Command::SetStartupCommand {
+        pane: pane_a,
+        command: None,
+    });
+    let saved = wait_saved_state(&paths, "pane A startup_command cleared", |state| {
+        saved_pane(state, pane_a).is_some_and(|pane| pane.startup_command.is_none())
+    });
+    assert_eq!(
+        saved_pane(&saved, pane_a).and_then(|pane| pane.startup_command.as_deref()),
+        None
+    );
+    assert!(
+        saved_pane(&saved, pane_b)
+            .is_some_and(|pane| { pane.startup_command.as_deref() == Some(startup_b) }),
+        "clearing pane A must not affect pane B"
+    );
+    let saved_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(paths.state_file()).expect("read state.json"),
+    )
+    .expect("state.json JSON");
+    let pane_json = pane_json_value(&saved_json, pane_a).expect("pane A in state.json");
+    assert!(
+        pane_json.get("startup_command").is_none(),
+        "cleared startup_command must be omitted from state.json: {pane_json}"
+    );
+
+    // Crash/restart again: the cleared pane must not replay its old command.
+    server.kill_hard();
+    drop(restored);
+
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut after_clear = TestClient::attach(&paths, 100, 30);
+    assert!(
+        saved_pane(&after_clear.view.state, pane_a)
+            .is_some_and(|pane| pane.startup_command.is_none()),
+        "cleared startup_command stays cleared after restart"
+    );
+    after_clear.command(Command::SelectTab { tab: original_tab });
+    after_clear.wait_view(
+        FRAME_TIMEOUT,
+        "select original tab after clearing",
+        |view| {
+            view.state
+                .active_tab()
+                .is_some_and(|tab| tab.id == original_tab)
+        },
+    );
+    after_clear.command(Command::FocusPane { pane: Some(pane_a) });
+    after_clear.wait_view(FRAME_TIMEOUT, "focus pane A after clearing", |view| {
+        view.focused == Some(pane_a)
+    });
+    after_clear.wait_screen_geometry(pane_a, 38, 25);
+    assert!(
+        !after_clear.screens[&pane_a].text().contains("startup_a_ok"),
+        "cleared startup_command must not run on restore:\n{}",
+        after_clear.screens[&pane_a].text()
+    );
+    after_clear.type_text("echo cleared_probe_ok\n");
+    after_clear.wait_screen_row(pane_a, "cleared_probe_ok");
+    assert!(
+        !after_clear.screens[&pane_a].text().contains("startup_a_ok"),
+        "pane A screen must stay free of the cleared startup command:\n{}",
+        after_clear.screens[&pane_a].text()
+    );
+
+    drop(after_clear);
+    server.kill_hard();
+}
+
+#[test]
+fn restart_shell_kills_process_preserves_pane_and_skips_startup_command() {
+    let dir = temp_config_dir("fram-restart-shell-");
+    let paths = Paths::from_config_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("create config dirs");
+    std::fs::write(paths.config_file(), "sidebar_width = 20\n").expect("write config");
+
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let pane = client.view.focused.expect("initial pane");
+    let pid_before = status_pane(&paths, pane).pid.expect("initial pane pid");
+    let startup_marker = "printf 'startup_replay_ok\\n'";
+
+    // Rename the pane and store a startup command that must survive the manual restart unused.
+    client.command(Command::RenamePane {
+        pane,
+        title: Some("keep-pane".to_string()),
+    });
+    client.wait_view(FRAME_TIMEOUT, "rename pane before restart", |view| {
+        saved_pane(&view.state, pane).is_some_and(|meta| meta.title.as_deref() == Some("keep-pane"))
+    });
+    client.command(Command::SetStartupCommand {
+        pane,
+        command: Some(startup_marker.to_string()),
+    });
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "startup command stored before restart",
+        |view| {
+            saved_pane(&view.state, pane)
+                .is_some_and(|meta| meta.startup_command.as_deref() == Some(startup_marker))
+        },
+    );
+
+    // Track a cwd change through OSC 7 and persist it before the shell is restarted.
+    client.type_text("printf '\\033]7;file://host/tmp\\007'\n");
+    client.wait_view(FRAME_TIMEOUT, "OSC 7 cwd tracked in view", |view| {
+        pane_cwd(&view.state, pane).as_deref() == Some(Path::new("/tmp"))
+    });
+    wait_saved_state(&paths, "OSC 7 cwd and startup command persisted", |state| {
+        pane_cwd(state, pane).as_deref() == Some(Path::new("/tmp"))
+            && saved_pane(state, pane).is_some_and(|meta| {
+                meta.startup_command.as_deref() == Some(startup_marker)
+                    && meta.title.as_deref() == Some("keep-pane")
+                    && meta.argv.is_empty()
+            })
+    });
+
+    // Leave dirty screen output and replace the shell with a long-lived foreground process.
+    client.type_text("echo dirty_before_restart\n");
+    client.wait_screen_row(pane, "dirty_before_restart");
+    client.type_text("echo sleep_started; exec sleep 30\n");
+    client.wait_screen_row(pane, "sleep_started");
+    assert_eq!(
+        status_pane(&paths, pane).pid,
+        Some(pid_before),
+        "exec replaces the shell in place; runtime pid stays until restart"
+    );
+
+    // Restart the shell: a fresh prompt must appear quickly despite the old sleep 30.
+    client.command(Command::RestartPane { pane });
+    client.type_text("echo restarted_ok\n");
+    client.wait_screen_row(pane, "restarted_ok");
+    let pid_after = status_pane(&paths, pane).pid.expect("restarted pane pid");
+    assert_ne!(
+        pid_after, pid_before,
+        "RestartPane must replace the pane's shell process"
+    );
+    assert!(
+        !status_pane(&paths, pane).exited,
+        "the restarted shell must be alive"
+    );
+
+    // The terminal grid is fresh and the stored startup command was not replayed.
+    {
+        let screen = client.screens.get(&pane).expect("restarted pane screen");
+        assert!(
+            !screen.text().contains("dirty_before_restart"),
+            "RestartPane must start a fresh terminal grid:\n{}",
+            screen.text()
+        );
+        assert!(
+            !screen.text().contains("startup_replay_ok"),
+            "manual RestartPane must not replay the stored startup command:\n{}",
+            screen.text()
+        );
+    }
+
+    // Pane identity, focus, metadata and layout are preserved; the fresh shell uses saved cwd.
+    assert_eq!(client.view.focused, Some(pane));
+    assert_eq!(client.view.layout.panes.len(), 1);
+    assert_eq!(client.view.layout.panes[0].pane, pane);
+    assert_eq!(
+        client
+            .view
+            .state
+            .active_tab()
+            .and_then(|tab| tab.active_pane),
+        Some(pane)
+    );
+    {
+        let meta = saved_pane(&client.view.state, pane).expect("restarted pane metadata");
+        assert_eq!(meta.title.as_deref(), Some("keep-pane"));
+        assert_eq!(meta.startup_command.as_deref(), Some(startup_marker));
+        assert!(meta.argv.is_empty());
+        assert_eq!(meta.cwd.as_path(), Path::new("/tmp"));
+    }
+    client.type_text("pwd\n");
+    let canonical_tmp = std::fs::canonicalize("/tmp")
+        .expect("canonical /tmp")
+        .display()
+        .to_string();
+    client.wait_screen_text(pane, &canonical_tmp);
+
+    // Detach gracefully (flushes pending state) and assert the persisted metadata is unchanged.
+    client.send(ClientMsg::Detach);
+    match client.conn.recv_until(FRAME_TIMEOUT, |msg| {
+        matches!(msg, ServerMsg::Detached { .. })
+    }) {
+        ServerMsg::Detached { reason } => assert_eq!(reason, DetachReason::ClientRequest),
+        other => panic!("expected Detached, got {other:?}"),
+    }
+    drop(client);
+    let saved = wait_saved_state(&paths, "restart metadata persisted unchanged", |state| {
+        saved_pane(state, pane).is_some_and(|meta| {
+            meta.title.as_deref() == Some("keep-pane")
+                && meta.startup_command.as_deref() == Some(startup_marker)
+                && meta.argv.is_empty()
+                && meta.cwd.as_path() == Path::new("/tmp")
+        }) && state
+            .active_tab()
+            .is_some_and(|tab| tab.active_pane == Some(pane))
+    });
+    assert_eq!(saved.schema_version, STATE_SCHEMA_VERSION);
+
+    // Hard-kill and restart: the kept startup command now runs in the restored pane.
+    server.kill_hard();
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut restored = TestClient::attach(&paths, 100, 30);
+    assert_eq!(restored.view.focused, Some(pane));
+    {
+        let meta = saved_pane(&restored.view.state, pane).expect("restored pane metadata");
+        assert_eq!(meta.title.as_deref(), Some("keep-pane"));
+        assert_eq!(meta.startup_command.as_deref(), Some(startup_marker));
+        assert!(meta.argv.is_empty());
+        assert_eq!(meta.cwd.as_path(), Path::new("/tmp"));
+    }
+    restored.wait_screen_row(pane, "startup_replay_ok");
+    let restored_text = restored.screens[&pane].text();
+    assert!(
+        !restored_text.contains("dirty_before_restart"),
+        "restored pane must start with a fresh grid:\n{restored_text}"
+    );
+    assert!(
+        !restored_text.contains("restarted_ok"),
+        "restored pane must start with a fresh grid:\n{restored_text}"
+    );
+
+    drop(restored);
+    server.kill_hard();
+}
+
+#[test]
+fn explicit_argv_wins_over_startup_command_on_restore() {
+    let dir = temp_config_dir("fram-argv-precedence-");
+    let paths = Paths::from_config_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("create config dirs");
+    let workdir = dir.path().join("work");
+    std::fs::create_dir_all(&workdir).expect("create work directory");
+
+    let (mut state, pane) = PersistedState::single_pane("proj", &workdir, &workdir);
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "printf 'argv_precedence_ok\\n'; exec /bin/cat".to_string(),
+    ];
+    let hidden_startup = "printf 'startup_should_not_run\\n'";
+    {
+        let meta = state.workspaces[0].tabs[0]
+            .panes
+            .get_mut(&pane)
+            .expect("fixture pane");
+        meta.argv = argv.clone();
+        meta.startup_command = Some(hidden_startup.to_string());
+    }
+    assert_eq!(state.schema_version, STATE_SCHEMA_VERSION);
+    std::fs::write(
+        paths.state_file(),
+        serde_json::to_string(&state).expect("serialize state fixture"),
+    )
+    .expect("write state fixture");
+
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    assert_eq!(client.view.focused, Some(pane));
+    client.wait_screen_row(pane, "argv_precedence_ok");
+
+    // Buggy injection would be echoed by /bin/cat immediately; wait a short drain and check.
+    client.drain(Duration::from_millis(500));
+    let text = client.screens[&pane].text();
+    assert!(
+        !text.contains("startup_should_not_run"),
+        "explicit argv that starts successfully must suppress the startup command:\n{text}"
+    );
+
+    // Flush state on detach and verify the persisted argv/startup_command stayed intact.
+    client.send(ClientMsg::Detach);
+    match client.conn.recv_until(FRAME_TIMEOUT, |msg| {
+        matches!(msg, ServerMsg::Detached { .. })
+    }) {
+        ServerMsg::Detached { reason } => assert_eq!(reason, DetachReason::ClientRequest),
+        other => panic!("expected Detached, got {other:?}"),
+    }
+    drop(client);
+    let saved = wait_saved_state(&paths, "argv precedence state persisted", |state| {
+        saved_pane(state, pane).is_some_and(|meta| {
+            meta.argv.as_slice() == argv.as_slice()
+                && meta.startup_command.as_deref() == Some(hidden_startup)
+        })
+    });
+    assert_eq!(saved.schema_version, STATE_SCHEMA_VERSION);
+    let meta = saved_pane(&saved, pane).expect("persisted pane");
+    assert_eq!(meta.argv.as_slice(), argv.as_slice());
+    assert_eq!(meta.startup_command.as_deref(), Some(hidden_startup));
+    server.kill_hard();
 }

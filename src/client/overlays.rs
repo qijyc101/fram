@@ -525,6 +525,27 @@ pub fn draw_dialog(
                 );
             }
         }
+        DialogState::StartupCommand(dlg) => {
+            draw_label(
+                buf,
+                layout.label_startup,
+                i18n::t(lang, "dialog.field.startup_command"),
+                true,
+                active_label,
+                dim,
+            );
+            if let Some(field) = layout.field_title {
+                draw_input(
+                    buf,
+                    field,
+                    &dlg.input,
+                    true,
+                    theme,
+                    i18n::t(lang, "dialog.startup_command.placeholder"),
+                    cursor,
+                );
+            }
+        }
         DialogState::Settings(form) => {
             draw_settings(buf, &layout, form, lang, theme, active_label, dim, cursor);
         }
@@ -1083,7 +1104,9 @@ struct InputGlyph {
 mod tests {
     use super::*;
     use crate::client::cursor::BEAM_CURSOR_GLYPH;
-    use crate::client::dialogs::{DIALOG_VPAD, NewWorkspaceDialog, RenameDialog, RenameTarget};
+    use crate::client::dialogs::{
+        DIALOG_VPAD, NewWorkspaceDialog, RenameDialog, RenameTarget, StartupCommandDialog,
+    };
     use crate::client::menu::{MenuContext, MenuEntry, MenuKind, MenuState, build_menu, menu_size};
     use crate::client::settings::{
         FIELD_ACCENT_COLOR, FIELD_BORDER_COLOR, FIELD_BORDER_STYLE, FIELD_CURSOR_STYLE,
@@ -1603,6 +1626,142 @@ mod tests {
             );
             assert!(layout.separator.is_some());
         }
+    }
+
+    #[test]
+    fn startup_command_dialog_renders_label_prefill_placeholder_and_error() {
+        let screen = (80, 24);
+        let theme = theme();
+
+        // Prefilled command: localized label, title and field text with a focused cursor.
+        let dialog = DialogState::StartupCommand(StartupCommandDialog {
+            pane: 7,
+            input: TextInput::new("cargo test --lib"),
+            error: None,
+        });
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let label = layout.label_startup.expect("startup label");
+        let field = layout.field_title.expect("startup field");
+        assert_eq!(field.y, label.y + 1);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        let title = row_text(&buf, layout.rect.y, 80);
+        assert!(title.contains("Startup command"), "title: {title:?}");
+        let label_row = row_text(&buf, label.y, 80);
+        assert!(
+            label_row.contains("Runs when the pane is restored"),
+            "label: {label_row:?}"
+        );
+        let field_row = row_text(&buf, field.y, 80);
+        assert!(
+            field_row.contains("cargo test --lib"),
+            "field: {field_row:?}"
+        );
+        // Label uses the active accent style and the input clears the field background.
+        assert_eq!(buf[(label.x, label.y)].fg, theme.text_accent);
+        assert!(buf[(label.x, label.y)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(field.x + 1, field.y)].bg, theme.dialog_field_active_bg);
+        let cursor_x = field.x + 1 + "cargo test --lib".len() as u16;
+        assert_eq!(buf[(cursor_x, field.y)].bg, Color::Reset);
+        assert!(
+            buf[(cursor_x, field.y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        let buttons = row_text(&buf, layout.save.y, 80);
+        assert!(buttons.contains("Save"), "buttons: {buttons:?}");
+        assert!(buttons.contains("Cancel"), "buttons: {buttons:?}");
+        assert!(layout.error.is_none());
+
+        // Empty input shows the localized placeholder and title in both languages.
+        for (lang, title_text, label_text, placeholder) in [
+            (
+                Lang::En,
+                "Startup command",
+                "Runs when the pane is restored",
+                "Not set",
+            ),
+            (
+                Lang::Ru,
+                "Команда запуска",
+                "Выполнится при восстановлении панели",
+                "Не задана",
+            ),
+        ] {
+            let dialog = DialogState::StartupCommand(StartupCommandDialog {
+                pane: 7,
+                input: TextInput::new(""),
+                error: None,
+            });
+            let layout = dialog_layout(&dialog, lang, screen);
+            let field = layout.field_title.expect("startup field");
+            let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+            draw_dialog(
+                &mut buf,
+                &dialog,
+                lang,
+                screen,
+                &theme,
+                None,
+                block_cursor(),
+            );
+            let title = row_text(&buf, layout.rect.y, 80);
+            assert!(title.contains(title_text), "title ({lang:?}): {title:?}");
+            let label_row = row_text(&buf, layout.label_startup.expect("label").y, 80);
+            assert!(
+                label_row.contains(label_text),
+                "label ({lang:?}): {label_row:?}"
+            );
+            let field_row = row_text(&buf, field.y, 80);
+            assert!(
+                field_row.contains(placeholder),
+                "placeholder ({lang:?}): {field_row:?}"
+            );
+            let placeholder_cell = &buf[(field.x + 1, field.y)];
+            assert_eq!(placeholder_cell.fg, theme.text_dim);
+            assert_eq!(placeholder_cell.bg, Color::Reset);
+            assert!(placeholder_cell.modifier.contains(Modifier::REVERSED));
+        }
+
+        // Invalid input shows the localized inline error below the field.
+        let dialog = DialogState::StartupCommand(StartupCommandDialog {
+            pane: 7,
+            input: TextInput::new("x".repeat(4097)),
+            error: Some(i18n::t(Lang::En, "error.startup_command_too_long").to_string()),
+        });
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let error_rect = layout.error.expect("error row");
+        let field = layout.field_title.expect("startup field");
+        assert!(error_rect.y > field.y);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        let error_row = row_text(&buf, error_rect.y, 80);
+        assert!(
+            error_row.contains("Command is too long (maximum 4096 bytes)"),
+            "error row: {error_row:?}"
+        );
+        assert_eq!(buf[(error_rect.x, error_rect.y)].fg, theme.dialog_error);
+        // Buttons remain visible and on the screen below the error.
+        let buttons = row_text(&buf, layout.save.y, 80);
+        assert!(buttons.contains("Save") && buttons.contains("Cancel"));
+        assert!(layout.rect.y + layout.rect.height <= screen.1);
+        assert!(layout.hint.y <= screen.1);
     }
 
     #[test]
@@ -2171,6 +2330,11 @@ mod tests {
                 target: RenameTarget::Pane(3),
                 input: TextInput::new("editor"),
                 placeholder: "editor".to_string(),
+                error: None,
+            }),
+            DialogState::StartupCommand(StartupCommandDialog {
+                pane: 3,
+                input: TextInput::new("cargo test"),
                 error: None,
             }),
         ];
