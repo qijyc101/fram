@@ -747,6 +747,127 @@ fn mouse_input_wire_shape_is_stable() {
     ));
 }
 
+fn limited_sample_frame() -> Vec<u8> {
+    encode_frame(&ClientMsg::Command(Command::AddWorkspace {
+        name: Some("x".repeat(128)),
+        path: "/tmp/work".to_string(),
+    }))
+    .expect("encode")
+}
+
+#[test]
+fn limited_sync_reader_enforces_exact_and_smaller_limits() {
+    let frame = limited_sample_frame();
+    assert!(frame.len() > 64);
+    assert!(frame.len() < MAX_FRAME_BYTES);
+
+    let mut reader = BufReader::new(&frame[..]);
+    let decoded: ClientMsg =
+        read_frame_sync_limited(&mut reader, frame.len()).expect("frame at exact limit");
+    assert!(matches!(
+        decoded,
+        ClientMsg::Command(Command::AddWorkspace { .. })
+    ));
+
+    let mut reader = BufReader::new(&frame[..]);
+    assert!(matches!(
+        read_frame_sync_limited::<_, ClientMsg>(&mut reader, frame.len() - 1),
+        Err(FrameError::TooLarge)
+    ));
+
+    let mut reader = BufReader::new(&frame[..]);
+    assert!(matches!(
+        read_frame_sync_limited::<_, ClientMsg>(&mut reader, 64),
+        Err(FrameError::TooLarge)
+    ));
+
+    let payload = vec![b'a'; 256];
+    let mut reader = BufReader::new(&payload[..]);
+    assert!(matches!(
+        read_frame_sync_limited::<_, ClientMsg>(&mut reader, 128),
+        Err(FrameError::TooLarge)
+    ));
+
+    let detach = encode_frame(&ClientMsg::Detach).expect("encode detach");
+    let without_newline = &detach[..detach.len() - 1];
+    let mut reader = BufReader::new(without_newline);
+    let decoded: ClientMsg = read_frame_sync_limited(&mut reader, without_newline.len())
+        .expect("unterminated final frame at exact limit");
+    assert_eq!(decoded, ClientMsg::Detach);
+
+    let mut reader = BufReader::new(without_newline);
+    assert!(matches!(
+        read_frame_sync_limited::<_, ClientMsg>(&mut reader, without_newline.len() - 1),
+        Err(FrameError::TooLarge)
+    ));
+
+    let mut reader = BufReader::new(&frame[..]);
+    let decoded: ClientMsg = read_frame_sync_limited(&mut reader, MAX_CLIENT_FRAME_BYTES)
+        .expect("normal client frame well within limit");
+    assert!(matches!(
+        decoded,
+        ClientMsg::Command(Command::AddWorkspace { .. })
+    ));
+}
+
+#[tokio::test]
+async fn limited_async_reader_enforces_exact_and_smaller_limits() {
+    let frame = limited_sample_frame();
+    assert!(frame.len() > 64);
+    assert!(frame.len() < MAX_FRAME_BYTES);
+
+    let mut reader = tokio::io::BufReader::new(&frame[..]);
+    let decoded: ClientMsg = read_frame_async_limited(&mut reader, frame.len())
+        .await
+        .expect("frame at exact limit");
+    assert!(matches!(
+        decoded,
+        ClientMsg::Command(Command::AddWorkspace { .. })
+    ));
+
+    let mut reader = tokio::io::BufReader::new(&frame[..]);
+    assert!(matches!(
+        read_frame_async_limited::<_, ClientMsg>(&mut reader, frame.len() - 1).await,
+        Err(FrameError::TooLarge)
+    ));
+
+    let mut reader = tokio::io::BufReader::new(&frame[..]);
+    assert!(matches!(
+        read_frame_async_limited::<_, ClientMsg>(&mut reader, 64).await,
+        Err(FrameError::TooLarge)
+    ));
+
+    let payload = vec![b'a'; 256];
+    let mut reader = tokio::io::BufReader::new(&payload[..]);
+    assert!(matches!(
+        read_frame_async_limited::<_, ClientMsg>(&mut reader, 128).await,
+        Err(FrameError::TooLarge)
+    ));
+
+    let detach = encode_frame(&ClientMsg::Detach).expect("encode detach");
+    let without_newline = &detach[..detach.len() - 1];
+    let mut reader = tokio::io::BufReader::new(without_newline);
+    let decoded: ClientMsg = read_frame_async_limited(&mut reader, without_newline.len())
+        .await
+        .expect("unterminated final frame at exact limit");
+    assert_eq!(decoded, ClientMsg::Detach);
+
+    let mut reader = tokio::io::BufReader::new(without_newline);
+    assert!(matches!(
+        read_frame_async_limited::<_, ClientMsg>(&mut reader, without_newline.len() - 1).await,
+        Err(FrameError::TooLarge)
+    ));
+
+    let mut reader = tokio::io::BufReader::new(&frame[..]);
+    let decoded: ClientMsg = read_frame_async_limited(&mut reader, MAX_CLIENT_FRAME_BYTES)
+        .await
+        .expect("normal client frame well within limit");
+    assert!(matches!(
+        decoded,
+        ClientMsg::Command(Command::AddWorkspace { .. })
+    ));
+}
+
 #[test]
 fn model_types_used_by_protocol_serialize_inside_state() {
     let state = PersistedState {

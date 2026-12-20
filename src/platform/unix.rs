@@ -2,7 +2,8 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -20,6 +21,8 @@ use crate::paths::Paths;
 
 /// Permission bits of the config directory created by fram.
 const CONFIG_DIR_MODE: u32 = 0o700;
+/// Permission bits of the instance lock file.
+const LOCK_FILE_MODE: u32 = 0o600;
 /// Permission bits of the local socket.
 const SOCKET_FILE_MODE: u32 = 0o600;
 /// Connect timeout used when probing whether an existing socket is alive.
@@ -27,9 +30,11 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 /// Fallback shell when `$SHELL` is unset or empty.
 const FALLBACK_SHELL: &str = "/bin/zsh";
 
-/// On Unix the socket file itself is the single-instance lock; there is no extra OS handle.
+/// Holds the open instance lock file; dropping it closes the descriptor and releases the flock.
 #[derive(Debug)]
-pub struct InstanceLock;
+pub struct InstanceLock {
+    _file: fs::File,
+}
 
 pub fn default_shell() -> ShellSpec {
     match std::env::var("SHELL") {
@@ -65,35 +70,11 @@ pub fn connect_sync(paths: &Paths) -> io::Result<LocalSocketStream> {
 
 pub fn bind_server_listener(paths: &Paths) -> Result<(InstanceLock, TokioListener), BindError> {
     paths.ensure_dirs().map_err(BindError::Io)?;
+    let lock = acquire_instance_lock(paths)?;
 
     let socket_path = paths.socket_file();
     let name = socket_address(paths).map_err(BindError::Message)?;
-
-    let listener = match ListenerOptions::new().name(name.clone()).create_tokio() {
-        Ok(listener) => listener,
-        Err(first_error) => {
-            // A socket file already exists. If somebody answers on it, another server is alive;
-            // otherwise it is a leftover from a crashed server and can be removed.
-            if !socket_path.exists() {
-                return Err(BindError::Io(first_error));
-            }
-            if probe_existing(paths) {
-                return Err(BindError::AlreadyRunning);
-            }
-            match fs::remove_file(&socket_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(BindError::Io(e)),
-            }
-            match ListenerOptions::new().name(name).create_tokio() {
-                Ok(listener) => listener,
-                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
-                    return Err(BindError::AlreadyRunning);
-                }
-                Err(e) => return Err(BindError::Io(e)),
-            }
-        }
-    };
+    let listener = bind_socket_under_lock(paths, &socket_path, name)?;
 
     if let Err(e) = fs::set_permissions(&socket_path, fs::Permissions::from_mode(SOCKET_FILE_MODE))
     {
@@ -103,7 +84,95 @@ pub fn bind_server_listener(paths: &Paths) -> Result<(InstanceLock, TokioListene
         )));
     }
 
-    Ok((InstanceLock, listener))
+    Ok((lock, listener))
+}
+
+/// Creates the listening socket while the instance lock is held.
+///
+/// If binding fails because a path exists, only a stale Unix socket owned by the current user may
+/// be removed; non-socket paths (regular files, symlinks, directories) are never deleted.
+fn bind_socket_under_lock(
+    paths: &Paths,
+    socket_path: &Path,
+    name: Name<'static>,
+) -> Result<TokioListener, BindError> {
+    match ListenerOptions::new().name(name.clone()).create_tokio() {
+        Ok(listener) => Ok(listener),
+        Err(_first_error) => {
+            let metadata = match fs::symlink_metadata(socket_path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    // The path vanished between the failed bind and this inspection; retry the
+                    // bind once instead of failing on the transient race.
+                    return match ListenerOptions::new().name(name).create_tokio() {
+                        Ok(listener) => Ok(listener),
+                        Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                            Err(BindError::AlreadyRunning)
+                        }
+                        Err(e) => Err(BindError::Io(e)),
+                    };
+                }
+                Err(error) => return Err(BindError::Io(error)),
+            };
+            if !metadata.file_type().is_socket() {
+                return Err(BindError::Message(format!(
+                    "refusing to remove non-socket {}",
+                    socket_path.display()
+                )));
+            }
+            // SAFETY: `geteuid` is a plain syscall wrapper with no preconditions.
+            let euid = unsafe { libc::geteuid() };
+            if metadata.uid() != euid {
+                return Err(BindError::Message(format!(
+                    "refusing to remove socket {} not owned by the current user",
+                    socket_path.display()
+                )));
+            }
+            if probe_existing(paths) {
+                return Err(BindError::AlreadyRunning);
+            }
+            match fs::remove_file(socket_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(BindError::Io(e)),
+            }
+            match ListenerOptions::new().name(name).create_tokio() {
+                Ok(listener) => Ok(listener),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => Err(BindError::AlreadyRunning),
+                Err(e) => Err(BindError::Io(e)),
+            }
+        }
+    }
+}
+
+/// Opens/creates the `fram.lock` file with private permissions and acquires an exclusive,
+/// non-blocking `flock` on it.
+fn acquire_instance_lock(paths: &Paths) -> Result<InstanceLock, BindError> {
+    let lock_path = paths.lock_file();
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    options.mode(LOCK_FILE_MODE);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = options.open(&lock_path).map_err(BindError::Io)?;
+    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(LOCK_FILE_MODE)) {
+        return Err(BindError::Message(format!(
+            "failed to restrict permissions of {}: {error}",
+            lock_path.display()
+        )));
+    }
+
+    // SAFETY: `flock` operates on the valid open descriptor `file`.
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result == -1 {
+        let error = io::Error::last_os_error();
+        let code = error.raw_os_error();
+        if code == Some(libc::EWOULDBLOCK) || code == Some(libc::EAGAIN) {
+            return Err(BindError::AlreadyRunning);
+        }
+        return Err(BindError::Io(error));
+    }
+
+    Ok(InstanceLock { _file: file })
 }
 
 fn probe_existing(paths: &Paths) -> bool {
@@ -161,4 +230,31 @@ pub fn terminate_pane(killer: &mut dyn ChildKiller, pid: Option<u32>) {
 
 pub fn secure_dir(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(CONFIG_DIR_MODE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_lock_is_exclusive_and_released_on_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::from_config_dir(dir.path().to_path_buf());
+        paths.ensure_dirs().expect("ensure dirs");
+
+        let first = acquire_instance_lock(&paths).expect("first lock");
+        assert!(matches!(
+            acquire_instance_lock(&paths),
+            Err(BindError::AlreadyRunning)
+        ));
+        let mode = fs::metadata(paths.lock_file())
+            .expect("lock meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, LOCK_FILE_MODE);
+
+        drop(first);
+        assert!(acquire_instance_lock(&paths).is_ok());
+    }
 }

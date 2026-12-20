@@ -3,7 +3,9 @@
 //! Pure time logic: callers feed `Instant::now()` values, which keeps the scheduler testable
 //! without sleeping. The first [`PersistScheduler::mark`] makes the scheduler dirty and sets a
 //! deadline `debounce` in the future; every further mark pushes the deadline out again
-//! (debouncing). Once [`PersistScheduler::take_due`] reports due, the scheduler is clean.
+//! (debouncing). [`PersistScheduler::is_due`] only reports that a save should be attempted;
+//! the scheduler stays dirty until the caller confirms success with
+//! [`PersistScheduler::mark_clean`] or postpones a failed save with [`PersistScheduler::defer`].
 
 use std::time::{Duration, Instant};
 
@@ -46,20 +48,27 @@ impl PersistScheduler {
     }
 
     /// Returns `true` once the pending deadline has been reached at `now`.
+    ///
+    /// Does not clear the dirty state; the caller confirms a successful save with
+    /// [`PersistScheduler::mark_clean`].
     pub fn is_due(&self, now: Instant) -> bool {
         self.deadline.is_some_and(|deadline| now >= deadline)
     }
 
-    /// Returns `true` and clears the dirty/deadline state when the save is due at `now`.
-    pub fn take_due(&mut self, now: Instant) -> bool {
-        if !self.is_due(now) {
-            return false;
+    /// Postpones the pending save to `now + delay` while keeping the dirty state (and the start
+    /// of the dirty period). An already later deadline is kept. No-op when clean.
+    pub fn defer(&mut self, now: Instant, delay: Duration) {
+        if self.dirty_since.is_none() {
+            return;
         }
-        self.mark_clean();
-        true
+        let candidate = now + delay;
+        self.deadline = Some(
+            self.deadline
+                .map_or(candidate, |current| current.max(candidate)),
+        );
     }
 
-    /// Clears the dirty flag and any pending deadline.
+    /// Clears the dirty flag and any pending deadline (call after a successful save).
     pub fn mark_clean(&mut self) {
         self.dirty_since = None;
         self.deadline = None;
@@ -83,12 +92,11 @@ mod tests {
 
     #[test]
     fn new_scheduler_is_clean() {
-        let mut scheduler = PersistScheduler::new(Duration::from_millis(100));
+        let scheduler = PersistScheduler::new(Duration::from_millis(100));
 
         assert!(!scheduler.is_dirty());
         assert_eq!(scheduler.deadline(), None);
         assert!(!scheduler.is_due(Instant::now()));
-        assert!(!scheduler.take_due(Instant::now()));
     }
 
     #[test]
@@ -128,18 +136,65 @@ mod tests {
     }
 
     #[test]
-    fn take_due_only_clears_when_due() {
+    fn is_due_does_not_clear_dirty_state() {
         let base = Instant::now();
         let mut scheduler = PersistScheduler::new(Duration::from_millis(100));
         scheduler.mark(base);
 
-        assert!(!scheduler.take_due(base + Duration::from_millis(50)));
+        assert!(!scheduler.is_due(base + Duration::from_millis(50)));
+        assert!(scheduler.is_due(base + Duration::from_millis(100)));
         assert!(scheduler.is_dirty());
+        assert_eq!(scheduler.dirty_since(), Some(base));
+        assert_eq!(
+            scheduler.deadline(),
+            Some(base + Duration::from_millis(100))
+        );
 
-        assert!(scheduler.take_due(base + Duration::from_millis(100)));
+        scheduler.mark_clean();
         assert!(!scheduler.is_dirty());
         assert_eq!(scheduler.deadline(), None);
-        assert!(!scheduler.take_due(base + Duration::from_millis(200)));
+        assert!(!scheduler.is_due(base + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn failed_save_can_be_deferred_while_staying_dirty() {
+        let base = Instant::now();
+        let mut scheduler = PersistScheduler::new(Duration::from_millis(100));
+        scheduler.mark(base);
+        let failed_at = base + Duration::from_millis(100);
+        assert!(scheduler.is_due(failed_at));
+
+        scheduler.defer(failed_at, Duration::from_secs(5));
+
+        assert!(scheduler.is_dirty());
+        assert_eq!(scheduler.dirty_since(), Some(base));
+        assert_eq!(
+            scheduler.deadline(),
+            Some(failed_at + Duration::from_secs(5))
+        );
+        assert!(!scheduler.is_due(failed_at));
+        assert!(!scheduler.is_due(failed_at + Duration::from_secs(4)));
+        assert!(scheduler.is_due(failed_at + Duration::from_secs(5)));
+
+        // A successful retry is the only thing that clears the dirty state.
+        scheduler.mark_clean();
+        assert!(!scheduler.is_dirty());
+        assert_eq!(scheduler.deadline(), None);
+    }
+
+    #[test]
+    fn defer_keeps_a_later_deadline_and_ignores_clean_schedulers() {
+        let base = Instant::now();
+        let mut scheduler = PersistScheduler::new(Duration::from_millis(500));
+        scheduler.defer(base, Duration::from_secs(5));
+        assert!(!scheduler.is_dirty());
+        assert_eq!(scheduler.deadline(), None);
+
+        scheduler.mark(base);
+        let later = base + Duration::from_millis(500);
+        scheduler.defer(base, Duration::from_millis(100));
+        assert_eq!(scheduler.deadline(), Some(later));
+        assert_eq!(scheduler.dirty_since(), Some(base));
     }
 
     #[test]
@@ -160,7 +215,7 @@ mod tests {
         let base = Instant::now();
         let mut scheduler = PersistScheduler::new(Duration::from_millis(100));
         scheduler.mark(base);
-        assert!(scheduler.take_due(base + Duration::from_millis(100)));
+        scheduler.mark_clean();
 
         let later = base + Duration::from_secs(5);
         scheduler.mark(later);
@@ -170,6 +225,7 @@ mod tests {
             scheduler.deadline(),
             Some(later + Duration::from_millis(100))
         );
-        assert!(!scheduler.is_due(base + Duration::from_secs(5)));
+        assert!(!scheduler.is_due(later));
+        assert!(scheduler.is_due(later + Duration::from_millis(100)));
     }
 }

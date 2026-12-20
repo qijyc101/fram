@@ -1006,44 +1006,52 @@ fn draw_input(
         cursor -= 1;
     }
 
-    // Group characters into display cells; zero-width characters attach to the previous cell.
-    let mut glyphs: Vec<(String, usize, usize)> = Vec::new(); // (symbol, width, byte start)
-    for (byte_index, ch) in input.value.char_indices() {
+    // Group characters into display glyphs; zero-width characters attach to the previous glyph.
+    let value = input.value.as_str();
+    let mut glyphs: Vec<InputGlyph> = Vec::new();
+    let mut cursor_cell = None;
+    let mut width_before_cursor = 0usize;
+    for (byte_index, ch) in value.char_indices() {
         let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let char_end = byte_index.saturating_add(ch.len_utf8());
         if width == 0 {
             if let Some(last) = glyphs.last_mut() {
-                last.0.push(ch);
+                last.end = char_end;
             }
             continue;
         }
-        let mut tmp = [0u8; 4];
-        glyphs.push((ch.encode_utf8(&mut tmp).to_string(), width, byte_index));
+        if cursor_cell.is_none() {
+            if byte_index >= cursor {
+                cursor_cell = Some(glyphs.len());
+            } else {
+                width_before_cursor = width_before_cursor.saturating_add(width);
+            }
+        }
+        glyphs.push(InputGlyph {
+            start: byte_index,
+            end: char_end,
+            width,
+        });
     }
-    let cursor_cell = glyphs
-        .iter()
-        .position(|(_, _, start)| *start >= cursor)
-        .unwrap_or(glyphs.len());
+    let cursor_cell = cursor_cell.unwrap_or(glyphs.len());
 
     let avail = usize::from(pad_w);
     let mut start = 0usize;
-    loop {
-        let width_before: usize = glyphs[start..cursor_cell.min(glyphs.len())]
-            .iter()
-            .map(|(_, width, _)| *width)
-            .sum();
-        if start >= cursor_cell || width_before.saturating_add(1) <= avail {
-            break;
+    let mut visible_before_cursor = width_before_cursor;
+    while start < cursor_cell && visible_before_cursor.saturating_add(1) > avail {
+        if let Some(glyph) = glyphs.get(start) {
+            visible_before_cursor = visible_before_cursor.saturating_sub(glyph.width);
         }
         start += 1;
     }
 
     let end_x = pad_x.saturating_add(pad_w);
     let mut x = pad_x;
-    for (symbol, width, _) in glyphs.iter().skip(start) {
+    for glyph in glyphs.iter().skip(start) {
         if x >= end_x {
             break;
         }
-        let Ok(width) = u16::try_from(*width) else {
+        let Ok(width) = u16::try_from(glyph.width) else {
             continue;
         };
         if x.saturating_add(width) > end_x {
@@ -1051,22 +1059,24 @@ fn draw_input(
             x = x.saturating_add(1);
             continue;
         }
+        let symbol = value.get(glyph.start..glyph.end).unwrap_or("");
         draw_text(buf, x, rect.y, symbol, usize::from(width), base);
         x = x.saturating_add(width);
     }
 
-    if active {
-        let cursor_offset: usize = glyphs[start..cursor_cell.min(glyphs.len())]
-            .iter()
-            .map(|(_, width, _)| *width)
-            .sum();
-        if let Ok(offset) = u16::try_from(cursor_offset) {
-            let cursor_x = pad_x.saturating_add(offset);
-            if cursor_x < end_x {
-                paint_cursor(buf, cursor_x, rect.y, cursor_render);
-            }
+    if active && let Ok(offset) = u16::try_from(visible_before_cursor) {
+        let cursor_x = pad_x.saturating_add(offset);
+        if cursor_x < end_x {
+            paint_cursor(buf, cursor_x, rect.y, cursor_render);
         }
     }
+}
+
+/// Byte span and display width of one base character plus any following zero-width characters.
+struct InputGlyph {
+    start: usize,
+    end: usize,
+    width: usize,
 }
 
 #[cfg(test)]
@@ -1653,6 +1663,51 @@ mod tests {
         );
         let row = row_text(&buf, field.y, 80);
         assert!(row.contains("xxxx"), "long input row: {row:?}");
+    }
+
+    #[test]
+    fn draw_input_scrolls_long_input_and_keeps_combining_glyphs() {
+        let theme = theme();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 14, 1));
+        let input = TextInput::new("0123456789abcde");
+        draw_input(
+            &mut buf,
+            Rect::new(0, 0, 14, 1),
+            &input,
+            true,
+            &theme,
+            "",
+            block_cursor(),
+        );
+        // Field width 12 (padded): 15 single-width glyphs with the cursor at the end drop the
+        // first four glyphs and keep the cursor one cell past the last visible glyph.
+        assert_eq!(row_text(&buf, 0, 14), " 456789abcde  ");
+        assert!(
+            buf[(12, 0)]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
+
+        // Combining marks stay attached to their base glyph; wide glyphs occupy two cells.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 1));
+        let input = TextInput::new("a\u{0301}b界");
+        draw_input(
+            &mut buf,
+            Rect::new(0, 0, 10, 1),
+            &input,
+            true,
+            &theme,
+            "",
+            block_cursor(),
+        );
+        assert_eq!(buf[(1, 0)].symbol(), "a\u{0301}");
+        assert_eq!(buf[(2, 0)].symbol(), "b");
+        assert_eq!(buf[(3, 0)].symbol(), "界");
+        assert!(
+            buf[(5, 0)]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
     }
 
     #[test]

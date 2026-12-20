@@ -7,6 +7,8 @@
 //!   8 floating height, 9 show paths
 //! - Appearance: 10 text color, 11 border color, 12 accent color, 13 cursor style, 14 border style
 
+use std::num::{IntErrorKind, ParseIntError};
+
 use crate::config::{
     BorderStyle, Config, CursorStyle, FLOATING_SIZE_RANGE, Lang, MIN_PANE_HEIGHT_RANGE,
     MIN_PANE_WIDTH_RANGE, OnClose, SIDEBAR_WIDTH_RANGE, is_valid_color,
@@ -410,6 +412,17 @@ pub struct SettingsError {
     pub key: &'static str,
 }
 
+/// Classifies a failed `u16` parse: overflowing numeric fields report a range error with bounds,
+/// while non-numeric input stays a number error.
+fn number_parse_error(field: usize, error: &ParseIntError) -> SettingsError {
+    let key = if matches!(error.kind(), IntErrorKind::PosOverflow) && field_range(field).is_some() {
+        "settings.error_range"
+    } else {
+        "settings.error_number"
+    };
+    SettingsError { field, key }
+}
+
 /// Localized validation message for display on the settings screen.
 pub fn error_message(lang: Lang, error: &SettingsError) -> String {
     let text = i18n::t(lang, error.key);
@@ -589,10 +602,9 @@ impl SettingsForm {
 
     fn number_in_range(&self, field: usize, range: (u16, u16)) -> Result<u16, SettingsError> {
         let raw = self.text_value(field)?;
-        let parsed = raw.parse::<u16>().map_err(|_| SettingsError {
-            field,
-            key: "settings.error_number",
-        })?;
+        let parsed = raw
+            .parse::<u16>()
+            .map_err(|error| number_parse_error(field, &error))?;
         if parsed < range.0 || parsed > range.1 {
             return Err(SettingsError {
                 field,
@@ -603,16 +615,15 @@ impl SettingsForm {
     }
 
     /// Parses an optional positive-u16 field. Blank values and `0` mean disabled (`None`);
-    /// non-numeric, negative or overflowing values report the number error.
+    /// non-numeric or negative values report the number error, overflowing values the range error.
     fn optional_size(&self, field: usize) -> Result<Option<u16>, SettingsError> {
         let raw = self.text_value(field)?;
         if raw.is_empty() || raw == "0" {
             return Ok(None);
         }
-        let parsed = raw.parse::<u16>().map_err(|_| SettingsError {
-            field,
-            key: "settings.error_number",
-        })?;
+        let parsed = raw
+            .parse::<u16>()
+            .map_err(|error| number_parse_error(field, &error))?;
         if parsed == 0 {
             return Ok(None);
         }
@@ -899,12 +910,34 @@ mod tests {
             (FIELD_MIN_PANE_WIDTH, "-4"),
             (FIELD_MIN_PANE_WIDTH, "4.5"),
             (FIELD_MIN_PANE_HEIGHT, "x"),
-            (FIELD_SIDEBAR_WIDTH, "99999999999999999999"),
         ] {
             let form = form_with_text(field, bad);
             let error = form.to_config().expect_err("invalid number");
             assert_eq!(error.field, field, "value {bad:?}");
             assert_eq!(error.key, "settings.error_number");
+        }
+    }
+
+    #[test]
+    fn overflow_values_report_range_error_with_bounds() {
+        for (field, value, range) in [
+            (FIELD_MIN_PANE_WIDTH, "65536", MIN_PANE_WIDTH_RANGE),
+            (FIELD_MIN_PANE_HEIGHT, "65536", MIN_PANE_HEIGHT_RANGE),
+            (
+                FIELD_SIDEBAR_WIDTH,
+                "99999999999999999999",
+                SIDEBAR_WIDTH_RANGE,
+            ),
+        ] {
+            let form = form_with_text(field, value);
+            let error = form.to_config().expect_err("overflowing value");
+            assert_eq!(error.field, field);
+            assert_eq!(error.key, "settings.error_range");
+            let message = error_message(Lang::En, &error);
+            assert!(
+                message.contains(&format!("{}..={}", range.0, range.1)),
+                "message must include bounds: {message:?}"
+            );
         }
     }
 
@@ -1161,17 +1194,14 @@ mod tests {
         assert_eq!(config.floating_width, Some(48));
         assert_eq!(config.floating_height, Some(12));
 
-        // Non-numeric, negative, fractional and overflowing values report the number error on
-        // the offending field.
+        // Non-numeric, negative and fractional values report the number error on the offending
+        // field.
         for (field, bad) in [
             (FIELD_FLOATING_WIDTH, "abc"),
             (FIELD_FLOATING_WIDTH, "-5"),
             (FIELD_FLOATING_WIDTH, "4.5"),
-            (FIELD_FLOATING_WIDTH, "65536"),
-            (FIELD_FLOATING_WIDTH, "99999999999999999999"),
             (FIELD_FLOATING_HEIGHT, "wide"),
             (FIELD_FLOATING_HEIGHT, "-1"),
-            (FIELD_FLOATING_HEIGHT, "65536"),
         ] {
             let form = form_with_text(field, bad);
             let error = form.to_config().expect_err("invalid floating size");
@@ -1182,6 +1212,32 @@ mod tests {
                     key: "settings.error_number"
                 },
                 "value {bad:?}"
+            );
+        }
+
+        // Overflowing values are above the u16 range, so they report the range error with bounds.
+        for (field, bad) in [
+            (FIELD_FLOATING_WIDTH, "65536"),
+            (FIELD_FLOATING_WIDTH, "99999999999999999999"),
+            (FIELD_FLOATING_HEIGHT, "65536"),
+        ] {
+            let form = form_with_text(field, bad);
+            let error = form.to_config().expect_err("overflowing floating size");
+            assert_eq!(
+                error,
+                SettingsError {
+                    field,
+                    key: "settings.error_range"
+                },
+                "value {bad:?}"
+            );
+            let message = error_message(Lang::En, &error);
+            assert!(
+                message.contains(&format!(
+                    "{}..={}",
+                    FLOATING_SIZE_RANGE.0, FLOATING_SIZE_RANGE.1
+                )),
+                "message must include bounds: {message:?}"
             );
         }
     }

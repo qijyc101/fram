@@ -397,15 +397,22 @@ pub fn pending_delta_for<T: EventListener>(
             saw_any_damage = true;
         }
         TermDamage::Partial(iter) => {
+            let mut damaged = vec![false; usize::from(rows)];
             for bounds in iter {
                 saw_any_damage = true;
-                if bounds.line < usize::from(rows) {
-                    let row = bounds.line as u16;
-                    if !damaged_rows.contains(&row) {
-                        damaged_rows.push(row);
-                    }
+                if let Some(slot) = damaged.get_mut(bounds.line) {
+                    *slot = true;
                 }
             }
+            damaged_rows = damaged
+                .into_iter()
+                .enumerate()
+                .filter_map(
+                    |(row, hit)| {
+                        if hit { u16::try_from(row).ok() } else { None }
+                    },
+                )
+                .collect();
         }
     }
 
@@ -419,7 +426,6 @@ pub fn pending_delta_for<T: EventListener>(
         return Some(full_delta_for(term, pane, size, caches));
     }
 
-    damaged_rows.sort_unstable();
     let cursor_changed = cursor != caches.last_cursor;
     let modes_changed = modes != caches.last_modes;
     if damaged_rows.is_empty() && !cursor_changed && !modes_changed {
@@ -831,6 +837,29 @@ mod tests {
                 assert_eq!(update.line.cells.len(), TEST_COLS as usize);
             }
         }
+    }
+
+    #[test]
+    fn partial_delta_lists_damaged_rows_once_in_ascending_order() {
+        let (mut term, mut parser) = test_term();
+        let mut caches = DeltaCaches::default();
+        let _ = pending_delta_for(&mut term, 1, (TEST_COLS, TEST_ROWS), &mut caches, false)
+            .expect("initial full delta");
+
+        // Damage the same rows several times and in non-ascending order.
+        feed(&mut term, &mut parser, b"\x1b[4;1Hd\x1b[2;1Hb\x1b[1;1Ha");
+        feed(&mut term, &mut parser, b"\x1b[1;1HZ\x1b[4;1He");
+        let delta = pending_delta_for(&mut term, 1, (TEST_COLS, TEST_ROWS), &mut caches, false)
+            .expect("delta after output");
+
+        let rows: Vec<u16> = partial_rows(&delta)
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect();
+        assert!(!rows.is_empty());
+        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(rows.contains(&0));
+        assert!(rows.contains(&3));
     }
 
     #[test]

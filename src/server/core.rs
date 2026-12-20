@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::VERSION;
@@ -22,10 +21,10 @@ use crate::layout::floating::{
     dock_preview_layout, resize_rect,
 };
 use crate::layout::{
-    DockPreview, EdgeMask, FloatingButton, Hit, LayoutSnapshot, Rect, SIDEBAR_COLLAPSE_COL,
-    SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_COLS, SIDEBAR_MIN_WIDTH, adjacent_vertical_divider,
-    compute_layout, find_neighbor, floating_screen_rect, hit_test, hit_test_ignoring_dividers,
-    ratio_from_pointer, tiled_title_span,
+    BORDER_TOTAL, DockPreview, EdgeMask, FloatingButton, Hit, LayoutSnapshot, Rect,
+    SIDEBAR_COLLAPSE_COL, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_COLS, SIDEBAR_MIN_WIDTH,
+    adjacent_vertical_divider, compute_layout, find_neighbor, floating_screen_rect, hit_test,
+    hit_test_ignoring_dividers, ratio_from_pointer, tiled_title_span,
 };
 use crate::model::ops;
 use crate::model::persist as state_persist;
@@ -43,7 +42,7 @@ use crate::protocol::{
 };
 use crate::terminal::extract;
 use crate::terminal::{
-    DEFAULT_COLS, DEFAULT_ROWS, MIN_COLS, MIN_ROWS, PaneEvent, PaneRuntime, SpawnSpec,
+    DEFAULT_COLS, DEFAULT_ROWS, PaneEvent, PaneRuntime, SpawnSpec, clamp_screen_size,
 };
 
 use super::persist::{DEFAULT_DEBOUNCE, PersistScheduler};
@@ -60,6 +59,8 @@ pub const MAX_PENDING_TOASTS: usize = 16;
 pub const FLUSH_RESERVE_SLOTS: usize = 8;
 
 const OUTBOX_RETRY_DELAY: Duration = Duration::from_millis(16);
+/// Delay before retrying a failed debounced `state.json` save.
+const PERSIST_RETRY_DELAY: Duration = Duration::from_secs(5);
 const CLOSE_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_PANE_WAIT: Duration = Duration::from_millis(1500);
@@ -232,7 +233,7 @@ pub struct ServerState {
     /// Active text selection drag in a pane's content, if any.
     pub selection_drag: Option<SelectionAnchor>,
     /// Shared pane-event channel endpoint; new pane reader/writer threads send here.
-    pub pane_tx: UnboundedSender<PaneEvent>,
+    pub pane_tx: mpsc::Sender<PaneEvent>,
     /// Debounced persistence scheduler for `state.json`.
     pub persist: PersistScheduler,
     /// Generation of the scheduled [`ServerEvent::PersistTick`] timer.
@@ -253,7 +254,7 @@ impl ServerState {
         runtime: BTreeMap<PaneId, PaneRuntime>,
         generation_counter: u64,
         core_tx: mpsc::Sender<ServerEvent>,
-        pane_tx: UnboundedSender<PaneEvent>,
+        pane_tx: mpsc::Sender<PaneEvent>,
     ) -> ServerState {
         ServerState {
             paths,
@@ -333,10 +334,9 @@ fn active_pane(state: &ServerState) -> Option<PaneId> {
 
 /// Minimum outer size (content minimum plus the two frame cells) of a pane.
 fn min_outer_size(state: &ServerState) -> (u16, u16) {
-    let border = 2 * crate::layout::BORDER;
     (
-        state.config.min_pane_width.saturating_add(border),
-        state.config.min_pane_height.saturating_add(border),
+        state.config.min_pane_width.saturating_add(BORDER_TOTAL),
+        state.config.min_pane_height.saturating_add(BORDER_TOTAL),
     )
 }
 
@@ -425,11 +425,8 @@ fn sync_layout(state: &mut ServerState) {
         .iter()
         .filter(|pane| state.runtime.contains_key(&pane.pane))
         .map(|pane| {
-            (
-                pane.pane,
-                pane.content.w.max(MIN_COLS),
-                pane.content.h.max(MIN_ROWS),
-            )
+            let (cols, rows) = clamp_screen_size(pane.content.w, pane.content.h);
+            (pane.pane, cols, rows)
         })
         .collect();
     for (pane, cols, rows) in targets {
@@ -499,21 +496,37 @@ fn flush(state: &mut ServerState) -> bool {
         state.view_dirty = false;
         return false;
     };
+    if tx.is_closed() {
+        return false;
+    }
+    let has_pending =
+        state.view_dirty || !state.pending_toasts.is_empty() || !state.dirty_panes.is_empty();
+    if !has_pending {
+        return false;
+    }
     if tx.capacity() < FLUSH_RESERVE_SLOTS {
         return true;
     }
 
     if state.view_dirty {
         let view = build_session_view(state);
-        if tx.try_send(ServerMsg::View(Box::new(view))).is_err() {
-            return true;
+        match tx.try_send(ServerMsg::View(Box::new(view))) {
+            Ok(()) => state.view_dirty = false,
+            Err(mpsc::error::TrySendError::Full(_)) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::debug!("view update dropped: client outbox closed");
+                return false;
+            }
         }
-        state.view_dirty = false;
     }
 
     // Deferred toasts (startup recovery notices, "settings saved") follow the view update.
     if drain_pending_toasts(state, &tx) {
         return true;
+    }
+
+    if state.dirty_panes.is_empty() {
+        return false;
     }
 
     let visible: BTreeSet<PaneId> = state.layout.panes.iter().map(|pane| pane.pane).collect();
@@ -551,9 +564,6 @@ fn flush(state: &mut ServerState) -> bool {
                 mpsc::error::TrySendError::Closed(_) => {
                     // The connection is going away; a Disconnected event will follow.
                     tracing::debug!(pane, "pane delta dropped: client outbox closed");
-                    state.force_full.insert(pane);
-                    state.dirty_panes.insert(pane);
-                    state.dirty_panes.extend(iter);
                     return false;
                 }
             }
@@ -697,12 +707,7 @@ fn layout_target_size(state: &ServerState, pane: PaneId) -> (u16, u16) {
         .panes
         .iter()
         .find(|layout| layout.pane == pane)
-        .map(|layout| {
-            (
-                layout.content.w.max(MIN_COLS),
-                layout.content.h.max(MIN_ROWS),
-            )
-        })
+        .map(|layout| clamp_screen_size(layout.content.w, layout.content.h))
         .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS))
 }
 
@@ -945,9 +950,13 @@ fn spawn_restored_pane(state: &mut ServerState, pane_id: PaneId, ws_path: &Path)
 
 fn kill_runtime(state: &mut ServerState, pane: PaneId) {
     if let Some(mut rt) = state.runtime.remove(&pane) {
-        tracing::info!(pane, pid = ?rt.pid, "terminating pane");
         rt.flush_sync();
-        platform::terminate_pane(rt.killer.as_mut(), rt.pid);
+        if rt.exited.is_none() {
+            tracing::info!(pane, pid = ?rt.pid, "terminating pane");
+            platform::terminate_pane(rt.killer.as_mut(), rt.pid);
+        } else {
+            tracing::debug!(pane, "pane already exited; skipping termination signal");
+        }
     }
     state.dirty_panes.remove(&pane);
     state.force_full.remove(&pane);
@@ -1019,11 +1028,14 @@ fn queue_pending_toast(state: &mut ServerState, level: ToastLevel, message: Stri
 // State persistence
 // ---------------------------------------------------------------------------------------------
 
-/// Marks `state.json` dirty and arms the debounced save timer when none is scheduled.
+/// Marks `state.json` dirty and arms the debounced save timer when none is scheduled (or when
+/// the new deadline is earlier than the pending timer, for example after a failed save retry).
 fn mark_state_dirty(state: &mut ServerState) {
     state.persist.mark(Instant::now());
-    if state.persist_timer_scheduled.is_none()
-        && let Some(deadline) = state.persist.deadline()
+    if let Some(deadline) = state.persist.deadline()
+        && state
+            .persist_timer_scheduled
+            .is_none_or(|scheduled| deadline < scheduled)
     {
         schedule_persist_tick(state, deadline);
     }
@@ -1073,6 +1085,15 @@ fn flush_state_now(state: &mut ServerState) {
     state.persist_timer_scheduled = None;
     if !save_state_now(state) {
         tracing::warn!("state flush failed; changes remain dirty for the next save");
+        schedule_persist_retry(state, Instant::now());
+    }
+}
+
+/// Postpones a failed save by [`PERSIST_RETRY_DELAY`] and arms the retry timer.
+fn schedule_persist_retry(state: &mut ServerState, now: Instant) {
+    state.persist.defer(now, PERSIST_RETRY_DELAY);
+    if let Some(deadline) = state.persist.deadline() {
+        schedule_persist_tick(state, deadline);
     }
 }
 
@@ -1129,8 +1150,7 @@ async fn handle_event(state: &mut ServerState, event: ServerEvent) {
             if attached.conn != conn {
                 return;
             }
-            let cols = cols.max(MIN_COLS);
-            let rows = rows.max(MIN_ROWS);
+            let (cols, rows) = clamp_screen_size(cols, rows);
             attached.cols = cols;
             attached.rows = rows;
             state.layout_dirty = true;
@@ -1258,9 +1278,13 @@ async fn handle_event(state: &mut ServerState, event: ServerEvent) {
             }
             state.persist_timer_scheduled = None;
             let now = Instant::now();
-            if state.persist.take_due(now) {
+            if state.persist.is_due(now) {
                 if !save_state_now(state) {
-                    tracing::warn!("debounced state save failed; retrying on the next change");
+                    tracing::warn!(
+                        retry_in_ms = PERSIST_RETRY_DELAY.as_millis(),
+                        "debounced state save failed; retrying later"
+                    );
+                    schedule_persist_retry(state, now);
                 }
             } else if let Some(deadline) = state.persist.deadline() {
                 // A newer mutation extended the debounce window while this timer was sleeping.
@@ -1352,8 +1376,7 @@ async fn handle_attach(
         return;
     }
 
-    let cols = cols.max(MIN_COLS);
-    let rows = rows.max(MIN_ROWS);
+    let (cols, rows) = clamp_screen_size(cols, rows);
     state.session_id = state.session_id.wrapping_add(1);
     let session = state.session_id;
     state.attached = Some(AttachedClient {
@@ -1387,6 +1410,7 @@ async fn handle_attach(
     };
     if !send_now(&tx, welcome, CLOSE_SEND_TIMEOUT).await {
         tracing::warn!(conn, "failed to send welcome message");
+        rollback_attach(state, conn);
         return;
     }
 
@@ -1399,7 +1423,26 @@ async fn handle_attach(
     .await
     {
         tracing::warn!(conn, "failed to send snapshot");
+        rollback_attach(state, conn);
     }
+}
+
+/// Reverts a tentative attach whose handshake frames could not be delivered so a later client
+/// can still attach. Pending toasts and configuration are preserved; the next attach recomputes
+/// the layout and sends a fresh full snapshot.
+fn rollback_attach(state: &mut ServerState, conn: ConnId) {
+    if state
+        .attached
+        .as_ref()
+        .is_some_and(|client| client.conn == conn)
+    {
+        state.attached = None;
+    }
+    reset_drags(state);
+    state.dirty_panes.clear();
+    state.force_full.clear();
+    state.view_dirty = false;
+    state.layout_dirty = true;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3122,9 +3165,11 @@ async fn shutdown_cleanup(state: &mut ServerState, rx: &mut mpsc::Receiver<Serve
     let pane_ids: Vec<PaneId> = state.runtime.keys().copied().collect();
     for pane in &pane_ids {
         if let Some(rt) = state.runtime.get_mut(pane) {
-            tracing::info!(pane, pid = ?rt.pid, "terminating pane");
             rt.flush_sync();
-            platform::terminate_pane(rt.killer.as_mut(), rt.pid);
+            if rt.exited.is_none() {
+                tracing::info!(pane, pid = ?rt.pid, "terminating pane");
+                platform::terminate_pane(rt.killer.as_mut(), rt.pid);
+            }
         }
     }
 
@@ -3170,4 +3215,206 @@ async fn shutdown_cleanup(state: &mut ServerState, rx: &mut mpsc::Receiver<Serve
     }
     state.runtime.clear();
     tracing::info!("fram server stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{ClientKind, ErrorCode, Hello, PROTOCOL_VERSION};
+
+    fn test_state(config_dir: &Path) -> ServerState {
+        let paths = Paths::from_config_dir(config_dir.to_path_buf());
+        let (persisted, _pane) = PersistedState::single_pane("test", config_dir, config_dir);
+        let (core_tx, _core_rx) = mpsc::channel(8);
+        let (pane_tx, _pane_rx) = mpsc::channel(8);
+        ServerState::new(
+            paths,
+            Config::default(),
+            None,
+            persisted,
+            BTreeMap::new(),
+            1,
+            core_tx,
+            pane_tx,
+        )
+    }
+
+    #[test]
+    fn failed_save_keeps_state_dirty_until_a_later_save_succeeds() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let blocker = temp.path().join("not-a-directory");
+        std::fs::write(&blocker, b"x").expect("write blocker file");
+        let mut state = test_state(&blocker);
+        state.persist.mark(Instant::now());
+
+        assert!(!save_state_now(&mut state));
+        assert!(state.persist.is_dirty());
+        assert!(state.persist.deadline().is_some());
+
+        std::fs::remove_file(&blocker).expect("remove blocker");
+        std::fs::create_dir_all(&blocker).expect("create config dir");
+        assert!(save_state_now(&mut state));
+        assert!(!state.persist.is_dirty());
+        assert_eq!(state.persist.deadline(), None);
+        assert!(state.paths.state_file().exists());
+    }
+
+    #[tokio::test]
+    async fn failed_persist_tick_keeps_dirty_and_schedules_a_retry() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let blocker = temp.path().join("not-a-directory");
+        std::fs::write(&blocker, b"x").expect("write blocker file");
+        let mut state = test_state(&blocker);
+        state.persist = PersistScheduler::new(Duration::ZERO);
+        state.persist.mark(Instant::now());
+
+        let generation = state.persist_generation;
+        handle_event(&mut state, ServerEvent::PersistTick { generation }).await;
+
+        assert!(state.persist.is_dirty());
+        let retry_deadline = state
+            .persist
+            .deadline()
+            .expect("retry deadline after a failed save");
+        assert!(retry_deadline > Instant::now());
+        assert!(retry_deadline <= Instant::now() + PERSIST_RETRY_DELAY);
+        assert_eq!(state.persist_timer_scheduled, Some(retry_deadline));
+
+        std::fs::remove_file(&blocker).expect("remove blocker");
+        std::fs::create_dir_all(&blocker).expect("create config dir");
+        assert!(save_state_now(&mut state));
+        assert!(!state.persist.is_dirty());
+        assert_eq!(state.persist_timer_scheduled, None);
+    }
+
+    #[tokio::test]
+    async fn failed_attach_send_rolls_back_the_attachment() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        state.pending_toasts.push(Toast {
+            level: ToastLevel::Info,
+            message: "kept".to_string(),
+        });
+        state.drag = DragState::SidebarResize {
+            start_width: 20,
+            moved: true,
+        };
+        state.view_dirty = true;
+
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let (_closed_tx, closed_rx) = oneshot::channel();
+        let hello = Hello {
+            protocol: PROTOCOL_VERSION,
+            version: "test".to_string(),
+            pid: 1,
+            kind: ClientKind::Attach { cols: 80, rows: 24 },
+        };
+
+        handle_attach(&mut state, 7, hello, 80, 24, tx, closed_rx).await;
+
+        assert!(state.attached.is_none());
+        assert!(state.layout_dirty);
+        assert!(!state.view_dirty);
+        assert!(state.dirty_panes.is_empty());
+        assert!(state.force_full.is_empty());
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.pending_toasts.len(), 1);
+        assert_eq!(state.pending_toasts[0].message, "kept");
+
+        // A later attach (with a working outbox) succeeds.
+        let (tx, mut rx) = mpsc::channel(OUTBOX_CAPACITY);
+        let (_closed_tx, closed_rx) = oneshot::channel();
+        let hello = Hello {
+            protocol: PROTOCOL_VERSION,
+            version: "test".to_string(),
+            pid: 1,
+            kind: ClientKind::Attach { cols: 80, rows: 24 },
+        };
+        handle_attach(&mut state, 8, hello, 80, 24, tx, closed_rx).await;
+        assert_eq!(state.attached.as_ref().map(|client| client.conn), Some(8));
+        assert!(matches!(rx.try_recv(), Ok(ServerMsg::Welcome { .. })));
+        assert!(matches!(rx.try_recv(), Ok(ServerMsg::Snapshot(_))));
+    }
+
+    #[test]
+    fn flush_returns_false_when_outbox_is_closed() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+        state.attached = Some(AttachedClient {
+            conn: 1,
+            pid: 1,
+            cols: 80,
+            rows: 24,
+            version: "test".to_string(),
+            tx,
+            closed: None,
+        });
+        state.view_dirty = true;
+        state.pending_toasts.push(Toast {
+            level: ToastLevel::Info,
+            message: "pending".to_string(),
+        });
+
+        assert!(!flush(&mut state));
+        assert!(state.view_dirty);
+        assert_eq!(state.pending_toasts.len(), 1);
+    }
+
+    #[test]
+    fn flush_without_pending_work_does_not_retry_on_a_full_outbox() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let (tx, _rx) = mpsc::channel(1);
+        state.attached = Some(AttachedClient {
+            conn: 1,
+            pid: 1,
+            cols: 80,
+            rows: 24,
+            version: "test".to_string(),
+            tx,
+            closed: None,
+        });
+        // Let the initial layout pass run once, then clear all pending update flags.
+        sync_layout(&mut state);
+        state.view_dirty = false;
+        state.dirty_panes.clear();
+        state.force_full.clear();
+
+        assert!(!flush(&mut state));
+
+        state.view_dirty = true;
+        assert!(flush(&mut state));
+    }
+
+    #[test]
+    fn attach_rejects_protocol_mismatch_without_attaching() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let (tx, mut rx) = mpsc::channel(4);
+        let (_closed_tx, closed_rx) = oneshot::channel();
+        let hello = Hello {
+            protocol: PROTOCOL_VERSION + 1,
+            version: "test".to_string(),
+            pid: 1,
+            kind: ClientKind::Attach { cols: 80, rows: 24 },
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(handle_attach(&mut state, 9, hello, 80, 24, tx, closed_rx));
+
+        assert!(state.attached.is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServerMsg::Fatal {
+                code: ErrorCode::ProtocolMismatch,
+                ..
+            })
+        ));
+    }
 }

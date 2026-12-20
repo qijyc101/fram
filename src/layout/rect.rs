@@ -76,7 +76,10 @@ impl Rect {
         )
     }
 
-    /// Center cell of the rectangle (rounding towards the top-left).
+    /// Center cell of the rectangle: `x + w / 2`, `y + h / 2`.
+    ///
+    /// For odd sizes this is the exact middle cell; for even sizes it is the lower-right of the
+    /// two middle cells.
     pub fn center(&self) -> Pos {
         Pos {
             x: self.x.saturating_add(self.w / 2),
@@ -97,6 +100,8 @@ mod tests {
         assert!(!r.is_empty());
         assert!(Rect::new(0, 0, 0, 5).is_empty());
         assert_eq!(r.center(), Pos { x: 7, y: 5 });
+        // Odd sizes land on the exact middle cell.
+        assert_eq!(Rect::new(2, 3, 9, 5).center(), Pos { x: 6, y: 5 });
     }
 
     #[test]

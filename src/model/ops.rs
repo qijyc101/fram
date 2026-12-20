@@ -418,6 +418,16 @@ pub fn remove_pane_everywhere(tab: &mut Tab, pane: PaneId) -> bool {
     removed
 }
 
+fn max_tree_pane_id(node: &SplitNode) -> Option<PaneId> {
+    match node {
+        SplitNode::Empty => None,
+        SplitNode::Leaf { pane } => Some(*pane),
+        SplitNode::Split { first, second, .. } => {
+            max_tree_pane_id(first).max(max_tree_pane_id(second))
+        }
+    }
+}
+
 fn max_used_id(state: &PersistedState) -> u64 {
     let mut max = 0u64;
     for ws in &state.workspaces {
@@ -427,8 +437,11 @@ fn max_used_id(state: &PersistedState) -> u64 {
             for pane in tab.panes.keys() {
                 max = max.max(*pane);
             }
-            for pane in tab.pane_ids() {
+            if let Some(pane) = max_tree_pane_id(&tab.root) {
                 max = max.max(pane);
+            }
+            for floating in &tab.floating {
+                max = max.max(floating.pane);
             }
         }
     }
@@ -617,11 +630,12 @@ fn repair_tab(tab: &mut Tab, ws_path: &Path, next_id: &mut u64, issues: &mut Vec
         tab.panes.remove(&pane);
     }
 
-    // A tab with no tiled and no floating panes gets a fresh pane so it can never render empty.
-    if tab.root == SplitNode::Empty && tab.floating.is_empty() {
+    // Every tab must keep at least one tiled pane, even when it only has floating panes:
+    // otherwise the close/float guards would see an empty tiling.
+    if tab.root == SplitNode::Empty {
         let new_pane = alloc_from(next_id);
         issues.push(format!(
-            "tab {tab_id} has no panes; created pane {new_pane}"
+            "tab {tab_id} has no tiled panes; created pane {new_pane}"
         ));
         tab.panes.insert(
             new_pane,
@@ -633,7 +647,12 @@ fn repair_tab(tab: &mut Tab, ws_path: &Path, next_id: &mut u64, issues: &mut Vec
             },
         );
         tab.root = SplitNode::leaf(new_pane);
-        tab.active_pane = Some(new_pane);
+        let floating_focus = tab
+            .active_pane
+            .is_some_and(|pane| tab.floating.iter().any(|floating| floating.pane == pane));
+        if !floating_focus {
+            tab.active_pane = Some(new_pane);
+        }
     }
 
     // Floating z-order: distinct, positive and sorted ascending, preserving relative order.
@@ -1422,11 +1441,17 @@ mod tests {
         let issues = validate_and_repair(&mut state);
 
         let tab = &state.workspaces[0].tabs[0];
-        assert_eq!(tab.root, SplitNode::Empty);
         assert_eq!(tab.floating.len(), 1);
+        assert_eq!(tab.floating[0].pane, p1);
         assert_eq!(tab.floating[0].z, 1);
+        // The conflicting tiled copy is removed, then a fresh tiled pane keeps the tab valid.
+        let tiled = tab.root.as_leaf().expect("fresh tiled leaf");
+        assert_ne!(tiled, p1);
+        assert!(tab.panes.contains_key(&tiled));
         assert_eq!(tab.active_pane, Some(p1));
         assert!(issues.iter().any(|i| i.contains("both tiled and floating")));
+        assert!(issues.iter().any(|i| i.contains("has no tiled panes")));
+        assert!(validate_and_repair(&mut state.clone()).is_empty());
     }
 
     #[test]
@@ -1524,8 +1549,157 @@ mod tests {
         let meta = tab.panes.get(&pane).expect("pane metadata");
         assert_eq!(meta.id, pane);
         assert_eq!(meta.cwd, PathBuf::from("/work/proj"));
-        assert!(issues.iter().any(|i| i.contains("has no panes")));
+        assert!(issues.iter().any(|i| i.contains("has no tiled panes")));
         assert!(state.next_id > pane);
+        assert!(validate_and_repair(&mut state.clone()).is_empty());
+    }
+
+    #[test]
+    fn validate_adds_tiled_pane_to_a_floating_only_tab() {
+        let mut state = empty_state();
+        let p1 = alloc_id(&mut state);
+        new_workspace(&mut state, "w".to_string(), PathBuf::from("/w"), p1);
+        let float_a = alloc_id(&mut state);
+        let float_b = alloc_id(&mut state);
+        let next_before = state.next_id;
+        {
+            let tab = &mut state.workspaces[0].tabs[0];
+            tab.root = SplitNode::Empty;
+            tab.panes.clear();
+            tab.panes.insert(
+                float_a,
+                Pane {
+                    id: float_a,
+                    cwd: PathBuf::from("/float-a"),
+                    argv: vec!["sh".to_string()],
+                    title: Some("A".to_string()),
+                },
+            );
+            tab.panes.insert(
+                float_b,
+                Pane {
+                    id: float_b,
+                    cwd: PathBuf::from("/float-b"),
+                    argv: Vec::new(),
+                    title: None,
+                },
+            );
+            // Deliberately out of z order: normalization sorts by z but keeps metadata.
+            tab.floating = vec![
+                FloatingPane {
+                    pane: float_a,
+                    x: 1,
+                    y: 2,
+                    w: 20,
+                    h: 8,
+                    z: 7,
+                },
+                FloatingPane {
+                    pane: float_b,
+                    x: 3,
+                    y: 4,
+                    w: 24,
+                    h: 9,
+                    z: 3,
+                },
+            ];
+            tab.active_pane = Some(float_a);
+        }
+
+        let issues = validate_and_repair(&mut state);
+
+        let tab = &state.workspaces[0].tabs[0];
+        let tiled = tab.root.as_leaf().expect("fresh tiled leaf");
+        assert!(tiled >= next_before, "fresh id comes from next_id");
+        assert!(
+            state.next_id > tiled,
+            "next_id is bumped past the fresh pane"
+        );
+        let tiled_meta = tab.panes.get(&tiled).expect("fresh tiled metadata");
+        assert_eq!(tiled_meta.id, tiled);
+        assert_eq!(tiled_meta.cwd, PathBuf::from("/w"));
+        assert!(tiled_meta.argv.is_empty());
+        assert_eq!(tiled_meta.title, None);
+
+        // Floating entries, geometry, metadata and relative z order are preserved.
+        let order: Vec<(PaneId, u32)> = tab.floating.iter().map(|f| (f.pane, f.z)).collect();
+        assert_eq!(order, vec![(float_b, 1), (float_a, 2)]);
+        let a = tab.floating.iter().find(|f| f.pane == float_a).expect("a");
+        assert_eq!((a.x, a.y, a.w, a.h), (1, 2, 20, 8));
+        let b = tab.floating.iter().find(|f| f.pane == float_b).expect("b");
+        assert_eq!((b.x, b.y, b.w, b.h), (3, 4, 24, 9));
+        let meta_a = tab.panes.get(&float_a).expect("float a metadata");
+        assert_eq!(meta_a.cwd, PathBuf::from("/float-a"));
+        assert_eq!(meta_a.argv, vec!["sh".to_string()]);
+        assert_eq!(meta_a.title.as_deref(), Some("A"));
+        assert_eq!(
+            tab.panes.get(&float_b).expect("float b metadata").cwd,
+            PathBuf::from("/float-b")
+        );
+        assert_eq!(tab.active_pane, Some(float_a), "floating focus is kept");
+        assert_eq!(tab.pane_ids(), vec![tiled, float_b, float_a]);
+        assert!(issues.iter().any(|i| i.contains("has no tiled panes")));
+        // Repairing again is a no-op.
+        assert!(validate_and_repair(&mut state.clone()).is_empty());
+
+        // Floating panes stay closable while the fresh tiled pane keeps the tab alive.
+        let tab = &mut state.workspaces[0].tabs[0];
+        assert!(can_remove_pane(tab, float_a));
+        assert!(remove_pane_everywhere(tab, float_a));
+        assert_eq!(tab.root, SplitNode::leaf(tiled));
+        assert_eq!(tab.floating.len(), 1);
+        assert_eq!(tab.floating[0].pane, float_b);
+        assert!(tab.panes.contains_key(&tiled));
+        assert!(!tab.panes.contains_key(&float_a));
+        assert_eq!(
+            tab.active_pane, None,
+            "closing the focused pane clears focus"
+        );
+        assert!(can_remove_pane(tab, float_b));
+        assert!(remove_pane_everywhere(tab, float_b));
+        assert!(tab.floating.is_empty());
+        assert_eq!(tab.root, SplitNode::leaf(tiled));
+    }
+
+    #[test]
+    fn validate_focuses_fresh_tiled_pane_when_floating_only_tab_has_no_focus() {
+        let mut state = empty_state();
+        let p1 = alloc_id(&mut state);
+        new_workspace(&mut state, "w".to_string(), PathBuf::from("/w"), p1);
+        let floating = alloc_id(&mut state);
+        {
+            let tab = &mut state.workspaces[0].tabs[0];
+            tab.root = SplitNode::Empty;
+            tab.panes.clear();
+            tab.panes.insert(
+                floating,
+                Pane {
+                    id: floating,
+                    cwd: PathBuf::from("/w"),
+                    argv: Vec::new(),
+                    title: Some("float".to_string()),
+                },
+            );
+            tab.floating = vec![floating_at(floating)];
+            tab.active_pane = None;
+        }
+
+        let issues = validate_and_repair(&mut state);
+
+        let tab = &state.workspaces[0].tabs[0];
+        let tiled = tab.root.as_leaf().expect("fresh tiled leaf");
+        assert_eq!(tab.active_pane, Some(tiled), "fresh tiled pane gets focus");
+        assert_eq!(tab.floating.len(), 1);
+        assert_eq!(tab.floating[0].pane, floating);
+        assert_eq!(
+            tab.panes
+                .get(&floating)
+                .expect("floating metadata")
+                .title
+                .as_deref(),
+            Some("float")
+        );
+        assert!(issues.iter().any(|i| i.contains("has no tiled panes")));
         assert!(validate_and_repair(&mut state.clone()).is_empty());
     }
 
@@ -1547,13 +1721,18 @@ mod tests {
         let issues = validate_and_repair(&mut state);
 
         let tab = &state.workspaces[0].tabs[0];
-        assert_eq!(tab.root, SplitNode::Empty, "floating wins over tiled");
+        // The conflicting tiled copy is gone; floating stays and a fresh tiled pane is created.
+        let tiled = tab.root.as_leaf().expect("fresh tiled leaf");
+        assert_ne!(tiled, first);
+        assert!(tab.panes.contains_key(&tiled));
         assert_eq!(tab.floating.len(), 1);
+        assert_eq!(tab.floating[0].pane, first);
         assert_eq!(tab.floating[0].w, FLOATING_MIN_WIDTH);
         assert_eq!(tab.floating[0].h, FLOATING_MIN_HEIGHT);
         assert_eq!(tab.floating[0].x, 2);
         assert_eq!(tab.floating[0].y, 3);
         assert!(issues.iter().any(|i| i.contains("clamped to 4x2")));
+        assert!(issues.iter().any(|i| i.contains("has no tiled panes")));
         assert!(validate_and_repair(&mut state.clone()).is_empty());
     }
 

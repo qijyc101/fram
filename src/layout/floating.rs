@@ -23,6 +23,8 @@ pub const BUTTONS_MIN_WIDTH: u16 = 6;
 pub const BUTTONS_MIN_HEIGHT: u16 = 2;
 /// Number of cells one floating title-bar button occupies.
 pub const BUTTON_WIDTH: u16 = 3;
+/// Width of the corner resize cells reserved at both ends of a floating title bar.
+pub const CORNER_WIDTH: u16 = 1;
 
 /// Clamps `rect` into `bounds`, enforcing `min_size` where `bounds` allows it.
 pub fn clamp_rect(rect: Rect, bounds: Rect, min_size: (u16, u16)) -> Rect {

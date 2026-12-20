@@ -1,6 +1,6 @@
 //! Background input and network threads feeding the client event loop.
 
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread::JoinHandle;
 
 use crossterm::event::{self, Event};
@@ -23,7 +23,9 @@ pub enum ClientEvent {
 }
 
 /// Spawns the blocking crossterm input reader thread.
-pub fn spawn_input_thread(tx: Sender<ClientEvent>) -> Option<JoinHandle<()>> {
+///
+/// Sends block when the bounded event queue is full, providing natural backpressure.
+pub fn spawn_input_thread(tx: SyncSender<ClientEvent>) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("fram-input".to_string())
         .spawn(move || {
@@ -46,9 +48,11 @@ pub fn spawn_input_thread(tx: Sender<ClientEvent>) -> Option<JoinHandle<()>> {
 
 /// Spawns the blocking frame reader thread owning `reader` (which may already hold buffered
 /// bytes from the handshake).
+///
+/// Sends block when the bounded event queue is full, providing natural backpressure.
 pub fn spawn_net_reader(
     mut reader: FrameReader,
-    tx: Sender<ClientEvent>,
+    tx: SyncSender<ClientEvent>,
 ) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("fram-net".to_string())

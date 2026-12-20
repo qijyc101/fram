@@ -40,6 +40,11 @@ pub const LOG_ENV_VAR: &str = "FRAM_LOG";
 /// Default tracing filter.
 pub const DEFAULT_LOG_FILTER: &str = "info";
 const TICK: Duration = Duration::from_millis(100);
+/// Capacity of the bounded client event queue shared by the input and network threads.
+pub const CLIENT_EVENT_QUEUE_CAPACITY: usize = 1024;
+/// Maximum number of queued events drained per event-loop iteration so that continuous input
+/// or output traffic cannot starve redraws and timers.
+pub const CLIENT_EVENTS_PER_ITERATION: usize = 128;
 const FALLBACK_COLS: u16 = 80;
 const FALLBACK_ROWS: u16 = 24;
 
@@ -96,7 +101,7 @@ fn run_attach_inner(paths: &Paths) -> Result<(), String> {
     // From here on the terminal is in raw mode; `guard` restores it on every exit path.
     let mut guard = TerminalGuard::enter()?;
 
-    let (tx, rx) = mpsc::channel::<ClientEvent>();
+    let (tx, rx) = mpsc::sync_channel::<ClientEvent>(CLIENT_EVENT_QUEUE_CAPACITY);
     let input_thread = events::spawn_input_thread(tx.clone());
     let net_thread = events::spawn_net_reader(reader, tx.clone());
     drop(tx);
@@ -118,9 +123,7 @@ fn run_attach_inner(paths: &Paths) -> Result<(), String> {
         match rx.recv_timeout(TICK) {
             Ok(event) => {
                 apply_event(&mut app, event);
-                while let Ok(event) = rx.try_recv() {
-                    apply_event(&mut app, event);
-                }
+                drain_pending_events(&rx, |event| apply_event(&mut app, event));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -168,6 +171,26 @@ fn draw_frame(guard: &mut TerminalGuard, app: &ClientApp) -> Result<(), String> 
         .map_err(|e| format!("failed to draw frame: {e}"))
 }
 
+/// Applies up to [`CLIENT_EVENTS_PER_ITERATION`] queued events without blocking.
+///
+/// Returns the number of events applied.
+fn drain_pending_events(
+    rx: &mpsc::Receiver<ClientEvent>,
+    mut apply: impl FnMut(ClientEvent),
+) -> usize {
+    let mut applied = 0;
+    for _ in 0..CLIENT_EVENTS_PER_ITERATION {
+        match rx.try_recv() {
+            Ok(event) => {
+                apply(event);
+                applied += 1;
+            }
+            Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
+        }
+    }
+    applied
+}
+
 fn apply_event(app: &mut ClientApp, event: ClientEvent) {
     match event {
         ClientEvent::Term(event) => app.handle_term(event),
@@ -192,5 +215,30 @@ fn initial_size() -> (u16, u16) {
             tracing::warn!(error = %error, "cannot determine terminal size; using fallback");
             (FALLBACK_COLS, FALLBACK_ROWS)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_drain_is_bounded_per_iteration() {
+        let (tx, rx) = mpsc::sync_channel::<ClientEvent>(CLIENT_EVENT_QUEUE_CAPACITY);
+        let queued = CLIENT_EVENTS_PER_ITERATION + 5;
+        for _ in 0..queued {
+            tx.send(ClientEvent::ConnLost("queued".to_string()))
+                .expect("send to bounded queue");
+        }
+
+        let mut seen = 0;
+        assert_eq!(
+            drain_pending_events(&rx, |_| seen += 1),
+            CLIENT_EVENTS_PER_ITERATION
+        );
+        assert_eq!(seen, CLIENT_EVENTS_PER_ITERATION);
+        assert_eq!(drain_pending_events(&rx, |_| seen += 1), 5);
+        assert_eq!(seen, queued);
+        assert_eq!(drain_pending_events(&rx, |_| seen += 1), 0);
     }
 }

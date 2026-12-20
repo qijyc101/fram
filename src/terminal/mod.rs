@@ -1,9 +1,10 @@
 //! Pane runtime: PTY process + alacritty terminal emulator.
 //!
 //! [`spawn_pane`] starts a shell inside a portable PTY, wires up reader/writer/waiter threads and
-//! creates a [`Term`](alacritty_terminal::term::Term) that consumes the PTY output. All
-//! asynchronous notifications (output, exit, title changes, terminal replies) are
-//! delivered through one unbounded [`PaneEvent`] channel. Screen extraction lives in
+//! creates a [`Term`](alacritty_terminal::term::Term) that consumes the PTY output. Asynchronous
+//! notifications (output, exit, title changes, terminal replies) are delivered through one
+//! bounded [`PaneEvent`] channel; PTY threads use `blocking_send` for backpressure while the
+//! terminal listener inside the parser uses non-blocking `try_send`. Screen extraction lives in
 //! [`extract`].
 
 pub mod extract;
@@ -21,8 +22,9 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{Config as TermConfig, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, Rgb};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use tokio::sync::mpsc::UnboundedSender;
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 
 use crate::model::PaneId;
 use crate::protocol::{CursorView, ExitInfo, PaneModes};
@@ -31,10 +33,18 @@ use crate::protocol::{CursorView, ExitInfo, PaneModes};
 pub const MIN_COLS: u16 = 2;
 /// Smallest supported terminal height in cells.
 pub const MIN_ROWS: u16 = 1;
+/// Largest supported terminal width in cells.
+pub const MAX_COLS: u16 = 1024;
+/// Largest supported terminal height in cells.
+pub const MAX_ROWS: u16 = 512;
 /// Initial width used before a client attaches.
 pub const DEFAULT_COLS: u16 = 80;
 /// Initial height used before a client attaches.
 pub const DEFAULT_ROWS: u16 = 24;
+/// Capacity of the shared bounded pane event queue.
+pub const PANE_EVENT_QUEUE_CAPACITY: usize = 256;
+/// Capacity of a pane's bounded PTY input queue.
+pub const PTY_INPUT_QUEUE_CAPACITY: usize = 1024;
 
 const SCROLLBACK_LINES: usize = 10_000;
 const READ_BUFFER_BYTES: usize = 32 * 1024;
@@ -46,6 +56,14 @@ const TERM_PROGRAM_VALUE: &str = "fram";
 const FRAM_ENV_VALUE: &str = "1";
 
 static THREAD_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Clamps requested screen dimensions into the supported `MIN..=MAX` range.
+pub fn clamp_screen_size(cols: u16, rows: u16) -> (u16, u16) {
+    (
+        cols.clamp(MIN_COLS, MAX_COLS),
+        rows.clamp(MIN_ROWS, MAX_ROWS),
+    )
+}
 
 /// Terminal dimensions for alacritty's [`Dimensions`] trait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,15 +132,26 @@ pub enum PaneEvent {
 pub struct TermListener {
     pane: PaneId,
     generation: u64,
-    tx: UnboundedSender<PaneEvent>,
+    tx: mpsc::Sender<PaneEvent>,
     /// Shared `(cols, rows)` of the pane, updated on resize.
     size_shared: Arc<Mutex<(u16, u16)>>,
 }
 
 impl TermListener {
+    /// Forwards a terminal event without ever blocking the parser; dropped when the queue is full
+    /// or the receiver is gone.
     fn emit(&self, event: PaneEvent) {
-        if let Err(e) = self.tx.send(event) {
-            tracing::debug!(pane = self.pane, error = %e, "pane event receiver is gone");
+        match self.tx.try_send(event) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                tracing::debug!(
+                    pane = self.pane,
+                    "pane event queue full; terminal event dropped"
+                );
+            }
+            Err(TrySendError::Closed(_)) => {
+                tracing::debug!(pane = self.pane, "pane event receiver is gone");
+            }
         }
     }
 
@@ -240,7 +269,7 @@ pub struct PaneRuntime {
     pub master: Box<dyn MasterPty + Send>,
     pub killer: Box<dyn ChildKiller + Send + Sync>,
     pub pid: Option<u32>,
-    pub writer_tx: UnboundedSender<Vec<u8>>,
+    pub writer_tx: mpsc::Sender<Vec<u8>>,
     /// Current `(cols, rows)`.
     pub size: (u16, u16),
     pub sent_rev: u64,
@@ -265,20 +294,14 @@ pub struct PaneRuntime {
 impl PaneRuntime {
     /// Queues input bytes for the PTY writer thread.
     pub fn write_input(&self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        if let Err(e) = self.writer_tx.send(bytes.to_vec()) {
-            tracing::warn!(pane = self.pane, error = %e, "pty writer is closed; input dropped");
-        }
+        queue_pty_input(&self.writer_tx, self.pane, bytes);
     }
 
     /// Resizes both the terminal emulator and the PTY.
     ///
     /// Returns `Ok(true)` when the size actually changed.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<bool, String> {
-        let cols = cols.max(MIN_COLS);
-        let rows = rows.max(MIN_ROWS);
+        let (cols, rows) = clamp_screen_size(cols, rows);
         if (cols, rows) == self.size {
             return Ok(false);
         }
@@ -394,15 +417,45 @@ impl PaneRuntime {
     }
 }
 
+/// Queues input bytes for a pane's PTY writer thread without blocking; drops the bytes (with a
+/// log line) when the bounded queue is full or the writer thread is gone.
+fn queue_pty_input(tx: &mpsc::Sender<Vec<u8>>, pane: PaneId, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    match tx.try_send(bytes.to_vec()) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            tracing::warn!(pane, "pty input queue is full; input dropped");
+        }
+        Err(TrySendError::Closed(_)) => {
+            tracing::warn!(pane, "pty writer is closed; input dropped");
+        }
+    }
+}
+
+/// Slot shared between the spawner and the waiter thread so a failed thread spawn can still
+/// retrieve, kill and reap the child.
+type ChildSlot = Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>;
+
+/// Terminates and reaps a child process whose pane setup failed after spawning.
+fn terminate_child(child: &mut (dyn Child + Send + Sync)) {
+    if let Err(error) = child.kill() {
+        tracing::debug!(error = %error, "failed to kill pane child after setup error");
+    }
+    if let Err(error) = child.wait() {
+        tracing::debug!(error = %error, "failed to reap pane child after setup error");
+    }
+}
+
 /// Spawns a pane: opens a PTY, starts `spec.program`, and creates the terminal emulator.
 pub fn spawn_pane(
     spec: SpawnSpec,
     size: (u16, u16),
     generation: u64,
-    tx: UnboundedSender<PaneEvent>,
+    tx: mpsc::Sender<PaneEvent>,
 ) -> Result<PaneRuntime, PaneError> {
-    let cols = size.0.max(MIN_COLS);
-    let rows = size.1.max(MIN_ROWS);
+    let (cols, rows) = clamp_screen_size(size.0, size.1);
     let pty_size = PtySize {
         rows,
         cols,
@@ -434,21 +487,28 @@ pub fn spawn_pane(
 
     let pid = child.process_id();
     let killer = child.clone_killer();
-    let mut reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|e| PaneError::Reader(e.to_string()))?;
-    let mut writer = pair
-        .master
-        .take_writer()
-        .map_err(|e| PaneError::Writer(e.to_string()))?;
+    let mut reader = match pair.master.try_clone_reader() {
+        Ok(reader) => reader,
+        Err(e) => {
+            terminate_child(&mut *child);
+            return Err(PaneError::Reader(e.to_string()));
+        }
+    };
+    let mut writer = match pair.master.take_writer() {
+        Ok(writer) => writer,
+        Err(e) => {
+            drop(reader);
+            terminate_child(&mut *child);
+            return Err(PaneError::Writer(e.to_string()));
+        }
+    };
 
     let pane = spec.pane;
 
     // Reader thread: PTY output -> PaneEvent::Output.
     let reader_tx = tx.clone();
     let reader_name = thread_name("pty-read", pane);
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name(reader_name)
         .spawn(move || {
             let mut buf = vec![0u8; READ_BUFFER_BYTES];
@@ -458,7 +518,7 @@ pub fn spawn_pane(
                     Ok(n) => {
                         let bytes = buf[..n].to_vec();
                         if reader_tx
-                            .send(PaneEvent::Output {
+                            .blocking_send(PaneEvent::Output {
                                 pane,
                                 generation,
                                 bytes,
@@ -476,19 +536,23 @@ pub fn spawn_pane(
                 }
             }
         })
-        .map_err(|e| PaneError::Reader(e.to_string()))?;
+    {
+        drop(writer);
+        terminate_child(&mut *child);
+        return Err(PaneError::Reader(e.to_string()));
+    }
 
     // Writer thread: channel -> PTY input.
-    let (writer_tx, mut writer_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(PTY_INPUT_QUEUE_CAPACITY);
     let writer_events = tx.clone();
     let writer_name = thread_name("pty-write", pane);
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name(writer_name)
         .spawn(move || {
             while let Some(bytes) = writer_rx.blocking_recv() {
                 let result = writer.write_all(&bytes).and_then(|()| writer.flush());
                 if let Err(e) = result {
-                    let _ = writer_events.send(PaneEvent::WriteFailed {
+                    let _ = writer_events.blocking_send(PaneEvent::WriteFailed {
                         pane,
                         generation,
                         message: e.to_string(),
@@ -497,14 +561,27 @@ pub fn spawn_pane(
                 }
             }
         })
-        .map_err(|e| PaneError::Writer(e.to_string()))?;
+    {
+        terminate_child(&mut *child);
+        return Err(PaneError::Writer(e.to_string()));
+    }
 
-    // Waiter thread: child exit -> PaneEvent::Exited.
+    // Waiter thread: child exit -> PaneEvent::Exited. The child is kept in a shared slot until
+    // the thread starts so a failed thread spawn can still kill and reap it.
     let waiter_tx = tx.clone();
     let waiter_name = thread_name("pty-wait", pane);
-    std::thread::Builder::new()
+    let waiter_child: ChildSlot = Arc::new(Mutex::new(Some(child)));
+    let child_slot = Arc::clone(&waiter_child);
+    if let Err(e) = std::thread::Builder::new()
         .name(waiter_name)
         .spawn(move || {
+            let child = match child_slot.lock() {
+                Ok(mut guard) => guard.take(),
+                Err(poisoned) => poisoned.into_inner().take(),
+            };
+            let Some(mut child) = child else {
+                return;
+            };
             let status = match child.wait() {
                 Ok(status) => ExitStatusInfo {
                     code: Some(status.exit_code()),
@@ -518,13 +595,22 @@ pub fn spawn_pane(
                     }
                 }
             };
-            let _ = waiter_tx.send(PaneEvent::Exited {
+            let _ = waiter_tx.blocking_send(PaneEvent::Exited {
                 pane,
                 generation,
                 status,
             });
         })
-        .map_err(|e| PaneError::Waiter(e.to_string()))?;
+    {
+        let child = match waiter_child.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(mut child) = child {
+            terminate_child(&mut *child);
+        }
+        return Err(PaneError::Waiter(e.to_string()));
+    }
 
     let size_shared = Arc::new(Mutex::new((cols, rows)));
     let listener = TermListener {
@@ -622,5 +708,73 @@ mod tests {
 
         assert!(message.contains("spawn"));
         assert!(message.contains("boom"));
+    }
+
+    #[test]
+    fn clamp_screen_size_respects_min_and_max_bounds() {
+        assert_eq!(clamp_screen_size(0, 0), (MIN_COLS, MIN_ROWS));
+        assert_eq!((MIN_COLS, MIN_ROWS), clamp_screen_size(MIN_COLS, MIN_ROWS));
+        assert_eq!((MAX_COLS, MAX_ROWS), clamp_screen_size(MAX_COLS, MAX_ROWS));
+        assert_eq!((MAX_COLS, MAX_ROWS), clamp_screen_size(u16::MAX, u16::MAX));
+        assert_eq!(clamp_screen_size(80, 24), (80, 24));
+        assert_eq!(clamp_screen_size(1, 2), (MIN_COLS, 2));
+        assert_eq!(clamp_screen_size(64, 4096), (64, MAX_ROWS));
+    }
+
+    #[test]
+    fn pty_input_queue_drops_full_and_closed_without_panicking() {
+        let (tx, mut rx) = mpsc::channel(1);
+        queue_pty_input(&tx, 1, b"first");
+        queue_pty_input(&tx, 1, b"dropped when full");
+        queue_pty_input(&tx, 1, b"");
+
+        assert_eq!(rx.try_recv().as_deref(), Ok(&b"first"[..]));
+
+        drop(rx);
+        queue_pty_input(&tx, 1, b"dropped when closed");
+    }
+
+    #[test]
+    fn terminal_listener_emit_does_not_block_when_queue_is_full_or_closed() {
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(PaneEvent::Title {
+            pane: 1,
+            generation: 1,
+            title: Some("filled".to_string()),
+        })
+        .expect("fill the queue");
+        let listener = TermListener {
+            pane: 1,
+            generation: 1,
+            tx,
+            size_shared: Arc::new(Mutex::new((80, 24))),
+        };
+
+        listener.emit(PaneEvent::Title {
+            pane: 1,
+            generation: 1,
+            title: Some("dropped when full".to_string()),
+        });
+        drop(rx);
+        listener.emit(PaneEvent::Title {
+            pane: 1,
+            generation: 1,
+            title: Some("dropped when closed".to_string()),
+        });
+    }
+
+    #[test]
+    fn spawn_pane_rejects_missing_program() {
+        let (tx, _rx) = mpsc::channel(PANE_EVENT_QUEUE_CAPACITY);
+        let spec = SpawnSpec {
+            pane: 1,
+            program: "fram-definitely-not-an-installed-program".to_string(),
+            args: Vec::new(),
+            cwd: std::env::temp_dir(),
+        };
+
+        let result = spawn_pane(spec, (80, 24), 1, tx);
+
+        assert!(matches!(result, Err(PaneError::Spawn(_))));
     }
 }

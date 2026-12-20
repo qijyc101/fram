@@ -1,8 +1,10 @@
 //! Versioned client/server protocol.
 //!
 //! The transport is a byte stream (Unix socket or Windows named pipe) carrying newline-delimited
-//! JSON frames: every frame is one compact JSON value followed by `\n`. Frames larger than
-//! [`MAX_FRAME_BYTES`] are rejected before the whole frame is buffered.
+//! JSON frames: every frame is one compact JSON value followed by `\n`. Frames are rejected
+//! before the whole frame is buffered when they exceed the applicable limit: [`MAX_FRAME_BYTES`]
+//! for server-to-client frames, [`MAX_HANDSHAKE_FRAME_BYTES`] for the client `Hello` and
+//! [`MAX_CLIENT_FRAME_BYTES`] for subsequent client-to-server frames.
 
 use std::error::Error;
 use std::fmt;
@@ -19,8 +21,14 @@ use crate::model::{Axis, Dir, Edge, PaneId, PersistedState, Pos, TabId, Workspac
 /// Protocol version negotiated in the `Hello`/`Welcome` handshake.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Maximum size of a single frame, including the trailing newline.
+/// Maximum size of a single server -> client frame, including the trailing newline.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum size of the initial `Hello` frame sent by a client, including the trailing newline.
+pub const MAX_HANDSHAKE_FRAME_BYTES: usize = 64 * 1024;
+
+/// Maximum size of a client -> server frame after the handshake, including the trailing newline.
+pub const MAX_CLIENT_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Attribute bits carried by [`CellWire`].
 pub const ATTR_BOLD: u8 = 1;
@@ -40,7 +48,8 @@ pub enum FrameError {
     Eof,
     /// Underlying I/O error.
     Io(io::Error),
-    /// A frame exceeded [`MAX_FRAME_BYTES`].
+    /// A frame exceeded the reader's applicable size limit ([`MAX_FRAME_BYTES`],
+    /// [`MAX_HANDSHAKE_FRAME_BYTES`] or [`MAX_CLIENT_FRAME_BYTES`]).
     TooLarge,
     /// The frame was not valid JSON for the expected type.
     Json(serde_json::Error),
@@ -53,7 +62,7 @@ impl fmt::Display for FrameError {
         match self {
             FrameError::Eof => write!(f, "connection closed"),
             FrameError::Io(e) => write!(f, "i/o error: {e}"),
-            FrameError::TooLarge => write!(f, "frame exceeds {MAX_FRAME_BYTES} bytes"),
+            FrameError::TooLarge => write!(f, "frame exceeds the allowed size limit"),
             FrameError::Json(e) => write!(f, "invalid frame: {e}"),
             FrameError::Empty => write!(f, "empty frame"),
         }
@@ -120,9 +129,56 @@ enum ReadStep {
     More(usize),
 }
 
-/// Reads one frame from a blocking buffered reader without buffering more than
-/// [`MAX_FRAME_BYTES`] bytes.
+/// Scans the next buffered chunk into `buf` and decides what the reader loop should do.
+///
+/// This pure helper is shared by the blocking and async readers so both enforce identical limit
+/// semantics: a frame whose bytes (including the trailing newline) exceed `max_bytes` is rejected
+/// before more input is buffered. `saw_any` records whether a non-empty chunk was seen, which
+/// distinguishes a clean EOF between frames from an unterminated final frame.
+fn scan_chunk(
+    buf: &mut Vec<u8>,
+    available: &[u8],
+    max_bytes: usize,
+    saw_any: &mut bool,
+) -> ReadStep {
+    if available.is_empty() {
+        return ReadStep::Eof;
+    }
+    *saw_any = true;
+
+    match available.iter().position(|&b| b == b'\n') {
+        Some(pos) => {
+            let frame_len = pos.saturating_add(1);
+            if buf.len().saturating_add(frame_len) > max_bytes {
+                ReadStep::TooLarge
+            } else {
+                buf.extend_from_slice(&available[..=pos]);
+                ReadStep::Found(frame_len)
+            }
+        }
+        None => {
+            if buf.len().saturating_add(available.len()) > max_bytes {
+                ReadStep::TooLarge
+            } else {
+                buf.extend_from_slice(available);
+                ReadStep::More(available.len())
+            }
+        }
+    }
+}
+
+/// Reads one frame from a blocking buffered reader using the default
+/// [`MAX_FRAME_BYTES`] limit.
 pub fn read_frame_sync<R, T>(reader: &mut R) -> Result<T, FrameError>
+where
+    R: BufRead + ?Sized,
+    T: DeserializeOwned,
+{
+    read_frame_sync_limited(reader, MAX_FRAME_BYTES)
+}
+
+/// Reads one frame from a blocking buffered reader without buffering more than `max_bytes`.
+pub fn read_frame_sync_limited<R, T>(reader: &mut R, max_bytes: usize) -> Result<T, FrameError>
 where
     R: BufRead + ?Sized,
     T: DeserializeOwned,
@@ -134,32 +190,10 @@ where
         let step = {
             let available = match reader.fill_buf() {
                 Ok(chunk) => chunk,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(FrameError::Io(e)),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(FrameError::Io(error)),
             };
-            if available.is_empty() {
-                ReadStep::Eof
-            } else {
-                saw_any = true;
-                match available.iter().position(|&b| b == b'\n') {
-                    Some(pos) => {
-                        if buf.len() + pos + 1 > MAX_FRAME_BYTES {
-                            ReadStep::TooLarge
-                        } else {
-                            buf.extend_from_slice(&available[..=pos]);
-                            ReadStep::Found(pos + 1)
-                        }
-                    }
-                    None => {
-                        if buf.len() + available.len() > MAX_FRAME_BYTES {
-                            ReadStep::TooLarge
-                        } else {
-                            buf.extend_from_slice(available);
-                            ReadStep::More(available.len())
-                        }
-                    }
-                }
-            }
+            scan_chunk(&mut buf, available, max_bytes, &mut saw_any)
         };
 
         match step {
@@ -190,8 +224,20 @@ where
     writer.flush()
 }
 
-/// Async counterpart of [`read_frame_sync`].
+/// Async counterpart of [`read_frame_sync`], using the default [`MAX_FRAME_BYTES`] limit.
 pub async fn read_frame_async<R, T>(reader: &mut R) -> Result<T, FrameError>
+where
+    R: AsyncBufRead + Unpin + ?Sized,
+    T: DeserializeOwned,
+{
+    read_frame_async_limited(reader, MAX_FRAME_BYTES).await
+}
+
+/// Async counterpart of [`read_frame_sync_limited`].
+pub async fn read_frame_async_limited<R, T>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<T, FrameError>
 where
     R: AsyncBufRead + Unpin + ?Sized,
     T: DeserializeOwned,
@@ -203,32 +249,10 @@ where
         let step = {
             let available = match reader.fill_buf().await {
                 Ok(chunk) => chunk,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(FrameError::Io(e)),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(FrameError::Io(error)),
             };
-            if available.is_empty() {
-                ReadStep::Eof
-            } else {
-                saw_any = true;
-                match available.iter().position(|&b| b == b'\n') {
-                    Some(pos) => {
-                        if buf.len() + pos + 1 > MAX_FRAME_BYTES {
-                            ReadStep::TooLarge
-                        } else {
-                            buf.extend_from_slice(&available[..=pos]);
-                            ReadStep::Found(pos + 1)
-                        }
-                    }
-                    None => {
-                        if buf.len() + available.len() > MAX_FRAME_BYTES {
-                            ReadStep::TooLarge
-                        } else {
-                            buf.extend_from_slice(available);
-                            ReadStep::More(available.len())
-                        }
-                    }
-                }
-            }
+            scan_chunk(&mut buf, available, max_bytes, &mut saw_any)
         };
 
         match step {

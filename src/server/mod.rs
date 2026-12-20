@@ -23,7 +23,7 @@ use crate::model::PersistedState;
 use crate::model::persist as state_persist;
 use crate::paths::Paths;
 use crate::platform::{self, BindError};
-use crate::terminal::PaneEvent;
+use crate::terminal::{PANE_EVENT_QUEUE_CAPACITY, PaneEvent};
 
 pub use crate::terminal::{DEFAULT_COLS, DEFAULT_ROWS};
 
@@ -110,10 +110,10 @@ pub async fn run_server(paths: Paths) -> Result<(), String> {
     }
 
     let (core_tx, core_rx) = mpsc::channel::<core::ServerEvent>(EVENT_QUEUE_CAPACITY);
-    // Pane threads use an unbounded channel (they must never block on a full queue); a
-    // forwarder task moves those events into the bounded core queue, preserving their order.
-    // New panes spawned later reuse the same sender stored in `ServerState`.
-    let (pane_tx, mut pane_rx) = mpsc::unbounded_channel::<PaneEvent>();
+    // Pane threads share a bounded channel and use `blocking_send`, so PTY output gets natural
+    // backpressure. A forwarder task moves those events into the bounded core queue, preserving
+    // their order. New panes spawned later reuse the same sender stored in `ServerState`.
+    let (pane_tx, mut pane_rx) = mpsc::channel::<PaneEvent>(PANE_EVENT_QUEUE_CAPACITY);
     let mut server_state = core::ServerState::new(
         paths.clone(),
         config,

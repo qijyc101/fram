@@ -5418,3 +5418,115 @@ fn m5_title_drag_detach_partial_config_keeps_full_height_pane_width() {
         .expect("partial detached outer");
     assert_eq!(outer, Rect::new(60, 4, 40, 8));
 }
+
+#[test]
+fn attach_clamps_extreme_screen_dimensions_and_stays_responsive() {
+    let server = TestServer::start();
+    let paths = server.paths.clone();
+
+    // Wide but tiny: width is clamped to MAX_COLS while the snapshot stays small.
+    let (conn, view, panes) = attach(&paths, u16::MAX, 4);
+    assert_eq!(view.layout.cols, fram::terminal::MAX_COLS);
+    assert_eq!(view.layout.rows, 4);
+    let delta = &panes[0];
+    assert!(delta.cols <= fram::terminal::MAX_COLS);
+    assert!(delta.rows <= fram::terminal::MAX_ROWS);
+    if let DeltaBody::Full { lines } = &delta.body {
+        assert_eq!(lines.len(), delta.rows as usize);
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.cells.len() == delta.cols as usize)
+        );
+    }
+
+    // Client resize clamps both axes as well.
+    conn.send(&ClientMsg::Resize {
+        cols: fram::terminal::MIN_COLS,
+        rows: u16::MAX,
+    });
+    let view = match conn.recv_until(FRAME_TIMEOUT, |msg| matches!(msg, ServerMsg::View(_))) {
+        ServerMsg::View(view) => *view,
+        other => panic!("expected View, got {other:?}"),
+    };
+    assert_eq!(view.layout.cols, fram::terminal::MIN_COLS);
+    assert_eq!(view.layout.rows, fram::terminal::MAX_ROWS);
+
+    // A status roundtrip proves the core actor is still responsive.
+    let status_conn = TestConn::open(&paths);
+    status_conn.send(&ClientMsg::Hello(hello(ClientKind::Status)));
+    let info = match status_conn.recv(FRAME_TIMEOUT) {
+        Some(ServerMsg::Status(info)) => info,
+        other => panic!("expected Status, got {other:?}"),
+    };
+    let attached = info.attached.expect("attached client info");
+    assert_eq!(
+        (attached.cols, attached.rows),
+        (fram::terminal::MIN_COLS, fram::terminal::MAX_ROWS)
+    );
+    drop(status_conn);
+
+    conn.send(&ClientMsg::Detach);
+    conn.recv_until(FRAME_TIMEOUT, |msg| {
+        matches!(msg, ServerMsg::Detached { .. })
+    });
+    drop(conn);
+
+    // Narrow but huge: height is clamped to MAX_ROWS on a fresh attach.
+    let (conn, view, panes) = attach(&paths, fram::terminal::MIN_COLS, u16::MAX);
+    assert_eq!(view.layout.cols, fram::terminal::MIN_COLS);
+    assert_eq!(view.layout.rows, fram::terminal::MAX_ROWS);
+    assert!(panes[0].cols <= fram::terminal::MAX_COLS);
+    assert!(panes[0].rows <= fram::terminal::MAX_ROWS);
+    if let DeltaBody::Full { lines } = &panes[0].body {
+        assert_eq!(lines.len(), panes[0].rows as usize);
+    }
+    drop(conn);
+}
+
+#[test]
+fn attach_recovers_after_a_client_drops_immediately_after_hello() {
+    let server = TestServer::start();
+    let paths = server.paths.clone();
+
+    // Simulate a client that announces attach and disconnects before reading any reply.
+    let raw = fram::platform::connect_sync(&paths).expect("connect raw client");
+    {
+        let mut writer: &LocalSocketStream = &raw;
+        write_frame_sync(
+            &mut writer,
+            &ClientMsg::Hello(hello(ClientKind::Attach { cols: 80, rows: 24 })),
+        )
+        .expect("write raw hello");
+    }
+    drop(raw);
+
+    // The dropped client must not permanently occupy the single attach slot. Retry briefly in
+    // case the real attach races with the server processing the disconnect.
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    loop {
+        let conn = TestConn::open(&paths);
+        conn.send(&ClientMsg::Hello(hello(ClientKind::Attach {
+            cols: 80,
+            rows: 24,
+        })));
+        match conn.recv(FRAME_TIMEOUT) {
+            Some(ServerMsg::Welcome { .. }) => match conn.recv(FRAME_TIMEOUT) {
+                Some(ServerMsg::Snapshot(_)) => break,
+                other => panic!("expected Snapshot, got {other:?}"),
+            },
+            Some(ServerMsg::Fatal {
+                code: ErrorCode::AlreadyAttached,
+                ..
+            }) => {
+                drop(conn);
+                assert!(
+                    Instant::now() < deadline,
+                    "server kept the dropped client attached"
+                );
+                thread::sleep(RETRY_DELAY);
+            }
+            other => panic!("unexpected attach reply: {other:?}"),
+        }
+    }
+}

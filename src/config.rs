@@ -10,6 +10,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::input::parse_chord;
+use crate::paths::{backup_path, write_atomic};
 
 pub const DEFAULT_PREFIX: &str = "C-b";
 pub const DEFAULT_TEXT_COLOR: &str = "white";
@@ -290,16 +291,17 @@ impl Config {
         );
 
         let trimmed = self.default_shell.trim();
-        if trimmed.is_empty() {
+        if self.default_shell.chars().any(char::is_control) {
+            warnings.push(
+                "default_shell contains a control character; using the platform default shell"
+                    .to_string(),
+            );
+            self.default_shell.clear();
+        } else if trimmed.is_empty() {
             if !self.default_shell.is_empty() {
                 warnings
                     .push("default_shell is blank; using the platform default shell".to_string());
             }
-            self.default_shell.clear();
-        } else if self.default_shell.contains('\0') {
-            warnings.push(
-                "default_shell contains a NUL byte; using the platform default shell".to_string(),
-            );
             self.default_shell.clear();
         } else if trimmed.len() != self.default_shell.len() {
             self.default_shell = trimmed.to_string();
@@ -318,8 +320,9 @@ impl Config {
     ///
     /// The file is parsed with `toml_edit`; if it does not exist or is not valid TOML, the
     /// commented [`CONFIG_TEMPLATE`] is used as the starting document (a warning is logged and
-    /// the call still succeeds). Existing values keep their surrounding inline comments; keys
-    /// missing from the document are appended with the current value. The write itself is
+    /// the call still succeeds). An unreadable or invalid existing file is first backed up on a
+    /// best-effort basis to `<name>.bak`. Existing values keep their surrounding inline comments;
+    /// keys missing from the document are appended with the current value. The write itself is
     /// atomic: the rendered document goes to `<name>.tmp` in the same directory, is synced, and
     /// renamed over `path`.
     pub fn save_preserving(&self, path: &Path) -> Result<(), String> {
@@ -332,6 +335,7 @@ impl Config {
                         error = %error,
                         "existing config is not valid TOML; rewriting from the template"
                     );
+                    backup_config_file(path);
                     parse_document_preserving(CONFIG_TEMPLATE)
                         .map_err(|e| format!("failed to parse the built-in config template: {e}"))?
                 }
@@ -346,6 +350,7 @@ impl Config {
                     error = %error,
                     "failed to read existing config; rewriting from the template"
                 );
+                backup_config_file(path);
                 parse_document_preserving(CONFIG_TEMPLATE)
                     .map_err(|e| format!("failed to parse the built-in config template: {e}"))?
             }
@@ -461,9 +466,50 @@ impl Config {
         }
 
         let rendered = document.to_string();
-        let tmp = tmp_sibling(path);
-        atomic_write(path, &tmp, rendered.as_bytes())
+        write_atomic(path, rendered.as_bytes())
             .map_err(|error| format!("failed to write config {}: {error}", path.display()))
+    }
+}
+
+/// Best-effort backup of an invalid or unreadable config before replacing it with the template.
+///
+/// Prefers an atomic rename (which replaces an older `.bak`); falls back to copy + remove when
+/// rename fails. Backup failures are logged and do not prevent the rewrite.
+fn backup_config_file(path: &Path) {
+    let backup = backup_path(path);
+    match fs::rename(path, &backup) {
+        Ok(()) => {
+            tracing::warn!(
+                path = %path.display(),
+                backup = %backup.display(),
+                "backed up unusable config file"
+            );
+        }
+        Err(rename_error) => match fs::copy(path, &backup) {
+            Ok(_) => {
+                if let Err(error) = fs::remove_file(path) {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %error,
+                        "failed to remove backed-up config file"
+                    );
+                }
+                tracing::warn!(
+                    path = %path.display(),
+                    backup = %backup.display(),
+                    "backed up unusable config file"
+                );
+            }
+            Err(copy_error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    backup = %backup.display(),
+                    error = %rename_error,
+                    copy_error = %copy_error,
+                    "failed to back up unusable config file; replacing it anyway"
+                );
+            }
+        },
     }
 }
 
@@ -513,40 +559,6 @@ fn set_document_value(
             document.insert_formatted(&decorated, toml_edit::Item::Value(value));
         }
     }
-}
-
-/// Temporary path next to `path` (`config.toml` -> `config.toml.tmp`).
-fn tmp_sibling(path: &Path) -> std::path::PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|name| name.to_os_string())
-        .unwrap_or_default();
-    name.push(".tmp");
-    path.with_file_name(name)
-}
-
-/// Writes `bytes` to `tmp` (creating the parent directory), syncs it and renames it to `path`.
-fn atomic_write(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
-    let write_result = (|| -> io::Result<()> {
-        let mut file = fs::File::create(tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(tmp, path)
-    })();
-
-    if write_result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    write_result
 }
 
 /// Parses a TOML document while keeping comments and formatting intact.
@@ -781,6 +793,27 @@ mod tests {
         let warnings = nul.sanitize();
         assert_eq!(nul.default_shell, "");
         assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("control character"));
+    }
+
+    #[test]
+    fn sanitize_rejects_control_characters_in_default_shell() {
+        for shell in ["/bin/sh\n", "/bin/sh\t", "/bin/\rsh", "\t\n"] {
+            let mut config = Config {
+                default_shell: shell.to_string(),
+                ..Config::default()
+            };
+
+            let warnings = config.sanitize();
+
+            assert_eq!(config.default_shell, "", "shell {shell:?} must be cleared");
+            assert_eq!(warnings.len(), 1);
+            assert!(
+                warnings[0].contains("control character"),
+                "unexpected warning: {}",
+                warnings[0]
+            );
+        }
     }
 
     #[test]
@@ -989,7 +1022,8 @@ language = \"en\" # language note
     fn save_preserving_rewrites_invalid_file_from_template() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
-        fs::write(&path, "language = [ this is not toml").expect("write broken config");
+        let broken = "language = [ this is not toml";
+        fs::write(&path, broken).expect("write broken config");
         let config = sample_config();
 
         config
@@ -1000,6 +1034,48 @@ language = \"en\" # language note
         assert!(text.contains("# fram configuration"));
         assert_document_has_values(&text, &config);
         assert!(!dir.path().join("config.toml.tmp").exists());
+        let backup = dir.path().join("config.toml.bak");
+        assert_eq!(
+            fs::read_to_string(&backup).expect("invalid config was backed up"),
+            broken
+        );
+    }
+
+    #[test]
+    fn save_preserving_backs_up_unreadable_non_utf8_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let raw = [0xff, 0xfe, 0x00, 0x80];
+        fs::write(&path, raw).expect("write binary config");
+        let config = sample_config();
+
+        config
+            .save_preserving(&path)
+            .expect("unreadable config is replaced, not fatal");
+
+        let text = fs::read_to_string(&path).expect("read config");
+        assert!(text.contains("# fram configuration"));
+        assert_document_has_values(&text, &config);
+        assert_eq!(
+            fs::read(dir.path().join("config.toml.bak")).expect("backup exists"),
+            raw
+        );
+        assert!(!dir.path().join("config.toml.tmp").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_preserving_writes_private_config_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let config = sample_config();
+
+        config.save_preserving(&path).expect("save config");
+
+        let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

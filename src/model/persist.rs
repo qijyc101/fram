@@ -7,11 +7,12 @@
 //! over the target.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::config::Lang;
 use crate::i18n;
+use crate::paths::{backup_path as shared_backup_path, write_atomic};
 
 use super::ops;
 use super::state::{PersistedState, STATE_SCHEMA_VERSION};
@@ -29,22 +30,7 @@ pub fn state_was_reset(warnings: &[String]) -> bool {
 /// Backup location used when the state file is unreadable, malformed or of an unknown schema:
 /// `<path>.bak` (`state.json.bak`).
 pub fn backup_path(path: &Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|name| name.to_os_string())
-        .unwrap_or_default();
-    name.push(".bak");
-    path.with_file_name(name)
-}
-
-/// Temporary sibling written before the atomic rename (`state.json.tmp`).
-fn tmp_path(path: &Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|name| name.to_os_string())
-        .unwrap_or_default();
-    name.push(".tmp");
-    path.with_file_name(name)
+    shared_backup_path(path)
 }
 
 /// Fresh single-pane state for `fallback_cwd`: one workspace named after the directory.
@@ -61,19 +47,19 @@ fn default_state(fallback_cwd: &Path) -> PersistedState {
 /// Moves an unusable state file aside (best effort). Failures are only logged.
 fn backup_state_file(path: &Path) {
     let backup = backup_path(path);
-    match fs::copy(path, &backup) {
-        Ok(_) => {
-            if let Err(error) = fs::remove_file(path) {
-                tracing::debug!(
-                    path = %path.display(),
-                    error = %error,
-                    "failed to remove backed-up state file"
-                );
+    match fs::rename(path, &backup) {
+        Ok(()) => {}
+        Err(rename_error) => match fs::copy(path, &backup) {
+            Ok(_) => {
+                if let Err(error) = fs::remove_file(path) {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %error,
+                        "failed to remove backed-up state file"
+                    );
+                }
             }
-        }
-        Err(copy_error) => match fs::rename(path, &backup) {
-            Ok(()) => {}
-            Err(rename_error) => tracing::debug!(
+            Err(copy_error) => tracing::debug!(
                 path = %path.display(),
                 backup = %backup.display(),
                 error = %copy_error,
@@ -180,35 +166,8 @@ pub fn save_atomic(path: &Path, state: &PersistedState) -> Result<(), String> {
         serde_json::to_vec_pretty(state).map_err(|e| format!("failed to serialize state: {e}"))?;
     rendered.push(b'\n');
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && let Err(error) = fs::create_dir_all(parent)
-    {
-        tracing::debug!(
-            dir = %parent.display(),
-            error = %error,
-            "failed to create state directory"
-        );
-    }
-
-    let tmp = tmp_path(path);
-    let result = (|| -> io::Result<()> {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(&rendered)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)
-    })();
-
-    if let Err(error) = result {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "failed to write state file {}: {error}",
-            path.display()
-        ));
-    }
-
-    Ok(())
+    write_atomic(path, &rendered)
+        .map_err(|error| format!("failed to write state file {}: {error}", path.display()))
 }
 
 #[cfg(test)]
@@ -216,6 +175,7 @@ mod tests {
     use super::*;
     use crate::model::ops;
     use crate::model::{Axis, STATE_SCHEMA_VERSION, SplitNode};
+    use crate::paths::tmp_path;
 
     fn tmp_dir() -> tempfile::TempDir {
         tempfile::tempdir().expect("tempdir")
@@ -276,6 +236,37 @@ mod tests {
         let (loaded, warnings) = load_or_default(&path, PathBuf::from("/fallback"));
         assert!(warnings.is_empty());
         assert_eq!(loaded, state);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_atomic_writes_private_state_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_dir();
+        let path = dir.path().join("state.json");
+
+        save_atomic(&path, &sample_state()).expect("save state");
+
+        let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn backup_state_file_renames_over_previous_backup() {
+        let dir = tmp_dir();
+        let path = dir.path().join("state.json");
+        let backup = backup_path(&path);
+        fs::write(&backup, "older backup").expect("write old backup");
+        fs::write(&path, "new broken state").expect("write state");
+
+        backup_state_file(&path);
+
+        assert_eq!(
+            fs::read_to_string(&backup).expect("read backup"),
+            "new broken state"
+        );
+        assert!(!path.exists());
     }
 
     #[test]

@@ -89,7 +89,8 @@ on every OS.
   presses, focus changes and terminal output). Static styles never blink or trigger blink
   redraws. The same configured cursor style is drawn in every dialog text input (settings text
   fields, rename and new-workspace fields, including placeholders). OSC title and OSC 7 cwd
-  tracking, synchronized updates (DEC 2026), focus events.
+  tracking, synchronized updates (DEC 2026), focus events. Attached client screen dimensions are
+  clamped to at most 1024 columns × 512 rows.
 * **Mouse-first terminal handling** — generated mouse events are forwarded to applications that
   enable mouse reporting (`DECSET 1000`/`1002`/`1003`, with SGR `1006`, UTF-8 `1005` or
   legacy X10 encoding), with an **Alt override** that always keeps mouse input local; wheel
@@ -128,10 +129,10 @@ on every OS.
   background and an accent-colored right border column including the right corners; an info,
   warning or error message is colored from the derived text/accent tokens. Clicking a toast
   dismisses it; toasts that cannot fit a 3-row box on a short screen are not shown.
-* **Persistence & recovery** — debounced atomic `state.json`; detaching or losing the client
-  keeps the server and shells alive; after a crash or reboot the layout, floating geometry,
-  z-order, titles, active workspace/tab/pane and pane working directories are restored with
-  fresh shells.
+* **Persistence & recovery** — debounced atomic `state.json` (a failed debounced write stays
+  dirty and is retried after 5 seconds); detaching or losing the client keeps the server and
+  shells alive; after a crash or reboot the layout, floating geometry, z-order, titles, active
+  workspace/tab/pane and pane working directories are restored with fresh shells.
 * **Contextual hint bar** — a one-row bar at the bottom of the screen shows localized shortcut
   hints for the current context (focused pane, sidebar, tab bar, workspace or menu); shortcut
   key chords use the base text color while descriptive labels and separators use dim text
@@ -162,6 +163,7 @@ All milestones **M0–M4** are implemented:
 | **UI/UX polish 3** | Body-only top/bottom dialog padding (blank row after the last body row before the footer separator, footer = separator + buttons + border), focus-aware lighter pane border hover (active accent lightened, inactive configured border lightened, never accent), six static/blinking cursor styles applied to panes and every dialog text input with shape previews in the cursor select, tab title always followed by space + `─` + close, neutral add-tab button (accent on hover), cursor previews in the cursor dropdown, and configurable rounded/square border corners across every boxed surface. |
 | **UI/UX polish 4** | Smart floating-pane docking based on drag direction and the pane's outer edge proximity to the workspace boundary (no more pointer-in-edge-band accidental top docking), plus a live empty dashed-frame docking preview showing the exact destination rectangle until release. |
 | **UI/UX polish 5** | Live docking preview now also reflows existing tiled panes to their exact final post-dock geometry alongside the dashed frame for the incoming pane; optional `floating_width`/`floating_height` config sets standard sizes for new/made-floating panes and title-drag detaches so full-width/full-height panes shrink and can be moved freely (omitted/`0` keeps prior behavior), and both fields are editable in the settings screen's Layout group (empty/`0` disables). |
+| **Audit & hardening** | Bounded transport and runtime queues (64 KiB handshake, 1 MiB client frames, 32 MiB server frames, 64 connections, bounded pane/client event and PTY input queues), private `0700`/`0600` config/state/socket/lock permissions, Unix `fram.lock` instance lock with safe stale-socket cleanup (never removing non-sockets, symlinks or foreign sockets), config and state backups (`config.toml.bak`, atomic `state.json.bak`), 5 s retry of failed debounced state saves, screen-size clamping to 1024×512, the documented 8-cell minimum sidebar width, fresh tiled pane repair for floating-only malformed tabs, localized configuration-warning toasts, and range errors for overflowing settings numbers. |
 
 ## Requirements
 
@@ -402,6 +404,10 @@ blank row on tall screens):
 | Appearance | Cursor style | `block` | Block / Block (blinking) / Underline / Underline (blinking) / Beam / Beam (blinking) |
 | Appearance | Border style | `rounded` | Rounded / Square (corners of all panes, dialogs, menus, dropdowns, toasts and tabs) |
 
+Numeric fields accept only integers in their listed range: out-of-range or overflowing values
+(for example `65536`, above the `u16` maximum) show a localized range error with the allowed
+bounds, while non-numeric, negative or fractional input shows a number error.
+
 Single-choice fields (language, on close, show paths, the three base colors, cursor style,
 border style) are rendered as a closed select box `[ value ▾ ]`. The three color fields
 additionally show a true-color square swatch (`■`) before the color name — `[ ■ Cyan ▾ ]` —
@@ -474,13 +480,15 @@ pointer (hover is client-local and never changes server state).
 
 `config.toml` is optional; every key is optional and missing keys use the defaults. The settings
 screen edits the interactive UI keys and writes the file atomically (temp file in the same
-directory, sync,
-rename) while preserving comments (header, inline, trailing), key order and unknown keys. Keys
-missing from an existing file are appended; a missing or syntactically invalid file is
-created/replaced from the built-in commented template. Invalid values are sanitized (clamped
-numbers, invalid colors/chords reset to defaults; a shell containing NUL resets to the platform
-default) with warnings logged and shown in the session view's configuration warning. Configuration
-is read by the server at start; changes from the settings screen are applied live and persisted.
+directory, sync, rename) while preserving comments (header, inline, trailing), key order and
+unknown keys. Keys missing from an existing file are appended; a missing or syntactically invalid
+file is created/replaced from the built-in commented template, and an unreadable or invalid
+existing file is first backed up best-effort to `config.toml.bak`. Invalid values are sanitized
+(clamped numbers, invalid colors/chords reset to defaults; a shell containing any control
+character resets to the platform default) with warnings logged, shown in the session view's
+configuration warning and surfaced once per distinct warning as a localized warning toast.
+Configuration is read by the server at start; changes from the settings screen are applied live
+and persisted.
 The optional standard floating-pane size keys (`floating_width`/`floating_height`) are editable
 in the settings screen's Layout group as well as directly in `config.toml`. An empty field shows
 a dim localized placeholder (`off` / `выкл`) and, like `0`, disables that axis; the settings
@@ -586,23 +594,28 @@ No `~/Library/Application Support`, no `%APPDATA%`.
 
 | Path | Purpose |
 | --- | --- |
-| `~/.config/fram/config.toml` | configuration (optional; atomic, comment-preserving saves from the settings screen) |
-| `~/.config/fram/state.json` | persisted layout, panes, floating geometry/z-order, sidebar collapsed flag and active workspace/tab/pane (atomic, debounced writes) |
-| `~/.config/fram/state.json.bak` | previous `state.json` moved aside when it was corrupt, unreadable or had an unsupported schema version |
+| `~/.config/fram/config.toml` | configuration (optional; atomic, comment-preserving saves from the settings screen; mode `0600` on Unix) |
+| `~/.config/fram/config.toml.bak` | previous unusable `config.toml` (invalid TOML or unreadable) moved aside before rewriting from the template |
+| `~/.config/fram/state.json` | persisted layout, panes, floating geometry/z-order, sidebar collapsed flag and active workspace/tab/pane (atomic, debounced writes; mode `0600` on Unix) |
+| `~/.config/fram/state.json.bak` | previous `state.json` moved aside (atomic rename where possible) when it was corrupt, unreadable or had an unsupported schema version |
 | `~/.config/fram/logs/fram-server.log` | server log (`tracing`) |
 | `~/.config/fram/logs/fram-client.log` | client log (`tracing`) |
 | `~/.config/fram/fram.sock` | Unix socket (macOS), mode `0600` |
+| `~/.config/fram/fram.lock` | Unix instance lock file, mode `0600` (exclusive `flock` held while a server runs) |
 | `\\.\pipe\fram-<user>` | named pipe (Windows) |
 
-The config directory is created with mode `0700` on Unix. Environment variables:
+On Unix the config directory and `logs/` directory are restricted to mode `0700` on every start
+(including pre-existing directories), and files fram writes (`config.toml`, `state.json`,
+`fram.lock`, `fram.sock`) use mode `0600`. Environment variables:
 
 * `FRAM_CONFIG_DIR` — overrides the config directory (used by tests and portable setups);
 * `FRAM_LOG` — tracing filter for both logs (e.g. `FRAM_LOG=debug`), default `info`.
 
-One server runs per user: on Unix the socket file plus a liveness probe is the lock (a stale
-socket left by a crashed server is removed automatically); on Windows the mutex
-`Local\fram-server-<user>` is the lock. A second `fram __server` exits quietly; a second attached
-client is rejected with a localized `AlreadyAttached` fatal error.
+One server runs per user: on Unix the server holds an exclusive `flock` on `fram.lock` for its
+lifetime, then probes the socket; only a stale socket owned by the current user is removed (a
+regular file, symlink or foreign-owned socket at the socket path is refused and left untouched).
+On Windows the mutex `Local\fram-server-<user>` is the lock. A second `fram __server` exits
+quietly; a second attached client is rejected with a localized `AlreadyAttached` fatal error.
 
 ## Persistence and recovery
 
@@ -613,7 +626,8 @@ workspace-relative `x`/`y`/`w`/`h`, stacking `z`), sidebar collapsed flag, activ
 active tab and active pane.
 Every mutation marks the state dirty and schedules an atomic write (temp file in the same
 directory, sync, rename) after a ~500 ms debounce. Detach and shutdown flush pending state
-immediately; a clean shutdown writes it before terminating the shells.
+immediately; a clean shutdown writes it before terminating the shells. A failed debounced write
+keeps the state dirty, logs and toasts the error, and retries after 5 seconds.
 
 Two levels of survival:
 
@@ -630,12 +644,14 @@ Two levels of survival:
    saved state; the old processes are naturally gone.
 
 Corrupt, unreadable or outdated state never crashes the server: invalid JSON, a read error or an
-unsupported `schema_version` moves the file aside to `state.json.bak`, starts a clean default
-single-workspace state, logs a warning and shows a localized warning toast on attach. Repairable
-invariant violations (duplicate/out-of-range ids, invalid active selections, missing pane
-references, empty split nodes, out-of-range floating geometry or z-order, empty workspace list)
-are repaired in place, logged and reported with a localized warning toast, and the repaired
-state is persisted again (no backup is made for repairable states).
+unsupported `schema_version` moves the file aside to `state.json.bak` (atomic rename where
+possible), starts a clean default single-workspace state, logs a warning and shows a localized
+warning toast on attach. Repairable invariant violations (duplicate/out-of-range ids, invalid
+active selections, missing pane references, empty split nodes, tabs with no tiled pane (a fresh
+tiled pane is added while floating panes, metadata, focus and z-order are preserved),
+out-of-range floating geometry or z-order, empty workspace list) are repaired in place, logged
+and reported with a localized warning toast, and the repaired state is persisted again (no
+backup is made for repairable states).
 
 ### Working-directory tracking (OSC 7)
 
@@ -684,12 +700,12 @@ in `src/platform/` differ:
 | Concern | macOS (`platform::unix`) | Windows (`platform::windows`) |
 | --- | --- | --- |
 | Spawn detached server | `fork` + `setsid` via `pre_exec`, then exec the current binary with `__server` | `CreateProcess` with `DETACHED_PROCESS \| CREATE_NEW_PROCESS_GROUP \| CREATE_NO_WINDOW` |
-| Local socket | Unix domain socket `~/.config/fram/fram.sock`, mode `0600`; stale-socket probe + removal | Named pipe `\\.\pipe\fram-<user>`; session-local mutex `Local\fram-server-<user>` as single-instance lock |
+| Local socket | Unix domain socket `~/.config/fram/fram.sock`, mode `0600`; exclusive `flock` on `fram.lock` as single-instance lock + stale user-owned socket probe/removal (non-sockets, symlinks and foreign sockets refused) | Named pipe `\\.\pipe\fram-<user>`; session-local mutex `Local\fram-server-<user>` as single-instance lock |
 | PTY and default shell | `portable-pty` fork/exec in a new session; shell from `$SHELL` or `/bin/zsh` | `portable-pty` ConPTY; `pwsh.exe` if found in `PATH`, else `powershell.exe` (both `-NoLogo`), else `cmd.exe` |
 | Resize | PTY resize delivers SIGWINCH; emulator grid resized | ConPTY re-resize; emulator grid resized |
 | Terminate pane | `SIGHUP` to the pane's process group + child killer; wait for exit with timeout | child/ConPTY killer; wait for exit with timeout |
 | Home directory | `$HOME` | `%USERPROFILE%` |
-| Permissions | config dir `0700`, socket `0600` | per-user profile and pipe namespace are already user-scoped |
+| Permissions | config/logs dirs `0700` (also when pre-existing), config/state/lock/socket files `0600` | per-user profile and pipe namespace are already user-scoped |
 
 ## Platform differences and limitations
 
@@ -723,8 +739,13 @@ in `src/platform/` differ:
 * **Linux is not a supported target.** No status bar, user-installable theme packs, plugins,
   WASM, web client, network/remote sessions, built-in editor, agent detection, or languages other
   than English and Russian.
-* **Config `default_shell`** is a program path/name only; extra arguments are not supported.
-  A pane's explicit `argv` (persisted state) is run as-is.
+* **Config `default_shell`** is a program path/name only; extra arguments are not supported and
+  any control character makes the value reset to the platform default. A pane's explicit `argv`
+  (persisted state) is run as-is.
+* **Protocol and screen limits**: NDJSON frames are capped at 64 KiB for the client `Hello`,
+  1 MiB for later client → server frames and 32 MiB for server → client frames; oversized frames
+  are rejected before buffering, and at most 64 connections are served concurrently. Client
+  screen dimensions are clamped to at most 1024 columns × 512 rows.
 * **CLI output** (`fram ls`, errors before the TUI starts) is English; all TUI strings are
   localized.
 
@@ -788,8 +809,12 @@ Tests:
   last-tab and last-tiled-pane guards (close/floating/drag-detach rejection), scrollback wheel,
   selection highlight/replace/clear on typing, mouse reporting passthrough + Alt override,
   alternate-screen wheel arrows, bracketed-paste mode reporting, focus-gated inactive clicks,
-  title-text-only drag detach and non-title lower-border adjacent-divider resizing, and ignored
-  OSC 52 stores. Clipboard/paste features are intentionally absent.
+  title-text-only drag detach and non-title lower-border adjacent-divider resizing, extreme
+  screen-size clamping and attach recovery, and ignored OSC 52 stores. Clipboard/paste features
+  are intentionally absent.
+* **Socket and filesystem security tests** (`tests/net_security.rs`, Unix only) cover the
+  `fram.lock` instance lock, stale-socket cleanup, refusing to remove non-socket, symlink or
+  foreign paths, and `0700`/`0600` directory/file permissions.
 
 ## License
 

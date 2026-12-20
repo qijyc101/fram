@@ -243,6 +243,8 @@ pub struct ClientApp {
     pub blink_visible: bool,
     /// When the blink phase last toggled (or was reset by input).
     blink_last_toggle: Instant,
+    /// Last non-empty `SessionView.config_warning` surfaced as a toast.
+    last_config_warning: Option<String>,
     transport: Box<dyn ClientTransport>,
 }
 
@@ -268,7 +270,7 @@ impl ClientApp {
         });
         let theme = Theme::from_config(&view.config);
         let prefix = PrefixMachine::new(prefix_chord.clone());
-        ClientApp {
+        let mut app = ClientApp {
             view,
             viewports,
             prefix,
@@ -286,8 +288,11 @@ impl ClientApp {
             pending_config: None,
             blink_visible: true,
             blink_last_toggle: Instant::now(),
+            last_config_warning: None,
             transport,
-        }
+        };
+        app.surface_config_warning();
+        app
     }
 
     /// Advances the cursor blink timer.
@@ -436,6 +441,7 @@ impl ClientApp {
         self.dialog = None;
         self.pending_config = None;
         self.refresh_config();
+        self.surface_config_warning();
         self.reset_blink();
         self.dirty = true;
     }
@@ -465,6 +471,7 @@ impl ClientApp {
             self.dialog = None;
         }
         self.refresh_config();
+        self.surface_config_warning();
         self.dirty = true;
     }
 
@@ -482,6 +489,33 @@ impl ClientApp {
         };
         self.prefix_chord = chord.clone();
         self.prefix.set_prefix(chord);
+    }
+
+    /// Shows the server's configuration warning as a warning toast once per distinct value.
+    ///
+    /// Repeating a view with the same warning does not duplicate the toast; clearing the warning
+    /// (or replacing it with a blank value) allows an identical warning to be shown again later.
+    fn surface_config_warning(&mut self) {
+        let warning = self
+            .view
+            .config_warning
+            .as_deref()
+            .filter(|warning| !warning.trim().is_empty())
+            .map(str::to_string);
+        if warning.as_deref() == self.last_config_warning.as_deref() {
+            return;
+        }
+        let Some(warning) = warning else {
+            self.last_config_warning = None;
+            return;
+        };
+        let lang = self.view.config.language;
+        let message = format!("{}: {}", i18n::t(lang, "toast.config_warning"), warning);
+        self.last_config_warning = Some(warning);
+        self.push_toast(Toast {
+            level: ToastLevel::Warn,
+            message,
+        });
     }
 
     fn apply_delta(&mut self, delta: PaneDelta) {
@@ -1964,6 +1998,97 @@ mod tests {
         assert!(app.viewports.is_empty());
         assert_eq!(app.prefix_chord, parse_chord("C-a").expect("chord"));
         assert_eq!(app.prefix.prefix(), &parse_chord("C-a").expect("chord"));
+    }
+
+    #[test]
+    fn config_warning_is_surfaced_once_per_distinct_warning() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        assert!(app.toasts.is_empty());
+
+        let mut view = session_view("C-b", TEST_SIZE);
+        view.config_warning = Some("min pane width raised".to_string());
+        app.handle_server(ServerMsg::View(Box::new(view.clone())));
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].toast.level, ToastLevel::Warn);
+        assert_eq!(
+            app.toasts[0].toast.message,
+            format!(
+                "{}: min pane width raised",
+                i18n::t(Lang::En, "toast.config_warning")
+            )
+        );
+
+        // Repeating the same warning does not duplicate the toast.
+        app.handle_server(ServerMsg::View(Box::new(view.clone())));
+        assert_eq!(app.toasts.len(), 1);
+
+        // A changed warning is surfaced as a new toast.
+        view.config_warning = Some("sidebar clamped".to_string());
+        app.handle_server(ServerMsg::View(Box::new(view.clone())));
+        assert_eq!(app.toasts.len(), 2);
+        assert_eq!(app.toasts[1].toast.level, ToastLevel::Warn);
+        assert_eq!(
+            app.toasts[1].toast.message,
+            format!(
+                "{}: sidebar clamped",
+                i18n::t(Lang::En, "toast.config_warning")
+            )
+        );
+
+        // Clearing the warning allows a later identical warning to be shown again.
+        view.config_warning = None;
+        app.handle_server(ServerMsg::View(Box::new(view.clone())));
+        assert_eq!(app.toasts.len(), 2);
+        view.config_warning = Some("sidebar clamped".to_string());
+        app.handle_server(ServerMsg::View(Box::new(view.clone())));
+        assert_eq!(app.toasts.len(), 3);
+
+        // Blank warnings behave like absent ones and do not toast.
+        view.config_warning = Some("   ".to_string());
+        app.handle_server(ServerMsg::View(Box::new(view)));
+        assert_eq!(app.toasts.len(), 3);
+    }
+
+    #[test]
+    fn snapshot_config_warning_pushes_warn_toast_in_view_language() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let mut view = session_view_with("C-b", TEST_SIZE, Lang::Ru);
+        view.config_warning = Some("invalid setting removed".to_string());
+        let snapshot = crate::protocol::Snapshot {
+            view,
+            panes: Vec::new(),
+        };
+        app.handle_server(ServerMsg::Snapshot(Box::new(snapshot)));
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].toast.level, ToastLevel::Warn);
+        assert_eq!(
+            app.toasts[0].toast.message,
+            format!(
+                "{}: invalid setting removed",
+                i18n::t(Lang::Ru, "toast.config_warning")
+            )
+        );
+    }
+
+    #[test]
+    fn initial_view_config_warning_is_surfaced_on_construction() {
+        let transport = RecordingTransport::default();
+        let mut view = session_view("C-b", TEST_SIZE);
+        view.config_warning = Some("fixed on startup".to_string());
+        let content = view.layout.panes[0].content;
+        let delta = full_delta(3, 1, content.w, content.h, &["h", "i"]);
+        let app = ClientApp::new(view, vec![delta], Box::new(transport.clone()), TEST_SIZE);
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].toast.level, ToastLevel::Warn);
+        assert_eq!(
+            app.toasts[0].toast.message,
+            format!(
+                "{}: fixed on startup",
+                i18n::t(Lang::En, "toast.config_warning")
+            )
+        );
     }
 
     #[test]

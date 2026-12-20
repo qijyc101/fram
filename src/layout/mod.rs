@@ -14,7 +14,7 @@ pub mod split;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::config::{Config, SIDEBAR_WIDTH_RANGE};
 use crate::i18n;
 use crate::model::state::Axis;
 use crate::model::view::{pane_title_custom, tab_custom_title};
@@ -32,16 +32,18 @@ pub use split::{find_neighbor, ratio_from_pointer, split_tree_insert_at_edge};
 
 /// Screens narrower than this hide the workspaces sidebar entirely.
 pub const SIDEBAR_MIN_COLS: u16 = 40;
-/// Minimum visible width of the sidebar when it is shown.
-pub const SIDEBAR_MIN_WIDTH: u16 = 12;
-/// Maximum width of the sidebar.
-pub const SIDEBAR_MAX_WIDTH: u16 = 80;
+/// Minimum visible width of the sidebar when it is shown; matches the config range.
+pub const SIDEBAR_MIN_WIDTH: u16 = SIDEBAR_WIDTH_RANGE.0;
+/// Maximum width of the sidebar; matches the config range.
+pub const SIDEBAR_MAX_WIDTH: u16 = SIDEBAR_WIDTH_RANGE.1;
 /// Dragging the sidebar border to at most this width collapses the sidebar.
 pub const SIDEBAR_COLLAPSE_COL: u16 = 4;
 /// Width of the expand-sidebar arrow shown on the tab bar when the sidebar is collapsed.
 pub const SIDEBAR_TOGGLE_WIDTH: u16 = 3;
 /// Thickness of the application-owned pane border in cells.
 pub const BORDER: u16 = 1;
+/// Frame cells contributed by the borders on both sides of a pane along one axis.
+pub const BORDER_TOTAL: u16 = 2 * BORDER;
 /// Height of the bordered tab bar (tabs are 2-row outlined widgets).
 pub const TAB_BAR_HEIGHT: u16 = 2;
 /// Minimum width of a tab title slot: tabs size to their title content, so a non-empty title
@@ -193,8 +195,8 @@ pub fn compute_layout(
         && !workspace.is_empty()
     {
         let min_outer = (
-            config.min_pane_width.saturating_add(2 * BORDER),
-            config.min_pane_height.saturating_add(2 * BORDER),
+            config.min_pane_width.saturating_add(BORDER_TOTAL),
+            config.min_pane_height.saturating_add(BORDER_TOTAL),
         );
         compute_tiled(
             &tab.root,
@@ -609,11 +611,11 @@ fn compute_floating(
 }
 
 /// Clicks on the right side of a floating top border are reserved as a resize corner.
-pub const FLOAT_BUTTON_W: u16 = 3;
+pub const FLOAT_BUTTON_W: u16 = floating::BUTTON_WIDTH;
 /// Minimum floating outer width that fits the close button, corner and a title cell.
-pub const FLOAT_BUTTONS_MIN_WIDTH: u16 = 6;
+pub const FLOAT_BUTTONS_MIN_WIDTH: u16 = floating::BUTTONS_MIN_WIDTH;
 /// Minimum floating outer height that fits a title-bar button row plus content/ring.
-pub const FLOAT_BUTTONS_MIN_HEIGHT: u16 = 2;
+pub const FLOAT_BUTTONS_MIN_HEIGHT: u16 = floating::BUTTONS_MIN_HEIGHT;
 
 /// Close button rectangle on a floating pane's top border (`[×]`), or `None` when the pane is
 /// too small to show it. The rightmost corner cell stays free for resizing.
@@ -622,8 +624,10 @@ pub fn floating_buttons(outer: Rect) -> Option<FloatingButtons> {
         return None;
     }
     let right = outer.right();
-    let min_x = outer.x.saturating_add(1);
-    let close_x = right.saturating_sub(4).max(min_x);
+    let min_x = outer.x.saturating_add(floating::CORNER_WIDTH);
+    let close_x = right
+        .saturating_sub(FLOAT_BUTTON_W.saturating_add(floating::CORNER_WIDTH))
+        .max(min_x);
     Some(FloatingButtons {
         close: Rect::new(close_x, outer.y, FLOAT_BUTTON_W, 1),
     })
@@ -726,6 +730,34 @@ mod tests {
         config.sidebar_width = 4;
         let clamped = compute_layout(&state, &config, 100, 30);
         assert_eq!(clamped.sidebar.w, SIDEBAR_MIN_WIDTH);
+    }
+
+    #[test]
+    fn sidebar_bounds_match_config_range_and_small_widths_are_honored() {
+        let (range_min, range_max) = crate::config::SIDEBAR_WIDTH_RANGE;
+        assert_eq!(SIDEBAR_MIN_WIDTH, range_min);
+        assert_eq!(SIDEBAR_MAX_WIDTH, range_max);
+        assert_eq!(SIDEBAR_MIN_WIDTH, 8);
+        assert_eq!(SIDEBAR_MAX_WIDTH, 80);
+
+        let state = test_state();
+        let mut config = test_config();
+        // Widths 8..=11 used to be raised to 12; they are valid config values and must be kept.
+        for width in [8, 9, 10, 11] {
+            config.sidebar_width = width;
+            let layout = compute_layout(&state, &config, 80, 24);
+            assert_eq!(layout.sidebar.w, width, "sidebar_width {width} is honored");
+            assert_eq!(layout.workspace.x, width);
+            assert_eq!(layout.workspace.w, 80 - width);
+        }
+        // Below the config minimum the layout guard still clamps to SIDEBAR_MIN_WIDTH.
+        config.sidebar_width = 0;
+        let layout = compute_layout(&state, &config, 80, 24);
+        assert_eq!(layout.sidebar.w, SIDEBAR_MIN_WIDTH);
+        // On the narrowest screen showing a sidebar, cols / 2 still leaves room for it.
+        config.sidebar_width = SIDEBAR_MAX_WIDTH;
+        let layout = compute_layout(&state, &config, SIDEBAR_MIN_COLS, 24);
+        assert_eq!(layout.sidebar.w, SIDEBAR_MIN_COLS / 2);
     }
 
     #[test]
@@ -1379,6 +1411,21 @@ mod tests {
     }
 
     #[test]
+    fn floating_button_constants_share_one_source_of_truth() {
+        assert_eq!(FLOAT_BUTTON_W, floating::BUTTON_WIDTH);
+        assert_eq!(FLOAT_BUTTONS_MIN_WIDTH, floating::BUTTONS_MIN_WIDTH);
+        assert_eq!(FLOAT_BUTTONS_MIN_HEIGHT, floating::BUTTONS_MIN_HEIGHT);
+        assert_eq!(FLOAT_BUTTON_W, 3);
+        assert_eq!(FLOAT_BUTTONS_MIN_WIDTH, 6);
+        assert_eq!(FLOAT_BUTTONS_MIN_HEIGHT, 2);
+    }
+
+    #[test]
+    fn border_total_is_twice_the_border() {
+        assert_eq!(BORDER_TOTAL, 2 * BORDER);
+    }
+
+    #[test]
     fn floating_panes_only_belong_to_the_active_tab() {
         let mut state = state_with_tabs(&[None]);
         let other_tab = state
@@ -1505,8 +1552,8 @@ mod tests {
     fn dock_destination_rect_matches_the_real_tiled_outer_rect() {
         let config = test_config();
         let min_outer = (
-            config.min_pane_width.saturating_add(2 * BORDER),
-            config.min_pane_height.saturating_add(2 * BORDER),
+            config.min_pane_width.saturating_add(BORDER_TOTAL),
+            config.min_pane_height.saturating_add(BORDER_TOTAL),
         );
         for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
             let mut state = test_state();

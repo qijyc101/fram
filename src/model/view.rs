@@ -3,7 +3,7 @@
 use crate::config::Lang;
 use crate::i18n;
 use crate::model::ids::{PaneId, TabId, WorkspaceId};
-use crate::model::state::{Pane, PersistedState, Tab, Workspace};
+use crate::model::state::{Pane, PersistedState, SplitNode, Tab, Workspace};
 
 /// The display name of a workspace (never empty for well-formed state).
 pub fn workspace_name(ws: &Workspace) -> &str {
@@ -48,9 +48,20 @@ pub fn pane_display_title(
     }
 }
 
+/// Returns `true` if `node` holds a leaf for `pane`.
+fn tree_contains_pane(node: &SplitNode, pane: PaneId) -> bool {
+    match node {
+        SplitNode::Empty => false,
+        SplitNode::Leaf { pane: leaf } => *leaf == pane,
+        SplitNode::Split { first, second, .. } => {
+            tree_contains_pane(first, pane) || tree_contains_pane(second, pane)
+        }
+    }
+}
+
 /// Returns `true` if `pane` belongs to `tab` (tiled, floating or in its pane map).
 pub fn tab_contains_pane(tab: &Tab, pane: PaneId) -> bool {
-    tab.panes.contains_key(&pane) || tab.pane_ids().contains(&pane)
+    tab.panes.contains_key(&pane) || tab.is_floating(pane) || tree_contains_pane(&tab.root, pane)
 }
 
 /// All pane ids of a tab: tiled panes in tree order followed by floating panes.
@@ -75,14 +86,12 @@ pub fn find_tab_mut(ws: &mut Workspace, tab: TabId) -> Option<&mut Tab> {
 
 /// Locates the tab owning `pane` across all workspaces: `(workspace id, tab id)`.
 pub fn pane_owner(state: &PersistedState, pane: PaneId) -> Option<(WorkspaceId, TabId)> {
-    for ws in &state.workspaces {
-        for tab in &ws.tabs {
-            if tab_contains_pane(tab, pane) {
-                return Some((ws.id, tab.id));
-            }
-        }
-    }
-    None
+    state.workspaces.iter().find_map(|ws| {
+        ws.tabs
+            .iter()
+            .find(|tab| tab_contains_pane(tab, pane))
+            .map(|tab| (ws.id, tab.id))
+    })
 }
 
 #[cfg(test)]
@@ -129,5 +138,111 @@ mod tests {
         assert_eq!(pane_title_custom(pane), Some("editor"));
         pane.title = Some(String::new());
         assert_eq!(pane_title_custom(pane), None);
+    }
+
+    #[test]
+    fn pane_owner_covers_tiled_floating_and_metadata_only_panes() {
+        let mut state = PersistedState {
+            schema_version: crate::model::STATE_SCHEMA_VERSION,
+            next_id: 1,
+            workspaces: Vec::new(),
+            active_workspace: None,
+            sidebar_collapsed: false,
+        };
+        let first = ops::alloc_id(&mut state);
+        let ws1 = ops::new_workspace(&mut state, "one".to_string(), PathBuf::from("/one"), first);
+        let second = ops::alloc_id(&mut state);
+        let ws2 = ops::new_workspace(&mut state, "two".to_string(), PathBuf::from("/two"), second);
+        let tiled = ops::alloc_id(&mut state);
+        let floating = ops::alloc_id(&mut state);
+        let metadata_only = ops::alloc_id(&mut state);
+        let tab1 = state.workspaces[0].tabs[0].id;
+        let tab2 = state.workspaces[1].tabs[0].id;
+        {
+            let ws = find_workspace_mut(&mut state, ws2).expect("ws2");
+            let tab = find_tab_mut(ws, tab2).expect("tab2");
+            assert!(ops::split_leaf(
+                &mut tab.root,
+                second,
+                crate::model::Axis::Horizontal,
+                tiled,
+                500
+            ));
+            for id in [tiled, floating, metadata_only] {
+                tab.panes.insert(
+                    id,
+                    Pane {
+                        id,
+                        cwd: PathBuf::from("/two"),
+                        argv: Vec::new(),
+                        title: None,
+                    },
+                );
+            }
+            tab.floating.push(crate::model::FloatingPane {
+                pane: floating,
+                x: 1,
+                y: 2,
+                w: 10,
+                h: 5,
+                z: 1,
+            });
+        }
+
+        let ws2_tab = (ws2, tab2);
+        assert_eq!(pane_owner(&state, first), Some((ws1, tab1)));
+        assert_eq!(pane_owner(&state, second), Some(ws2_tab));
+        assert_eq!(pane_owner(&state, tiled), Some(ws2_tab));
+        assert_eq!(pane_owner(&state, floating), Some(ws2_tab));
+        assert_eq!(pane_owner(&state, metadata_only), Some(ws2_tab));
+        assert_eq!(pane_owner(&state, 999), None);
+        assert_eq!(find_workspace(&state, 999), None);
+
+        let mut cloned = state.clone();
+        let tab = find_tab_mut(&mut cloned.workspaces[1], tab2).expect("tab2");
+        assert!(tab_contains_pane(tab, second));
+        assert!(tab_contains_pane(tab, tiled));
+        assert!(tab_contains_pane(tab, floating));
+        assert!(tab_contains_pane(tab, metadata_only));
+        assert!(!tab_contains_pane(tab, first));
+        assert!(!tab_contains_pane(tab, 999));
+        assert_eq!(all_panes(tab), vec![second, tiled, floating]);
+
+        // Moving panes between floating and tiled keeps the same owner.
+        let mut moved = state.clone();
+        {
+            let tab = moved.workspaces[1].tabs.first_mut().expect("tab2");
+            assert!(ops::tile_back(tab, floating));
+            assert!(!tab.is_floating(floating));
+            assert_eq!(all_panes(tab), vec![second, tiled, floating]);
+            assert!(ops::make_floating(tab, tiled, (1, 2, 10, 5)));
+            assert!(tab.is_floating(tiled));
+        }
+        assert_eq!(pane_owner(&moved, floating), Some(ws2_tab));
+        assert_eq!(pane_owner(&moved, tiled), Some(ws2_tab));
+        assert_eq!(pane_owner(&moved, 999), None);
+    }
+
+    #[test]
+    fn pane_display_title_prefers_custom_then_osc_then_default() {
+        let default = i18n::t(Lang::En, "pane.default_title");
+        let exited = i18n::t(Lang::En, "pane.exited");
+        assert_eq!(
+            pane_display_title(Some("  custom  "), Some(" osc "), false, Lang::En),
+            "custom"
+        );
+        assert_eq!(
+            pane_display_title(Some("   "), Some(" osc "), false, Lang::En),
+            "osc"
+        );
+        assert_eq!(pane_display_title(None, None, false, Lang::En), default);
+        assert_eq!(
+            pane_display_title(Some("custom"), Some("osc"), true, Lang::En),
+            format!("custom {exited}")
+        );
+        assert_eq!(
+            pane_display_title(None, Some(" "), true, Lang::En),
+            format!("{default} {exited}")
+        );
     }
 }
