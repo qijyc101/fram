@@ -19,6 +19,7 @@ pub const DEFAULT_ACCENT_COLOR: &str = "cyan";
 pub const MIN_PANE_WIDTH_RANGE: (u16, u16) = (4, 200);
 pub const MIN_PANE_HEIGHT_RANGE: (u16, u16) = (2, 100);
 pub const SIDEBAR_WIDTH_RANGE: (u16, u16) = (8, 80);
+pub const FLOATING_SIZE_RANGE: (u16, u16) = (1, u16::MAX);
 
 pub const DEFAULT_MIN_PANE_WIDTH: u16 = 20;
 pub const DEFAULT_MIN_PANE_HEIGHT: u16 = 5;
@@ -149,6 +150,14 @@ pub struct Config {
     pub min_pane_width: u16,
     pub min_pane_height: u16,
     pub sidebar_width: u16,
+    /// Standard floating pane outer width in cells applied when creating a floating pane or
+    /// detaching a tiled pane; `None` keeps the default/current width.
+    #[serde(default)]
+    pub floating_width: Option<u16>,
+    /// Standard floating pane outer height in cells applied when creating a floating pane or
+    /// detaching a tiled pane; `None` keeps the default/current height.
+    #[serde(default)]
+    pub floating_height: Option<u16>,
     pub show_paths: bool,
     pub text_color: String,
     pub border_color: String,
@@ -167,6 +176,8 @@ impl Default for Config {
             min_pane_width: DEFAULT_MIN_PANE_WIDTH,
             min_pane_height: DEFAULT_MIN_PANE_HEIGHT,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            floating_width: None,
+            floating_height: None,
             show_paths: true,
             text_color: DEFAULT_TEXT_COLOR.to_string(),
             border_color: DEFAULT_BORDER_COLOR.to_string(),
@@ -247,6 +258,9 @@ impl Config {
             SIDEBAR_WIDTH_RANGE,
             &mut warnings,
         );
+        // A zero standard size disables that axis just like omitting the key.
+        self.floating_width = self.floating_width.filter(|width| *width > 0);
+        self.floating_height = self.floating_height.filter(|height| *height > 0);
 
         if parse_chord(&self.prefix).is_none() {
             warnings.push(format!(
@@ -380,6 +394,18 @@ impl Config {
             &mut document,
             "sidebar_width",
             toml_edit::Value::from(i64::from(self.sidebar_width)),
+            &mut deferred_prefix,
+        );
+        set_document_value(
+            &mut document,
+            "floating_width",
+            toml_edit::Value::from(i64::from(self.floating_width.unwrap_or(0))),
+            &mut deferred_prefix,
+        );
+        set_document_value(
+            &mut document,
+            "floating_height",
+            toml_edit::Value::from(i64::from(self.floating_height.unwrap_or(0))),
             &mut deferred_prefix,
         );
         set_document_value(
@@ -585,6 +611,12 @@ pub const CONFIG_TEMPLATE: &str = r##"# fram configuration
 # Width of the workspaces sidebar (in cells).
 # sidebar_width = 24
 
+# Standard floating pane size (in cells) used when creating new floating panes and when a
+# tiled pane is detached into floating by dragging its title bar. Each axis is optional and
+# clamped to the minimum pane size and workspace; omit/comment out or set to 0 to disable.
+# floating_width = 60
+# floating_height = 20
+
 # Show workspace paths in the sidebar.
 # show_paths = true
 
@@ -619,6 +651,8 @@ mod tests {
         assert_eq!(config.min_pane_width, 20);
         assert_eq!(config.min_pane_height, 5);
         assert_eq!(config.sidebar_width, 24);
+        assert_eq!(config.floating_width, None);
+        assert_eq!(config.floating_height, None);
         assert!(config.show_paths);
         assert_eq!(config.text_color, "white");
         assert_eq!(config.border_color, "gray");
@@ -802,6 +836,8 @@ mod tests {
             "min_pane_width",
             "min_pane_height",
             "sidebar_width",
+            "floating_width",
+            "floating_height",
             "show_paths",
             "text_color",
             "border_color",
@@ -833,6 +869,8 @@ mod tests {
             min_pane_width: 26,
             min_pane_height: 7,
             sidebar_width: 32,
+            floating_width: Some(60),
+            floating_height: Some(20),
             show_paths: false,
             text_color: "#ff8800".to_string(),
             border_color: "blue".to_string(),
@@ -851,6 +889,8 @@ mod tests {
         assert_eq!(document["min_pane_width"].as_integer(), Some(26));
         assert_eq!(document["min_pane_height"].as_integer(), Some(7));
         assert_eq!(document["sidebar_width"].as_integer(), Some(32));
+        assert_eq!(document["floating_width"].as_integer(), Some(60));
+        assert_eq!(document["floating_height"].as_integer(), Some(20));
         assert_eq!(document["show_paths"].as_bool(), Some(false));
         assert_eq!(document["text_color"].as_str(), Some("#ff8800"));
         assert_eq!(document["border_color"].as_str(), Some("blue"));
@@ -989,6 +1029,44 @@ language = \"en\" # language note
     }
 
     #[test]
+    fn floating_size_keys_are_optional_sanitize_zero_and_roundtrip() {
+        // Missing keys leave both standard sizes disabled.
+        let missing = Config::from_toml_str("language = \"en\"\n").expect("missing keys");
+        assert_eq!(missing.floating_width, None);
+        assert_eq!(missing.floating_height, None);
+
+        // Each axis is independent.
+        let partial = Config::from_toml_str("floating_width = 48\nfloating_height = 0\n")
+            .expect("partial sizes");
+        assert_eq!(partial.floating_width, Some(48));
+        assert_eq!(partial.floating_height, None);
+
+        // Zero disables the axis without a warning; positive values round-trip.
+        let mut zero =
+            Config::from_toml_str("floating_width = 0\nfloating_height = 14\n").expect("zero size");
+        assert!(zero.sanitize().is_empty());
+        assert_eq!(zero.floating_width, None);
+        assert_eq!(zero.floating_height, Some(14));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let config = Config {
+            floating_width: Some(52),
+            floating_height: None,
+            ..Config::default()
+        };
+        config.save_preserving(&path).expect("save");
+        let text = fs::read_to_string(&path).expect("read");
+        let document = parse_document_preserving(&text).expect("saved TOML");
+        assert_eq!(document["floating_width"].as_integer(), Some(52));
+        assert_eq!(document["floating_height"].as_integer(), Some(0));
+        assert_eq!(Config::load(&path), (config, None));
+        // Template documents both keys with a commented example.
+        assert!(CONFIG_TEMPLATE.contains("# floating_width = 60"));
+        assert!(CONFIG_TEMPLATE.contains("# floating_height = 20"));
+    }
+
+    #[test]
     fn cursor_style_accepts_static_legacy_and_blinking_names() {
         let parse = |value: &str| {
             Config::from_toml_str(&format!("cursor_style = {value:?}\n"))
@@ -1038,6 +1116,8 @@ language = \"en\" # language note
             min_pane_width: 30,
             min_pane_height: 8,
             sidebar_width: 32,
+            floating_width: Some(64),
+            floating_height: Some(18),
             show_paths: false,
             text_color: "#ff8800".to_string(),
             border_color: "darkgray".to_string(),

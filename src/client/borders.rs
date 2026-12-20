@@ -33,6 +33,11 @@ pub const SQUARE_GLYPHS: BorderGlyphs = BorderGlyphs {
     vertical: "│",
 };
 
+/// Dashed horizontal edge glyph (`┄`, one cell wide) used by the docking preview outline.
+pub const DASHED_HORIZONTAL: &str = "┄";
+/// Dashed vertical edge glyph (`┆`, one cell wide) used by the docking preview outline.
+pub const DASHED_VERTICAL: &str = "┆";
+
 /// Glyphs for `style`.
 pub const fn glyphs(style: BorderStyle) -> BorderGlyphs {
     match style {

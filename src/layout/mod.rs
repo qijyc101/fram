@@ -18,7 +18,9 @@ use crate::config::Config;
 use crate::i18n;
 use crate::model::state::Axis;
 use crate::model::view::{pane_title_custom, tab_custom_title};
-use crate::model::{FloatingPane, PaneId, PersistedState, SplitNode, Tab, TabId, WorkspaceId};
+use crate::model::{
+    Edge, FloatingPane, PaneId, PersistedState, SplitNode, Tab, TabId, WorkspaceId,
+};
 
 pub use crate::config::DEFAULT_SIDEBAR_WIDTH;
 pub use crate::model::{RATIO_EVEN, RATIO_MAX, RATIO_MIN, SplitPath};
@@ -102,6 +104,19 @@ pub struct DividerLayout {
     pub split_rect: Rect,
 }
 
+/// Transient destination preview shown while dragging a floating pane toward a workspace edge.
+///
+/// `rect` is the destination outer rectangle of the incoming (dragged) pane. `panes` holds the
+/// simulated post-dock layout of the tab's existing tiled panes so the client can reflow them
+/// live, exactly as they will appear after docking; the incoming pane is not included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockPreview {
+    pub edge: Edge,
+    pub rect: Rect,
+    #[serde(default)]
+    pub panes: Vec<PaneLayout>,
+}
+
 /// Geometry snapshot for one screen size; sent to clients inside `SessionView`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LayoutSnapshot {
@@ -121,6 +136,9 @@ pub struct LayoutSnapshot {
     pub sidebar_toggle: Option<Rect>,
     pub panes: Vec<PaneLayout>,
     pub dividers: Vec<DividerLayout>,
+    /// Destination preview for the floating pane currently being docked, if any.
+    #[serde(default)]
+    pub dock_preview: Option<DockPreview>,
 }
 
 /// Computes the layout for a `cols` × `rows` screen.
@@ -202,6 +220,7 @@ pub fn compute_layout(
         sidebar_toggle,
         panes,
         dividers,
+        dock_preview: None,
     }
 }
 
@@ -449,7 +468,7 @@ fn required_along(node: &SplitNode, axis: Axis, min_outer: (u16, u16)) -> u16 {
     }
 }
 
-fn compute_tiled(
+pub(super) fn compute_tiled(
     node: &SplitNode,
     rect: Rect,
     min_outer: (u16, u16),
@@ -552,7 +571,7 @@ fn compute_tiled(
 ///
 /// The size is raised to `min_outer` (capped to the workspace) and limited to the workspace, then
 /// the position is shifted so the whole rect stays inside; the stored values stay untouched.
-fn floating_screen_rect(fp: &FloatingPane, workspace: Rect, min_outer: (u16, u16)) -> Rect {
+pub fn floating_screen_rect(fp: &FloatingPane, workspace: Rect, min_outer: (u16, u16)) -> Rect {
     if workspace.is_empty() {
         return Rect::new(workspace.x, workspace.y, 0, 0);
     }
@@ -1436,5 +1455,82 @@ mod tests {
         // Too narrow or empty labels have no draggable title span.
         assert_eq!(tiled_title_span(Rect::new(0, 0, 3, 2), "Shell"), None);
         assert_eq!(tiled_title_span(outer, ""), None);
+    }
+
+    #[test]
+    fn dock_preview_layout_reflows_existing_panes_and_handles_empty_root() {
+        let ws = Rect::new(0, 0, 80, 24);
+        let min_outer = (22, 7);
+        let root = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 500,
+            first: Box::new(SplitNode::leaf(1)),
+            second: Box::new(SplitNode::leaf(2)),
+        };
+
+        let right =
+            floating::dock_preview_layout(&root, ws, min_outer, Edge::Right).expect("right");
+        // Old root needs 44 columns (two panes at min width 22); new pane gets the remaining 36.
+        assert_eq!(right.rect, Rect::new(44, 0, 36, 24));
+        assert_eq!(right.panes.len(), 2);
+        assert_eq!(right.panes[0].pane, 1);
+        assert_eq!(right.panes[0].outer, Rect::new(0, 0, 22, 24));
+        assert_eq!(right.panes[0].content, Rect::new(1, 1, 20, 22));
+        assert_eq!(right.panes[1].pane, 2);
+        assert_eq!(right.panes[1].outer, Rect::new(22, 0, 22, 24));
+        assert_eq!(right.panes[1].content, Rect::new(23, 1, 20, 22));
+
+        let top = floating::dock_preview_layout(&root, ws, min_outer, Edge::Top).expect("top");
+        assert_eq!(top.rect, Rect::new(0, 0, 80, 12));
+        assert_eq!(top.panes.len(), 2);
+        assert_eq!(top.panes[0].outer, Rect::new(0, 12, 40, 12));
+        assert_eq!(top.panes[0].content, Rect::new(1, 13, 38, 10));
+        assert_eq!(top.panes[1].outer, Rect::new(40, 12, 40, 12));
+        assert_eq!(top.panes[1].content, Rect::new(41, 13, 38, 10));
+
+        // Empty root: no existing panes to reflow, destination is the whole workspace.
+        let empty = floating::dock_preview_layout(&SplitNode::Empty, ws, min_outer, Edge::Left)
+            .expect("empty root");
+        assert_eq!(empty.rect, ws);
+        assert!(empty.panes.is_empty());
+
+        // Empty workspace never previews.
+        assert!(
+            floating::dock_preview_layout(&root, Rect::new(0, 0, 0, 0), min_outer, Edge::Left)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn dock_destination_rect_matches_the_real_tiled_outer_rect() {
+        let config = test_config();
+        let min_outer = (
+            config.min_pane_width.saturating_add(2 * BORDER),
+            config.min_pane_height.saturating_add(2 * BORDER),
+        );
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            let mut state = test_state();
+            let pane = ops::alloc_id(&mut state);
+            add_floating(&mut state, pane, 0, 0, 10, 5, 1);
+            let layout_before = compute_layout(&state, &config, 80, 24);
+            let root_before = state.active_tab().expect("tab").root.clone();
+            let preview = floating::dock_destination_rect(
+                &root_before,
+                layout_before.workspace,
+                min_outer,
+                edge,
+            )
+            .expect("destination rect");
+            let tab = state.active_tab_mut().expect("tab");
+            assert!(ops::tile_back_with(tab, pane, Some(edge), Axis::Horizontal));
+            let layout_after = compute_layout(&state, &config, 80, 24);
+            let docked = layout_after
+                .panes
+                .iter()
+                .find(|pane_layout| pane_layout.pane == pane && !pane_layout.floating)
+                .expect("docked pane");
+            assert_eq!(docked.outer, preview, "edge {edge:?}");
+            assert!(layout_after.dock_preview.is_none());
+        }
     }
 }

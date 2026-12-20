@@ -941,12 +941,17 @@ mod tests {
     fn settings_dialog_groups_fields_semantically_and_stays_compact() {
         let dialog = DialogState::Settings(SettingsForm::from_config(&Config::default()));
         let layout = dialog_layout(&dialog, Lang::En, (80, 24));
-        // Height: 13 fields + 2 group gaps + 2 body vertical padding rows + separator + button
-        // row + 2 borders = 21; with the outside hint row the pair is 22 rows -> y = 1.
-        assert_eq!(layout.rect, Rect::new(8, 1, 64, 21));
-        assert!(
-            layout.rect.height <= 21,
+        // Height: 15 fields + 2 group gaps + 2 body vertical padding rows + separator + button
+        // row + 2 borders = 23; with the outside hint row the pair is 24 rows -> y = 0.
+        assert_eq!(layout.rect, Rect::new(8, 0, 64, 23));
+        assert_eq!(
+            layout.rect.height, 23,
             "settings dialog must stay compact and fit 80x24"
+        );
+        assert_eq!(layout.hint.y, 23, "hint row stays on the 24-row screen");
+        assert!(
+            layout.save.y < layout.rect.bottom(),
+            "buttons stay inside the dialog"
         );
         assert_eq!(
             layout.save.y + 1,
@@ -955,6 +960,7 @@ mod tests {
         );
         let settings = layout.settings.expect("settings layout");
         assert_eq!(settings.rows.len(), FIELD_COUNT);
+        assert_eq!(FIELD_COUNT, 15);
         assert_eq!(
             settings.rows[0].y,
             layout.rect.y + 1 + DIALOG_VPAD,
@@ -965,27 +971,31 @@ mod tests {
             assert_eq!(row.width, layout.rect.width - 2 - 2 * DIALOG_HPAD);
             assert!(row.y > layout.rect.y, "row {index} inside rect");
             assert!(row.y < layout.rect.bottom(), "row {index} inside rect");
+            assert!(row.y < layout.save.y, "row {index} above buttons");
         }
         // Rows inside a group are consecutive; a single blank row separates the three groups.
-        assert_eq!(settings.rows[1].y, settings.rows[0].y + 1);
-        assert_eq!(settings.rows[2].y, settings.rows[1].y + 1);
-        assert_eq!(settings.rows[3].y, settings.rows[2].y + 1);
+        for index in 1..FIELD_COUNT {
+            let expected = if starts_group(index) {
+                settings.rows[index - 1].y + 2
+            } else {
+                settings.rows[index - 1].y + 1
+            };
+            assert_eq!(
+                settings.rows[index].y, expected,
+                "row {index} group spacing"
+            );
+        }
+        assert!(starts_group(4) && starts_group(10), "Layout and Appearance");
         assert_eq!(
             settings.rows[4].y,
             settings.rows[3].y + 2,
             "General | Layout"
         );
-        assert_eq!(settings.rows[5].y, settings.rows[4].y + 1);
-        assert_eq!(settings.rows[6].y, settings.rows[5].y + 1);
-        assert_eq!(settings.rows[7].y, settings.rows[6].y + 1);
         assert_eq!(
-            settings.rows[8].y,
-            settings.rows[7].y + 2,
+            settings.rows[10].y,
+            settings.rows[9].y + 2,
             "Layout | Appearance"
         );
-        assert_eq!(settings.rows[9].y, settings.rows[8].y + 1);
-        assert_eq!(settings.rows[10].y, settings.rows[9].y + 1);
-        assert_eq!(settings.rows[11].y, settings.rows[10].y + 1);
         // One body bottom padding row separates the last group from the footer separator.
         let last_row = settings.rows[FIELD_COUNT - 1];
         assert_eq!(layout.hint.y, layout.rect.bottom());
@@ -999,10 +1009,11 @@ mod tests {
         // Tall screens keep the semantic grouping and compact height.
         let tall = dialog_layout(&dialog, Lang::En, (120, 40));
         assert_eq!(tall.rect.width, SETTINGS_MAX_WIDTH);
-        assert_eq!(tall.rect.height, 21);
+        assert_eq!(tall.rect.height, 23);
         let tall_settings = tall.settings.expect("settings layout");
+        assert_eq!(tall_settings.rows.len(), FIELD_COUNT);
         assert_eq!(tall_settings.rows[4].y, tall_settings.rows[3].y + 2);
-        assert_eq!(tall_settings.rows[8].y, tall_settings.rows[7].y + 2);
+        assert_eq!(tall_settings.rows[10].y, tall_settings.rows[9].y + 2);
         assert_eq!(tall_settings.rows[1].y, tall_settings.rows[0].y + 1);
         for row in &tall_settings.rows {
             assert!(row.x >= tall.rect.x + 2);
@@ -1021,10 +1032,17 @@ mod tests {
             (80, 24),
         );
         let with_error = dialog_layout(&errored, Lang::Ru, (80, 24));
-        assert_eq!(with_error.rect.height, plain.rect.height + 2);
+        // Adding the error row forces the two group gaps to collapse on 80x24, keeping all 15
+        // rows, the error row, footer and outside hint row on screen.
+        assert_eq!(with_error.rect.height, plain.rect.height);
+        assert_eq!(with_error.rect.y, 0);
+        assert_eq!(with_error.hint.y, 23);
         let settings = with_error.settings.expect("settings layout");
         assert!(settings.error.is_some());
         assert_eq!(settings.error, with_error.error);
+        for pair in settings.rows.windows(2) {
+            assert_eq!(pair[1].y, pair[0].y + 1, "group gaps collapse on error");
+        }
         assert_eq!(
             settings.error.expect("error row").y,
             settings.rows[FIELD_COUNT - 1].y + 2
@@ -1042,15 +1060,16 @@ mod tests {
         let short = dialog_layout(
             &DialogState::Settings(SettingsForm::from_config(&Config::default())),
             Lang::En,
-            (80, 17),
+            (80, 20),
         );
-        assert!(short.rect.y + short.rect.height <= 17);
-        assert_eq!(short.rect.height, 17);
+        assert!(short.rect.y + short.rect.height <= 20);
+        assert_eq!(short.rect.height, 19);
+        assert_eq!(short.hint.y, 19);
         let short_settings = short.settings.expect("settings layout");
         assert_eq!(
             short_settings.rows[0].y,
             short.rect.y + 1,
-            "body vertical padding collapsed to 0 on a 17-row screen"
+            "body vertical padding collapsed to 0 on a 20-row screen"
         );
         for pair in short_settings.rows.windows(2) {
             assert_eq!(pair[1].y, pair[0].y + 1, "groups collapse on short screen");
@@ -1060,15 +1079,15 @@ mod tests {
             short_settings.rows[FIELD_COUNT - 1].y + 1,
             "zero body padding puts the separator directly below the last row"
         );
-        assert!(short.hint.y <= 17, "hint row stays within/below the screen");
+        assert!(short.hint.y <= 20, "hint row stays within/below the screen");
 
         // Below the minimum the box clips to the screen without overflowing.
         let clipped = dialog_layout(
             &DialogState::Settings(SettingsForm::from_config(&Config::default())),
             Lang::En,
-            (80, 16),
+            (80, 17),
         );
-        assert_eq!(clipped.rect.height, 16);
+        assert_eq!(clipped.rect.height, 17);
         if let Some(settings) = &clipped.settings {
             for row in &settings.rows {
                 assert!(row.y >= clipped.rect.y && row.y < clipped.rect.bottom());

@@ -21,7 +21,9 @@ use super::dialogs::{
 };
 use super::hints::{Hint, HintContext, hints_for};
 use super::menu::{LABEL_HINT_GAP, MenuEntry, MenuState};
-use super::settings::{SettingsForm, SettingsValue, label_key};
+use super::settings::{
+    FIELD_FLOATING_HEIGHT, FIELD_FLOATING_WIDTH, SettingsForm, SettingsValue, label_key,
+};
 
 /// Returns `true` if `(col, row)` lies inside `rect`.
 pub fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
@@ -688,7 +690,12 @@ fn draw_settings(
         let value_rect = Rect::new(value_x, row.y, value_width, 1);
         match value {
             SettingsValue::Text(input) => {
-                draw_input(buf, value_rect, input, active, theme, "", cursor)
+                let placeholder = if matches!(index, FIELD_FLOATING_WIDTH | FIELD_FLOATING_HEIGHT) {
+                    i18n::t(lang, "settings.floating_unset")
+                } else {
+                    ""
+                };
+                draw_input(buf, value_rect, input, active, theme, placeholder, cursor)
             }
             _ => draw_select_closed(
                 buf,
@@ -1715,6 +1722,136 @@ mod tests {
     }
 
     #[test]
+    fn settings_floating_size_fields_render_placeholders_and_cursor_styles() {
+        let screen = (80, 24);
+        let theme = theme();
+        let form = SettingsForm::from_config(&Config::default());
+        let dialog = DialogState::Settings(form);
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let rows = layout.settings.as_ref().expect("settings").rows.clone();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        for field in [
+            crate::client::settings::FIELD_FLOATING_WIDTH,
+            crate::client::settings::FIELD_FLOATING_HEIGHT,
+        ] {
+            let row = rows[field];
+            let value_x = row.x + SETTINGS_LABEL_WIDTH;
+            let text = row_text(&buf, row.y, 80);
+            assert!(
+                text.contains(i18n::t(Lang::En, "settings.floating_unset")),
+                "floating field {field} placeholder row: {text:?}"
+            );
+            let placeholder_cell = &buf[(value_x + 1, row.y)];
+            assert_eq!(placeholder_cell.symbol(), "o");
+            assert_eq!(placeholder_cell.fg, theme.text_dim);
+            assert_eq!(placeholder_cell.bg, theme.dialog_field_bg);
+            assert!(!placeholder_cell.modifier.contains(Modifier::REVERSED));
+        }
+
+        // Russian UI uses the localized placeholder.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::Ru,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        for field in [
+            crate::client::settings::FIELD_FLOATING_WIDTH,
+            crate::client::settings::FIELD_FLOATING_HEIGHT,
+        ] {
+            let row = row_text(&buf, rows[field].y, 80);
+            assert!(
+                row.contains(i18n::t(Lang::Ru, "settings.floating_unset")),
+                "floating field {field} RU placeholder row: {row:?}"
+            );
+        }
+
+        // The active empty field draws the configured cursor over the placeholder's first cell.
+        for (style, expected_symbol, reversed, underlined) in [
+            (CursorStyle::Block, "o", true, false),
+            (CursorStyle::Underline, "o", false, true),
+            (CursorStyle::Beam, BEAM_CURSOR_GLYPH, false, false),
+        ] {
+            let mut form = SettingsForm::from_config(&Config::default());
+            form.active_field = crate::client::settings::FIELD_FLOATING_WIDTH;
+            let dialog = DialogState::Settings(form);
+            let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+            draw_dialog(
+                &mut buf,
+                &dialog,
+                Lang::En,
+                screen,
+                &theme,
+                None,
+                cursor_render(style, true),
+            );
+            let row = rows[crate::client::settings::FIELD_FLOATING_WIDTH];
+            let cell = &buf[(row.x + SETTINGS_LABEL_WIDTH + 1, row.y)];
+            assert_eq!(cell.symbol(), expected_symbol, "{style:?} symbol");
+            assert_eq!(
+                cell.modifier.contains(Modifier::REVERSED),
+                reversed,
+                "{style:?} reversed"
+            );
+            assert_eq!(
+                cell.modifier.contains(Modifier::UNDERLINED),
+                underlined,
+                "{style:?} underlined"
+            );
+            if style.shape() == crate::config::CursorShape::Beam {
+                assert_eq!(cell.fg, theme.cursor);
+            }
+            // The inactive floating height field keeps the plain dim placeholder.
+            let height_row = rows[crate::client::settings::FIELD_FLOATING_HEIGHT];
+            let height_cell = &buf[(height_row.x + SETTINGS_LABEL_WIDTH + 1, height_row.y)];
+            assert_eq!(height_cell.symbol(), "o");
+            assert!(!height_cell.modifier.contains(Modifier::REVERSED));
+        }
+
+        // Configured values replace the placeholder and show their number.
+        let form = SettingsForm::from_config(&Config {
+            floating_width: Some(60),
+            floating_height: None,
+            ..Config::default()
+        });
+        let dialog = DialogState::Settings(form);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        let width_row = rows[crate::client::settings::FIELD_FLOATING_WIDTH];
+        let width_text = row_text(&buf, width_row.y, 80);
+        assert!(
+            width_text.contains("60"),
+            "configured width row: {width_text:?}"
+        );
+        let height_row = rows[crate::client::settings::FIELD_FLOATING_HEIGHT];
+        assert!(
+            row_text(&buf, height_row.y, 80).contains("off"),
+            "unset height keeps placeholder"
+        );
+    }
+
+    #[test]
     fn settings_dropdown_renders_popup_and_replaces_dialog_hints() {
         let mut form = SettingsForm::from_config(&Config::default());
         assert!(form.open_active_select());
@@ -1726,7 +1863,7 @@ mod tests {
         };
         let popup =
             select_popup_layout(form, &layout, Lang::En, screen).expect("open select popup");
-        assert_eq!(popup.rect, Rect::new(40, 4, 13, 4));
+        assert_eq!(popup.rect, Rect::new(40, 3, 13, 4));
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         let theme = theme();
         draw_dialog(
@@ -1799,9 +1936,9 @@ mod tests {
         };
         let popup = select_popup_layout(form, &layout, Lang::En, screen).expect("open color popup");
         // Width includes the 2 extra cells reserved for each option's color swatch + space.
-        assert_eq!(popup.rect, Rect::new(40, 0, 21, 13));
-        assert_eq!(popup.first_visible, 5);
-        assert_eq!(popup.visible, 11);
+        assert_eq!(popup.rect, Rect::new(40, 0, 21, 14));
+        assert_eq!(popup.first_visible, 4);
+        assert_eq!(popup.visible, 12);
         assert_eq!(popup.option_count, 16);
         assert_eq!(popup.highlighted, 15);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
@@ -1820,21 +1957,18 @@ mod tests {
         assert_eq!(buf[(popup.rect.x, 0)].symbol(), "╭");
         let first = popup.option_rect(0);
         let first_row = row_text(&buf, first.y, popup.rect.x + popup.rect.width);
-        assert!(
-            first_row.contains("Magenta"),
-            "first visible: {first_row:?}"
-        );
+        assert!(first_row.contains("Blue"), "first visible: {first_row:?}");
         assert!(!first_row.contains("Black"), "scrolled out: {first_row:?}");
 
         // Option 14 (current "lightcyan") is visible and checked; option 15 is highlighted.
-        let current = popup.option_rect(9);
+        let current = popup.option_rect(10);
         let current_row = row_text(&buf, current.y, popup.rect.x + popup.rect.width);
         assert!(
             current_row.contains("Light cyan"),
             "current: {current_row:?}"
         );
         assert_eq!(buf[(current.x + 1, current.y)].symbol(), "✓");
-        let highlighted = popup.option_rect(10);
+        let highlighted = popup.option_rect(11);
         let highlighted_row = row_text(&buf, highlighted.y, popup.rect.x + popup.rect.width);
         assert!(
             highlighted_row.contains("White"),
@@ -1867,7 +2001,7 @@ mod tests {
         };
         let popup =
             select_popup_layout(form, &layout, Lang::En, screen).expect("open border popup");
-        assert_eq!(popup.rect, Rect::new(40, 18, 13, 4));
+        assert_eq!(popup.rect, Rect::new(40, 19, 13, 4));
         assert_eq!(
             popup.rect.y,
             layout.settings.as_ref().expect("settings").rows[FIELD_BORDER_STYLE].y + 1
@@ -2768,7 +2902,7 @@ mod tests {
         let popup =
             select_popup_layout(form_ref, &layout, Lang::En, screen).expect("open color popup");
         assert_eq!(popup.rect.width, 21);
-        assert_eq!(popup.first_visible, 6);
+        assert_eq!(popup.first_visible, 5);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         draw_dialog(
             &mut buf,
@@ -2797,11 +2931,11 @@ mod tests {
             assert_eq!(swatch.bg, theme.select_bg);
             assert!(!swatch.modifier.contains(Modifier::BOLD));
         }
-        // First visible option is palette cyan; its label starts after the swatch + space.
+        // First visible option is palette magenta; its label starts after the swatch + space.
         let first = popup.option_rect(0);
         assert_eq!(buf[(first.x + 1, first.y)].symbol(), " ");
-        assert_eq!(buf[(first.x + 5, first.y)].symbol(), "C");
-        assert!(row_text(&buf, first.y, 80).contains("Cyan"));
+        assert_eq!(buf[(first.x + 5, first.y)].symbol(), "M");
+        assert!(row_text(&buf, first.y, 80).contains("Magenta"));
         assert_eq!(buf[(first.x + 5, first.y)].fg, theme.select_fg);
         // The custom option is current (checkmark) and highlighted; label/marker styling still
         // applies while the swatch shows the custom RGB color.

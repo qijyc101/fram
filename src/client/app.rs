@@ -2473,8 +2473,11 @@ mod tests {
         assert_eq!(settings_form(&app).active_field, FIELD_SIDEBAR_WIDTH);
         clear_active_text(&mut app);
         type_text(&mut app, "30");
-        // show_paths: Space opens the list, Down selects "No" and Enter commits.
-        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        // Move past the floating-size inputs to show_paths: Space opens the list, Down selects
+        // "No" and Enter commits.
+        for _ in 0..(FIELD_SHOW_PATHS - FIELD_SIDEBAR_WIDTH) {
+            press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
         assert_eq!(settings_form(&app).active_field, FIELD_SHOW_PATHS);
         press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
@@ -2603,7 +2606,9 @@ mod tests {
 
     #[test]
     fn settings_mouse_click_opens_selects_and_saves() {
-        use crate::client::settings::{FIELD_LANGUAGE, FIELD_SHOW_PATHS, FIELD_SIDEBAR_WIDTH};
+        use crate::client::settings::{
+            FIELD_COUNT, FIELD_LANGUAGE, FIELD_SHOW_PATHS, FIELD_SIDEBAR_WIDTH,
+        };
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
         press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
@@ -2614,7 +2619,7 @@ mod tests {
             .expect("settings layout")
             .rows
             .clone();
-        assert_eq!(rows.len(), 13);
+        assert_eq!(rows.len(), FIELD_COUNT);
 
         // Click the language row: it becomes active and opens its dropdown; click the second
         // option (Русский) in the popup to commit it.
@@ -2759,6 +2764,159 @@ mod tests {
         assert!(app.dialog.is_none());
         assert!(app.pending_config.is_none());
         assert_eq!(transport.sent.borrow().len(), sent_before);
+    }
+
+    #[test]
+    fn settings_floating_size_fields_edit_clear_focus_and_save() {
+        use crate::client::settings::{
+            FIELD_FLOATING_HEIGHT, FIELD_FLOATING_WIDTH, FIELD_SHOW_PATHS,
+        };
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.view.config.floating_width = Some(60);
+        app.view.config.floating_height = Some(22);
+        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        let form = settings_form(&app);
+        assert_eq!(form.text(FIELD_FLOATING_WIDTH).expect("width").value, "60");
+        assert_eq!(
+            form.text(FIELD_FLOATING_HEIGHT).expect("height").value,
+            "22"
+        );
+        assert_eq!(settings_form(&app).active_field, 0);
+
+        // Click the floating-width row: it focuses as a text input (no dropdown opened).
+        let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        let rows = layout
+            .settings
+            .as_ref()
+            .expect("settings layout")
+            .rows
+            .clone();
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                rows[FIELD_FLOATING_WIDTH].x,
+                rows[FIELD_FLOATING_WIDTH].y,
+            ),
+        );
+        assert_eq!(settings_form(&app).active_field, FIELD_FLOATING_WIDTH);
+        assert!(settings_form(&app).open_select.is_none());
+        assert_eq!(
+            settings_form(&app)
+                .text(FIELD_FLOATING_WIDTH)
+                .expect("width")
+                .value,
+            "60"
+        );
+
+        // Ctrl+U clears the field, typing digits fills it, Backspace edits it.
+        clear_active_text(&mut app);
+        assert_eq!(
+            settings_form(&app)
+                .text(FIELD_FLOATING_WIDTH)
+                .expect("width")
+                .value,
+            ""
+        );
+        type_text(&mut app, "48");
+        assert_eq!(
+            settings_form(&app)
+                .text(FIELD_FLOATING_WIDTH)
+                .expect("width")
+                .value,
+            "48"
+        );
+
+        // Move down to floating height, clear it (empty = disabled) and click the width row
+        // again via the mouse to confirm both rows are hit-testable.
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).active_field, FIELD_FLOATING_HEIGHT);
+        assert_eq!(
+            settings_form(&app)
+                .text(FIELD_FLOATING_HEIGHT)
+                .expect("height")
+                .value,
+            "22"
+        );
+        clear_active_text(&mut app);
+        assert_eq!(
+            settings_form(&app)
+                .text(FIELD_FLOATING_HEIGHT)
+                .expect("height")
+                .value,
+            ""
+        );
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                rows[FIELD_FLOATING_WIDTH].x,
+                rows[FIELD_FLOATING_WIDTH].y,
+            ),
+        );
+        assert_eq!(settings_form(&app).active_field, FIELD_FLOATING_WIDTH);
+
+        // An invalid floating size reports the localized number error on that field and nothing
+        // is sent.
+        type_text(&mut app, "x");
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let (field, message) = settings_form(&app).error.clone().expect("number error");
+        assert_eq!(field, FIELD_FLOATING_WIDTH);
+        assert_eq!(message, i18n::t(Lang::En, "settings.error_number"));
+        assert!(transport.sent.borrow().is_empty());
+
+        // Removing the invalid character clears the error; saving with an empty height sends
+        // floating_width = Some(48) and floating_height = None.
+        press_key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        assert!(settings_form(&app).error.is_none());
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let expected = Config {
+            floating_width: Some(48),
+            floating_height: None,
+            ..Config::default()
+        };
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::SetConfig(Box::new(expected.clone())))
+        );
+        assert_eq!(app.pending_config, Some(expected));
+
+        // Typing "0" disables the axis like an empty field; editing height sets it again.
+        clear_active_text(&mut app);
+        type_text(&mut app, "0");
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).active_field, FIELD_FLOATING_HEIGHT);
+        type_text(&mut app, "14");
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let expected = Config {
+            floating_width: None,
+            floating_height: Some(14),
+            ..Config::default()
+        };
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::SetConfig(Box::new(expected.clone())))
+        );
+        assert_eq!(app.pending_config, Some(expected));
+
+        // Mouse click on the floating height row focuses it as well.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                rows[FIELD_FLOATING_HEIGHT].x,
+                rows[FIELD_FLOATING_HEIGHT].y,
+            ),
+        );
+        assert_eq!(settings_form(&app).active_field, FIELD_FLOATING_HEIGHT);
+        // The keyboard field order keeps floating width/height adjacent and before show_paths.
+        assert_eq!(FIELD_FLOATING_WIDTH + 1, FIELD_FLOATING_HEIGHT);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).active_field, FIELD_SHOW_PATHS);
     }
 
     #[test]

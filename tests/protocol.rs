@@ -28,6 +28,8 @@ fn sample_snapshot() -> Snapshot {
         min_pane_width: 24,
         min_pane_height: 6,
         sidebar_width: 30,
+        floating_width: None,
+        floating_height: None,
         show_paths: true,
         text_color: "#00ffcc".to_string(),
         border_color: "darkgray".to_string(),
@@ -607,6 +609,7 @@ fn snapshot_carries_layout_geometry_on_the_wire() {
     assert_eq!(layout["panes"][0]["z"], 0);
     assert_eq!(layout["panes"][0]["buttons"], serde_json::Value::Null);
     assert_eq!(layout["dividers"], serde_json::json!([]));
+    assert_eq!(layout["dock_preview"], serde_json::Value::Null);
 
     // The whole snapshot round-trips through the encoded frame and keeps the layout intact.
     let frame = encode_frame(&snapshot).expect("encode");
@@ -627,6 +630,75 @@ fn snapshot_carries_layout_geometry_on_the_wire() {
         .remove("layout");
     let view: SessionView = serde_json::from_value(without_layout).expect("default layout");
     assert_eq!(view.layout, fram::layout::LayoutSnapshot::default());
+}
+
+#[test]
+fn dock_preview_wire_shape_and_backward_compatible_default() {
+    let pane = fram::layout::PaneLayout {
+        pane: 7,
+        outer: fram::layout::Rect::new(24, 2, 33, 21),
+        content: fram::layout::Rect::new(25, 3, 31, 19),
+        floating: false,
+        z: 0,
+        buttons: None,
+    };
+    let mut snapshot = sample_snapshot();
+    snapshot.view.layout.dock_preview = Some(fram::layout::DockPreview {
+        edge: Edge::Right,
+        rect: fram::layout::Rect::new(60, 2, 40, 27),
+        panes: vec![pane.clone()],
+    });
+    let value = serde_json::to_value(ServerMsg::Snapshot(Box::new(snapshot))).expect("json");
+    assert_eq!(
+        value["view"]["layout"]["dock_preview"],
+        serde_json::json!({
+            "edge": "right",
+            "rect": {"x": 60, "y": 2, "w": 40, "h": 27},
+            "panes": [{
+                "pane": 7,
+                "outer": {"x": 24, "y": 2, "w": 33, "h": 21},
+                "content": {"x": 25, "y": 3, "w": 31, "h": 19},
+                "floating": false,
+                "z": 0,
+                "buttons": null
+            }]
+        })
+    );
+    let decoded: ServerMsg = serde_json::from_value(value.clone()).expect("roundtrip");
+    match decoded {
+        ServerMsg::Snapshot(decoded) => {
+            assert_eq!(
+                decoded.view.layout.dock_preview,
+                Some(fram::layout::DockPreview {
+                    edge: Edge::Right,
+                    rect: fram::layout::Rect::new(60, 2, 40, 27),
+                    panes: vec![pane],
+                })
+            );
+        }
+        other => panic!("expected snapshot, got {other:?}"),
+    }
+
+    // Older peers omit `panes` inside an existing dock preview; it defaults to empty.
+    let mut legacy_preview = value["view"]["layout"]["dock_preview"].clone();
+    legacy_preview
+        .as_object_mut()
+        .expect("preview object")
+        .remove("panes");
+    let preview: fram::layout::DockPreview =
+        serde_json::from_value(legacy_preview).expect("preview without panes");
+    assert!(preview.panes.is_empty());
+    assert_eq!(preview.edge, Edge::Right);
+
+    // Older peers omit the field; it deserializes as `None`.
+    let mut layout_value = value["view"]["layout"].clone();
+    layout_value
+        .as_object_mut()
+        .expect("layout object")
+        .remove("dock_preview");
+    let layout: fram::layout::LayoutSnapshot =
+        serde_json::from_value(layout_value).expect("layout without dock_preview");
+    assert_eq!(layout.dock_preview, None);
 }
 
 #[test]

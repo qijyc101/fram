@@ -475,6 +475,7 @@ mod tests {
             add_tab_button: None,
             sidebar_toggle: None,
             dividers: Vec::new(),
+            dock_preview: None,
             panes: vec![PaneLayout {
                 pane: 7,
                 outer: Rect::new(2, 2, 2, 2),
@@ -525,6 +526,7 @@ mod tests {
             add_tab_button: None,
             sidebar_toggle: None,
             dividers: Vec::new(),
+            dock_preview: None,
             panes: vec![
                 PaneLayout {
                     pane: 1,
@@ -610,6 +612,7 @@ mod tests {
                 band: Rect::new(19, 1, 2, 11),
                 split_rect: Rect::new(0, 1, 40, 11),
             }],
+            dock_preview: None,
         }
     }
 

@@ -16,7 +16,7 @@ use crate::protocol::SessionView;
 use crate::theme::dim_color;
 
 use super::app::ClientApp;
-use super::borders::glyphs as border_glyphs;
+use super::borders::{DASHED_HORIZONTAL, DASHED_VERTICAL, glyphs as border_glyphs};
 use super::cursor::CursorRender;
 use super::hints::hints_for;
 use super::menu::MenuKind;
@@ -361,10 +361,27 @@ fn draw_panes(buf: &mut Buffer, area: Rect, app: &ClientApp, pointer: Option<(u1
     let focused = app.view.focused;
     let active_tab = app.view.state.active_tab();
 
-    for pane in app.view.layout.panes.iter().filter(|pane| !pane.floating) {
-        draw_pane(
-            buf, area, app, pane, lang, focused, active_tab, false, pointer,
-        );
+    let preview = app.view.layout.dock_preview.as_ref();
+    // While a docking preview is active the existing tiled panes are drawn at their simulated
+    // post-dock geometry so they visibly reflow exactly as they will after docking; their
+    // pre-dock frames are not drawn at all.
+    if let Some(preview) = preview {
+        for pane in &preview.panes {
+            draw_pane(
+                buf, area, app, pane, lang, focused, active_tab, false, pointer,
+            );
+        }
+    } else {
+        for pane in app.view.layout.panes.iter().filter(|pane| !pane.floating) {
+            draw_pane(
+                buf, area, app, pane, lang, focused, active_tab, false, pointer,
+            );
+        }
+    }
+    // The docking preview is an empty dashed frame between the tiled grid and floating panes,
+    // so the floating pane being dragged stays visibly on top of its own destination.
+    if let Some(preview) = preview {
+        draw_dock_preview(buf, area, app, preview.rect);
     }
     // Floating panes sit on top of the tiled grid: clear the outer rect first so frames and
     // terminal cells underneath never bleed through, then draw the frame, title, buttons and
@@ -375,6 +392,75 @@ fn draw_panes(buf: &mut Buffer, area: Rect, app: &ClientApp, pointer: Option<(u1
         draw_pane(
             buf, area, app, pane, lang, focused, active_tab, true, pointer,
         );
+    }
+}
+
+/// Draws the empty dashed docking preview frame at `rect`.
+///
+/// Clears the destination to transparent spaces and outlines it with the configured corner style
+/// and dashed edges (`┄` horizontal, `┆` vertical) in the accent-derived preview token.
+fn draw_dock_preview(buf: &mut Buffer, area: Rect, app: &ClientApp, rect: layout::Rect) {
+    let outer = to_ui(rect);
+    if outer.width == 0 || outer.height == 0 {
+        return;
+    }
+    let Some(visible) = clamp_rect_to(outer, area) else {
+        return;
+    };
+    fill_rect(buf, outer, base_style());
+    let glyphs = border_glyphs(app.theme.border_style);
+    let style = base_style().fg(app.theme.dock_preview_border);
+    let right = outer.x.saturating_add(outer.width - 1);
+    let bottom = outer.y.saturating_add(outer.height - 1);
+
+    if outer.height == 1 {
+        for x in visible.x..visible.right() {
+            put_cell(buf, x, outer.y, DASHED_HORIZONTAL, style);
+        }
+        return;
+    }
+    if outer.width == 1 {
+        for y in visible.y..visible.bottom() {
+            put_cell(buf, outer.x, y, DASHED_VERTICAL, style);
+        }
+        return;
+    }
+
+    if outer.y >= visible.y && outer.y < visible.bottom() {
+        for x in visible.x..visible.right() {
+            let symbol = if x == outer.x {
+                glyphs.top_left
+            } else if x == right {
+                glyphs.top_right
+            } else {
+                DASHED_HORIZONTAL
+            };
+            put_cell(buf, x, outer.y, symbol, style);
+        }
+    }
+    if bottom >= visible.y && bottom < visible.bottom() {
+        for x in visible.x..visible.right() {
+            let symbol = if x == outer.x {
+                glyphs.bottom_left
+            } else if x == right {
+                glyphs.bottom_right
+            } else {
+                DASHED_HORIZONTAL
+            };
+            put_cell(buf, x, bottom, symbol, style);
+        }
+    }
+    let rows_start = visible.y.max(outer.y.saturating_add(1));
+    let rows_end = visible.bottom().min(bottom);
+    if outer.x >= visible.x && outer.x < visible.right() {
+        for y in rows_start..rows_end {
+            put_cell(buf, outer.x, y, DASHED_VERTICAL, style);
+        }
+    }
+    if right >= visible.x && right < visible.right() {
+        for y in rows_start..rows_end {
+            put_cell(buf, right, y, DASHED_VERTICAL, style);
+        }
     }
 }
 
@@ -583,6 +669,7 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
         return;
     };
     let snapshot = &app.view.layout;
+    let previewing = snapshot.dock_preview.is_some();
     if col >= snapshot.cols || row >= snapshot.rows {
         return;
     }
@@ -590,10 +677,13 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
     let hit = layout::hit_test(snapshot, col, row);
     match hit {
         Hit::Divider { path, axis } => {
-            if let Some(divider) = snapshot
-                .dividers
-                .iter()
-                .find(|divider| divider.path == path && divider.axis == axis)
+            // During a docking preview the tiled grid is drawn at its simulated post-dock
+            // geometry, so the pre-dock divider hover bands are stale; skip them.
+            if !previewing
+                && let Some(divider) = snapshot
+                    .dividers
+                    .iter()
+                    .find(|divider| divider.path == path && divider.axis == axis)
             {
                 let rect = divider.split_rect;
                 let color = if divider_borders_focused(app, divider) {
@@ -623,10 +713,13 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
             floating: false,
             ..
         } => {
-            if let Some(layout_pane) = snapshot
-                .panes
-                .iter()
-                .find(|layout_pane| layout_pane.pane == pane && !layout_pane.floating)
+            // Tiled hover geometry follows the pre-dock layout while previewing; skip it to
+            // avoid recoloring cells that no longer belong to the pane border.
+            if !previewing
+                && let Some(layout_pane) = snapshot
+                    .panes
+                    .iter()
+                    .find(|layout_pane| layout_pane.pane == pane && !layout_pane.floating)
                 && row == layout_pane.outer.y
             {
                 let outer = layout_pane.outer;
@@ -1529,7 +1622,7 @@ mod tests {
         let title_row = row_string(&buf, layout.rect.y, size.0);
         assert!(title_row.contains("Settings"), "title: {title_row:?}");
         let settings = layout.settings.as_ref().expect("settings layout");
-        assert_eq!(settings.rows.len(), 13);
+        assert_eq!(settings.rows.len(), 15);
         let en_values = [
             Some("English"),
             None,
@@ -1538,6 +1631,8 @@ mod tests {
             Some("20"),
             Some("5"),
             Some("24"),
+            Some("off"),
+            Some("off"),
             Some("Yes"),
             Some("White"),
             Some("Gray"),
@@ -1604,6 +1699,8 @@ mod tests {
             None,
             None,
             None,
+            Some("выкл"),
+            Some("выкл"),
             Some("Да"),
             Some("Белый"),
             Some("Серый"),
@@ -1975,14 +2072,22 @@ mod tests {
         app.menu = None;
         app.open_settings();
         let buf = render(&app, size);
-        // The bottom bar is empty while a dialog is open; hints live under the dialog border.
+        // While a dialog is open the bottom bar no longer shows the contextual workspace hints;
+        // the dialog's own hint line lives under the dialog border (on 24-row screens it lands
+        // on the bottom screen row because the 15-field dialog is 23 rows tall).
+        let bottom_row = row_string(&buf, hint_y, size.0);
         assert!(
-            row_string(&buf, hint_y, size.0).trim().is_empty(),
-            "bottom hint bar must be empty with a dialog open"
+            !bottom_row.contains("Split right"),
+            "bottom bar: {bottom_row:?}"
+        );
+        assert!(
+            !bottom_row.contains("Right-click"),
+            "bottom bar: {bottom_row:?}"
         );
         let dialog = app.dialog.as_ref().expect("dialog").clone();
         let dialog_layout = crate::client::dialogs::dialog_layout(&dialog, Lang::En, size);
         assert_eq!(dialog_layout.hint.y, dialog_layout.rect.bottom());
+        assert_eq!(dialog_layout.hint.y, hint_y);
         let row = row_string(&buf, dialog_layout.hint.y, size.0);
         assert!(row.contains("Field"), "dialog hints: {row:?}");
         assert!(row.contains("Open list"), "dialog hints: {row:?}");
@@ -2802,5 +2907,273 @@ mod tests {
         let field = dialog_layout.field_title.expect("rename field");
         assert_eq!(buf[(field.x + 1, field.y)].bg, Color::Reset);
         assert!(!buf[(field.x + 1, field.y)].modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn dock_preview_glyphs_are_single_cell_width() {
+        assert_eq!(DASHED_HORIZONTAL, "┄");
+        assert_eq!(DASHED_VERTICAL, "┆");
+        assert_eq!(layout::display_width(DASHED_HORIZONTAL), 1);
+        assert_eq!(layout::display_width(DASHED_VERTICAL), 1);
+    }
+
+    #[test]
+    fn dock_preview_draws_empty_dashed_frame_in_theme_color_above_tiled_panes() {
+        let size = (90, 24);
+        let (mut view, panes) = sample_view(size);
+        let preview_rect = layout::Rect::new(24, 2, 16, 8);
+        let existing_panes: Vec<_> = view
+            .layout
+            .panes
+            .iter()
+            .filter(|pane| !pane.floating)
+            .cloned()
+            .collect();
+        view.layout.dock_preview = Some(layout::DockPreview {
+            edge: Edge::Right,
+            rect: preview_rect,
+            panes: existing_panes,
+        });
+        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+
+        // Rounded corners follow the configured border style; edges are dashed glyphs.
+        assert_eq!(buf[(24, 2)].symbol(), "╭");
+        assert_eq!(buf[(39, 2)].symbol(), "╮");
+        assert_eq!(buf[(24, 9)].symbol(), "╰");
+        assert_eq!(buf[(39, 9)].symbol(), "╯");
+        assert_eq!(buf[(25, 2)].symbol(), "┄");
+        assert_eq!(buf[(38, 2)].symbol(), "┄");
+        assert_eq!(buf[(25, 9)].symbol(), "┄");
+        assert_eq!(buf[(24, 3)].symbol(), "┆");
+        assert_eq!(buf[(39, 3)].symbol(), "┆");
+        assert_eq!(buf[(24, 8)].symbol(), "┆");
+        // Outline uses the derived preview token with a transparent background.
+        for (x, y) in [(24, 2), (25, 2), (24, 3), (39, 4)] {
+            let cell = &buf[(x, y)];
+            assert_eq!(cell.fg, app.theme.dock_preview_border);
+            assert_eq!(cell.bg, Color::Reset);
+        }
+        // Interior is cleared to empty transparent spaces, erasing the tiled content below.
+        for y in 3..9 {
+            for x in 25..39 {
+                let cell = &buf[(x, y)];
+                assert_eq!(cell.symbol(), " ", "interior ({x},{y})");
+                assert_eq!(cell.bg, Color::Reset, "interior bg ({x},{y})");
+            }
+        }
+        // Tiled pane content outside the preview is unaffected.
+        let outside = &buf[(58, 3)];
+        assert_eq!(outside.symbol(), "t");
+    }
+
+    #[test]
+    fn dock_preview_square_corners_and_floating_pane_above_preview() {
+        let size = (90, 24);
+        let (mut view, panes) = sample_view(size);
+        view.config.border_style = BorderStyle::Square;
+        let preview_rect = layout::Rect::new(26, 4, 14, 6);
+        view.layout.dock_preview = Some(layout::DockPreview {
+            edge: Edge::Bottom,
+            rect: preview_rect,
+            panes: Vec::new(),
+        });
+        // A floating pane overlapping the preview is drawn above it.
+        view.layout.panes.push(layout::PaneLayout {
+            pane: 999,
+            outer: layout::Rect::new(28, 5, 8, 3),
+            content: layout::Rect::new(29, 6, 6, 1),
+            floating: true,
+            z: 1,
+            buttons: None,
+        });
+        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+
+        assert_eq!(buf[(26, 4)].symbol(), "┌");
+        assert_eq!(buf[(39, 4)].symbol(), "┐");
+        assert_eq!(buf[(26, 9)].symbol(), "└");
+        assert_eq!(buf[(39, 9)].symbol(), "┘");
+        assert_eq!(buf[(27, 4)].symbol(), "┄");
+        assert_eq!(buf[(26, 5)].symbol(), "┆");
+        // Floating pane corner sits inside the otherwise empty preview interior (same square
+        // border style, drawn above the cleared preview cell).
+        assert_eq!(buf[(28, 5)].symbol(), "┌");
+        assert_eq!(buf[(28, 5)].fg, app.theme.border_unfocused);
+        // Preview border away from the floating pane stays dashed in the preview token.
+        let preview_corner = &buf[(26, 4)];
+        assert_eq!(preview_corner.fg, app.theme.dock_preview_border);
+        assert_eq!(preview_corner.bg, Color::Reset);
+    }
+
+    #[test]
+    fn dock_preview_handles_tiny_and_clipped_rects_safely() {
+        let size = (20, 6);
+        let mut view = session_view_small(size);
+        // Mostly off-screen to the right; only a 2-cell-wide strip inside the workspace is
+        // visible.
+        view.layout.dock_preview = Some(layout::DockPreview {
+            edge: Edge::Right,
+            rect: layout::Rect::new(18, 2, 10, 10),
+            panes: Vec::new(),
+        });
+        let app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+        assert_eq!(buf[(18, 2)].symbol(), "╭");
+        assert_eq!(buf[(19, 2)].symbol(), "┄");
+        assert_eq!(buf[(18, 3)].symbol(), "┆");
+
+        // 1x1 and empty previews do not panic or write outside the buffer.
+        let mut view = session_view_small(size);
+        view.layout.dock_preview = Some(layout::DockPreview {
+            edge: Edge::Top,
+            rect: layout::Rect::new(0, 0, 1, 1),
+            panes: Vec::new(),
+        });
+        let app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+        assert_eq!(buf[(0, 0)].symbol(), "┄");
+
+        let mut view = session_view_small(size);
+        view.layout.dock_preview = Some(layout::DockPreview {
+            edge: Edge::Left,
+            rect: layout::Rect::new(0, 0, 0, 0),
+            panes: Vec::new(),
+        });
+        let app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        let _ = render(&app, size);
+    }
+
+    #[test]
+    fn dock_preview_reflows_side_by_side_panes_and_keeps_floating_on_top() {
+        let size = (90, 24);
+        let (mut view, panes) = sample_view(size);
+        let original: Vec<layout::PaneLayout> = view
+            .layout
+            .panes
+            .iter()
+            .filter(|pane| !pane.floating)
+            .cloned()
+            .collect();
+        let left_pane = original[0].clone();
+        let right_pane = original[1].clone();
+        // Mock a Right dock at workspace (24,2,66,21): the existing side-by-side panes shrink
+        // into the left half and the incoming pane gets the dashed right-half frame.
+        let preview_rect = layout::Rect::new(57, 2, 33, 21);
+        let preview_panes = vec![
+            layout::PaneLayout {
+                pane: left_pane.pane,
+                outer: layout::Rect::new(24, 2, 16, 21),
+                content: layout::Rect::new(25, 3, 14, 19),
+                floating: false,
+                z: 0,
+                buttons: None,
+            },
+            layout::PaneLayout {
+                pane: right_pane.pane,
+                outer: layout::Rect::new(40, 2, 17, 21),
+                content: layout::Rect::new(41, 3, 15, 19),
+                floating: false,
+                z: 0,
+                buttons: None,
+            },
+        ];
+        view.layout.dock_preview = Some(layout::DockPreview {
+            edge: Edge::Right,
+            rect: preview_rect,
+            panes: preview_panes,
+        });
+        // A floating pane overlapping the preview is still drawn above it.
+        view.layout.panes.push(layout::PaneLayout {
+            pane: 999,
+            outer: layout::Rect::new(62, 4, 10, 3),
+            content: layout::Rect::new(63, 5, 8, 1),
+            floating: true,
+            z: 1,
+            buttons: None,
+        });
+        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+
+        // Existing panes are drawn at their reflowed frames, including the focused right pane.
+        assert_eq!(buf[(24, 2)].symbol(), "╭");
+        assert_eq!(buf[(40, 2)].symbol(), "╭");
+        assert_eq!(buf[(40, 2)].fg, app.theme.border_focused);
+        // The right pane's title followed its frame: " editor " starts at new x=41 (42='e').
+        assert_eq!(buf[(42, 2)].symbol(), "e");
+        // Its old top-left corner / title area now belongs to the dashed preview frame.
+        assert_eq!(buf[(57, 2)].symbol(), "╭");
+        assert_eq!(buf[(57, 2)].fg, app.theme.dock_preview_border);
+        assert_eq!(buf[(59, 2)].symbol(), "┄");
+        assert_eq!(buf[(59, 2)].fg, app.theme.dock_preview_border);
+        // Old right-pane content inside the incoming slot was cleared to blank preview interior.
+        assert_eq!(buf[(58, 3)].symbol(), " ");
+        assert_eq!(buf[(58, 3)].bg, Color::Reset);
+        // Dashed preview edges and transparent background.
+        assert_eq!(buf[(89, 2)].symbol(), "╮");
+        assert_eq!(buf[(57, 22)].symbol(), "╰");
+        assert_eq!(buf[(57, 5)].symbol(), "┆");
+        assert_eq!(buf[(58, 5)].bg, Color::Reset);
+        // Floating pane stays on top of the preview.
+        assert_eq!(buf[(62, 4)].symbol(), "╭");
+    }
+
+    #[test]
+    fn dock_preview_draws_stacked_and_grown_panes_without_ghosting() {
+        let size = (90, 24);
+        let (mut view, panes) = sample_view(size);
+        let original: Vec<layout::PaneLayout> = view
+            .layout
+            .panes
+            .iter()
+            .filter(|pane| !pane.floating)
+            .cloned()
+            .collect();
+        let left_pane = original[0].clone();
+        let right_pane = original[1].clone();
+        // Stacked preview panes spanning the full workspace width (grown compared to the actual
+        // side-by-side 33-column panes), plus a small dashed incoming frame.
+        let preview_rect = layout::Rect::new(80, 18, 8, 4);
+        view.layout.dock_preview = Some(layout::DockPreview {
+            edge: Edge::Left,
+            rect: preview_rect,
+            panes: vec![
+                layout::PaneLayout {
+                    pane: left_pane.pane,
+                    outer: layout::Rect::new(24, 2, 66, 10),
+                    content: layout::Rect::new(25, 3, 64, 8),
+                    floating: false,
+                    z: 0,
+                    buttons: None,
+                },
+                layout::PaneLayout {
+                    pane: right_pane.pane,
+                    outer: layout::Rect::new(24, 12, 66, 11),
+                    content: layout::Rect::new(25, 13, 64, 9),
+                    floating: false,
+                    z: 0,
+                    buttons: None,
+                },
+            ],
+        });
+        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+
+        // Top pane frame runs the full workspace width at y=2.
+        assert_eq!(buf[(24, 2)].symbol(), "╭");
+        assert_eq!(buf[(89, 2)].symbol(), "╮");
+        assert_eq!(buf[(57, 2)].symbol(), "─");
+        // Old right pane's top-left corner at (57,2) is no longer a pane corner or title.
+        assert_ne!(buf[(57, 2)].symbol(), "╭");
+        // Stacked bottom pane starts at row 12 with its title moved there.
+        assert_eq!(buf[(24, 12)].symbol(), "╭");
+        assert_eq!(buf[(26, 12)].symbol(), "e");
+        assert_eq!(buf[(24, 22)].symbol(), "╰");
+        // The dashed incoming frame is drawn over the lower-right corner in the preview token.
+        assert_eq!(buf[(80, 18)].symbol(), "╭");
+        assert_eq!(buf[(80, 18)].fg, app.theme.dock_preview_border);
+        assert_eq!(buf[(87, 18)].symbol(), "╮");
+        assert_eq!(buf[(80, 19)].symbol(), "┆");
+        assert_eq!(buf[(81, 18)].symbol(), "┄");
     }
 }

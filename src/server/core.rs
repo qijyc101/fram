@@ -17,11 +17,15 @@ use crate::config::DEFAULT_SIDEBAR_WIDTH;
 use crate::config::{Config, OnClose};
 use crate::i18n;
 use crate::input::{Route, encode_key, encode_mouse, route_mouse, wheel_arrow_bytes};
-use crate::layout::floating::{cascade_rect_ws, click_rect, edge_drop_zone, resize_rect};
+use crate::layout::floating::{
+    FloatMoveIntent, cascade_rect_ws, click_rect, configured_dimension, dock_edge,
+    dock_preview_layout, resize_rect,
+};
 use crate::layout::{
-    EdgeMask, FloatingButton, Hit, LayoutSnapshot, Rect, SIDEBAR_COLLAPSE_COL, SIDEBAR_MAX_WIDTH,
-    SIDEBAR_MIN_COLS, SIDEBAR_MIN_WIDTH, adjacent_vertical_divider, compute_layout, find_neighbor,
-    hit_test, hit_test_ignoring_dividers, ratio_from_pointer, tiled_title_span,
+    DockPreview, EdgeMask, FloatingButton, Hit, LayoutSnapshot, Rect, SIDEBAR_COLLAPSE_COL,
+    SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_COLS, SIDEBAR_MIN_WIDTH, adjacent_vertical_divider,
+    compute_layout, find_neighbor, floating_screen_rect, hit_test, hit_test_ignoring_dividers,
+    ratio_from_pointer, tiled_title_span,
 };
 use crate::model::ops;
 use crate::model::persist as state_persist;
@@ -87,6 +91,9 @@ pub enum DragState {
         moved: bool,
         start_col: u16,
         start_row: u16,
+        /// Movement direction intent with a perpendicular hysteresis buffer; its direction stays
+        /// `None` until the pane actually moves.
+        intent: FloatMoveIntent,
     },
     FloatResize {
         pane: PaneId,
@@ -217,6 +224,8 @@ pub struct ServerState {
     /// Sorted-update deadline for which a timer is already scheduled, per pane.
     pub sync_scheduled: BTreeMap<PaneId, Instant>,
     pub drag: DragState,
+    /// Transient docking destination preview for the floating pane being dragged (not persisted).
+    pub dock_preview: Option<DockPreview>,
     /// Set after a left click consumed to focus an inactive pane: subsequent mouse events are
     /// ignored until the left button is released.
     pub focus_click_suppress: bool,
@@ -265,6 +274,7 @@ impl ServerState {
             core_tx,
             sync_scheduled: BTreeMap::new(),
             drag: DragState::None,
+            dock_preview: None,
             focus_click_suppress: false,
             selection_drag: None,
             pane_tx,
@@ -343,7 +353,13 @@ fn workspace_rect(state: &mut ServerState) -> Rect {
 
 /// Workspace-relative rect for a pane becoming floating: at the screen-relative click position
 /// `at` when given, otherwise cascaded by `index`.
-fn floating_rect_for(ws_rect: Rect, at: Option<Pos>, index: usize, min_outer: (u16, u16)) -> Rect {
+fn floating_rect_for(
+    ws_rect: Rect,
+    at: Option<Pos>,
+    index: usize,
+    min_outer: (u16, u16),
+    configured: (Option<u16>, Option<u16>),
+) -> Rect {
     match at {
         Some(pos) => click_rect(
             ws_rect,
@@ -352,8 +368,9 @@ fn floating_rect_for(ws_rect: Rect, at: Option<Pos>, index: usize, min_outer: (u
                 y: pos.y.saturating_sub(ws_rect.y),
             },
             min_outer,
+            configured,
         ),
-        None => cascade_rect_ws(ws_rect, index, min_outer),
+        None => cascade_rect_ws(ws_rect, index, min_outer, configured),
     }
 }
 
@@ -393,7 +410,8 @@ fn sync_layout(state: &mut ServerState) {
         return;
     }
 
-    let layout = compute_layout(&state.state, &state.config, cols, rows);
+    let mut layout = compute_layout(&state.state, &state.config, cols, rows);
+    layout.dock_preview = state.dock_preview.clone();
     let changed = layout != state.layout;
     state.layout = layout;
     state.layout_dirty = false;
@@ -1446,11 +1464,25 @@ fn clear_active_focus(state: &mut ServerState) {
     }
 }
 
+/// Updates the transient docking preview, dirtying the layout/view when it changed.
+fn set_dock_preview(state: &mut ServerState, preview: Option<DockPreview>) {
+    if state.dock_preview == preview {
+        return;
+    }
+    state.dock_preview = preview;
+    state.layout_dirty = true;
+    state.view_dirty = true;
+}
+
 /// Ends any mouse gesture in progress (application drags and text selection drags).
 fn reset_drags(state: &mut ServerState) {
     state.drag = DragState::None;
     state.selection_drag = None;
     state.focus_click_suppress = false;
+    if state.dock_preview.take().is_some() {
+        state.layout_dirty = true;
+        state.view_dirty = true;
+    }
 }
 
 fn handle_mouse(state: &mut ServerState, m: MouseInput) {
@@ -1465,6 +1497,12 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
             state.focus_click_suppress = false;
         }
         return;
+    }
+
+    // A new left press while a previous gesture is still active abandons that gesture and any
+    // transient docking preview before starting the new one.
+    if left_down && !matches!(&state.drag, DragState::None) {
+        reset_drags(state);
     }
 
     let hit = hit_test(&state.layout, m.col, m.row);
@@ -1490,8 +1528,7 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
             }
             if active_before != Some(pane) {
                 focus_pane(state, pane);
-                state.drag = DragState::None;
-                state.selection_drag = None;
+                reset_drags(state);
                 state.focus_click_suppress = true;
                 return;
             }
@@ -1499,8 +1536,7 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
         } else if let Some(pane) = hit_pane(&hit) {
             if active_before != Some(pane) {
                 focus_pane(state, pane);
-                state.drag = DragState::None;
-                state.selection_drag = None;
+                reset_drags(state);
                 state.focus_click_suppress = true;
                 return;
             }
@@ -1558,16 +1594,12 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
             return;
         }
         DragState::FloatMove { pane, moved, .. } if left_up => {
-            let workspace = state.layout.workspace;
+            let preview_edge = state.dock_preview.as_ref().map(|preview| preview.edge);
             reset_drags(state);
-            let zone = if moved && workspace.contains(m.col, m.row) {
-                edge_drop_zone(workspace, m.col, m.row)
-            } else {
-                None
-            };
-            match zone {
+            match preview_edge {
                 Some(edge) => cmd_tile_back(state, pane, Some(edge)),
-                None => mark_state_dirty(state),
+                None if moved => mark_state_dirty(state),
+                None => {}
             }
             return;
         }
@@ -1700,10 +1732,23 @@ fn drag_pane_title(
     else {
         return;
     };
-    let w = outer.w.clamp(1, workspace.w);
-    let h = outer.h.clamp(1, workspace.h);
+    let min_outer = min_outer_size(state);
+    let w = configured_dimension(
+        state.config.floating_width,
+        outer.w,
+        min_outer.0,
+        workspace.w,
+    );
+    let h = configured_dimension(
+        state.config.floating_height,
+        outer.h,
+        min_outer.1,
+        workspace.h,
+    );
     let max_x = workspace.w.saturating_sub(w);
     let max_y = workspace.h.saturating_sub(h);
+    let grab_dx = grab_dx.clamp(0, i32::from(w.saturating_sub(1)));
+    let grab_dy = grab_dy.clamp(0, i32::from(h.saturating_sub(1)));
     let raw_x = i32::from(col) - grab_dx - i32::from(workspace.x);
     let raw_y = i32::from(row) - grab_dy - i32::from(workspace.y);
     let new_x = u16::try_from(raw_x.clamp(0, i32::from(max_x))).unwrap_or(0);
@@ -1744,6 +1789,7 @@ fn drag_pane_title(
         moved: true,
         start_col: col,
         start_row: row,
+        intent: FloatMoveIntent::default(),
     };
     state.layout_dirty = true;
     state.view_dirty = true;
@@ -2010,6 +2056,7 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
                         moved: false,
                         start_col: m.col,
                         start_row: m.row,
+                        intent: FloatMoveIntent::default(),
                     };
                 }
             }
@@ -2129,14 +2176,33 @@ fn drag_float_move(
     let new_y = (i32::from(row) - grab_dy - i32::from(workspace.y)).clamp(0, max_y.max(0));
     let new_x = u16::try_from(new_x).unwrap_or(0);
     let new_y = u16::try_from(new_y).unwrap_or(0);
-    if floating.x == new_x && floating.y == new_y {
+    let dx = i32::from(new_x) - i32::from(floating.x);
+    let dy = i32::from(new_y) - i32::from(floating.y);
+    if dx == 0 && dy == 0 {
         return;
     }
     floating.x = new_x;
     floating.y = new_y;
-    if let DragState::FloatMove { moved, .. } = &mut state.drag {
+    let entry = floating.clone();
+    let mut fallback = FloatMoveIntent::default();
+    let motion = if let DragState::FloatMove { moved, intent, .. } = &mut state.drag {
         *moved = true;
-    }
+        intent.update(dx, dy)
+    } else {
+        fallback.update(dx, dy)
+    };
+    let min_outer = min_outer_size(state);
+    let outer = floating_screen_rect(&entry, workspace, min_outer);
+    let preview = dock_edge(workspace, outer, motion).and_then(|edge| {
+        let root = &state.state.active_tab()?.root;
+        let geometry = dock_preview_layout(root, workspace, min_outer, edge)?;
+        Some(DockPreview {
+            edge,
+            rect: geometry.rect,
+            panes: geometry.panes,
+        })
+    });
+    set_dock_preview(state, preview);
     state.layout_dirty = true;
     state.view_dirty = true;
     mark_state_dirty(state);
@@ -2725,13 +2791,14 @@ fn cmd_new_floating(
     };
     let ws_rect = workspace_rect(state);
     let min_outer = min_outer_size(state);
+    let configured = (state.config.floating_width, state.config.floating_height);
     let pane_cwd = resolve_pane_cwd(cwd.as_deref(), None, &ws_path);
     let pane_id = ops::alloc_id(&mut state.state);
     let Some(tab) = state.state.active_tab_mut() else {
         return;
     };
     let index = tab.floating.len();
-    let rect = floating_rect_for(ws_rect, at, index, min_outer);
+    let rect = floating_rect_for(ws_rect, at, index, min_outer, configured);
     let z = u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX);
     tab.panes.insert(
         pane_id,
@@ -2781,7 +2848,8 @@ fn cmd_make_floating(state: &mut ServerState, pane: PaneId, at: Option<Pos>) {
     let index = tab.floating.len();
     let ws_rect = workspace_rect(state);
     let min_outer = min_outer_size(state);
-    let rect = floating_rect_for(ws_rect, at, index, min_outer);
+    let configured = (state.config.floating_width, state.config.floating_height);
+    let rect = floating_rect_for(ws_rect, at, index, min_outer, configured);
     let Some(tab) = state.state.active_tab_mut() else {
         return;
     };

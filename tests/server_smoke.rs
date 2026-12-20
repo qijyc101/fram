@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use fram::config::{Config, Lang};
 use fram::i18n;
-use fram::layout::{Rect, compute_layout};
+use fram::layout::{DockPreview, PaneLayout, Rect, compute_layout};
 use fram::model::{
-    Axis, Dir, FloatingPane, PaneId, PersistedState, Pos, STATE_SCHEMA_VERSION, SplitNode,
+    Axis, Dir, Edge, FloatingPane, PaneId, PersistedState, Pos, STATE_SCHEMA_VERSION, SplitNode,
     SplitPath,
 };
 use fram::paths::Paths;
@@ -1637,6 +1637,60 @@ fn floating_layouts(view: &SessionView) -> Vec<(PaneId, Rect, u32)> {
         .collect()
 }
 
+fn tiled_layouts(view: &SessionView) -> Vec<PaneLayout> {
+    view.layout
+        .panes
+        .iter()
+        .filter(|pane| !pane.floating)
+        .cloned()
+        .collect()
+}
+
+fn assert_dock_preview_matches_actual(view: &SessionView, preview: &DockPreview, incoming: PaneId) {
+    assert!(
+        preview.panes.iter().all(|pane| pane.pane != incoming),
+        "preview must not include the incoming pane"
+    );
+    for expected in &preview.panes {
+        let actual = view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == expected.pane && !pane.floating)
+            .unwrap_or_else(|| panic!("actual pane {} missing", expected.pane));
+        assert_eq!(
+            actual, expected,
+            "post-dock geometry mismatch for pane {}",
+            expected.pane
+        );
+    }
+    let docked = view
+        .layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == incoming && !pane.floating)
+        .expect("docked incoming pane");
+    assert_eq!(docked.outer, preview.rect);
+    assert_eq!(docked.content, preview.rect.shrink(1));
+    assert_eq!(
+        tiled_layouts(view).len(),
+        preview.panes.len() + 1,
+        "post-dock tree has exactly the existing panes plus the incoming one"
+    );
+}
+
+/// Expected post-dock tiled layout entry for an existing pane in a docking preview.
+fn preview_pane(pane: PaneId, outer: Rect) -> PaneLayout {
+    PaneLayout {
+        pane,
+        outer,
+        content: outer.shrink(1),
+        floating: false,
+        z: 0,
+        buttons: None,
+    }
+}
+
 #[test]
 fn m3_last_tab_and_last_tiled_pane_guards() {
     let server = TestServer::start_with_config("sidebar_width = 20\n");
@@ -2142,8 +2196,11 @@ fn m3_floating_mouse_drag_resize_raise_and_buttons() {
                 .is_some_and(|(pane, _, z)| *pane == pane1 && *z == 2)
     });
 
-    // ---- Drag the header to move: (30,4) -> (34,9) shifts pane1 by (+4,+5) --------------
+    // ---- Drag the header to move: (30,4) -> (30,9) -> (34,9) shifts pane1 by (+4,+5) -----
+    // The final horizontal move clears any transient bottom-edge docking preview so the
+    // release keeps the pane floating at its new position.
     client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 4);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 30, 9);
     client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 34, 9);
     client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 34, 9);
     client.wait_view(FRAME_TIMEOUT, "drag header moves pane1", |view| {
@@ -2333,10 +2390,30 @@ fn m3_drag_floating_header_to_edge_tiles_at_that_edge() {
             && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
     });
 
-    // Drag the header (grab offset +10,0) and release near the left workspace edge (col 21).
+    // Grab the header (offset +10,0). A rightward drag away from the right boundary shows no
+    // preview, then dragging left moves the pane to the left boundary with leftward intent.
     client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 2);
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 21, 10);
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 21, 10);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 35, 2);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "rightward drag mid-workspace has no preview",
+        |view| {
+            view.layout.dock_preview.is_none()
+                && floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (5, 0))
+        },
+    );
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 20, 2);
+    client.wait_view(FRAME_TIMEOUT, "left edge docking preview", |view| {
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (0, 0))
+            && view.layout.dock_preview
+                == Some(DockPreview {
+                    edge: Edge::Left,
+                    rect: Rect::new(20, 2, 40, 27),
+                    panes: vec![preview_pane(pane1, Rect::new(60, 2, 40, 27))],
+                })
+    });
+    // Releasing far from the left edge still tiles at the stored preview target (WYSIWYG).
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 60, 20);
     client.wait_view(
         FRAME_TIMEOUT,
         "drop at left edge tiles pane0 left",
@@ -2352,6 +2429,7 @@ fn m3_drag_floating_header_to_edge_tiles_at_that_edge() {
                                 second: Box::new(SplitNode::leaf(pane1)),
                             }
                 })
+                && view.layout.dock_preview.is_none()
                 && view.layout.panes.len() == 2
                 && view.layout.panes.iter().all(|pane| !pane.floating)
                 && view.layout.panes[0].pane == pane0
@@ -2361,7 +2439,7 @@ fn m3_drag_floating_header_to_edge_tiles_at_that_edge() {
     );
     client.wait_screen_geometry(pane0, 38, 25);
 
-    // Now float pane1 and drop it at the bottom workspace edge.
+    // Now float pane1 and drop it at the bottom workspace edge with downward motion.
     client.command(Command::MakeFloating {
         pane: pane1,
         at: None,
@@ -2374,10 +2452,21 @@ fn m3_drag_floating_header_to_edge_tiles_at_that_edge() {
                 .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(pane0))
             && floating_layouts(view) == vec![(pane1, Rect::new(20, 2, 56, 18), 1)]
     });
-    // Drag header down to the bottom edge band (workspace rows 2..=28, band rows 26..=28).
+    // Keep the pointer column steady so the movement is vertical; the pane clamps flush to the
+    // bottom boundary and previews the exact rectangle it will occupy after tiling back.
+    let bottom_preview = Rect::new(20, 15, 80, 14);
     client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 2);
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 50, 28);
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 50, 28);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 30, 28);
+    client.wait_view(FRAME_TIMEOUT, "bottom edge docking preview", |view| {
+        floating_entry(view, pane1).is_some_and(|entry| (entry.x, entry.y) == (0, 9))
+            && view.layout.dock_preview
+                == Some(DockPreview {
+                    edge: Edge::Bottom,
+                    rect: bottom_preview,
+                    panes: vec![preview_pane(pane0, Rect::new(20, 2, 80, 13))],
+                })
+    });
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 30, 28);
     client.wait_view(FRAME_TIMEOUT, "drop at bottom edge tiles pane1", |view| {
         view.focused == Some(pane1)
             && view.state.active_tab().is_some_and(|tab| {
@@ -2390,6 +2479,7 @@ fn m3_drag_floating_header_to_edge_tiles_at_that_edge() {
                             second: Box::new(SplitNode::leaf(pane1)),
                         }
             })
+            && view.layout.dock_preview.is_none()
             && view.layout.panes.len() == 2
             && view.layout.panes.iter().all(|pane| !pane.floating)
             && view.layout.panes[0].pane == pane0
@@ -2397,7 +2487,859 @@ fn m3_drag_floating_header_to_edge_tiles_at_that_edge() {
             && view.layout.panes[0].outer == Rect::new(20, 2, 80, 13)
             && view.layout.panes[1].outer == Rect::new(20, 15, 80, 14)
     });
+    assert_eq!(
+        client
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == pane1)
+            .map(|pane| pane.outer),
+        Some(bottom_preview),
+        "docked pane matches the preview rect"
+    );
     client.wait_screen_geometry(pane1, 78, 12);
+}
+
+#[test]
+fn m3_smart_docking_bug_scenario_and_docking_preview() {
+    let server = TestServer::start_with_config("sidebar_width = 20\n");
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let pane0 = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split before floating", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    let anchor = client.view.focused.expect("anchor pane");
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane0 floating at top", |view| {
+        view.focused == Some(pane0)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
+            && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
+    });
+
+    // 1) Bug scenario: a top-positioned floating pane dragged right while the pointer stays
+    // near the top row must stay floating when released mid-workspace (never dock Top).
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 2);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 45, 3);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "top pane dragged right previews nothing",
+        |view| {
+            view.layout.dock_preview.is_none()
+                && floating_entry(view, pane0)
+                    .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (15, 1, 56, 18))
+        },
+    );
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 45, 3);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "top pane released mid-workspace stays floating",
+        |view| {
+            view.layout.dock_preview.is_none()
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.is_floating(pane0)
+                        && tab.floating.len() == 1
+                        && tab.root == SplitNode::leaf(anchor)
+                })
+                && floating_layouts(view) == vec![(pane0, Rect::new(35, 3, 56, 18), 1)]
+        },
+    );
+
+    // 2) Pushing the pane to the right boundary previews Right live and tiles there.
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 45, 3);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 54, 3);
+    let right_preview = Rect::new(60, 2, 40, 27);
+    client.wait_view(FRAME_TIMEOUT, "right edge docking preview", |view| {
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (24, 1))
+            && view.layout.dock_preview
+                == Some(DockPreview {
+                    edge: Edge::Right,
+                    rect: right_preview,
+                    panes: vec![preview_pane(anchor, Rect::new(20, 2, 40, 27))],
+                })
+    });
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 54, 3);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "release at right boundary tiles pane0 right",
+        |view| {
+            view.focused == Some(pane0)
+                && view.layout.dock_preview.is_none()
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.is_empty()
+                        && tab.root
+                            == SplitNode::Split {
+                                axis: Axis::Horizontal,
+                                ratio: 500,
+                                first: Box::new(SplitNode::leaf(anchor)),
+                                second: Box::new(SplitNode::leaf(pane0)),
+                            }
+                })
+                && view
+                    .layout
+                    .panes
+                    .iter()
+                    .any(|pane| pane.pane == pane0 && !pane.floating && pane.outer == right_preview)
+        },
+    );
+
+    // 3) Full-height pane0 at the right boundary dragging further right shows no preview yet;
+    // float it again off-edge and verify the Left preview updates and clears live.
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: Some(Pos { x: 40, y: 10 }),
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane0 floating off-edge", |view| {
+        view.focused == Some(pane0)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
+            && floating_layouts(view) == vec![(pane0, Rect::new(40, 10, 56, 18), 1)]
+    });
+    let left_preview = Rect::new(20, 2, 40, 27);
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 50, 10);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 30, 10);
+    client.wait_view(FRAME_TIMEOUT, "left edge docking preview", |view| {
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (0, 8))
+            && view.layout.dock_preview
+                == Some(DockPreview {
+                    edge: Edge::Left,
+                    rect: left_preview,
+                    panes: vec![preview_pane(anchor, Rect::new(60, 2, 40, 27))],
+                })
+    });
+    // Moving back into the workspace clears the preview live.
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 40, 10);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "moving away clears the preview live",
+        |view| {
+            floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (10, 8))
+                && view.layout.dock_preview.is_none()
+                && view
+                    .state
+                    .active_tab()
+                    .is_some_and(|tab| tab.is_floating(pane0))
+        },
+    );
+    // Back to the left boundary, then release elsewhere: the stored preview still docks Left.
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 30, 10);
+    client.wait_view(FRAME_TIMEOUT, "left preview reappears", |view| {
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (0, 8))
+            && view.layout.dock_preview
+                == Some(DockPreview {
+                    edge: Edge::Left,
+                    rect: left_preview,
+                    panes: vec![preview_pane(anchor, Rect::new(60, 2, 40, 27))],
+                })
+    });
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 90, 25);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "release docks pane0 left at preview rect",
+        |view| {
+            view.focused == Some(pane0)
+                && view.layout.dock_preview.is_none()
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.is_empty()
+                        && tab.root
+                            == SplitNode::Split {
+                                axis: Axis::Horizontal,
+                                ratio: 500,
+                                first: Box::new(SplitNode::leaf(pane0)),
+                                second: Box::new(SplitNode::leaf(anchor)),
+                            }
+                })
+                && view
+                    .layout
+                    .panes
+                    .iter()
+                    .any(|pane| pane.pane == pane0 && !pane.floating && pane.outer == left_preview)
+        },
+    );
+
+    // 4) Upward motion docks Top.
+    client.command(Command::MakeFloating {
+        pane: anchor,
+        at: Some(Pos { x: 40, y: 10 }),
+    });
+    client.wait_view(FRAME_TIMEOUT, "anchor floating off-edge", |view| {
+        view.focused == Some(anchor)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(pane0))
+            && floating_layouts(view) == vec![(anchor, Rect::new(40, 10, 56, 18), 1)]
+    });
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 50, 10);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 50, 2);
+    let top_preview = Rect::new(20, 2, 80, 13);
+    client.wait_view(FRAME_TIMEOUT, "top edge docking preview", |view| {
+        floating_entry(view, anchor).is_some_and(|entry| (entry.x, entry.y) == (20, 0))
+            && view.layout.dock_preview
+                == Some(DockPreview {
+                    edge: Edge::Top,
+                    rect: top_preview,
+                    panes: vec![preview_pane(pane0, Rect::new(20, 15, 80, 14))],
+                })
+    });
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 50, 2);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "release docks anchor top at preview rect",
+        |view| {
+            view.layout.dock_preview.is_none()
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.is_empty()
+                        && tab.root
+                            == SplitNode::Split {
+                                axis: Axis::Vertical,
+                                ratio: 500,
+                                first: Box::new(SplitNode::leaf(anchor)),
+                                second: Box::new(SplitNode::leaf(pane0)),
+                            }
+                })
+                && view
+                    .layout
+                    .panes
+                    .iter()
+                    .any(|pane| pane.pane == anchor && !pane.floating && pane.outer == top_preview)
+        },
+    );
+
+    // 5) Downward motion docks Bottom.
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: Some(Pos { x: 40, y: 10 }),
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane0 floating off-edge again", |view| {
+        view.focused == Some(pane0)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
+            && floating_layouts(view) == vec![(pane0, Rect::new(40, 10, 56, 18), 1)]
+    });
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 50, 10);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 50, 28);
+    let bottom_preview = Rect::new(20, 15, 80, 14);
+    client.wait_view(FRAME_TIMEOUT, "bottom edge docking preview", |view| {
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (20, 9))
+            && view.layout.dock_preview
+                == Some(DockPreview {
+                    edge: Edge::Bottom,
+                    rect: bottom_preview,
+                    panes: vec![preview_pane(anchor, Rect::new(20, 2, 80, 13))],
+                })
+    });
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 50, 28);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "release docks pane0 bottom at preview rect",
+        |view| {
+            view.layout.dock_preview.is_none()
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.is_empty()
+                        && tab.root
+                            == SplitNode::Split {
+                                axis: Axis::Vertical,
+                                ratio: 500,
+                                first: Box::new(SplitNode::leaf(anchor)),
+                                second: Box::new(SplitNode::leaf(pane0)),
+                            }
+                })
+                && view.layout.panes.iter().any(|pane| {
+                    pane.pane == pane0 && !pane.floating && pane.outer == bottom_preview
+                })
+        },
+    );
+
+    // 6) Resize drags never preview docking and never dock, even when the resized edge reaches
+    // the workspace boundary.
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: Some(Pos { x: 20, y: 2 }),
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane0 floating for resize", |view| {
+        view.focused == Some(pane0)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
+            && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
+    });
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 75, 10);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 99, 10);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "resize to right boundary has no preview",
+        |view| {
+            view.layout.dock_preview.is_none()
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.len() == 1
+                        && tab.is_floating(pane0)
+                        && tab.root == SplitNode::leaf(anchor)
+                })
+                && floating_entry(view, pane0)
+                    .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 0, 80, 18))
+        },
+    );
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 99, 10);
+    client.wait_view(FRAME_TIMEOUT, "resize release stays floating", |view| {
+        view.layout.dock_preview.is_none()
+            && view.state.active_tab().is_some_and(|tab| {
+                tab.floating.len() == 1
+                    && tab.is_floating(pane0)
+                    && tab.root == SplitNode::leaf(anchor)
+            })
+            && floating_entry(view, pane0)
+                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 0, 80, 18))
+    });
+
+    // 7) Leaving the drag via a command clears the live preview and keeps the pane floating.
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 2);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 30, 28);
+    client.wait_view(FRAME_TIMEOUT, "bottom preview before cancel", |view| {
+        floating_entry(view, pane0)
+            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 9, 80, 18))
+            && view.layout.dock_preview
+                == Some(DockPreview {
+                    edge: Edge::Bottom,
+                    rect: bottom_preview,
+                    panes: vec![preview_pane(anchor, Rect::new(20, 2, 80, 13))],
+                })
+    });
+    let workspace_id = client
+        .view
+        .state
+        .active_workspace
+        .expect("active workspace");
+    client.command(Command::SelectWorkspace {
+        workspace: workspace_id,
+    });
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "cancel clears preview and leaves pane floating",
+        |view| {
+            view.layout.dock_preview.is_none()
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.len() == 1
+                        && tab.is_floating(pane0)
+                        && tab.root == SplitNode::leaf(anchor)
+                })
+                && floating_entry(view, pane0)
+                    .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 9, 80, 18))
+        },
+    );
+}
+
+#[test]
+fn m3_dock_direction_buffer_tolerates_jitter_and_switches_after_two_cells() {
+    let server = TestServer::start_with_config("sidebar_width = 20\n");
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let pane0 = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split before floating", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    let anchor = client.view.focused.expect("anchor pane");
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: Some(Pos { x: 40, y: 10 }),
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane0 floating off-edge", |view| {
+        view.focused == Some(pane0)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
+            && floating_layouts(view) == vec![(pane0, Rect::new(40, 10, 56, 18), 1)]
+    });
+
+    // ---- Dragging left with 1-cell vertical jitter keeps the Left preview ----------------
+    let left_preview = DockPreview {
+        edge: Edge::Left,
+        rect: Rect::new(20, 2, 40, 27),
+        panes: vec![preview_pane(anchor, Rect::new(60, 2, 40, 27))],
+    };
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 50, 10);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 30, 10);
+    client.wait_view(FRAME_TIMEOUT, "left edge preview before jitter", |view| {
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (0, 8))
+            && view.layout.dock_preview.as_ref() == Some(&left_preview)
+    });
+    // One cell up stays on Left even though the pane left the right/bottom edges.
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 30, 9);
+    client.wait_view(FRAME_TIMEOUT, "1 cell up keeps left preview", |view| {
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (0, 7))
+            && view.layout.dock_preview.as_ref() == Some(&left_preview)
+    });
+    // Moving back down cancels the perpendicular offset and still stays on Left.
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 30, 10);
+    client.wait_view(FRAME_TIMEOUT, "1 cell down cancels jitter", |view| {
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (0, 8))
+            && view.layout.dock_preview.as_ref() == Some(&left_preview)
+    });
+    // One more cell down (net +1) reaches the bottom boundary but stays on Left.
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 30, 11);
+    client.wait_view(FRAME_TIMEOUT, "1 cell down keeps left preview", |view| {
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (0, 9))
+            && view.layout.dock_preview.as_ref() == Some(&left_preview)
+    });
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 80, 25);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "release after vertical jitter docks pane0 left",
+        |view| {
+            view.focused == Some(pane0)
+                && view.layout.dock_preview.is_none()
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.is_empty()
+                        && tab.root
+                            == SplitNode::Split {
+                                axis: Axis::Horizontal,
+                                ratio: 500,
+                                first: Box::new(SplitNode::leaf(pane0)),
+                                second: Box::new(SplitNode::leaf(anchor)),
+                            }
+                })
+                && view.layout.panes.iter().any(|pane| {
+                    pane.pane == pane0 && !pane.floating && pane.outer == Rect::new(20, 2, 40, 27)
+                })
+        },
+    );
+
+    // ---- Dragging up with 1-cell horizontal jitter keeps the Top preview ----------------
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: Some(Pos { x: 40, y: 10 }),
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane0 floating for top jitter", |view| {
+        view.focused == Some(pane0)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
+            && floating_layouts(view) == vec![(pane0, Rect::new(40, 10, 56, 18), 1)]
+    });
+    let top_preview = DockPreview {
+        edge: Edge::Top,
+        rect: Rect::new(20, 2, 80, 13),
+        panes: vec![preview_pane(anchor, Rect::new(20, 15, 80, 14))],
+    };
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 50, 10);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 50, 2);
+    client.wait_view(FRAME_TIMEOUT, "top edge preview before jitter", |view| {
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (20, 0))
+            && view.layout.dock_preview.as_ref() == Some(&top_preview)
+    });
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 49, 2);
+    client.wait_view(FRAME_TIMEOUT, "1 cell left keeps top preview", |view| {
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (19, 0))
+            && view.layout.dock_preview.as_ref() == Some(&top_preview)
+    });
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 50, 2);
+    client.wait_view(FRAME_TIMEOUT, "1 cell right cancels jitter", |view| {
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (20, 0))
+            && view.layout.dock_preview.as_ref() == Some(&top_preview)
+    });
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 51, 2);
+    client.wait_view(FRAME_TIMEOUT, "1 cell right keeps top preview", |view| {
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (21, 0))
+            && view.layout.dock_preview.as_ref() == Some(&top_preview)
+    });
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 80, 25);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "release after horizontal jitter docks pane0 top",
+        |view| {
+            view.focused == Some(pane0)
+                && view.layout.dock_preview.is_none()
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.is_empty()
+                        && tab.root
+                            == SplitNode::Split {
+                                axis: Axis::Vertical,
+                                ratio: 500,
+                                first: Box::new(SplitNode::leaf(pane0)),
+                                second: Box::new(SplitNode::leaf(anchor)),
+                            }
+                })
+                && view.layout.panes.iter().any(|pane| {
+                    pane.pane == pane0 && !pane.floating && pane.outer == Rect::new(20, 2, 80, 13)
+                })
+        },
+    );
+
+    // ---- 2 net cells perpendicular switch axis; preview clears then reacquires Top -------
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: Some(Pos { x: 40, y: 7 }),
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane0 floating near top-left", |view| {
+        view.focused == Some(pane0)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
+            && floating_layouts(view) == vec![(pane0, Rect::new(40, 7, 56, 18), 1)]
+    });
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 50, 7);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 30, 7);
+    client.wait_view(FRAME_TIMEOUT, "left preview near top-left", |view| {
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (0, 5))
+            && view.layout.dock_preview.as_ref() == Some(&left_preview)
+    });
+    // Two cells up exceed the 1-cell perpendicular buffer: switch to Up, which is not yet
+    // within snap range of the top boundary, so the Left preview is cleared.
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 30, 5);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "2 cells up switches axis and clears left preview",
+        |view| {
+            floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (0, 3))
+                && view.layout.dock_preview.is_none()
+        },
+    );
+    // Continuing up to the top boundary with the vertical axis now shows the Top preview.
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 30, 2);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "top boundary preview after axis switch",
+        |view| {
+            floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (0, 0))
+                && view.layout.dock_preview.as_ref() == Some(&top_preview)
+        },
+    );
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 80, 25);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "release after axis switch docks pane0 top",
+        |view| {
+            view.focused == Some(pane0)
+                && view.layout.dock_preview.is_none()
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.is_empty()
+                        && tab.root
+                            == SplitNode::Split {
+                                axis: Axis::Vertical,
+                                ratio: 500,
+                                first: Box::new(SplitNode::leaf(pane0)),
+                                second: Box::new(SplitNode::leaf(anchor)),
+                            }
+                })
+                && view.layout.panes.iter().any(|pane| {
+                    pane.pane == pane0 && !pane.floating && pane.outer == Rect::new(20, 2, 80, 13)
+                })
+        },
+    );
+}
+
+#[test]
+fn m3_dock_preview_reflows_multipane_tree_and_matches_post_dock_layout() {
+    let server = TestServer::start_with_config("sidebar_width = 20\n");
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let pane0 = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "first split for reflow", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Vertical,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "second split for reflow", |view| {
+        view.layout.panes.len() == 3 && view.layout.panes.iter().all(|pane| !pane.floating)
+    });
+    let floated = client.view.focused.expect("third tiled pane");
+    assert_ne!(floated, pane0);
+
+    // Float one tiled pane, leaving a multi-pane tiled tree behind.
+    client.command(Command::MakeFloating {
+        pane: floated,
+        at: Some(Pos { x: 30, y: 10 }),
+    });
+    client.wait_view(FRAME_TIMEOUT, "float third pane", |view| {
+        view.focused == Some(floated)
+            && view
+                .layout
+                .panes
+                .iter()
+                .filter(|pane| pane.floating)
+                .count()
+                == 1
+            && view
+                .layout
+                .panes
+                .iter()
+                .filter(|pane| !pane.floating)
+                .count()
+                == 2
+    });
+    let before_tiled = tiled_layouts(&client.view);
+    assert_eq!(before_tiled.len(), 2);
+    let outer = client
+        .view
+        .layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == floated && pane.floating)
+        .map(|pane| pane.outer)
+        .expect("floating outer");
+    let grab_col = outer.x + 8;
+    let grab_row = outer.y;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        grab_col,
+        grab_row,
+    );
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 99, grab_row);
+    client.wait_view(FRAME_TIMEOUT, "right preview reflow", |view| {
+        view.layout.dock_preview.as_ref().is_some_and(|preview| {
+            preview.edge == Edge::Right
+                && preview.panes.len() == 2
+                && preview
+                    .panes
+                    .iter()
+                    .all(|pane| pane.pane != floated && !pane.floating)
+        })
+    });
+    let right_preview = client
+        .view
+        .layout
+        .dock_preview
+        .clone()
+        .expect("right preview");
+    // The server's own layout keeps the pre-dock tiled geometry while previewing.
+    assert_eq!(tiled_layouts(&client.view), before_tiled);
+    assert!(
+        right_preview.panes.iter().any(|preview_pane| {
+            before_tiled.iter().any(|actual| {
+                actual.pane == preview_pane.pane
+                    && (actual.outer != preview_pane.outer
+                        || actual.content != preview_pane.content)
+            })
+        }),
+        "preview panes must reflect the post-dock reflow"
+    );
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 99, grab_row);
+    client.wait_view(FRAME_TIMEOUT, "right dock applied", |view| {
+        view.layout.dock_preview.is_none()
+            && view.layout.panes.iter().all(|pane| !pane.floating)
+            && view.layout.panes.len() == 3
+    });
+    assert_dock_preview_matches_actual(&client.view, &right_preview, floated);
+
+    // Float the freshly docked pane again; the remaining tree is still multi-pane.
+    client.command(Command::MakeFloating {
+        pane: floated,
+        at: Some(Pos { x: 30, y: 10 }),
+    });
+    client.wait_view(FRAME_TIMEOUT, "refloat docked pane", |view| {
+        view.focused == Some(floated)
+            && view
+                .layout
+                .panes
+                .iter()
+                .filter(|pane| pane.floating)
+                .count()
+                == 1
+            && view
+                .layout
+                .panes
+                .iter()
+                .filter(|pane| !pane.floating)
+                .count()
+                == 2
+    });
+    let before_top = tiled_layouts(&client.view);
+    let top_outer = client
+        .view
+        .layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == floated && pane.floating)
+        .map(|pane| pane.outer)
+        .expect("floating outer for top");
+    let top_grab = top_outer.x + 8;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        top_grab,
+        top_outer.y,
+    );
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), top_grab, 2);
+    client.wait_view(FRAME_TIMEOUT, "top preview reflow", |view| {
+        view.layout.dock_preview.as_ref().is_some_and(|preview| {
+            preview.edge == Edge::Top
+                && preview.panes.len() == 2
+                && preview
+                    .panes
+                    .iter()
+                    .all(|pane| pane.pane != floated && !pane.floating)
+        })
+    });
+    let top_preview = client
+        .view
+        .layout
+        .dock_preview
+        .clone()
+        .expect("top preview");
+    assert_eq!(tiled_layouts(&client.view), before_top);
+    assert!(
+        top_preview.panes.iter().any(|preview_pane| {
+            before_top.iter().any(|actual| {
+                actual.pane == preview_pane.pane
+                    && (actual.outer != preview_pane.outer
+                        || actual.content != preview_pane.content)
+            })
+        }),
+        "top preview panes must reflect the post-dock reflow"
+    );
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), top_grab, 2);
+    client.wait_view(FRAME_TIMEOUT, "top dock applied", |view| {
+        view.layout.dock_preview.is_none()
+            && view.layout.panes.iter().all(|pane| !pane.floating)
+            && view.layout.panes.len() == 3
+    });
+    assert_dock_preview_matches_actual(&client.view, &top_preview, floated);
+}
+
+#[test]
+fn m3_configured_floating_dimensions_apply_to_new_and_made_floating() {
+    let server = TestServer::start_with_config(
+        "sidebar_width = 20\nfloating_width = 40\nfloating_height = 8\n",
+    );
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    assert_eq!(client.view.config.floating_width, Some(40));
+    assert_eq!(client.view.config.floating_height, Some(8));
+    let pane0 = client.view.focused.expect("initial pane");
+
+    client.command(Command::NewFloating {
+        workspace: None,
+        at: Some(Pos { x: 35, y: 10 }),
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "configured new floating at click", |view| {
+        view.focused.is_some_and(|pane| pane != pane0)
+            && view
+                .layout
+                .panes
+                .iter()
+                .filter(|pane| pane.floating)
+                .count()
+                == 1
+    });
+    let first = client.view.focused.expect("first floating");
+    assert_eq!(
+        floating_entry(&client.view, first).map(|entry| (entry.x, entry.y, entry.w, entry.h)),
+        Some((15, 8, 40, 8))
+    );
+    assert_eq!(
+        client
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == first && pane.floating)
+            .map(|pane| (pane.outer, pane.content)),
+        Some((Rect::new(35, 10, 40, 8), Rect::new(36, 11, 38, 6)))
+    );
+
+    client.command(Command::NewFloating {
+        workspace: None,
+        at: None,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "configured cascaded floating", |view| {
+        view.focused
+            .is_some_and(|pane| pane != pane0 && pane != first)
+            && view
+                .layout
+                .panes
+                .iter()
+                .filter(|pane| pane.floating)
+                .count()
+                == 2
+    });
+    let second = client.view.focused.expect("second floating");
+    assert_eq!(
+        floating_entry(&client.view, second).map(|entry| (entry.x, entry.y, entry.w, entry.h)),
+        Some((2, 2, 40, 8))
+    );
+
+    // Split so another tiled pane exists, then MakeFloating pane0 (cascade index 2 -> offset 4).
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "split for configured make floating",
+        |view| {
+            view.layout
+                .panes
+                .iter()
+                .filter(|pane| !pane.floating)
+                .count()
+                == 2
+        },
+    );
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "configured make floating", |view| {
+        view.focused == Some(pane0)
+            && view
+                .layout
+                .panes
+                .iter()
+                .filter(|pane| pane.floating)
+                .count()
+                == 3
+    });
+    assert_eq!(
+        floating_entry(&client.view, pane0).map(|entry| (entry.x, entry.y, entry.w, entry.h)),
+        Some((4, 4, 40, 8))
+    );
+    assert_eq!(
+        client
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == pane0 && pane.floating)
+            .map(|pane| pane.outer),
+        Some(Rect::new(24, 6, 40, 8))
+    );
 }
 
 #[test]
@@ -2934,6 +3876,8 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         min_pane_width: 24,
         min_pane_height: 6,
         sidebar_width: 30,
+        floating_width: Some(48),
+        floating_height: Some(16),
         show_paths: false,
         text_color: "#ff8800".to_string(),
         border_color: "blue".to_string(),
@@ -2974,6 +3918,8 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         "min_pane_width = 24",
         "min_pane_height = 6",
         "sidebar_width = 30",
+        "floating_width = 48",
+        "floating_height = 16",
         "show_paths = false",
         "text_color = \"#ff8800\"",
         "border_color = \"blue\"",
@@ -3004,6 +3950,8 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         min_pane_width: 0,
         min_pane_height: 1000,
         sidebar_width: 1,
+        floating_width: Some(0),
+        floating_height: Some(0),
         show_paths: true,
         text_color: "neon".to_string(),
         border_color: String::new(),
@@ -4295,4 +5243,178 @@ fn m5_title_text_drag_detaches_and_non_title_lower_border_resizes_split() {
                     && tab.root == SplitNode::leaf(top_pane)
             })
     });
+}
+
+#[test]
+fn m5_title_drag_detach_uses_configured_floating_size_and_moves_freely() {
+    let server = TestServer::start_with_config(
+        "sidebar_width = 20\nfloating_width = 40\nfloating_height = 8\n",
+    );
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let top_pane = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(top_pane),
+        axis: Axis::Vertical,
+        cwd: None,
+    });
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "vertical split for configured detach",
+        |view| view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != top_pane),
+    );
+    let bottom_pane = client.view.focused.expect("bottom pane");
+    let bottom = client
+        .view
+        .layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == bottom_pane)
+        .expect("bottom layout")
+        .clone();
+    // A full-width pane: the configured width/height shrink both axes so it can move freely.
+    assert_eq!(bottom.outer, Rect::new(20, 15, 80, 14));
+    let pid_before = status_pane(&paths, bottom_pane).pid;
+    let title_col = bottom.outer.x + 3;
+    let title_row = bottom.outer.y;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        title_col,
+        title_row,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        title_col + 3,
+        title_row - 2,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        title_col + 3,
+        title_row - 2,
+    );
+    client.wait_view(FRAME_TIMEOUT, "configured detach applied", |view| {
+        view.focused == Some(bottom_pane)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(top_pane))
+            && floating_entry(view, bottom_pane)
+                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (3, 11, 40, 8))
+    });
+    let outer = client
+        .view
+        .layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == bottom_pane && pane.floating)
+        .map(|pane| pane.outer)
+        .expect("detached outer");
+    assert_eq!(outer, Rect::new(23, 13, 40, 8));
+    assert_eq!(status_pane(&paths, bottom_pane).pid, pid_before);
+
+    // The detached pane keeps its shell/content and can be dragged on both axes.
+    client.type_text("echo detach_configured_ok\n");
+    client.wait_screen_row(bottom_pane, "detach_configured_ok");
+    let grab_col = outer.x + 10;
+    let grab_row = outer.y;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        grab_col,
+        grab_row,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        grab_col + 5,
+        grab_row + 4,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        grab_col + 5,
+        grab_row + 4,
+    );
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "configured floating moves both axes",
+        |view| {
+            view.layout.dock_preview.is_none()
+                && view
+                    .state
+                    .active_tab()
+                    .is_some_and(|tab| tab.floating.len() == 1 && tab.is_floating(bottom_pane))
+                && floating_entry(view, bottom_pane)
+                    .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (8, 15, 40, 8))
+        },
+    );
+}
+
+#[test]
+fn m5_title_drag_detach_partial_config_keeps_full_height_pane_width() {
+    let server = TestServer::start_with_config("sidebar_width = 20\nfloating_height = 8\n");
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let left_pane = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(left_pane),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "horizontal split for partial detach",
+        |view| view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != left_pane),
+    );
+    let right_pane = client.view.focused.expect("right pane");
+    let right = client
+        .view
+        .layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == right_pane)
+        .expect("right layout")
+        .clone();
+    // A full-height pane: width is unconfigured (kept), height shrinks to the configured 8.
+    assert_eq!(right.outer, Rect::new(60, 2, 40, 27));
+    let title_col = right.outer.x + 3;
+    let title_row = right.outer.y;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        title_col,
+        title_row,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        title_col + 3,
+        title_row + 2,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        title_col + 3,
+        title_row + 2,
+    );
+    client.wait_view(FRAME_TIMEOUT, "partial configured detach", |view| {
+        view.focused == Some(right_pane)
+            && view.state.active_tab().is_some_and(|tab| {
+                tab.floating.len() == 1 && tab.root == SplitNode::leaf(left_pane)
+            })
+            && floating_entry(view, right_pane)
+                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (40, 2, 40, 8))
+    });
+    let outer = client
+        .view
+        .layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == right_pane && pane.floating)
+        .map(|pane| pane.outer)
+        .expect("partial detached outer");
+    assert_eq!(outer, Rect::new(60, 4, 40, 8));
 }

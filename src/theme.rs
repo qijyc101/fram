@@ -413,6 +413,8 @@ pub struct Theme {
 
     /// Floating pane close button when hovered.
     pub floating_close_hover_fg: Color,
+    /// Dashed outline of the docking preview frame (accent mixed toward the text base).
+    pub dock_preview_border: Color,
 
     /// Hint bar labels.
     pub hint_bar_fg: Color,
@@ -518,6 +520,7 @@ impl Theme {
             select_border: border,
             select_bg: transparent,
             floating_close_hover_fg: accent,
+            dock_preview_border: accent_soft,
             hint_bar_fg: text_dim,
             hint_bar_key_fg: text,
             hint_bar_sep_fg: text_disabled,
@@ -737,6 +740,11 @@ mod tests {
         assert_eq!(default_theme.menu_border, default_theme.border);
         assert_eq!(default_theme.dialog_border, default_theme.border);
         assert_eq!(default_theme.select_border, default_theme.border);
+        assert_eq!(
+            default_theme.dock_preview_border,
+            default_theme.select_hover_fg
+        );
+        assert_ne!(default_theme.dock_preview_border, default_theme.accent);
 
         // Changing a base changes the derived tokens in the matching group only.
         let changed_text = Theme::from_colors(colors("#ff0000", "gray", "cyan"));
@@ -769,6 +777,10 @@ mod tests {
             default_theme.menu_selected_fg
         );
         assert_ne!(changed_accent.tab_active_fg, default_theme.tab_active_fg);
+        assert_ne!(
+            changed_accent.dock_preview_border, default_theme.dock_preview_border,
+            "dock preview outline follows the accent"
+        );
         assert_eq!(
             changed_accent.cursor, default_theme.cursor,
             "cursor color follows the text base, not the accent"

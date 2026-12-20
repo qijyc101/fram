@@ -63,11 +63,24 @@ on every OS.
   border-derived hover.
 * **Floating panes** — per tab, created from a pane menu / prefix binding, the tab `+` menu, or
   the empty-workspace context menu; draggable title bar, edge/corner resize, z-order on click, a
-  single `[×]` close button (shown when the pane is at least 6×2 cells), and "drop on edge"
-  tiling. Tile back from the floating context menu, `Ctrl+b f`, or by dropping on a workspace
-  edge. Each tab always keeps at least one tiled pane: the last tiled pane cannot be made
-  floating (the command shows an error toast) or detached by dragging its title (silently
-  ignored), and the last remaining tab cannot be closed.
+  single `[×]` close button (shown when the pane is at least 6×2 cells), smart edge docking and a
+  live destination preview. Docking follows the drag direction and the pane's own outer
+  frame: moving right only considers the right workspace edge (when the pane's right side is
+  within 2 cells of the boundary), and likewise for left, top and bottom, so sliding a
+  top-positioned pane sideways never docks it to the top. A one-cell perpendicular hysteresis
+  buffer keeps the docking axis and preview stable through small cross-axis jitter (a 1-cell
+  sideways drift while dragging vertically, or up/down while dragging horizontally); moving
+  more than one net cell perpendicular switches to that axis. While a target is available the
+  existing tiled panes reflow live to their simulated post-dock geometry and an empty floating
+  frame with a dashed border (`┄`/`┆`, rounded or square corners) previews the exact slot the
+  incoming pane will occupy; releasing tiles the pane back into that slot. New floating panes
+  and title-drag detaches can use optional standard `floating_width`/`floating_height` sizes
+  from the settings screen or config (otherwise the 70% default or the pane's current size is
+  kept). Tile back also
+  works from the floating context menu or `Ctrl+b f`. Each tab always keeps at least one tiled
+  pane: the last tiled pane cannot be made floating (the command shows an error toast) or
+  detached by dragging its title (silently ignored), and the last remaining tab cannot be
+  closed.
 * **Full terminal emulation** — `alacritty_terminal` 0.26 grid per pane: alternate screen,
   10,000 lines of scrollback, wide characters and six configurable cursor styles: `block`
   (reversed cell), `underline` (underlined cell) and `beam` (a `▏` bar in the theme cursor
@@ -92,9 +105,9 @@ on every OS.
   bindings; menus open at the click point, flip/clamp at screen edges, and may overlap pane
   content.
 * **Settings screen + TOML config** — fields grouped into General (language, default shell,
-  prefix key, close behavior), Layout (minimum pane size, sidebar width, path visibility) and
-  Appearance (text, border and accent base colors, six cursor styles, border corner style
-  rounded/square). Single-choice fields use a closed select box (`[ value ▾ ]`, `[ ■ value ▾ ]`
+  prefix key, close behavior), Layout (minimum pane size, sidebar width, optional floating pane
+  width and height, path visibility) and Appearance (text, border and accent base colors, six
+  cursor styles, border corner style rounded/square). Single-choice fields use a closed select box (`[ value ▾ ]`, `[ ■ value ▾ ]`
   with a true-color square swatch for the three color fields, or a one-cell cursor preview
   `[ ▮ value ▾ ]` for the cursor style) that opens a dropdown list with a `✓` marker,
   per-option color swatches or per-option cursor shape previews, scrolling for long color lists
@@ -147,6 +160,8 @@ All milestones **M0–M4** are implemented:
 | **UI/UX polish** | Three-base derived theme (`text_color`/`border_color`/`accent_color`), wider bordered tabs with bold accent close glyph (`✕`) and 3-cell hit area, top-right multi-row accent-bordered wrapping toasts, compact dialogs with `├───┤` footer separator and plain-text Save/Cancel buttons, rename placeholder with empty-save no-op, title-text-only drag handle with adjacent-divider resizing on non-title borders, distinct blinking terminal cursor shapes. |
 | **UI/UX polish 2** | Shortcut key chords in the base text color everywhere (hint bar, dialog/dropdown hints, menu hints), 1-row top/bottom dialog padding (collapsible on short screens), inactive pane borders using the configured border color with a border-derived hover step, true-color `■` swatches in settings color selects and dropdown options, and uniform modal-backdrop dimming behind every dialog while dialogs, hints, dropdowns and toasts stay bright. |
 | **UI/UX polish 3** | Body-only top/bottom dialog padding (blank row after the last body row before the footer separator, footer = separator + buttons + border), focus-aware lighter pane border hover (active accent lightened, inactive configured border lightened, never accent), six static/blinking cursor styles applied to panes and every dialog text input with shape previews in the cursor select, tab title always followed by space + `─` + close, neutral add-tab button (accent on hover), cursor previews in the cursor dropdown, and configurable rounded/square border corners across every boxed surface. |
+| **UI/UX polish 4** | Smart floating-pane docking based on drag direction and the pane's outer edge proximity to the workspace boundary (no more pointer-in-edge-band accidental top docking), plus a live empty dashed-frame docking preview showing the exact destination rectangle until release. |
+| **UI/UX polish 5** | Live docking preview now also reflows existing tiled panes to their exact final post-dock geometry alongside the dashed frame for the incoming pane; optional `floating_width`/`floating_height` config sets standard sizes for new/made-floating panes and title-drag detaches so full-width/full-height panes shrink and can be moved freely (omitted/`0` keeps prior behavior), and both fields are editable in the settings screen's Layout group (empty/`0` disables). |
 
 ## Requirements
 
@@ -222,11 +237,11 @@ paste shortcut does nothing in fram (there is no clipboard integration; see belo
 | Action | Effect |
 | --- | --- |
 | left click pane border, floating header, floating content or button | focus the pane; floating panes are raised to the top of the z-order. On an inactive pane this click only focuses/raises and consumes the gesture until release |
-| left drag a tiled pane's title text by at least 2 cells | detach the pane into a floating pane at the pointer, preserving pane id, runtime and content; only a left press on the rendered title glyph cells starts this drag; a shorter click only focuses; the last tiled pane of a tab is not detached |
+| left drag a tiled pane's title text by at least 2 cells | detach the pane into a floating pane at the pointer, preserving pane id, runtime and content; only a left press on the rendered title glyph cells starts this drag; a shorter click only focuses; the last tiled pane of a tab is not detached; if `floating_width`/`floating_height` are configured the detached pane takes those clamped sizes instead of its tiled size |
 | left click / drag split divider | focus the pane under the pointer and resize the adjacent panes (per-mille ratio, minimum pane sizes enforced); in a vertical split the upper band row resizes the split, while the lower pane's non-title top border cells resize the adjacent vertical divider; the lower pane's title text cells start a title drag/click instead |
 | hover a tiled pane title text / border / divider | lightens the hovered pane's own border color (focused accent hover or inactive base-border hover); a shared divider uses the focused accent hover when it borders the focused pane, otherwise the inactive base-border hover |
-| left click floating `[×]` button | close the floating pane (the tab keeps its tiled pane); tile back from the floating menu, `Ctrl+b f` or edge drop |
-| left drag floating title bar | move the pane (clamped to the workspace); release inside an edge band to tile it at that edge |
+| left click floating `[×]` button | close the floating pane (the tab keeps its tiled pane); tile back from the floating menu, `Ctrl+b f` or dragging the header to an edge |
+| left drag floating title bar | move the pane (clamped to the workspace); when the pane is pushed toward a workspace edge and its outer side is within 2 cells of that boundary, a live destination preview appears: the existing tiled panes reflow to their post-dock geometry and an empty dashed frame marks the incoming pane's slot; a 1-cell perpendicular jitter buffer keeps the current docking axis and preview through small cross-axis movement, while moving 2 or more net cells perpendicular switches axis; release tiles it at the previewed edge, otherwise it stays floating |
 | left drag floating border / corner | resize within `min_pane_width` / `min_pane_height` and workspace bounds |
 | left click tab / sidebar workspace | select it and clear pane focus |
 | left click empty workspace, tab bar or sidebar | clear pane focus |
@@ -360,9 +375,10 @@ buttons directly below it (no brackets; click areas cover just the label text) a
 border directly below the buttons — no blank row inside the footer. The rename dialogs have no
 label row, their input starts empty with the previous displayed title/name rendered dimmed as a
 placeholder, and saving empty input is a no-op that keeps the existing title and sends nothing.
-The settings dialog fits 80×24 (21 rows including borders, plus the 1-row hint below) and clamps
-cleanly on smaller screens; the hint line is drawn outside the dialog, directly below its bottom
-border (the bottom hint bar stays empty while a dialog is open).
+The settings dialog fits 80×24 (23 rows including borders, plus the 1-row hint below; on short
+screens group gaps and body padding collapse adaptively) and clamps cleanly on smaller screens;
+the hint line is drawn outside the dialog, directly below its bottom border (the bottom hint bar
+stays empty while a dialog is open).
 Clipboard paste is not available in dialogs either.
 
 The settings screen (`F2` / `Ctrl+,`) edits fields grouped into three sections (separated by a
@@ -377,6 +393,8 @@ blank row on tall screens):
 | Layout | Min pane width | `20` | integer `4..=200` cells |
 | Layout | Min pane height | `5` | integer `2..=100` cells |
 | Layout | Sidebar width | `24` | integer `8..=80` cells |
+| Layout | Floating width | *(unset / off)* | optional positive integer cells; empty or `0` disables |
+| Layout | Floating height | *(unset / off)* | optional positive integer cells; empty or `0` disables |
 | Layout | Show workspace paths | Yes | Yes / No |
 | Appearance | Text color | `white` | palette list or custom `#rrggbb` |
 | Appearance | Border color | `gray` | palette list or custom `#rrggbb` |
@@ -409,7 +427,7 @@ closes only the list; typed characters are ignored while a list is open. In text
 `Backspace`/`Delete`, `Home`/`End` and `Ctrl+U` edit the value. `Enter` or **Save** on a closed
 field validates and sends the configuration, `Esc` or **Cancel** closes the dialog without
 changes. After the server confirms the save, the dialog closes and language, colors, minimum
-sizes, sidebar width, cursor style, border style and prefix switch live. A server-side save failure shows an
+sizes, sidebar width, floating pane sizes, cursor style, border style and prefix switch live. A server-side save failure shows an
 error toast and keeps the dialog open. With the mouse, clicking a select row opens its list,
 clicking an option commits it, hovering highlights it, and any click outside an open list closes
 the popup and is consumed. Dialog buttons, menu items and dropdown options highlight under the
@@ -436,19 +454,38 @@ pointer (hover is client-local and never changes server state).
   floating shows an error toast, and dragging its title is silently ignored. Floating panes show
   a title and a single `[×]` close button when at least 6×2 cells wide, sit above the tiled grid
   in z-order, and can be moved, resized, raised, tiled back (floating context menu, `Ctrl+b f`,
-  or by dropping on a workspace edge) or closed. An inactive pane's first left click focuses it
-  before any button action.
+  or by dragging the title bar toward a workspace edge) or closed. Edge docking is smart and
+  direction-based: only the edge the pane moves toward is considered, using the pane's own outer
+  frame (moving right requires the pane's right side within 2 cells of the workspace right
+  boundary, and similarly for left/top/bottom), so moving a pane at the top sideways never docks
+  it to the top. The drag direction has a one-cell perpendicular hysteresis buffer: small
+  cross-axis micro-movements (for example moving one cell up while dragging left, or one cell
+  left/right while dragging up) keep the locked docking axis, direction and preview unchanged;
+  moving two or more net cells perpendicular switches to the new axis (accumulating single-cell
+  steps and clamping at the workspace boundary both follow this rule). While a dock target is
+  available, the existing tiled panes are drawn at their
+  simulated post-dock geometry (reflowing live inside the workspace) and an empty floating frame
+  with a dashed border (corners follow `border_style`, edges use `┄`/`┆`, colored with the
+  accent-derived preview token, transparent background) previews the exact post-drop rectangle of
+  the incoming pane; releasing anywhere while the preview is shown tiles the pane into that slot.
+  An inactive pane's first left click focuses it before any button action.
 
 ## Configuration
 
 `config.toml` is optional; every key is optional and missing keys use the defaults. The settings
-screen edits all keys and writes the file atomically (temp file in the same directory, sync,
+screen edits the interactive UI keys and writes the file atomically (temp file in the same
+directory, sync,
 rename) while preserving comments (header, inline, trailing), key order and unknown keys. Keys
 missing from an existing file are appended; a missing or syntactically invalid file is
 created/replaced from the built-in commented template. Invalid values are sanitized (clamped
 numbers, invalid colors/chords reset to defaults; a shell containing NUL resets to the platform
 default) with warnings logged and shown in the session view's configuration warning. Configuration
 is read by the server at start; changes from the settings screen are applied live and persisted.
+The optional standard floating-pane size keys (`floating_width`/`floating_height`) are editable
+in the settings screen's Layout group as well as directly in `config.toml`. An empty field shows
+a dim localized placeholder (`off` / `выкл`) and, like `0`, disables that axis; the settings
+screen writes `0` for a disabled axis and validates other values as positive integers `1..=65535`
+(clamped to the workspace when applied).
 
 ```toml
 # Interface language: "en" or "ru"
@@ -466,6 +503,12 @@ is read by the server at start; changes from the settings screen are applied liv
 
 # Width of the workspaces sidebar (in cells).
 # sidebar_width = 24
+
+# Standard floating pane size (in cells) used when creating new floating panes and when a
+# tiled pane is detached into floating by dragging its title bar. Each axis is optional and
+# clamped to the minimum pane size and workspace; omit/comment out or set to 0 to disable.
+# floating_width = 60
+# floating_height = 20
 
 # Show workspace paths in the sidebar.
 # show_paths = true
@@ -495,13 +538,15 @@ is read by the server at start; changes from the settings screen are applied liv
 | `min_pane_width` | integer `4..=200` (cells) | `20` | minimum width of a terminal pane |
 | `min_pane_height` | integer `2..=100` (cells) | `5` | minimum height of a terminal pane |
 | `sidebar_width` | integer `8..=80` (cells) | `24` | sidebar width; updated live when dragging the sidebar's rightmost column and saved on release (the sidebar is hidden below 40 total columns or when collapsed; clicking `›` to expand resets it to `24`) |
+| `floating_width` | integer (cells); omit/comment out or `0` disables (settings field empty or `0`) | unset | standard floating pane width applied per axis to new/made-floating panes (fallback: 70% of workspace) and to title-drag detaches (fallback: pane's current width), clamped to the minimum pane width and workspace |
+| `floating_height` | integer (cells); omit/comment out or `0` disables (settings field empty or `0`) | unset | standard floating pane height applied per axis to new/made-floating panes (fallback: 70% of workspace) and to title-drag detaches (fallback: pane's current height), clamped to the minimum pane height and workspace |
 | `show_paths` | `true` / `false` | `true` | show workspace paths in the sidebar |
 | `text_color` | color name or `"#rrggbb"` | `"white"` | base text color (labels, hint labels, shortcut key chords, normal text); other text tokens (dim, disabled, hover) are derived from it |
 | `border_color` | color name or `"#rrggbb"` | `"gray"` | base border color (menus, dialogs, inactive tabs, inactive pane borders and their lighter hover step, floating edges, toast outline) |
-| `accent_color` | color name or `"#rrggbb"` | `"cyan"` | base accent color (focused pane and its lighter hover step, active tab, cursor, selection, errors, toast right border) |
+| `accent_color` | color name or `"#rrggbb"` | `"cyan"` | base accent color (focused pane and its lighter hover step, active tab, cursor, selection, errors, toast right border, docking preview outline mixed with the text base) |
 | `on_close` | `"detach"` or `"quit"` | `"detach"` | what happens to the server when the client detaches, closes or loses its connection |
 | `cursor_style` | `"block"`, `"block_blink"`, `"underline"`, `"underline_blink"`, `"beam"` or `"beam_blink"` | `"block"` | cursor style (shape plus static/blinking) drawn in focused panes and every dialog text input; old static names remain valid, blinking uses a 500 ms half-period, static styles never blink; invalid values fall back to the default during sanitization |
-| `border_style` | `"rounded"` or `"square"` | `"rounded"` | box corner style for panes, floating panes, menus, dialogs, select dropdowns, toasts and tab widgets |
+| `border_style` | `"rounded"` or `"square"` | `"rounded"` | box corner style for panes, floating panes, the docking preview, menus, dialogs, select dropdowns, toasts and tab widgets |
 
 **Chord syntax**: zero or more modifiers `C`/`Ctrl`, `A`/`Alt`, `S`/`Shift` (case-insensitive)
 separated by `-`, followed by one character (`b`, `,`, `%`, …) or a key name: `Space`, `Tab`,
@@ -738,7 +783,8 @@ Tests:
   binary with an isolated config directory, a real PTY and a real socket, and drive the protocol
   directly: attach/I/O/resize/detach/reattach/status/kill, layout/tabs/workspaces/mouse, state
   persistence with OSC 7 restore after `SIGKILL`, settings/config saves, `on_close`, corrupt/old
-  state recovery, floating panes (creation, drag, resize, z-order, edge tiling, persistence),
+  state recovery, floating panes (creation, drag, resize, z-order, smart edge docking with live
+  dashed destination preview, persistence),
   last-tab and last-tiled-pane guards (close/floating/drag-detach rejection), scrollback wheel,
   selection highlight/replace/clear on typing, mouse reporting passthrough + Alt override,
   alternate-screen wheel arrows, bracketed-paste mode reporting, focus-gated inactive clicks,

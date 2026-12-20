@@ -3,12 +3,13 @@
 //! Fields are grouped logically and their fixed order is shared by rendering, keyboard navigation
 //! and mouse hit-testing:
 //! - General: 0 language, 1 default shell, 2 prefix, 3 on close
-//! - Layout: 4 min pane width, 5 min pane height, 6 sidebar width, 7 show paths
-//! - Appearance: 8 text color, 9 border color, 10 accent color, 11 cursor style, 12 border style
+//! - Layout: 4 min pane width, 5 min pane height, 6 sidebar width, 7 floating width,
+//!   8 floating height, 9 show paths
+//! - Appearance: 10 text color, 11 border color, 12 accent color, 13 cursor style, 14 border style
 
 use crate::config::{
-    BorderStyle, Config, CursorStyle, Lang, MIN_PANE_HEIGHT_RANGE, MIN_PANE_WIDTH_RANGE, OnClose,
-    SIDEBAR_WIDTH_RANGE, is_valid_color,
+    BorderStyle, Config, CursorStyle, FLOATING_SIZE_RANGE, Lang, MIN_PANE_HEIGHT_RANGE,
+    MIN_PANE_WIDTH_RANGE, OnClose, SIDEBAR_WIDTH_RANGE, is_valid_color,
 };
 use crate::i18n;
 use crate::input::parse_chord;
@@ -17,7 +18,7 @@ use crate::theme::{COLOR_PALETTE, canonical_color_name, parse_color, rgb_color};
 use super::dialogs::TextInput;
 
 /// Number of fields on the settings screen.
-pub const FIELD_COUNT: usize = 13;
+pub const FIELD_COUNT: usize = 15;
 /// Field index of the interface language select.
 pub const FIELD_LANGUAGE: usize = 0;
 /// Field index of the default shell text input.
@@ -32,18 +33,22 @@ pub const FIELD_MIN_PANE_WIDTH: usize = 4;
 pub const FIELD_MIN_PANE_HEIGHT: usize = 5;
 /// Field index of the sidebar width input.
 pub const FIELD_SIDEBAR_WIDTH: usize = 6;
+/// Field index of the optional floating-width input.
+pub const FIELD_FLOATING_WIDTH: usize = 7;
+/// Field index of the optional floating-height input.
+pub const FIELD_FLOATING_HEIGHT: usize = 8;
 /// Field index of the show-paths select.
-pub const FIELD_SHOW_PATHS: usize = 7;
+pub const FIELD_SHOW_PATHS: usize = 9;
 /// Field index of the text color select.
-pub const FIELD_TEXT_COLOR: usize = 8;
+pub const FIELD_TEXT_COLOR: usize = 10;
 /// Field index of the border color select.
-pub const FIELD_BORDER_COLOR: usize = 9;
+pub const FIELD_BORDER_COLOR: usize = 11;
 /// Field index of the accent color select.
-pub const FIELD_ACCENT_COLOR: usize = 10;
+pub const FIELD_ACCENT_COLOR: usize = 12;
 /// Field index of the cursor-style select.
-pub const FIELD_CURSOR_STYLE: usize = 11;
+pub const FIELD_CURSOR_STYLE: usize = 13;
 /// Field index of the border-style select.
-pub const FIELD_BORDER_STYLE: usize = 12;
+pub const FIELD_BORDER_STYLE: usize = 14;
 
 /// Field indices that start a new logical group (and get a blank separator row above them).
 pub const FIELD_GROUP_STARTS: &[usize] = &[FIELD_MIN_PANE_WIDTH, FIELD_TEXT_COLOR];
@@ -57,6 +62,8 @@ pub const FIELD_LABEL_KEYS: [&str; FIELD_COUNT] = [
     "settings.min_pane_width",
     "settings.min_pane_height",
     "settings.sidebar_width",
+    "settings.floating_width",
+    "settings.floating_height",
     "settings.show_paths",
     "settings.text_color",
     "settings.border_color",
@@ -132,12 +139,18 @@ pub fn border_style_label_key(style: BorderStyle) -> &'static str {
 /// Ordered border-style dropdown options.
 const BORDER_STYLE_OPTIONS: [BorderStyle; 2] = [BorderStyle::Rounded, BorderStyle::Square];
 
+/// Text shown in an optional floating-size input when the axis is disabled.
+fn optional_size_text(value: Option<u16>) -> String {
+    value.map(|number| number.to_string()).unwrap_or_default()
+}
+
 /// Numeric range of a field when it is one of the numeric settings.
 pub fn field_range(field: usize) -> Option<(u16, u16)> {
     match field {
         FIELD_MIN_PANE_WIDTH => Some(MIN_PANE_WIDTH_RANGE),
         FIELD_MIN_PANE_HEIGHT => Some(MIN_PANE_HEIGHT_RANGE),
         FIELD_SIDEBAR_WIDTH => Some(SIDEBAR_WIDTH_RANGE),
+        FIELD_FLOATING_WIDTH | FIELD_FLOATING_HEIGHT => Some(FLOATING_SIZE_RANGE),
         _ => None,
     }
 }
@@ -432,6 +445,8 @@ impl SettingsForm {
             SettingsValue::Text(TextInput::new(config.min_pane_width.to_string())),
             SettingsValue::Text(TextInput::new(config.min_pane_height.to_string())),
             SettingsValue::Text(TextInput::new(config.sidebar_width.to_string())),
+            SettingsValue::Text(TextInput::new(optional_size_text(config.floating_width))),
+            SettingsValue::Text(TextInput::new(optional_size_text(config.floating_height))),
             SettingsValue::Bool(config.show_paths),
             SettingsValue::Color(config.text_color.clone()),
             SettingsValue::Color(config.border_color.clone()),
@@ -587,6 +602,23 @@ impl SettingsForm {
         Ok(parsed)
     }
 
+    /// Parses an optional positive-u16 field. Blank values and `0` mean disabled (`None`);
+    /// non-numeric, negative or overflowing values report the number error.
+    fn optional_size(&self, field: usize) -> Result<Option<u16>, SettingsError> {
+        let raw = self.text_value(field)?;
+        if raw.is_empty() || raw == "0" {
+            return Ok(None);
+        }
+        let parsed = raw.parse::<u16>().map_err(|_| SettingsError {
+            field,
+            key: "settings.error_number",
+        })?;
+        if parsed == 0 {
+            return Ok(None);
+        }
+        Ok(Some(parsed))
+    }
+
     fn color(&self, field: usize) -> Result<String, SettingsError> {
         let Some(SettingsValue::Color(raw)) = self.fields.get(field) else {
             return Err(SettingsError {
@@ -638,6 +670,8 @@ impl SettingsForm {
         let min_pane_width = self.number_in_range(FIELD_MIN_PANE_WIDTH, MIN_PANE_WIDTH_RANGE)?;
         let min_pane_height = self.number_in_range(FIELD_MIN_PANE_HEIGHT, MIN_PANE_HEIGHT_RANGE)?;
         let sidebar_width = self.number_in_range(FIELD_SIDEBAR_WIDTH, SIDEBAR_WIDTH_RANGE)?;
+        let floating_width = self.optional_size(FIELD_FLOATING_WIDTH)?;
+        let floating_height = self.optional_size(FIELD_FLOATING_HEIGHT)?;
 
         let show_paths = match self.fields.get(FIELD_SHOW_PATHS) {
             Some(SettingsValue::Bool(value)) => *value,
@@ -664,6 +698,8 @@ impl SettingsForm {
             min_pane_width,
             min_pane_height,
             sidebar_width,
+            floating_width,
+            floating_height,
             show_paths,
             text_color,
             border_color,
@@ -708,6 +744,8 @@ mod tests {
             min_pane_width: 30,
             min_pane_height: 8,
             sidebar_width: 40,
+            floating_width: Some(55),
+            floating_height: Some(18),
             show_paths: false,
             text_color: "#ff8800".to_string(),
             border_color: "blue".to_string(),
@@ -1045,6 +1083,131 @@ mod tests {
         assert!(!language.has_color_swatches());
         assert_eq!(language.swatch(), None);
         assert_eq!(language.option_swatch(0), None);
+    }
+
+    #[test]
+    fn floating_size_fields_are_optional_positive_numbers() {
+        // Unset axes render empty inputs and round-trip to None.
+        let form = SettingsForm::from_config(&Config::default());
+        assert_eq!(
+            form.text(FIELD_FLOATING_WIDTH)
+                .expect("floating width")
+                .value,
+            ""
+        );
+        assert_eq!(
+            form.text(FIELD_FLOATING_HEIGHT)
+                .expect("floating height")
+                .value,
+            ""
+        );
+        let built = form.to_config().expect("empty optional fields are valid");
+        assert_eq!(built.floating_width, None);
+        assert_eq!(built.floating_height, None);
+
+        // Configured sizes render their decimal value and round-trip.
+        let configured = Config {
+            floating_width: Some(60),
+            floating_height: Some(1),
+            ..Config::default()
+        };
+        let form = SettingsForm::from_config(&configured);
+        assert_eq!(
+            form.text(FIELD_FLOATING_WIDTH)
+                .expect("floating width")
+                .value,
+            "60"
+        );
+        assert_eq!(
+            form.text(FIELD_FLOATING_HEIGHT)
+                .expect("floating height")
+                .value,
+            "1"
+        );
+        assert_eq!(form.to_config(), Ok(configured));
+
+        // Blank, whitespace-only and zero values disable the axis.
+        for (field, raw) in [
+            (FIELD_FLOATING_WIDTH, ""),
+            (FIELD_FLOATING_WIDTH, "   "),
+            (FIELD_FLOATING_WIDTH, "0"),
+            (FIELD_FLOATING_WIDTH, " 0 "),
+            (FIELD_FLOATING_WIDTH, "00"),
+            (FIELD_FLOATING_HEIGHT, ""),
+            (FIELD_FLOATING_HEIGHT, "0"),
+        ] {
+            let form = form_with_text(field, raw);
+            let config = form.to_config().expect("disabled axis is valid");
+            assert_eq!(config.floating_width, None, "field {field} raw {raw:?}");
+            assert_eq!(config.floating_height, None, "field {field} raw {raw:?}");
+        }
+
+        // Positive values up to u16::MAX are accepted independently per axis.
+        let form = form_with_text(FIELD_FLOATING_WIDTH, "65535");
+        assert_eq!(
+            form.to_config().expect("max u16").floating_width,
+            Some(u16::MAX)
+        );
+        let form = form_with_text(FIELD_FLOATING_HEIGHT, " 42 ");
+        assert_eq!(form.to_config().expect("trimmed").floating_height, Some(42));
+        let mut form = SettingsForm::from_config(&Config::default());
+        form.text_mut(FIELD_FLOATING_WIDTH)
+            .expect("floating width")
+            .insert_str("48");
+        form.text_mut(FIELD_FLOATING_HEIGHT)
+            .expect("floating height")
+            .insert_str("12");
+        let config = form.to_config().expect("both axes");
+        assert_eq!(config.floating_width, Some(48));
+        assert_eq!(config.floating_height, Some(12));
+
+        // Non-numeric, negative, fractional and overflowing values report the number error on
+        // the offending field.
+        for (field, bad) in [
+            (FIELD_FLOATING_WIDTH, "abc"),
+            (FIELD_FLOATING_WIDTH, "-5"),
+            (FIELD_FLOATING_WIDTH, "4.5"),
+            (FIELD_FLOATING_WIDTH, "65536"),
+            (FIELD_FLOATING_WIDTH, "99999999999999999999"),
+            (FIELD_FLOATING_HEIGHT, "wide"),
+            (FIELD_FLOATING_HEIGHT, "-1"),
+            (FIELD_FLOATING_HEIGHT, "65536"),
+        ] {
+            let form = form_with_text(field, bad);
+            let error = form.to_config().expect_err("invalid floating size");
+            assert_eq!(
+                error,
+                SettingsError {
+                    field,
+                    key: "settings.error_number"
+                },
+                "value {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn floating_size_placeholders_and_field_range_metadata() {
+        for field in [FIELD_FLOATING_WIDTH, FIELD_FLOATING_HEIGHT] {
+            assert_eq!(field_range(field), Some(FLOATING_SIZE_RANGE));
+        }
+        assert_eq!(field_range(FIELD_SHOW_PATHS), None);
+        assert_eq!(i18n::t(Lang::En, "settings.floating_unset"), "off");
+        assert_ne!(
+            i18n::t(Lang::En, "settings.floating_unset"),
+            i18n::t(Lang::Ru, "settings.floating_unset")
+        );
+        assert_ne!(
+            i18n::t(Lang::En, "settings.floating_width"),
+            i18n::t(Lang::Ru, "settings.floating_width")
+        );
+        assert_ne!(
+            i18n::t(Lang::En, "settings.floating_height"),
+            i18n::t(Lang::Ru, "settings.floating_height")
+        );
+        assert!(!starts_group(FIELD_FLOATING_WIDTH));
+        assert!(!starts_group(FIELD_FLOATING_HEIGHT));
+        assert!(!starts_group(FIELD_SHOW_PATHS));
     }
 
     #[test]
