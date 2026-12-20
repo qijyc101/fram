@@ -54,7 +54,7 @@ pub enum Hit {
     SidebarEmpty,
     /// Right border of the visible sidebar (drag to resize/collapse).
     SidebarResize,
-    /// Expand arrow shown at the left of the tab bar while the sidebar is collapsed.
+    /// Sidebar expand/collapse arrow at the left of the tab bar.
     SidebarToggle,
     Tab(TabId),
     TabClose(TabId),

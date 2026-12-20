@@ -367,6 +367,15 @@ impl PaneRuntime {
         self.term.mode().contains(TermMode::FOCUS_IN_OUT)
     }
 
+    /// Whether the inner application enabled kitty keyboard protocol disambiguation
+    /// (`CSI > 1 u`, or all-keys-as-escapes `CSI > 8 u`), in which modified keys like
+    /// `Shift+Enter` are encoded as `CSI u` sequences.
+    pub fn keyboard_disambiguate(&self) -> bool {
+        let mode = *self.term.mode();
+        mode.contains(TermMode::DISAMBIGUATE_ESC_CODES)
+            || mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC)
+    }
+
     /// Current terminal modes as sent to clients (mouse reporting, alt screen, ...).
     pub fn modes(&self) -> PaneModes {
         extract::modes_from_flags(*self.term.mode())
@@ -619,11 +628,7 @@ pub fn spawn_pane(
         tx: tx.clone(),
         size_shared: Arc::clone(&size_shared),
     };
-    let term_config = TermConfig {
-        scrolling_history: SCROLLBACK_LINES,
-        osc52: Osc52::Disabled,
-        ..TermConfig::default()
-    };
+    let term_config = default_term_config();
     let term = Term::new(
         term_config,
         &PaneSize {
@@ -660,6 +665,17 @@ pub fn spawn_pane(
     };
 
     Ok(runtime)
+}
+
+fn default_term_config() -> TermConfig {
+    TermConfig {
+        scrolling_history: SCROLLBACK_LINES,
+        osc52: Osc52::Disabled,
+        // Let inner applications enable the kitty keyboard protocol so keys such as
+        // Shift+Enter can be forwarded unambiguously (alacritty tracks the push/pop stack).
+        kitty_keyboard: true,
+        ..TermConfig::default()
+    }
 }
 
 fn thread_name(prefix: &str, pane: PaneId) -> String {
@@ -761,6 +777,30 @@ mod tests {
             generation: 1,
             title: Some("dropped when closed".to_string()),
         });
+    }
+
+    #[test]
+    fn kitty_keyboard_protocol_modes_are_tracked() {
+        let (tx, _rx) = mpsc::channel(PANE_EVENT_QUEUE_CAPACITY);
+        let listener = TermListener {
+            pane: 1,
+            generation: 1,
+            tx,
+            size_shared: Arc::new(Mutex::new((80, 24))),
+        };
+        let mut term = Term::new(
+            default_term_config(),
+            &PaneSize { cols: 80, rows: 24 },
+            listener,
+        );
+        let mut parser: Processor = Processor::new();
+        let mode = |term: &Term<TermListener>| *term.mode();
+
+        assert!(!mode(&term).contains(TermMode::KITTY_KEYBOARD_PROTOCOL));
+        parser.advance(&mut term, b"\x1b[>1u");
+        assert!(mode(&term).contains(TermMode::DISAMBIGUATE_ESC_CODES));
+        parser.advance(&mut term, b"\x1b[<1u");
+        assert!(!mode(&term).contains(TermMode::KITTY_KEYBOARD_PROTOCOL));
     }
 
     #[test]

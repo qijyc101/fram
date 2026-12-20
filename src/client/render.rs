@@ -183,7 +183,8 @@ fn draw_tab_bar(buf: &mut Buffer, area: Rect, app: &ClientApp, pointer: Option<(
     };
     fill_rect(buf, tab_bar, base_style());
 
-    // Expand arrow when the sidebar is collapsed (3x2 hit region, glyph on its top row).
+    // Sidebar toggle: collapse when expanded, expand when collapsed (3x2 hit region, glyph on
+    // its top row).
     if let Some(toggle) = app.view.layout.sidebar_toggle {
         let raw = to_ui(toggle);
         if let Some(toggle) = clamp_rect_to(raw, tab_bar) {
@@ -194,11 +195,16 @@ fn draw_tab_bar(buf: &mut Buffer, area: Rect, app: &ClientApp, pointer: Option<(
                 app.theme.sidebar_toggle_fg
             };
             let style = base_style().fg(fg).add_modifier(Modifier::BOLD);
+            let glyph = if app.view.state.sidebar_collapsed {
+                " › "
+            } else {
+                " ‹ "
+            };
             draw_text(
                 buf,
                 toggle.x,
                 toggle.y,
-                " › ",
+                glyph,
                 usize::from(toggle.width),
                 style,
             );
@@ -1254,6 +1260,14 @@ mod tests {
         assert_eq!(buf[(first_tab.x, first_tab.y)].symbol(), "╭");
         assert_eq!(buf[(first_tab.x, 0)].bg, Color::Reset);
         assert_eq!(buf[(first_tab.x, 1)].bg, Color::Reset);
+
+        // With the sidebar open the same 3-cell slot draws a left-pointing collapse glyph.
+        let (view, panes) = sample_view(size);
+        let toggle = view.layout.sidebar_toggle.expect("collapse toggle");
+        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+        assert_eq!(buf[(toggle.x + 1, toggle.y)].symbol(), "‹");
+        assert_eq!(buf[(toggle.x + 1, toggle.y)].fg, app.theme.text_accent);
     }
 
     #[test]
@@ -1264,9 +1278,9 @@ mod tests {
         assert_eq!(layout.tab_items.len(), 1);
         let tab = layout.tab_items[0].rect;
         // "Tab" (3 cells) sizes to content: title slot 3 + overhead 10 = width 13.
-        assert_eq!(tab, layout::Rect::new(24, 0, 13, 2));
-        assert_eq!(layout.tab_items[0].close, layout::Rect::new(32, 0, 3, 1));
-        assert_eq!(layout.add_tab_button, Some(layout::Rect::new(37, 0, 3, 2)));
+        assert_eq!(tab, layout::Rect::new(27, 0, 13, 2));
+        assert_eq!(layout.tab_items[0].close, layout::Rect::new(35, 0, 3, 1));
+        assert_eq!(layout.add_tab_button, Some(layout::Rect::new(40, 0, 3, 2)));
         let app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
         let buf = render(&app, size);
 
@@ -1335,9 +1349,9 @@ mod tests {
         assert_eq!(layout.tab_items.len(), 3);
         let single = layout.tab_items[1].clone();
         // One-character title: width is content (1) + fixed overhead, no stretched minimum slot.
-        assert_eq!(single.rect, layout::Rect::new(37, 0, 11, 2));
+        assert_eq!(single.rect, layout::Rect::new(40, 0, 11, 2));
         assert_eq!(single.rect.w, 1 + layout::TAB_OVERHEAD);
-        assert_eq!(single.close, layout::Rect::new(43, 0, 3, 1));
+        assert_eq!(single.close, layout::Rect::new(46, 0, 3, 1));
         let x = single.rect.x;
         let y = single.rect.y;
         let top: String = (x..x + single.rect.w)
@@ -1623,7 +1637,7 @@ mod tests {
         let title_row = row_string(&buf, layout.rect.y, size.0);
         assert!(title_row.contains("Settings"), "title: {title_row:?}");
         let settings = layout.settings.as_ref().expect("settings layout");
-        assert_eq!(settings.rows.len(), 15);
+        assert_eq!(settings.rows.len(), 16);
         let en_values = [
             Some("English"),
             None,
@@ -1635,6 +1649,7 @@ mod tests {
             Some("off"),
             Some("off"),
             Some("Yes"),
+            Some("No"),
             Some("White"),
             Some("Gray"),
             Some("Cyan"),
@@ -1703,6 +1718,7 @@ mod tests {
             Some("выкл"),
             Some("выкл"),
             Some("Да"),
+            Some("Нет"),
             Some("Белый"),
             Some("Серый"),
             Some("Голубой"),
@@ -2075,8 +2091,7 @@ mod tests {
         app.open_settings();
         let buf = render(&app, size);
         // While a dialog is open the bottom bar no longer shows the contextual workspace hints;
-        // the dialog's own hint line lives under the dialog border (on 24-row screens it lands
-        // on the bottom screen row because the 15-field dialog is 23 rows tall).
+        // the dialog's own hint line lives directly under the dialog border.
         let bottom_row = row_string(&buf, hint_y, size.0);
         assert!(
             !bottom_row.contains("Split right"),
@@ -2089,7 +2104,6 @@ mod tests {
         let dialog = app.dialog.as_ref().expect("dialog").clone();
         let dialog_layout = crate::client::dialogs::dialog_layout(&dialog, Lang::En, size);
         assert_eq!(dialog_layout.hint.y, dialog_layout.rect.bottom());
-        assert_eq!(dialog_layout.hint.y, hint_y);
         let row = row_string(&buf, dialog_layout.hint.y, size.0);
         assert!(row.contains("Field"), "dialog hints: {row:?}");
         assert!(row.contains("Open list"), "dialog hints: {row:?}");
@@ -2209,6 +2223,17 @@ mod tests {
         let buf = render(&app, size);
         assert_eq!(
             buf[(toggle.x, toggle.y)].fg,
+            app.theme.sidebar_toggle_hover_fg
+        );
+        // The toggle glyph points right when the sidebar is collapsed and left when it is open.
+        let (view, panes) = sample_view(size);
+        let toggle = view.layout.sidebar_toggle.expect("collapse toggle");
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        app.pointer = Some((toggle.x + 1, toggle.y));
+        let buf = render(&app, size);
+        assert_eq!(buf[(toggle.x + 1, toggle.y)].symbol(), "‹");
+        assert_eq!(
+            buf[(toggle.x + 1, toggle.y)].fg,
             app.theme.sidebar_toggle_hover_fg
         );
     }

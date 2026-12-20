@@ -326,9 +326,9 @@ pub struct Theme {
     pub sidebar_active_bg: Color,
     /// Sidebar frame border.
     pub sidebar_border: Color,
-    /// Sidebar expand arrow.
+    /// Sidebar expand/collapse arrow.
     pub sidebar_toggle_fg: Color,
-    /// Hovered sidebar expand arrow.
+    /// Hovered sidebar expand/collapse arrow.
     pub sidebar_toggle_hover_fg: Color,
 
     /// Active tab title.

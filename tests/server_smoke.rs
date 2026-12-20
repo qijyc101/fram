@@ -907,12 +907,16 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
     assert_eq!(layout.sidebar_items.len(), 1);
     assert_eq!(layout.sidebar_items[0].rect, Rect::new(0, 0, 20, 2));
     assert!(layout.sidebar_items[0].show_path);
-    assert_eq!(layout.sidebar_toggle, None);
+    assert_eq!(
+        layout.sidebar_toggle,
+        Some(Rect::new(20, 0, 3, 2)),
+        "the collapse button sits at the left of the tab bar"
+    );
     assert_eq!(layout.tab_items.len(), 1);
-    assert_eq!(layout.tab_items[0].rect, Rect::new(20, 0, 13, 2));
-    assert_eq!(layout.tab_items[0].close, Rect::new(28, 0, 3, 1));
+    assert_eq!(layout.tab_items[0].rect, Rect::new(23, 0, 13, 2));
+    assert_eq!(layout.tab_items[0].close, Rect::new(31, 0, 3, 1));
     // The "+" button follows the tab immediately.
-    assert_eq!(layout.add_tab_button, Some(Rect::new(33, 0, 3, 2)));
+    assert_eq!(layout.add_tab_button, Some(Rect::new(36, 0, 3, 2)));
     assert_eq!(layout.panes.len(), 1);
     assert_eq!(layout.panes[0].outer, Rect::new(20, 2, 80, 27));
     assert_eq!(layout.panes[0].content, Rect::new(21, 3, 78, 25));
@@ -1073,11 +1077,11 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
             .active_tab()
             .is_some_and(|tab| tab.title.as_deref() == Some("logs"))
             && view.layout.tab_items.len() == 2
-            && view.layout.tab_items[1].rect == Rect::new(33, 0, 14, 2)
+            && view.layout.tab_items[1].rect == Rect::new(36, 0, 14, 2)
     });
     assert_eq!(
         client.view.layout.tab_items[1].close,
-        Rect::new(42, 0, 3, 1)
+        Rect::new(45, 0, 3, 1)
     );
     // Clearing the title with whitespace restores the untitled width.
     client.command(Command::RenameTab {
@@ -1088,7 +1092,7 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
         view.state
             .active_tab()
             .is_some_and(|tab| tab.title.is_none())
-            && view.layout.tab_items[1].rect == Rect::new(33, 0, 13, 2)
+            && view.layout.tab_items[1].rect == Rect::new(36, 0, 13, 2)
     });
 
     // Clicking the active tab clears the focus from its pane.
@@ -3879,6 +3883,7 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         floating_width: Some(48),
         floating_height: Some(16),
         show_paths: false,
+        auto_focus: true,
         text_color: "#ff8800".to_string(),
         border_color: "blue".to_string(),
         accent_color: "magenta".to_string(),
@@ -3921,6 +3926,7 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         "floating_width = 48",
         "floating_height = 16",
         "show_paths = false",
+        "auto_focus = true",
         "text_color = \"#ff8800\"",
         "border_color = \"blue\"",
         "accent_color = \"magenta\"",
@@ -3953,6 +3959,7 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         floating_width: Some(0),
         floating_height: Some(0),
         show_paths: true,
+        auto_focus: false,
         text_color: "neon".to_string(),
         border_color: String::new(),
         accent_color: "bogus".to_string(),
@@ -4721,6 +4728,29 @@ fn m4_bracketed_paste_mode_is_still_reported() {
 }
 
 #[test]
+fn shift_enter_forwards_kitty_keyboard_sequence_when_enabled_by_inner_app() {
+    let server = TestServer::start();
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let pane = client.view.focused.expect("focused pane");
+    let shift_enter = KeyChord {
+        code: KeyCodeDto::Enter,
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    };
+
+    // Enable non-canonical input so `cat -v` receives and echoes the input bytes immediately;
+    // the inner application pushes kitty disambiguation (`CSI > 1 u`), so Shift+Enter is
+    // forwarded as `CSI 13;2 u` (shown by `cat -v` as `^[[13;2u`).
+    client.type_text("stty -icanon -echo; printf '\\033[>1u'; cat -v\n");
+    client.drain(Duration::from_millis(250));
+    client.input(InputEvent::Key(shift_enter));
+    client.wait_screen_text(pane, "^[[13;2u");
+}
+
+#[test]
 fn m4_osc52_store_is_ignored() {
     let server = TestServer::start();
     let paths = server.paths.clone();
@@ -4749,9 +4779,12 @@ fn m1_sidebar_resize_collapse_toggle_and_persist() {
     let mut client = TestClient::attach(&paths, 100, 30);
     assert_eq!(client.view.config.sidebar_width, 20);
     assert_eq!(client.view.layout.sidebar, Rect::new(0, 0, 20, 29));
-    assert_eq!(client.view.layout.sidebar_toggle, None);
+    assert_eq!(
+        client.view.layout.sidebar_toggle,
+        Some(Rect::new(20, 0, 3, 2))
+    );
     let tab_rect = client.view.layout.tab_items[0].rect;
-    assert_eq!(tab_rect.x, 20);
+    assert_eq!(tab_rect.x, 23);
     // "+" follows the tab immediately.
     let add = client.view.layout.add_tab_button.expect("add button");
     assert_eq!(add.x, tab_rect.right());
@@ -4762,7 +4795,8 @@ fn m1_sidebar_resize_collapse_toggle_and_persist() {
     client.wait_view(FRAME_TIMEOUT, "sidebar width grows live", |view| {
         view.layout.sidebar.w == 30
             && view.config.sidebar_width == 30
-            && view.layout.tab_items[0].rect.x == 30
+            && view.layout.sidebar_toggle == Some(Rect::new(30, 0, 3, 2))
+            && view.layout.tab_items[0].rect.x == 33
             && view.layout.panes[0].content.x == 31
     });
     // config.toml is saved on release, preserving comments.
@@ -4819,8 +4853,8 @@ fn m1_sidebar_resize_collapse_toggle_and_persist() {
             view.layout.sidebar.w == fram::config::DEFAULT_SIDEBAR_WIDTH
                 && view.config.sidebar_width == fram::config::DEFAULT_SIDEBAR_WIDTH
                 && !view.state.sidebar_collapsed
-                && view.layout.sidebar_toggle.is_none()
-                && view.layout.tab_items[0].rect.x == 24
+                && view.layout.sidebar_toggle == Some(Rect::new(24, 0, 3, 2))
+                && view.layout.tab_items[0].rect.x == 27
         },
     );
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -4838,6 +4872,25 @@ fn m1_sidebar_resize_collapse_toggle_and_persist() {
         config_text.contains("sidebar_width = 24 # keep sidebar comment"),
         "config comments were not preserved after expand:\n{config_text}"
     );
+
+    // ---- Click the collapse button: hides the sidebar via the tab-bar toggle ----------------
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 25, 0);
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 25, 0);
+    client.wait_view(FRAME_TIMEOUT, "collapse button hides sidebar", |view| {
+        view.layout.sidebar.w == 0
+            && view.state.sidebar_collapsed
+            && view.layout.sidebar_toggle == Some(Rect::new(0, 0, 3, 2))
+            && view.layout.tab_items[0].rect.x == 3
+    });
+    // Expand again with the right-pointing button.
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 1, 0);
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 1, 0);
+    client.wait_view(FRAME_TIMEOUT, "expand button shows sidebar again", |view| {
+        view.layout.sidebar.w == 24
+            && !view.state.sidebar_collapsed
+            && view.layout.sidebar_toggle == Some(Rect::new(24, 0, 3, 2))
+            && view.layout.tab_items[0].rect.x == 27
+    });
 
     // ---- Collapse again, detach, restart: collapsed state and width 24 persist ---------------
     client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 23, 5);
@@ -4883,8 +4936,8 @@ fn m1_sidebar_resize_collapse_toggle_and_persist() {
             view.layout.sidebar.w == 24
                 && view.config.sidebar_width == 24
                 && !view.state.sidebar_collapsed
-                && view.layout.sidebar_toggle.is_none()
-                && view.layout.tab_items[0].rect.x == 24
+                && view.layout.sidebar_toggle == Some(Rect::new(24, 0, 3, 2))
+                && view.layout.tab_items[0].rect.x == 27
         },
     );
     drop(restored);

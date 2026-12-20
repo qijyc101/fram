@@ -50,6 +50,17 @@ pub fn key_event_to_chord(event: &KeyEvent) -> KeyChord {
 /// cursor/Home/End keys. Returns `None` for keys that cannot be encoded (`Unknown`, unsupported
 /// Ctrl+symbol combinations, function keys outside `F1..=F12`).
 pub fn encode_key(chord: &KeyChord, app_cursor: bool) -> Option<Vec<u8>> {
+    encode_key_with_kitty(chord, app_cursor, false)
+}
+
+/// Like [`encode_key`], but when the inner application enabled kitty keyboard protocol
+/// disambiguation, modified keys without a legacy encoding (such as `Shift+Enter`) are emitted as
+/// `CSI u` sequences (`ESC [ 13 ; 2 u` for `Shift+Enter`).
+pub fn encode_key_with_kitty(
+    chord: &KeyChord,
+    app_cursor: bool,
+    kitty_disambiguate: bool,
+) -> Option<Vec<u8>> {
     let mods = chord.mods;
     let modified = has_modifiers(&mods);
     let param = modifier_param(&mods);
@@ -74,6 +85,10 @@ pub fn encode_key(chord: &KeyChord, app_cursor: bool) -> Option<Vec<u8>> {
             Some(out)
         }
         KeyCodeDto::Enter => {
+            if kitty_disambiguate && modified {
+                out.extend_from_slice(format!("\x1b[13;{param}u").as_bytes());
+                return Some(out);
+            }
             if mods.alt {
                 out.push(ESC);
             }
@@ -360,6 +375,40 @@ mod tests {
     }
 
     #[test]
+    fn encodes_modified_enter_with_kitty_keyboard_protocol() {
+        let shift_enter = chord(KeyCodeDto::Enter, true, false, false);
+        let ctrl_enter = chord(KeyCodeDto::Enter, false, true, false);
+        let alt_enter = chord(KeyCodeDto::Enter, false, false, true);
+        let plain_enter = plain(KeyCodeDto::Enter);
+
+        // Without kitty disambiguation the legacy encodings are unchanged.
+        assert_eq!(encode_key(&shift_enter, false).as_deref(), Some(&b"\r"[..]));
+        assert_eq!(encode_key(&ctrl_enter, false).as_deref(), Some(&b"\r"[..]));
+        assert_eq!(
+            encode_key(&alt_enter, false).as_deref(),
+            Some(&b"\x1b\r"[..])
+        );
+
+        // Kitty `CSI u` encodes modified keys unambiguously; plain Enter stays CR.
+        assert_eq!(
+            encode_key_with_kitty(&shift_enter, false, true).as_deref(),
+            Some(&b"\x1b[13;2u"[..])
+        );
+        assert_eq!(
+            encode_key_with_kitty(&ctrl_enter, false, true).as_deref(),
+            Some(&b"\x1b[13;5u"[..])
+        );
+        assert_eq!(
+            encode_key_with_kitty(&alt_enter, false, true).as_deref(),
+            Some(&b"\x1b[13;3u"[..])
+        );
+        assert_eq!(
+            encode_key_with_kitty(&plain_enter, false, true).as_deref(),
+            Some(&b"\r"[..])
+        );
+    }
+
+    #[test]
     fn encodes_control_keys() {
         let cases: &[(KeyChord, Option<&[u8]>)] = &[
             (plain(KeyCodeDto::Enter), Some(b"\r")),
@@ -610,6 +659,10 @@ mod tests {
         assert_eq!(
             key_event_to_chord(&key(KeyCode::Enter, KeyModifiers::NONE)),
             plain(KeyCodeDto::Enter)
+        );
+        assert_eq!(
+            key_event_to_chord(&key(KeyCode::Enter, KeyModifiers::SHIFT)),
+            chord(KeyCodeDto::Enter, true, false, false)
         );
         assert_eq!(
             key_event_to_chord(&key(KeyCode::Char(' '), KeyModifiers::SUPER)),

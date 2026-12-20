@@ -1872,10 +1872,10 @@ mod tests {
     #[test]
     fn settings_dialog_renders_closed_selects_and_outside_hints() {
         let dialog = DialogState::Settings(SettingsForm::from_config(&Config::default()));
-        let screen = (80, 24);
+        let screen = (80, 30);
         let layout = dialog_layout(&dialog, Lang::En, screen);
         let settings = layout.settings.clone().expect("settings layout");
-        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 30));
         let theme = theme();
         draw_dialog(
             &mut buf,
@@ -1914,7 +1914,7 @@ mod tests {
         assert_eq!(inactive_cell.fg, theme.dialog_field_fg);
         assert_eq!(inactive_cell.bg, theme.dialog_field_bg);
 
-        // A single blank gap row separates the General and Layout groups.
+        // A single blank gap row separates the General and Layout groups on a tall enough screen.
         let gap_y = settings.rows[3].y + 1;
         assert_eq!(settings.rows[4].y, gap_y + 1);
         let gap_row = row_text(&buf, gap_y, 80);
@@ -2150,9 +2150,9 @@ mod tests {
         };
         let popup = select_popup_layout(form, &layout, Lang::En, screen).expect("open color popup");
         // Width includes the 2 extra cells reserved for each option's color swatch + space.
-        assert_eq!(popup.rect, Rect::new(40, 0, 21, 14));
-        assert_eq!(popup.first_visible, 4);
-        assert_eq!(popup.visible, 12);
+        assert_eq!(popup.rect, Rect::new(40, 0, 21, 13));
+        assert_eq!(popup.first_visible, 5);
+        assert_eq!(popup.visible, 11);
         assert_eq!(popup.option_count, 16);
         assert_eq!(popup.highlighted, 15);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
@@ -2171,18 +2171,21 @@ mod tests {
         assert_eq!(buf[(popup.rect.x, 0)].symbol(), "╭");
         let first = popup.option_rect(0);
         let first_row = row_text(&buf, first.y, popup.rect.x + popup.rect.width);
-        assert!(first_row.contains("Blue"), "first visible: {first_row:?}");
+        assert!(
+            first_row.contains("Magenta"),
+            "first visible: {first_row:?}"
+        );
         assert!(!first_row.contains("Black"), "scrolled out: {first_row:?}");
 
         // Option 14 (current "lightcyan") is visible and checked; option 15 is highlighted.
-        let current = popup.option_rect(10);
+        let current = popup.option_rect(9);
         let current_row = row_text(&buf, current.y, popup.rect.x + popup.rect.width);
         assert!(
             current_row.contains("Light cyan"),
             "current: {current_row:?}"
         );
         assert_eq!(buf[(current.x + 1, current.y)].symbol(), "✓");
-        let highlighted = popup.option_rect(11);
+        let highlighted = popup.option_rect(10);
         let highlighted_row = row_text(&buf, highlighted.y, popup.rect.x + popup.rect.width);
         assert!(
             highlighted_row.contains("White"),
@@ -2215,7 +2218,7 @@ mod tests {
         };
         let popup =
             select_popup_layout(form, &layout, Lang::En, screen).expect("open border popup");
-        assert_eq!(popup.rect, Rect::new(40, 19, 13, 4));
+        assert_eq!(popup.rect, Rect::new(40, 18, 13, 4));
         assert_eq!(
             popup.rect.y,
             layout.settings.as_ref().expect("settings").rows[FIELD_BORDER_STYLE].y + 1
@@ -3121,7 +3124,7 @@ mod tests {
         let popup =
             select_popup_layout(form_ref, &layout, Lang::En, screen).expect("open color popup");
         assert_eq!(popup.rect.width, 21);
-        assert_eq!(popup.first_visible, 5);
+        assert_eq!(popup.first_visible, 6);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         draw_dialog(
             &mut buf,
@@ -3150,11 +3153,11 @@ mod tests {
             assert_eq!(swatch.bg, theme.select_bg);
             assert!(!swatch.modifier.contains(Modifier::BOLD));
         }
-        // First visible option is palette magenta; its label starts after the swatch + space.
+        // First visible option is palette cyan; its label starts after the swatch + space.
         let first = popup.option_rect(0);
         assert_eq!(buf[(first.x + 1, first.y)].symbol(), " ");
-        assert_eq!(buf[(first.x + 5, first.y)].symbol(), "M");
-        assert!(row_text(&buf, first.y, 80).contains("Magenta"));
+        assert_eq!(buf[(first.x + 5, first.y)].symbol(), "C");
+        assert!(row_text(&buf, first.y, 80).contains("Cyan"));
         assert_eq!(buf[(first.x + 5, first.y)].fg, theme.select_fg);
         // The custom option is current (checkmark) and highlighted; label/marker styling still
         // applies while the swatch shows the custom RGB color.

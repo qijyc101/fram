@@ -11,8 +11,9 @@ on every OS.
 
 * **Workspaces** — one per project folder, with sidebar add/rename/remove/select. The sidebar is
   borderless with full-width workspace items: drag its rightmost column to resize it live, drag it
-  to the far left to collapse it completely, and click the `›` arrow at the left of the tab bar to
-  expand it back to the standard width (`24` columns, saved to `config.toml`).
+  to the far left to collapse it completely, or click the `‹` collapse button at the left of the
+  tab bar; click the mirrored `›` expand button to bring it back to the standard width (`24`
+  columns, saved to `config.toml`).
 * **Tabs** — per workspace, renameable, close button (`✕`, bold, 3-cell clickable area) / middle
   click, drag to reorder, `+` menu. Tabs are wider 2-row bordered widgets (`╭─ title ─ ✕ ─╮` /
   `╰───╯` for rounded corners, `┌ … ┐` / `└ … ┘` for square): 3-cell left prefix, title slot 8–28
@@ -44,7 +45,8 @@ on every OS.
   (sidebar, tabs, panes, menus, hint bar) is uniformly dimmed by scaling explicit/ANSI colors
   toward black and adding SGR dim, leaving `Color::Reset` transparent; the dialog, its hint line,
   dropdown popup and toasts stay at full brightness. Hover
-  feedback is local to the client and never changes server state: tabs, tab close, `+`, menu
+  feedback is local to the client and never changes server state (except with `auto_focus`,
+  where entering a different pane sends a focus command): tabs, tab close, `+`, menu
   items, pane borders/dividers/title drag handles (lightening the hovered pane's own border
   color), floating headers and edges, the floating close button, the sidebar resize edge,
   dropdown options and dialog buttons highlight under the pointer.
@@ -89,15 +91,18 @@ on every OS.
   presses, focus changes and terminal output). Static styles never blink or trigger blink
   redraws. The same configured cursor style is drawn in every dialog text input (settings text
   fields, rename and new-workspace fields, including placeholders). OSC title and OSC 7 cwd
-  tracking, synchronized updates (DEC 2026), focus events. Attached client screen dimensions are
-  clamped to at most 1024 columns × 512 rows.
+  tracking, synchronized updates (DEC 2026), focus events, and kitty keyboard protocol tracking
+  (modifiers and `Shift+Enter` are forwarded as `CSI u` while the inner application requests
+  disambiguation). Attached client screen dimensions are clamped to at most 1024 columns × 512
+  rows.
 * **Mouse-first terminal handling** — generated mouse events are forwarded to applications that
   enable mouse reporting (`DECSET 1000`/`1002`/`1003`, with SGR `1006`, UTF-8 `1005` or
   legacy X10 encoding), with an **Alt override** that always keeps mouse input local; wheel
   scrollback in the primary screen and alternate-scroll arrow keys in the alternate screen;
   drag selection with a visual highlight (nothing is copied). Input is focus-gated: an inactive
   pane's left click only focuses/raises it and consumes the rest of that gesture, and terminal
-  mouse events (including pointer motion) only reach the focused pane.
+  mouse events (including pointer motion) only reach the focused pane. An opt-in `auto_focus`
+  setting focuses panes when the pointer hovers over them.
 * **No clipboard by design** — fram intentionally has no copy/paste or OS clipboard integration:
   no clipboard dependency, no paste events, no OSC 52 forwarding. Text selection is visual only.
 * **Context menus everywhere** — panes, floating panes, tabs, sidebar and empty workspace; the
@@ -121,7 +126,7 @@ on every OS.
   and floating geometry.
 * **Settings screen + TOML config** — fields grouped into General (language, default shell,
   prefix key, close behavior), Layout (minimum pane size, sidebar width, optional floating pane
-  width and height, path visibility) and Appearance (text, border and accent base colors, six
+  width and height, path visibility, auto-focus on hover) and Appearance (text, border and accent base colors, six
   cursor styles, border corner style rounded/square). Single-choice fields use a closed select box (`[ value ▾ ]`, `[ ■ value ▾ ]`
   with a true-color square swatch for the three color fields, or a one-cell cursor preview
   `[ ▮ value ▾ ]` for the cursor style) that opens a dropdown list with a `✓` marker,
@@ -180,6 +185,7 @@ All milestones **M0–M4** are implemented:
 | **UI/UX polish 5** | Live docking preview now also reflows existing tiled panes to their exact final post-dock geometry alongside the dashed frame for the incoming pane; optional `floating_width`/`floating_height` config sets standard sizes for new/made-floating panes and title-drag detaches so full-width/full-height panes shrink and can be moved freely (omitted/`0` keeps prior behavior), and both fields are editable in the settings screen's Layout group (empty/`0` disables). |
 | **Audit & hardening** | Bounded transport and runtime queues (64 KiB handshake, 1 MiB client frames, 32 MiB server frames, 64 connections, bounded pane/client event and PTY input queues), private `0700`/`0600` config/state/socket/lock permissions, Unix `fram.lock` instance lock with safe stale-socket cleanup (never removing non-sockets, symlinks or foreign sockets), config and state backups (`config.toml.bak`, atomic `state.json.bak`), 5 s retry of failed debounced state saves, screen-size clamping to 1024×512, the documented 8-cell minimum sidebar width, fresh tiled pane repair for floating-only malformed tabs, localized configuration-warning toasts, and range errors for overflowing settings numbers. |
 | **Startup commands & restart shell** | Per-pane optional persisted `startup_command` (explicit only, trimmed single-line UTF-8 up to 4096 bytes, control characters rejected, omitted from `state.json` when unset, legacy files load cleanly, invalid saved values repaired with text-free warnings), tiled/floating context-menu **Set startup command…** dialog (prefilled, empty Save clears, `Ctrl+U` clears, inline validation) and **Restart shell**, restore-time execution in fresh interactive shells across all panes/tabs/workspaces with explicit `argv` precedence and default-shell fallback, clean-grid shell restart preserving pane metadata/focus/geometry without replaying the stored command while keeping it for later restores, additive `SetStartupCommand`/`RestartPane` protocol commands, and unit, protocol and real-server smoke tests. |
+| **Auto-focus, sidebar collapse button & Shift+Enter** | Opt-in `auto_focus` config/settings switch (default off) focusing panes on hover, tab-bar `‹` collapse button mirroring the `›` expand button, and kitty keyboard protocol propagation so `Shift+Enter` reaches inner applications as `CSI 13;2u` (outer client enables keyboard disambiguation on Unix; inner emulator tracks request flags). |
 
 ## Requirements
 
@@ -189,7 +195,8 @@ All milestones **M0–M4** are implemented:
 * **Windows 10 1809+** with ConPTY — Windows Terminal is strongly recommended. Legacy `conhost`
   may degrade (see [Platform differences and limitations](#platform-differences-and-limitations)).
 * A modern terminal emulator with SGR mouse reporting and focus events
-  (macOS Terminal/iTerm2/Ghostty/Kitty/WezTerm, Windows Terminal).
+  (macOS Terminal/iTerm2/Ghostty/Kitty/WezTerm, Windows Terminal); kitty keyboard protocol
+  support (Kitty/Ghostty/WezTerm/Alacritty/iTerm2) is needed to distinguish `Shift+Enter`.
 
 ## Build and run
 
@@ -247,6 +254,12 @@ Second keys after the prefix do not accept Ctrl/Alt/Super; Shift is ignored for 
 (so `%`, `"` and uppercase letters work on any layout). Unknown prefix keys show a localized
 info toast.
 
+When the inner application enables kitty keyboard protocol disambiguation (the client requests
+keyboard disambiguation from the outer terminal on Unix), modified Enter chords are forwarded
+unambiguously: `Shift+Enter` becomes `ESC [ 13 ; 2 u`, `Alt+Enter` `ESC [ 13 ; 3 u` and
+`Ctrl+Enter` `ESC [ 13 ; 5 u`; plain `Enter` stays `CR`. Without the inner protocol request the
+classic `CR` / `ESC CR` encodings are kept.
+
 fram does not handle paste events: bracketed paste is not enabled and the terminal emulator's
 paste shortcut does nothing in fram (there is no clipboard integration; see below).
 
@@ -258,13 +271,14 @@ paste shortcut does nothing in fram (there is no clipboard integration; see belo
 | left drag a tiled pane's title text by at least 2 cells | detach the pane into a floating pane at the pointer, preserving pane id, runtime and content; only a left press on the rendered title glyph cells starts this drag; a shorter click only focuses; the last tiled pane of a tab is not detached; if `floating_width`/`floating_height` are configured the detached pane takes those clamped sizes instead of its tiled size |
 | left click / drag split divider | focus the pane under the pointer and resize the adjacent panes (per-mille ratio, minimum pane sizes enforced); in a vertical split the upper band row resizes the split, while the lower pane's non-title top border cells resize the adjacent vertical divider; the lower pane's title text cells start a title drag/click instead |
 | hover a tiled pane title text / border / divider | lightens the hovered pane's own border color (focused accent hover or inactive base-border hover); a shared divider uses the focused accent hover when it borders the focused pane, otherwise the inactive base-border hover |
+| hover a pane with `auto_focus = true` | moving the pointer into a different pane focuses it (when disabled, the default, hover never changes focus) |
 | left click floating `[×]` button | close the floating pane (the tab keeps its tiled pane); tile back from the floating menu, `Ctrl+b f` or dragging the header to an edge |
 | left drag floating title bar | move the pane (clamped to the workspace); when the pane is pushed toward a workspace edge and its outer side is within 2 cells of that boundary, a live destination preview appears: the existing tiled panes reflow to their post-dock geometry and an empty dashed frame marks the incoming pane's slot; a 1-cell perpendicular jitter buffer keeps the current docking axis and preview through small cross-axis movement, while moving 2 or more net cells perpendicular switches axis; release tiles it at the previewed edge, otherwise it stays floating |
 | left drag floating border / corner | resize within `min_pane_width` / `min_pane_height` and workspace bounds |
 | left click tab / sidebar workspace | select it and clear pane focus |
 | left click empty workspace, tab bar or sidebar | clear pane focus |
 | left drag the sidebar's rightmost column | resize the sidebar live (saved to `config.toml` on release); drag to the far left (4 columns or fewer) to collapse it |
-| left click the `›` expand arrow at the left of the tab bar | expand a collapsed sidebar to the standard width `24` and save it to `config.toml` |
+| left click the `›` / `‹` arrow at the left of the tab bar | expand a collapsed sidebar to the standard width `24` and save it to `config.toml`, or collapse the visible sidebar without changing its saved width |
 | left drag a tab | reorder tabs in the active workspace |
 | middle click tab | close that tab (closing the last tab of a workspace shows an error toast) |
 | left click `+` on the tab bar | menu: new tab, new floating pane |
@@ -295,9 +309,11 @@ only when that pane is focused:
 
 * **Focus gating**: an inactive pane's left click only focuses it (and raises it if floating)
   and consumes the press, drag, motion and release of that gesture. Once focused, terminal mouse
-  events route normally. The client forwards pointer motion only over the focused pane and only
-  when the application enabled `1003` motion reporting; hover highlighting never sends anything
-  to the server.
+  events route normally. With `auto_focus = true`, moving the pointer into a different pane
+  focuses it once per pane entry (the pointer leaving all panes resets the hover state). The
+  client forwards pointer motion only over the focused pane and only
+  when the application enabled `1003` motion reporting; other hover highlighting never sends
+  anything to the server.
 * **Right click**: on the focused pane it follows the reporting/Alt rules below. On an inactive
   pane it opens that pane's context menu without focusing or forwarding.
 * **Mouse reporting enabled** (the inner application turned on `DECSET 1000`, `1002` or `1003`):
@@ -317,8 +333,7 @@ only when that pane is focused:
   left 66, right 67; motion adds 32; modifiers add Shift 4, Alt 8, Ctrl 16 (Super is ignored).
   `DECSET 1001` is not tracked by the emulator (applications should use 1000/1002/1003);
   `DECSET 1015` (urxvt) is not supported by `alacritty_terminal` 0.26 and applications that
-  enable it without 1006/1005 fall back to the legacy X10 encoding. The kitty keyboard protocol
-  is never emitted.
+  enable it without 1006/1005 fall back to the legacy X10 encoding.
 * **Alt override**: holding **Alt** while clicking, dragging, moving or using the wheel inside
   pane content makes the event terminal-local — it is never forwarded to the inner application.
   On macOS, whether Option/Alt is reported in mouse events depends on the terminal emulator
@@ -394,8 +409,9 @@ buttons directly below it (no brackets; click areas cover just the label text) a
 border directly below the buttons — no blank row inside the footer. The rename dialogs have no
 label row, their input starts empty with the previous displayed title/name rendered dimmed as a
 placeholder, and saving empty input is a no-op that keeps the existing title and sends nothing.
-The settings dialog fits 80×24 (23 rows including borders, plus the 1-row hint below; on short
-screens group gaps and body padding collapse adaptively) and clamps cleanly on smaller screens;
+The settings dialog fits 80×24 (22 rows including borders, 23 with an inline error, plus the
+1-row hint below; on short screens group gaps and body padding collapse adaptively) and clamps
+cleanly on smaller screens;
 the hint line is drawn outside the dialog, directly below its bottom border (the bottom hint bar
 stays empty while a dialog is open).
 Clipboard paste is not available in dialogs either.
@@ -425,6 +441,7 @@ blank row on tall screens):
 | Layout | Floating width | *(unset / off)* | optional positive integer cells; empty or `0` disables |
 | Layout | Floating height | *(unset / off)* | optional positive integer cells; empty or `0` disables |
 | Layout | Show workspace paths | Yes | Yes / No |
+| Layout | Auto-focus on hover | No | Yes / No |
 | Appearance | Text color | `white` | palette list or custom `#rrggbb` |
 | Appearance | Border color | `gray` | palette list or custom `#rrggbb` |
 | Appearance | Accent color | `cyan` | palette list or custom `#rrggbb` |
@@ -435,7 +452,7 @@ Numeric fields accept only integers in their listed range: out-of-range or overf
 (for example `65536`, above the `u16` maximum) show a localized range error with the allowed
 bounds, while non-numeric, negative or fractional input shows a number error.
 
-Single-choice fields (language, on close, show paths, the three base colors, cursor style,
+Single-choice fields (language, on close, show paths, auto-focus, the three base colors, cursor style,
 border style) are rendered as a closed select box `[ value ▾ ]`. The three color fields
 additionally show a true-color square swatch (`■`) before the color name — `[ ■ Cyan ▾ ]` —
 matching the actual configured color for palette names and custom `#rrggbb` values alike. The
@@ -460,7 +477,7 @@ closes only the list; typed characters are ignored while a list is open. In text
 `Backspace`/`Delete`, `Home`/`End` and `Ctrl+U` edit the value. `Enter` or **Save** on a closed
 field validates and sends the configuration, `Esc` or **Cancel** closes the dialog without
 changes. After the server confirms the save, the dialog closes and language, colors, minimum
-sizes, sidebar width, floating pane sizes, cursor style, border style and prefix switch live. A server-side save failure shows an
+sizes, sidebar width, floating pane sizes, auto-focus, cursor style, border style and prefix switch live. A server-side save failure shows an
 error toast and keeps the dialog open. With the mouse, clicking a select row opens its list,
 clicking an option commits it, hovering highlights it, and any click outside an open list closes
 the popup and is consumed. Dialog buttons, menu items and dropdown options highlight under the
@@ -548,6 +565,9 @@ screen writes `0` for a disabled axis and validates other values as positive int
 # Show workspace paths in the sidebar.
 # show_paths = true
 
+# Focus panes on mouse hover; when disabled, clicks focus panes.
+# auto_focus = false
+
 # Three base colors for the whole UI (color name or "#RRGGBB"). Every other theme token is
 # derived from them: text (labels, hint labels, shortcut key chords), border (menus, dialogs,
 # inactive tabs, inactive pane borders) and accent (focused pane, active tab, selection, errors).
@@ -572,10 +592,11 @@ screen writes `0` for a disabled axis and validates other values as positive int
 | `prefix` | chord, e.g. `"C-b"`, `"C-a"`, `"A-Space"` | `"C-b"` | prefix key |
 | `min_pane_width` | integer `4..=200` (cells) | `20` | minimum width of a terminal pane |
 | `min_pane_height` | integer `2..=100` (cells) | `5` | minimum height of a terminal pane |
-| `sidebar_width` | integer `8..=80` (cells) | `24` | sidebar width; updated live when dragging the sidebar's rightmost column and saved on release (the sidebar is hidden below 40 total columns or when collapsed; clicking `›` to expand resets it to `24`) |
+| `sidebar_width` | integer `8..=80` (cells) | `24` | sidebar width; updated live when dragging the sidebar's rightmost column and saved on release (the sidebar is hidden below 40 total columns or when collapsed; clicking `‹` collapses it and clicking `›` to expand resets it to `24`) |
 | `floating_width` | integer (cells); omit/comment out or `0` disables (settings field empty or `0`) | unset | standard floating pane width applied per axis to new/made-floating panes (fallback: 70% of workspace) and to title-drag detaches (fallback: pane's current width), clamped to the minimum pane width and workspace |
 | `floating_height` | integer (cells); omit/comment out or `0` disables (settings field empty or `0`) | unset | standard floating pane height applied per axis to new/made-floating panes (fallback: 70% of workspace) and to title-drag detaches (fallback: pane's current height), clamped to the minimum pane height and workspace |
 | `show_paths` | `true` / `false` | `true` | show workspace paths in the sidebar |
+| `auto_focus` | `true` / `false` | `false` | when enabled, moving the mouse over a pane focuses it; when disabled, panes focus on click |
 | `text_color` | color name or `"#rrggbb"` | `"white"` | base text color (labels, hint labels, shortcut key chords, normal text); other text tokens (dim, disabled, hover) are derived from it |
 | `border_color` | color name or `"#rrggbb"` | `"gray"` | base border color (menus, dialogs, inactive tabs, inactive pane borders and their lighter hover step, floating edges, toast outline) |
 | `accent_color` | color name or `"#rrggbb"` | `"cyan"` | base accent color (focused pane and its lighter hover step, active tab, cursor, selection, errors, toast right border, docking preview outline mixed with the text base) |
@@ -792,7 +813,11 @@ in `src/platform/` differ:
   request only 1015 without SGR (1006) or UTF-8 (1005) receive the legacy X10 encoding instead
   (1-based coordinates capped at 223, release code 3). SGR is preferred whenever 1006 is on;
   1005 is used only when 1006 is off.
-* **Kitty keyboard protocol** is not tracked or emitted; keys use classic xterm encodings.
+* **Kitty keyboard protocol**: the client requests disambiguation from the outer terminal on Unix
+  (terminals without support cannot distinguish `Shift+Enter` from `Enter`), the inner emulator
+  tracks applications' kitty keyboard push/pop flags, and modified Enter (`Shift+Enter`,
+  `Alt+Enter`, `Ctrl+Enter`) is emitted as `CSI u` while the application enabled disambiguation;
+  other keys use classic xterm encodings and modifyOtherKeys reporting is not used.
 * **Single client per server**: a second `fram attach` while a client is attached is rejected
   with a localized `Another client is already attached` error; detach first or run `fram ls`.
 * **Clipboard and paste are intentionally not part of fram**: there is no OS clipboard access,
@@ -861,9 +886,11 @@ Tests:
   text-free repair warnings), config parsing/sanitizing/comment-preserving saves, OSC 7 parsing,
   keyboard/focus encoding, prefix machine and prefix display formatting, mouse encoding matrix
   (SGR/UTF-8/X10, buttons,
-  modifiers, coordinates, reporting-mode filtering, alternate-scroll arrows), input routing
+  modifiers, coordinates, reporting-mode filtering, alternate-scroll arrows), kitty keyboard
+  modified-Enter encoding and terminal kitty-mode tracking, input routing
   (including Alt override), terminal extraction (cursor, modes, scrollback, wide chars,
-  synchronized updates, selection highlight), protocol framing/serde compatibility, i18n
+  synchronized updates, selection highlight), auto-focus hover transitions, sidebar
+  collapse/expand toggle layout and rendering, protocol framing/serde compatibility, i18n
   dictionary parity/sorting, client menu model/placement/rendering (including **Set startup
   command…** and **Restart shell** pane-menu items), dialog/settings/right-click
   routing, settings grouping, select dropdown state/geometry/rendering and color palette labels,
@@ -889,7 +916,8 @@ Tests:
   with the omitted JSON key, no live execution, restore execution in active and inactive tabs,
   cleared commands staying off across restarts), **Restart shell** (fresh grid, pid replacement,
   preserved metadata/focus/cwd and startup command skipped yet kept for a later full restore),
-  explicit `argv` precedence over startup commands, and ignored OSC 52 stores. Clipboard/paste
+  explicit `argv` precedence over startup commands, sidebar collapse/expand toggle clicks,
+  kitty-aware `Shift+Enter` forwarding, and ignored OSC 52 stores. Clipboard/paste
   features are intentionally absent.
 * **Socket and filesystem security tests** (`tests/net_security.rs`, Unix only) cover the
   `fram.lock` instance lock, stale-socket cleanup, refusing to remove non-socket, symlink or

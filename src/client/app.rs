@@ -235,6 +235,8 @@ pub struct ClientApp {
     pub theme: Theme,
     /// Last mouse pointer cell, used for hover highlighting.
     pub pointer: Option<(u16, u16)>,
+    /// Last pane hovered while `auto_focus` was enabled (used to focus on pane transitions).
+    hover_pane: Option<PaneId>,
     /// Last client-side UI area clicked (used for hints when no pane is focused).
     pub focus_area: FocusArea,
     /// Configuration sent with the last save while waiting for the server's matching View.
@@ -284,6 +286,7 @@ impl ClientApp {
             dialog: None,
             theme,
             pointer: None,
+            hover_pane: None,
             focus_area: FocusArea::default(),
             pending_config: None,
             blink_visible: true,
@@ -491,6 +494,9 @@ impl ClientApp {
         };
         self.prefix_chord = chord.clone();
         self.prefix.set_prefix(chord);
+        if !self.view.config.auto_focus {
+            self.hover_pane = None;
+        }
     }
 
     /// Shows the server's configuration warning as a warning toast once per distinct value.
@@ -863,9 +869,28 @@ impl ClientApp {
     }
 
     /// Motion events are only forwarded to applications that enabled motion reporting (1003);
-    /// crossterm emits them for every pointer movement.
+    /// crossterm emits them for every pointer movement. When `auto_focus` is enabled, moving the
+    /// pointer into a different pane also asks the server to focus it.
     fn handle_mouse_move(&mut self, m: &MouseInput) {
         let hit = layout::hit_test(&self.view.layout, m.col, m.row);
+        let hovered_pane = match &hit {
+            Hit::PaneContent { pane, .. }
+            | Hit::PaneBorder { pane, .. }
+            | Hit::FloatingHeader { pane }
+            | Hit::FloatingButton { pane, .. } => Some(*pane),
+            _ => None,
+        };
+        if self.view.config.auto_focus {
+            if hovered_pane != self.hover_pane
+                && let Some(pane) = hovered_pane
+                && self.view.focused != Some(pane)
+            {
+                self.send(ClientMsg::Command(Command::FocusPane { pane: Some(pane) }));
+            }
+            self.hover_pane = hovered_pane;
+        } else {
+            self.hover_pane = None;
+        }
         if let Hit::PaneContent { pane, .. } = hit
             && self.view.focused == Some(pane)
             && self
@@ -2636,7 +2661,7 @@ mod tests {
     #[test]
     fn settings_save_sends_config_and_matching_view_applies_it() {
         use crate::client::settings::{
-            FIELD_LANGUAGE, FIELD_SHOW_PATHS, FIELD_SIDEBAR_WIDTH, FIELD_TEXT_COLOR,
+            FIELD_LANGUAGE, FIELD_PREFIX, FIELD_SHOW_PATHS, FIELD_SIDEBAR_WIDTH, FIELD_TEXT_COLOR,
         };
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
@@ -2674,8 +2699,10 @@ mod tests {
             settings_form(&app).fields[FIELD_SHOW_PATHS],
             SettingsValue::Bool(false)
         );
-        // Text color: pick lightblue (palette entry 12) from the color list.
-        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        // Text color: skip auto-focus and pick lightblue (palette entry 12) from the color list.
+        for _ in 0..(FIELD_TEXT_COLOR - FIELD_SHOW_PATHS) {
+            press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
         assert_eq!(settings_form(&app).active_field, FIELD_TEXT_COLOR);
         press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         assert_eq!(
@@ -2693,10 +2720,10 @@ mod tests {
             SettingsValue::Color("lightblue".to_string())
         );
         // Up from text_color back to prefix, change C-b to C-a.
-        for _ in 0..(FIELD_TEXT_COLOR - 2) {
+        for _ in 0..(FIELD_TEXT_COLOR - FIELD_PREFIX) {
             press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
         }
-        assert_eq!(settings_form(&app).active_field, 2);
+        assert_eq!(settings_form(&app).active_field, FIELD_PREFIX);
         clear_active_text(&mut app);
         type_text(&mut app, " C-a ");
         assert_eq!(settings_form(&app).text(2).expect("prefix").value, " C-a ");
@@ -3684,6 +3711,109 @@ mod tests {
                 "Alt right click is not forwarded {reporting:?}"
             );
         }
+    }
+
+    #[test]
+    fn auto_focus_follows_hover_only_when_enabled() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with_vertical_split(&transport);
+        let panes: Vec<(PaneId, layout::Rect)> = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .map(|pane| (pane.pane, pane.content))
+            .collect();
+        assert!(panes.len() >= 2);
+        let focused = app.view.focused.expect("focused pane");
+        let current = panes
+            .iter()
+            .copied()
+            .find(|(pane, _)| *pane == focused)
+            .expect("focused layout");
+        let other = panes
+            .iter()
+            .copied()
+            .find(|(pane, _)| *pane != focused)
+            .expect("inactive layout");
+        let at_other = (other.1.x + 1, other.1.y + 1);
+        let at_current = (current.1.x + 1, current.1.y + 1);
+
+        // Disabled by default: pointer movement never changes focus.
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Move, None, at_other.0, at_other.1),
+        );
+        assert!(transport.sent.borrow().is_empty());
+
+        app.view.config.auto_focus = true;
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Move, None, at_other.0, at_other.1),
+        );
+        {
+            let sent = transport.sent.borrow();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(
+                sent[0],
+                ClientMsg::Command(Command::FocusPane {
+                    pane: Some(other.0)
+                })
+            );
+        }
+        // Moving within the same pane does not repeat the command.
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Move, None, at_other.0 + 1, at_other.1),
+        );
+        assert_eq!(transport.sent.borrow().len(), 1);
+
+        // Simulate the server confirming the focus, then hover the first pane.
+        app.view.focused = Some(other.0);
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Move, None, at_current.0, at_current.1),
+        );
+        {
+            let sent = transport.sent.borrow();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(
+                sent[1],
+                ClientMsg::Command(Command::FocusPane {
+                    pane: Some(focused)
+                })
+            );
+        }
+        // Leaving the panes (sidebar) sends nothing; re-entering the first pane focuses it again.
+        app.view.focused = Some(other.0);
+        send_mouse(&mut app, mouse(MouseKindDto::Move, None, 1, 5));
+        assert_eq!(transport.sent.borrow().len(), 2);
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Move, None, at_current.0, at_current.1),
+        );
+        assert_eq!(transport.sent.borrow().len(), 3);
+
+        // Hovering a pane border also focuses its pane.
+        let border = (other.1.x.saturating_sub(1), other.1.y.saturating_sub(1) + 2);
+        app.pointer = None;
+        app.view.focused = Some(focused);
+        app.view.config.auto_focus = false;
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Move, None, border.0, border.1),
+        );
+        app.view.config.auto_focus = true;
+        // Clear the last hovered pane by leaving panes first.
+        send_mouse(&mut app, mouse(MouseKindDto::Move, None, 1, 5));
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Move, None, border.0, border.1),
+        );
+        assert!(matches!(
+            transport.sent.borrow().last(),
+            Some(ClientMsg::Command(Command::FocusPane { .. }))
+        ));
     }
 
     #[test]

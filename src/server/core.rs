@@ -15,7 +15,7 @@ use crate::VERSION;
 use crate::config::DEFAULT_SIDEBAR_WIDTH;
 use crate::config::{Config, OnClose};
 use crate::i18n;
-use crate::input::{Route, encode_key, encode_mouse, route_mouse, wheel_arrow_bytes};
+use crate::input::{Route, encode_key_with_kitty, encode_mouse, route_mouse, wheel_arrow_bytes};
 use crate::layout::floating::{
     FloatMoveIntent, cascade_rect_ws, click_rect, configured_dimension, dock_edge,
     dock_preview_layout, resize_rect,
@@ -1529,7 +1529,9 @@ fn handle_input(state: &mut ServerState, event: InputEvent) {
                 state.dirty_panes.insert(pane);
                 state.force_full.insert(pane);
             }
-            if let Some(bytes) = encode_key(&chord, rt.app_cursor()) {
+            if let Some(bytes) =
+                encode_key_with_kitty(&chord, rt.app_cursor(), rt.keyboard_disambiguate())
+            {
                 rt.write_input(&bytes);
             }
         }
@@ -2108,10 +2110,14 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
             }
         }
         Hit::SidebarToggle => {
-            if left_down && state.state.sidebar_collapsed {
-                state.state.sidebar_collapsed = false;
-                state.config.sidebar_width = DEFAULT_SIDEBAR_WIDTH;
-                persist_config_or_toast(state);
+            if left_down {
+                if state.state.sidebar_collapsed {
+                    state.state.sidebar_collapsed = false;
+                    state.config.sidebar_width = DEFAULT_SIDEBAR_WIDTH;
+                    persist_config_or_toast(state);
+                } else {
+                    state.state.sidebar_collapsed = true;
+                }
                 state.layout_dirty = true;
                 state.view_dirty = true;
                 mark_state_dirty(state);

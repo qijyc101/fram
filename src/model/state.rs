@@ -276,7 +276,7 @@ pub struct PersistedState {
     pub next_id: u64,
     pub workspaces: Vec<Workspace>,
     pub active_workspace: Option<WorkspaceId>,
-    /// Whether the user collapsed the sidebar to the expand arrow on the tab bar.
+    /// Whether the user collapsed the sidebar to the toggle button on the tab bar.
     #[serde(default)]
     pub sidebar_collapsed: bool,
 }

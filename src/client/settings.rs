@@ -4,8 +4,9 @@
 //! and mouse hit-testing:
 //! - General: 0 language, 1 default shell, 2 prefix, 3 on close
 //! - Layout: 4 min pane width, 5 min pane height, 6 sidebar width, 7 floating width,
-//!   8 floating height, 9 show paths
-//! - Appearance: 10 text color, 11 border color, 12 accent color, 13 cursor style, 14 border style
+//!   8 floating height, 9 show paths, 10 auto-focus
+//! - Appearance: 11 text color, 12 border color, 13 accent color, 14 cursor style, 15 border
+//!   style
 
 use std::num::{IntErrorKind, ParseIntError};
 
@@ -20,7 +21,7 @@ use crate::theme::{COLOR_PALETTE, canonical_color_name, parse_color, rgb_color};
 use super::dialogs::TextInput;
 
 /// Number of fields on the settings screen.
-pub const FIELD_COUNT: usize = 15;
+pub const FIELD_COUNT: usize = 16;
 /// Field index of the interface language select.
 pub const FIELD_LANGUAGE: usize = 0;
 /// Field index of the default shell text input.
@@ -41,16 +42,18 @@ pub const FIELD_FLOATING_WIDTH: usize = 7;
 pub const FIELD_FLOATING_HEIGHT: usize = 8;
 /// Field index of the show-paths select.
 pub const FIELD_SHOW_PATHS: usize = 9;
+/// Field index of the auto-focus select.
+pub const FIELD_AUTO_FOCUS: usize = 10;
 /// Field index of the text color select.
-pub const FIELD_TEXT_COLOR: usize = 10;
+pub const FIELD_TEXT_COLOR: usize = 11;
 /// Field index of the border color select.
-pub const FIELD_BORDER_COLOR: usize = 11;
+pub const FIELD_BORDER_COLOR: usize = 12;
 /// Field index of the accent color select.
-pub const FIELD_ACCENT_COLOR: usize = 12;
+pub const FIELD_ACCENT_COLOR: usize = 13;
 /// Field index of the cursor-style select.
-pub const FIELD_CURSOR_STYLE: usize = 13;
+pub const FIELD_CURSOR_STYLE: usize = 14;
 /// Field index of the border-style select.
-pub const FIELD_BORDER_STYLE: usize = 14;
+pub const FIELD_BORDER_STYLE: usize = 15;
 
 /// Field indices that start a new logical group (and get a blank separator row above them).
 pub const FIELD_GROUP_STARTS: &[usize] = &[FIELD_MIN_PANE_WIDTH, FIELD_TEXT_COLOR];
@@ -67,6 +70,7 @@ pub const FIELD_LABEL_KEYS: [&str; FIELD_COUNT] = [
     "settings.floating_width",
     "settings.floating_height",
     "settings.show_paths",
+    "settings.auto_focus",
     "settings.text_color",
     "settings.border_color",
     "settings.accent_color",
@@ -461,6 +465,7 @@ impl SettingsForm {
             SettingsValue::Text(TextInput::new(optional_size_text(config.floating_width))),
             SettingsValue::Text(TextInput::new(optional_size_text(config.floating_height))),
             SettingsValue::Bool(config.show_paths),
+            SettingsValue::Bool(config.auto_focus),
             SettingsValue::Color(config.text_color.clone()),
             SettingsValue::Color(config.border_color.clone()),
             SettingsValue::Color(config.accent_color.clone()),
@@ -688,6 +693,10 @@ impl SettingsForm {
             Some(SettingsValue::Bool(value)) => *value,
             _ => true,
         };
+        let auto_focus = match self.fields.get(FIELD_AUTO_FOCUS) {
+            Some(SettingsValue::Bool(value)) => *value,
+            _ => false,
+        };
 
         let text_color = self.color(FIELD_TEXT_COLOR)?;
         let border_color = self.color(FIELD_BORDER_COLOR)?;
@@ -712,6 +721,7 @@ impl SettingsForm {
             floating_width,
             floating_height,
             show_paths,
+            auto_focus,
             text_color,
             border_color,
             accent_color,
@@ -758,6 +768,7 @@ mod tests {
             floating_width: Some(55),
             floating_height: Some(18),
             show_paths: false,
+            auto_focus: true,
             text_color: "#ff8800".to_string(),
             border_color: "blue".to_string(),
             accent_color: "magenta".to_string(),
@@ -1116,6 +1127,29 @@ mod tests {
         assert!(!language.has_color_swatches());
         assert_eq!(language.swatch(), None);
         assert_eq!(language.option_swatch(0), None);
+    }
+
+    #[test]
+    fn auto_focus_field_defaults_off_and_roundtrips() {
+        let mut form = SettingsForm::from_config(&Config::default());
+        assert_eq!(form.fields[FIELD_AUTO_FOCUS], SettingsValue::Bool(false));
+        assert!(!form.to_config().expect("default").auto_focus);
+
+        form.active_field = FIELD_AUTO_FOCUS;
+        assert!(form.open_active_select());
+        assert_eq!(form.highlighted_option, 1, "No is the default");
+        form.highlighted_option = 0;
+        assert!(form.commit_highlight());
+        assert_eq!(form.fields[FIELD_AUTO_FOCUS], SettingsValue::Bool(true));
+        assert!(form.to_config().expect("enabled").auto_focus);
+
+        let configured = Config {
+            auto_focus: true,
+            ..Config::default()
+        };
+        let form = SettingsForm::from_config(&configured);
+        assert_eq!(form.fields[FIELD_AUTO_FOCUS], SettingsValue::Bool(true));
+        assert_eq!(form.to_config(), Ok(configured));
     }
 
     #[test]

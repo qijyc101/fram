@@ -5,13 +5,18 @@ use std::io;
 use crossterm::event::{
     DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
 };
+#[cfg(unix)]
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
 use ratatui::DefaultTerminal;
 
 /// Owns the raw-mode terminal and restores it on drop (and explicitly via [`finish`]).
 ///
 /// Entering enables raw mode, the alternate screen, a panic hook that restores the terminal
-/// (installed by `ratatui::try_init`), mouse capture and focus events.
+/// (installed by `ratatui::try_init`), mouse capture, focus events and (on Unix) kitty keyboard
+/// protocol disambiguation so modified keys such as `Shift+Enter` are reported distinctly.
 ///
 /// [`finish`]: TerminalGuard::finish
 pub struct TerminalGuard {
@@ -60,9 +65,17 @@ impl Drop for TerminalGuard {
 }
 
 fn enable_capture_modes() -> io::Result<()> {
-    execute!(io::stdout(), EnableMouseCapture, EnableFocusChange)
+    execute!(io::stdout(), EnableMouseCapture, EnableFocusChange)?;
+    #[cfg(unix)]
+    execute!(
+        io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )?;
+    Ok(())
 }
 
 fn disable_capture_modes() -> io::Result<()> {
+    #[cfg(unix)]
+    execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
     execute!(io::stdout(), DisableFocusChange, DisableMouseCapture)
 }

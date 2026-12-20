@@ -31,6 +31,7 @@ fn sample_snapshot() -> Snapshot {
         floating_width: None,
         floating_height: None,
         show_paths: true,
+        auto_focus: false,
         text_color: "#00ffcc".to_string(),
         border_color: "darkgray".to_string(),
         accent_color: "#ff8800".to_string(),
@@ -497,6 +498,7 @@ fn json_keys_are_stable_for_external_tools() {
     assert_eq!(value["t"], "snapshot");
     assert_eq!(value["view"]["config"]["language"], "ru");
     assert_eq!(value["view"]["config"]["on_close"], "quit");
+    assert_eq!(value["view"]["config"]["auto_focus"], false);
     assert_eq!(value["view"]["runtime"][0]["exited"]["code"], 0);
     assert_eq!(value["view"]["focused"], 3);
     assert_eq!(value["panes"][0]["pane"], 3);
@@ -589,21 +591,25 @@ fn snapshot_carries_layout_geometry_on_the_wire() {
         serde_json::json!({"x":0,"y":0,"w":30,"h":2})
     );
     assert_eq!(layout["sidebar_items"][0]["show_path"], true);
-    assert_eq!(layout["sidebar_toggle"], serde_json::Value::Null);
-    // Untitled tab in Russian ("Вкладка", 7 cells) -> title slot 7 + 10 overhead = width 17.
+    assert_eq!(
+        layout["sidebar_toggle"],
+        serde_json::json!({"x":30,"y":0,"w":3,"h":2})
+    );
+    // Untitled tab in Russian ("Вкладка", 7 cells) -> title slot 7 + 10 overhead = width 17,
+    // placed after the 3-cell sidebar toggle.
     assert_eq!(layout["tab_items"][0]["tab"], 2);
     assert_eq!(
         layout["tab_items"][0]["rect"],
-        serde_json::json!({"x":30,"y":0,"w":17,"h":2})
+        serde_json::json!({"x":33,"y":0,"w":17,"h":2})
     );
     assert_eq!(
         layout["tab_items"][0]["close"],
-        serde_json::json!({"x":42,"y":0,"w":3,"h":1})
+        serde_json::json!({"x":45,"y":0,"w":3,"h":1})
     );
     // The "+" button (3x2) follows the last tab immediately.
     assert_eq!(
         layout["add_tab_button"],
-        serde_json::json!({"x":47,"y":0,"w":3,"h":2})
+        serde_json::json!({"x":50,"y":0,"w":3,"h":2})
     );
     assert_eq!(layout["panes"][0]["pane"], 3);
     assert_eq!(
