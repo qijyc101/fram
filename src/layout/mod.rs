@@ -15,9 +15,12 @@ pub mod split;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::i18n;
 use crate::model::state::Axis;
+use crate::model::view::{pane_title_custom, tab_custom_title};
 use crate::model::{FloatingPane, PaneId, PersistedState, SplitNode, Tab, TabId, WorkspaceId};
 
+pub use crate::config::DEFAULT_SIDEBAR_WIDTH;
 pub use crate::model::{RATIO_EVEN, RATIO_MAX, RATIO_MIN, SplitPath};
 pub use hit::{EdgeMask, FloatingButton, Hit, hit_test, hit_test_ignoring_dividers};
 pub use menu::place_menu_at;
@@ -29,14 +32,32 @@ pub use split::{find_neighbor, ratio_from_pointer, split_tree_insert_at_edge};
 pub const SIDEBAR_MIN_COLS: u16 = 40;
 /// Minimum visible width of the sidebar when it is shown.
 pub const SIDEBAR_MIN_WIDTH: u16 = 12;
+/// Maximum width of the sidebar.
+pub const SIDEBAR_MAX_WIDTH: u16 = 80;
+/// Dragging the sidebar border to at most this width collapses the sidebar.
+pub const SIDEBAR_COLLAPSE_COL: u16 = 4;
+/// Width of the expand-sidebar arrow shown on the tab bar when the sidebar is collapsed.
+pub const SIDEBAR_TOGGLE_WIDTH: u16 = 3;
 /// Thickness of the application-owned pane border in cells.
 pub const BORDER: u16 = 1;
+/// Height of the bordered tab bar (tabs are 2-row outlined widgets).
+pub const TAB_BAR_HEIGHT: u16 = 2;
+/// Minimum width of a tab title slot.
+pub const TAB_MIN_TITLE_COLS: u16 = 8;
 /// Maximum width reserved for a tab title in the tab bar.
-pub const TAB_MAX_TITLE_COLS: u16 = 18;
+pub const TAB_MAX_TITLE_COLS: u16 = 28;
+/// Non-title cells of a bordered tab: `╭─ ` prefix (3) and ` ✕ ─╮` suffix (5).
+pub const TAB_OVERHEAD: u16 = 8;
+/// Bigger close glyph drawn on the tab top border (one cell wide).
+pub const TAB_CLOSE_GLYPH: &str = "✕";
+/// Width of the tab close hit area covering the glyph and one padding cell on each side.
+pub const TAB_CLOSE_HIT_WIDTH: u16 = 3;
 /// Width of the add-tab button (`" + "`).
 pub const ADD_TAB_BUTTON_WIDTH: u16 = 3;
 /// Height of a sidebar entry with a visible path.
 pub const SIDEBAR_ITEM_HEIGHT_WITH_PATH: u16 = 2;
+/// Height of the contextual key-hint bar at the bottom of the screen.
+pub const HINT_BAR_HEIGHT: u16 = 1;
 
 /// One workspace entry in the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,7 +89,6 @@ pub struct PaneLayout {
 /// Clickable buttons drawn on a floating pane's title bar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FloatingButtons {
-    pub tile: Rect,
     pub close: Rect,
 }
 
@@ -89,9 +109,15 @@ pub struct LayoutSnapshot {
     pub sidebar: Rect,
     pub tab_bar: Rect,
     pub workspace: Rect,
+    /// Contextual key-hint bar at the bottom of the screen.
+    #[serde(default)]
+    pub hint_bar: Rect,
     pub sidebar_items: Vec<SidebarItemLayout>,
     pub tab_items: Vec<TabItemLayout>,
     pub add_tab_button: Option<Rect>,
+    /// Expand arrow shown at the left of the tab bar when the sidebar is collapsed.
+    #[serde(default)]
+    pub sidebar_toggle: Option<Rect>,
     pub panes: Vec<PaneLayout>,
     pub dividers: Vec<DividerLayout>,
 }
@@ -107,18 +133,40 @@ pub fn compute_layout(
     cols: u16,
     rows: u16,
 ) -> LayoutSnapshot {
-    let sidebar_w = if cols < SIDEBAR_MIN_COLS {
-        0
-    } else {
+    let sidebar_visible = !state.sidebar_collapsed && cols >= SIDEBAR_MIN_COLS;
+    let sidebar_w = if sidebar_visible {
         config.sidebar_width.clamp(SIDEBAR_MIN_WIDTH, cols / 2)
+    } else {
+        0
     };
-    let sidebar = Rect::new(0, 0, sidebar_w, rows);
+    let hint_bar = Rect::new(
+        0,
+        rows.saturating_sub(HINT_BAR_HEIGHT),
+        cols,
+        u16::from(rows > 0),
+    );
+    let sidebar = Rect::new(0, 0, sidebar_w, rows.saturating_sub(HINT_BAR_HEIGHT));
     let bar_w = cols.saturating_sub(sidebar_w);
-    let tab_bar = Rect::new(sidebar_w, 0, bar_w, u16::from(rows > 0));
-    let workspace = Rect::new(sidebar_w, 1, bar_w, rows.saturating_sub(1));
+    let tab_bar_h = TAB_BAR_HEIGHT.min(rows);
+    let tab_bar = Rect::new(sidebar_w, 0, bar_w, tab_bar_h);
+    let workspace = Rect::new(
+        sidebar_w,
+        TAB_BAR_HEIGHT,
+        bar_w,
+        rows.saturating_sub(TAB_BAR_HEIGHT + HINT_BAR_HEIGHT),
+    );
+
+    // Only a user-collapsed sidebar on a wide enough screen shows the expand arrow; narrow
+    // screens simply have no sidebar.
+    let sidebar_toggle = if !sidebar_visible && cols >= SIDEBAR_MIN_COLS && rows > 0 {
+        Some(Rect::new(tab_bar.x, 0, SIDEBAR_TOGGLE_WIDTH, tab_bar_h))
+    } else {
+        None
+    };
+    let toggle_w = sidebar_toggle.map_or(0, |rect| rect.w);
 
     let sidebar_items = compute_sidebar_items(state, config, sidebar);
-    let (tab_items, add_tab_button) = compute_tab_items(state, tab_bar);
+    let (tab_items, add_tab_button) = compute_tab_items(state, config, tab_bar, toggle_w);
 
     let mut panes = Vec::new();
     let mut dividers = Vec::new();
@@ -146,9 +194,11 @@ pub fn compute_layout(
         sidebar,
         tab_bar,
         workspace,
+        hint_bar,
         sidebar_items,
         tab_items,
         add_tab_button,
+        sidebar_toggle,
         panes,
         dividers,
     }
@@ -163,12 +213,16 @@ fn compute_sidebar_items(
     if sidebar.is_empty() || state.workspaces.is_empty() {
         return items;
     }
+    let inner = sidebar;
+    if inner.is_empty() {
+        return items;
+    }
     let item_h = if config.show_paths {
         SIDEBAR_ITEM_HEIGHT_WITH_PATH
     } else {
         1
     };
-    let capacity = (sidebar.h / item_h) as usize;
+    let capacity = (inner.h / item_h) as usize;
     if capacity == 0 {
         return items;
     }
@@ -199,11 +253,11 @@ fn compute_sidebar_items(
     }
 
     for (offset, ws) in state.workspaces[lo..=hi].iter().enumerate() {
-        let y = sidebar
+        let y = inner
             .y
             .saturating_add((offset as u16).saturating_mul(item_h));
-        let rect = Rect::new(sidebar.x, y, sidebar.w, item_h);
-        if let Some(clipped) = rect.intersection(&sidebar) {
+        let rect = Rect::new(inner.x, y, inner.w, item_h);
+        if let Some(clipped) = rect.intersection(&inner) {
             items.push(SidebarItemLayout {
                 workspace: ws.id,
                 rect: clipped,
@@ -214,74 +268,149 @@ fn compute_sidebar_items(
     items
 }
 
-fn tab_title_slot(tab: &Tab) -> u16 {
-    let width = crate::model::view::tab_custom_title(tab)
-        .map(display_width)
-        .unwrap_or(0);
-    width.clamp(1, TAB_MAX_TITLE_COLS as usize) as u16
+/// Effective title used to size a tab: custom tab title, else the active pane's custom title,
+/// else the localized default title.
+fn layout_tab_title(tab: &Tab, config: &Config) -> String {
+    if let Some(custom) = tab_custom_title(tab) {
+        return custom.to_string();
+    }
+    if let Some(custom) = tab
+        .active_pane
+        .and_then(|pane| tab.panes.get(&pane))
+        .and_then(pane_title_custom)
+    {
+        return custom.to_string();
+    }
+    i18n::t(config.language, "tab.default_title").to_string()
 }
 
-fn tab_item_width(tab: &Tab) -> u16 {
-    tab_title_slot(tab) + 3
+fn tab_title_slot(tab: &Tab, config: &Config) -> u16 {
+    let width = display_width(&layout_tab_title(tab, config));
+    width.clamp(TAB_MIN_TITLE_COLS as usize, TAB_MAX_TITLE_COLS as usize) as u16
+}
+
+fn tab_item_width(tab: &Tab, config: &Config) -> u16 {
+    tab_title_slot(tab, config).saturating_add(TAB_OVERHEAD)
+}
+
+/// Close button rectangle on the top border row of a tab widget.
+///
+/// Covers the close glyph plus one padding cell on each side (clamped to the tab width).
+pub fn tab_close_rect(rect: Rect) -> Rect {
+    if rect.w == 0 {
+        return Rect::new(rect.x, rect.y, 0, 1);
+    }
+    let start = rect.x.saturating_add(rect.w.saturating_sub(5));
+    let width = rect.w.min(TAB_CLOSE_HIT_WIDTH);
+    Rect::new(start, rect.y, width, 1)
 }
 
 fn close_rect(rect: Rect) -> Rect {
-    let w = rect.w.min(2);
-    Rect::new(rect.right().saturating_sub(w), rect.y, w, rect.h)
+    tab_close_rect(rect)
 }
 
-fn compute_tab_items(state: &PersistedState, tab_bar: Rect) -> (Vec<TabItemLayout>, Option<Rect>) {
+/// Returns the vertical divider whose lower band row (the lower pane's top border) is `row`.
+///
+/// Such non-title border cells resize the split instead of detaching the pane.
+pub fn adjacent_vertical_divider(
+    layout: &LayoutSnapshot,
+    col: u16,
+    row: u16,
+) -> Option<&DividerLayout> {
+    layout.dividers.iter().find(|divider| {
+        divider.axis == Axis::Vertical
+            && divider.band.y.saturating_add(1) == row
+            && divider.band.contains(col, row)
+    })
+}
+
+/// Screen rectangle of the title glyph cells drawn on a tiled pane's top border.
+///
+/// The rendered label is padded with one space after the top-left corner: `" {label} "`. The
+/// returned rectangle covers only the label glyph cells (no padding or border dashes), clipped
+/// to the inner width of `outer`.
+pub fn tiled_title_span(outer: Rect, label: &str) -> Option<Rect> {
+    if outer.h == 0 || outer.w < 4 {
+        return None;
+    }
+    let title_width = outer.w.saturating_sub(2);
+    if title_width <= 1 {
+        return None;
+    }
+    let max_label = usize::from(title_width - 1);
+    let width = display_width(label).min(max_label);
+    if width == 0 {
+        return None;
+    }
+    let width = u16::try_from(width)
+        .unwrap_or(u16::MAX)
+        .min(title_width - 1);
+    Some(Rect::new(outer.x.saturating_add(2), outer.y, width, 1))
+}
+
+fn add_button_at(x: u16, y: u16) -> Rect {
+    Rect::new(x, y, ADD_TAB_BUTTON_WIDTH, TAB_BAR_HEIGHT)
+}
+
+fn compute_tab_items(
+    state: &PersistedState,
+    config: &Config,
+    tab_bar: Rect,
+    toggle_w: u16,
+) -> (Vec<TabItemLayout>, Option<Rect>) {
     let mut items = Vec::new();
-    if tab_bar.w < 4 || tab_bar.h == 0 {
+    let start_x = tab_bar.x.saturating_add(toggle_w);
+    let available_total = tab_bar.w.saturating_sub(toggle_w);
+    if tab_bar.h < TAB_BAR_HEIGHT || available_total < ADD_TAB_BUTTON_WIDTH {
         return (items, None);
     }
-    let add = Rect::new(
-        tab_bar.x + tab_bar.w - ADD_TAB_BUTTON_WIDTH,
-        tab_bar.y,
-        ADD_TAB_BUTTON_WIDTH,
-        1,
-    );
-    let available = tab_bar.w - ADD_TAB_BUTTON_WIDTH;
+    let tabs_available = available_total.saturating_sub(ADD_TAB_BUTTON_WIDTH);
     let Some(ws) = state.active_workspace() else {
-        return (items, Some(add));
+        return (items, Some(add_button_at(start_x, tab_bar.y)));
     };
-    if ws.tabs.is_empty() || available == 0 {
-        return (items, Some(add));
+    if ws.tabs.is_empty() || tabs_available == 0 {
+        return (items, Some(add_button_at(start_x, tab_bar.y)));
     }
 
-    let widths: Vec<u16> = ws.tabs.iter().map(tab_item_width).collect();
+    let widths: Vec<u16> = ws
+        .tabs
+        .iter()
+        .map(|tab| tab_item_width(tab, config))
+        .collect();
     let active = ws
         .active_tab
         .and_then(|id| ws.tabs.iter().position(|tab| tab.id == id))
         .unwrap_or(0);
     let active_w = widths[active];
 
-    if active_w > available {
-        let rect = Rect::new(tab_bar.x, tab_bar.y, available, 1);
+    if active_w > tabs_available {
+        let rect = Rect::new(start_x, tab_bar.y, tabs_available, TAB_BAR_HEIGHT);
         items.push(TabItemLayout {
             tab: ws.tabs[active].id,
             rect,
             close: close_rect(rect),
         });
-        return (items, Some(add));
+        let add = add_button_at(rect.right(), tab_bar.y);
+        let add = (add.right() <= tab_bar.right()).then_some(add);
+        return (items, add);
     }
 
     let mut lo = active;
     let mut hi = active;
     let mut used = active_w;
-    while hi + 1 < ws.tabs.len() && used.saturating_add(widths[hi + 1]) <= available {
+    while hi + 1 < ws.tabs.len() && used.saturating_add(widths[hi + 1]) <= tabs_available {
         hi += 1;
         used = used.saturating_add(widths[hi]);
     }
-    while lo > 0 && used.saturating_add(widths[lo - 1]) <= available {
+    while lo > 0 && used.saturating_add(widths[lo - 1]) <= tabs_available {
         lo -= 1;
         used = used.saturating_add(widths[lo]);
     }
 
-    let mut x = tab_bar.x;
+    let mut x = start_x;
     for idx in lo..=hi {
         let w = widths[idx];
-        let rect = Rect::new(x, tab_bar.y, w, 1);
+        let rect = Rect::new(x, tab_bar.y, w, TAB_BAR_HEIGHT);
         items.push(TabItemLayout {
             tab: ws.tabs[idx].id,
             rect,
@@ -289,7 +418,9 @@ fn compute_tab_items(state: &PersistedState, tab_bar: Rect) -> (Vec<TabItemLayou
         });
         x = x.saturating_add(w);
     }
-    (items, Some(add))
+    let add = add_button_at(x, tab_bar.y);
+    let add = (add.right() <= tab_bar.right()).then_some(add);
+    (items, add)
 }
 
 /// Minimum outer size required by `node` along `axis`.
@@ -459,13 +590,13 @@ fn compute_floating(
 
 /// Clicks on the right side of a floating top border are reserved as a resize corner.
 pub const FLOAT_BUTTON_W: u16 = 3;
-/// Minimum floating outer width that fits the tile button, close button, corner and a title cell.
-pub const FLOAT_BUTTONS_MIN_WIDTH: u16 = 9;
+/// Minimum floating outer width that fits the close button, corner and a title cell.
+pub const FLOAT_BUTTONS_MIN_WIDTH: u16 = 6;
 /// Minimum floating outer height that fits a title-bar button row plus content/ring.
 pub const FLOAT_BUTTONS_MIN_HEIGHT: u16 = 2;
 
-/// Button rectangles on a floating pane's top border (`[⇱]` tile, `[×]` close), or `None` when
-/// the pane is too small to show them. The rightmost corner cell stays free for resizing.
+/// Close button rectangle on a floating pane's top border (`[×]`), or `None` when the pane is
+/// too small to show it. The rightmost corner cell stays free for resizing.
 pub fn floating_buttons(outer: Rect) -> Option<FloatingButtons> {
     if outer.w < FLOAT_BUTTONS_MIN_WIDTH || outer.h < FLOAT_BUTTONS_MIN_HEIGHT {
         return None;
@@ -473,9 +604,7 @@ pub fn floating_buttons(outer: Rect) -> Option<FloatingButtons> {
     let right = outer.right();
     let min_x = outer.x.saturating_add(1);
     let close_x = right.saturating_sub(4).max(min_x);
-    let tile_x = right.saturating_sub(7).max(min_x);
     Some(FloatingButtons {
-        tile: Rect::new(tile_x, outer.y, FLOAT_BUTTON_W, 1),
         close: Rect::new(close_x, outer.y, FLOAT_BUTTON_W, 1),
     })
 }
@@ -523,6 +652,7 @@ mod tests {
             next_id: 1,
             workspaces: Vec::new(),
             active_workspace: None,
+            sidebar_collapsed: false,
         };
         for i in 0..count {
             let pane = ops::alloc_id(&mut state);
@@ -555,20 +685,22 @@ mod tests {
         let narrow = compute_layout(&state, &config, 39, 24);
         assert_eq!(narrow.sidebar.w, 0);
         assert_eq!(narrow.sidebar_items.len(), 0);
-        assert_eq!(narrow.tab_bar, Rect::new(0, 0, 39, 1));
-        assert_eq!(narrow.workspace, Rect::new(0, 1, 39, 23));
+        assert_eq!(narrow.tab_bar, Rect::new(0, 0, 39, 2));
+        assert_eq!(narrow.workspace, Rect::new(0, 2, 39, 21));
 
         // At exactly the threshold sidebar_width=24 is clamped to cols/2 = 20.
         let threshold = compute_layout(&state, &config, 40, 24);
         assert_eq!(threshold.sidebar.w, 20);
         assert_eq!(threshold.sidebar_items.len(), 1);
+        // Items fill the full sidebar width (no frame).
         assert_eq!(threshold.sidebar_items[0].rect, Rect::new(0, 0, 20, 2));
 
-        // Wide enough: configured width used.
+        // Wide enough: configured width used; the bottom row is the hint bar.
         let wide = compute_layout(&state, &config, 100, 30);
-        assert_eq!(wide.sidebar, Rect::new(0, 0, 24, 30));
-        assert_eq!(wide.tab_bar, Rect::new(24, 0, 76, 1));
-        assert_eq!(wide.workspace, Rect::new(24, 1, 76, 29));
+        assert_eq!(wide.sidebar, Rect::new(0, 0, 24, 29));
+        assert_eq!(wide.tab_bar, Rect::new(24, 0, 76, 2));
+        assert_eq!(wide.workspace, Rect::new(24, 2, 76, 27));
+        assert_eq!(wide.hint_bar, Rect::new(0, 29, 100, 1));
 
         // Small configured width is raised to SIDEBAR_MIN_WIDTH.
         config.sidebar_width = 4;
@@ -588,22 +720,24 @@ mod tests {
 
         let one = compute_layout(&state, &config, 80, 1);
         assert_eq!(one.tab_bar, Rect::new(24, 0, 56, 1));
-        assert_eq!(one.workspace, Rect::new(24, 1, 56, 0));
+        assert_eq!(one.workspace, Rect::new(24, 2, 56, 0));
+        assert_eq!(one.hint_bar, Rect::new(0, 0, 80, 1));
         assert!(one.panes.is_empty());
+        assert!(one.add_tab_button.is_none());
     }
 
     #[test]
     fn sidebar_items_window_keeps_active_visible() {
         let mut state = state_with_workspaces(10);
         let config = test_config();
-        // 10 rows / 2 rows per item = 5 visible.
+        // Inner sidebar height 8 / 2 rows per item = 4 visible.
         let active_id = state.workspaces[7].id;
         state.active_workspace = Some(active_id);
         let layout = compute_layout(&state, &config, 80, 10);
-        assert_eq!(layout.sidebar_items.len(), 5);
+        assert_eq!(layout.sidebar_items.len(), 4);
         let ids: Vec<WorkspaceId> = layout.sidebar_items.iter().map(|i| i.workspace).collect();
         assert!(ids.contains(&active_id));
-        // Items are stacked without gaps and clipped to the sidebar.
+        // Items are stacked without gaps across the full sidebar width.
         for (i, item) in layout.sidebar_items.iter().enumerate() {
             assert_eq!(item.rect.x, 0);
             assert_eq!(item.rect.w, 24);
@@ -611,31 +745,28 @@ mod tests {
             assert_eq!(item.rect.h, 2);
             assert!(item.show_path);
         }
-        // Active workspace near the end clamps the window to the tail.
         assert_eq!(
             ids,
             vec![
                 state.workspaces[5].id,
                 state.workspaces[6].id,
                 state.workspaces[7].id,
-                state.workspaces[8].id,
-                state.workspaces[9].id
+                state.workspaces[8].id
             ]
         );
 
-        // Without paths each item is one row, so more fit.
+        // Without paths each item is one row, so 9 fit in the 9-row sidebar area.
         let mut no_paths = config.clone();
         no_paths.show_paths = false;
         let layout = compute_layout(&state, &no_paths, 80, 10);
-        assert_eq!(layout.sidebar_items.len(), 10);
+        assert_eq!(layout.sidebar_items.len(), 9);
         assert!(
             layout
                 .sidebar_items
                 .iter()
                 .all(|i| i.rect.h == 1 && !i.show_path)
         );
-        assert!(layout.sidebar_items.iter().all(|i| i.rect.bottom() <= 10));
-        // First/second visible items have height 1 and start at y=0,1,...
+        assert!(layout.sidebar_items.iter().all(|i| i.rect.bottom() <= 9));
         assert_eq!(layout.sidebar_items[0].rect.y, 0);
         assert_eq!(layout.sidebar_items[1].rect.y, 1);
     }
@@ -645,9 +776,9 @@ mod tests {
         let mut state = state_with_workspaces(10);
         let config = test_config();
         state.active_workspace = Some(state.workspaces[0].id);
-        let layout = compute_layout(&state, &config, 80, 8); // 4 items
+        let layout = compute_layout(&state, &config, 80, 8); // inner height 6 -> 3 items
         let ids: Vec<WorkspaceId> = layout.sidebar_items.iter().map(|i| i.workspace).collect();
-        let expected: Vec<WorkspaceId> = state.workspaces[0..4].iter().map(|ws| ws.id).collect();
+        let expected: Vec<WorkspaceId> = state.workspaces[0..3].iter().map(|ws| ws.id).collect();
         assert_eq!(ids, expected);
     }
 
@@ -656,35 +787,78 @@ mod tests {
         let mut state = state_with_workspaces(10);
         let config = test_config();
         state.active_workspace = Some(state.workspaces[4].id);
-        let layout = compute_layout(&state, &config, 80, 6); // 3 items
+        let layout = compute_layout(&state, &config, 80, 6); // inner height 4 -> 2 items
         let ids: Vec<WorkspaceId> = layout.sidebar_items.iter().map(|i| i.workspace).collect();
-        let expected: Vec<WorkspaceId> = state.workspaces[3..6].iter().map(|ws| ws.id).collect();
+        let expected: Vec<WorkspaceId> = state.workspaces[3..5].iter().map(|ws| ws.id).collect();
         assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn collapsed_sidebar_shows_toggle_and_shifts_tabs() {
+        let mut state = test_state();
+        // Wide screen, uncollapsed: no toggle.
+        let open = compute_layout(&state, &test_config(), 80, 24);
+        assert_eq!(open.sidebar, Rect::new(0, 0, 24, 23));
+        assert_eq!(open.sidebar_toggle, None);
+
+        state.sidebar_collapsed = true;
+        let collapsed = compute_layout(&state, &test_config(), 80, 24);
+        assert_eq!(collapsed.sidebar, Rect::new(0, 0, 0, 23));
+        assert!(collapsed.sidebar_items.is_empty());
+        assert_eq!(collapsed.tab_bar, Rect::new(0, 0, 80, 2));
+        assert_eq!(collapsed.workspace, Rect::new(0, 2, 80, 21));
+        let toggle = collapsed.sidebar_toggle.expect("expand arrow");
+        assert_eq!(toggle, Rect::new(0, 0, SIDEBAR_TOGGLE_WIDTH, 2));
+        // Untitled bordered tab width 16 (slot 8 + overhead 8), starting after the 3-cell arrow.
+        assert_eq!(collapsed.tab_items[0].rect, Rect::new(3, 0, 16, 2));
+        assert_eq!(collapsed.tab_items[0].close, Rect::new(14, 0, 3, 1));
+        assert_eq!(collapsed.add_tab_button, Some(Rect::new(19, 0, 3, 2)));
+
+        // Narrow screens have neither sidebar nor toggle even when collapsed.
+        let narrow = compute_layout(&state, &test_config(), 39, 24);
+        assert_eq!(narrow.sidebar.w, 0);
+        assert_eq!(narrow.sidebar_toggle, None);
+        assert_eq!(narrow.tab_items[0].rect.x, 0);
+
+        // A collapsed flag does not matter on a narrow terminal.
+        state.sidebar_collapsed = false;
+        let narrow_open = compute_layout(&state, &test_config(), 39, 24);
+        assert_eq!(narrow_open.sidebar_toggle, None);
     }
 
     #[test]
     fn tab_items_measure_titles_and_window_around_active() {
         let state = state_with_tabs(&[None]); // one extra untitled tab: 2 total
         let layout = compute_layout(&state, &test_config(), 80, 24);
-        // Two untitled tabs each have width 1 + 3 = 4.
+        // Two untitled tabs show the localized "Tab": title slot 8 + 8 chrome = width 16.
         assert_eq!(layout.tab_items.len(), 2);
-        assert_eq!(layout.tab_items[0].rect, Rect::new(24, 0, 4, 1));
-        assert_eq!(layout.tab_items[0].close, Rect::new(26, 0, 2, 1));
-        assert_eq!(layout.tab_items[1].rect, Rect::new(28, 0, 4, 1));
+        assert_eq!(layout.tab_items[0].rect, Rect::new(24, 0, 16, 2));
+        assert_eq!(layout.tab_items[0].close, Rect::new(35, 0, 3, 1));
+        assert_eq!(layout.tab_items[1].rect, Rect::new(40, 0, 16, 2));
         let add = layout.add_tab_button.expect("add button");
-        assert_eq!(add, Rect::new(80 - 3, 0, 3, 1));
+        // The "+" button follows the last visible tab immediately.
+        assert_eq!(add, Rect::new(56, 0, 3, 2));
 
+        let config = test_config();
         let state = state_with_tabs(&[Some("tabs"), Some("a very long tab title indeed")]);
-        let layout = compute_layout(&state, &test_config(), 80, 24);
-        // Existing tab (untitled) width 4, "tabs" width 4+3=7, long title clamped to 18+3=21.
+        let layout = compute_layout(&state, &config, 100, 24);
+        // Untitled width 16, "tabs" (slot 8) width 16, long title clamped to 28+8=36.
         let ws = state.active_workspace().expect("ws");
         let widths: Vec<u16> = layout.tab_items.iter().map(|i| i.rect.w).collect();
-        let expected: Vec<u16> = ws.tabs.iter().map(tab_item_width).collect();
+        let expected: Vec<u16> = ws
+            .tabs
+            .iter()
+            .map(|tab| tab_item_width(tab, &config))
+            .collect();
         assert_eq!(widths, expected);
-        assert_eq!(expected, vec![4, 7, 21]);
+        assert_eq!(expected, vec![16, 16, 36]);
         assert_eq!(
             layout.tab_items[2].close,
-            Rect::new(layout.tab_items[2].rect.x + 19, 0, 2, 1)
+            Rect::new(layout.tab_items[2].rect.x + 36 - 5, 0, 3, 1)
+        );
+        assert_eq!(
+            layout.add_tab_button,
+            Some(Rect::new(24 + 16 + 16 + 36, 0, 3, 2))
         );
     }
 
@@ -695,15 +869,16 @@ mod tests {
             let pane = ops::alloc_id(&mut state);
             let tab_id = ops::alloc_id(&mut state);
             let ws = state.active_workspace_mut().expect("ws");
-            ops::new_tab(ws, tab_id, Some("tab".to_string()), pane); // width 6 each
+            ops::new_tab(ws, tab_id, Some("tab".to_string()), pane); // width 11 each
         }
-        // 7 tabs total, each 6 wide. Screen 40 -> sidebar 20, tab_bar 20 wide, avail 17 -> 2 tabs.
+        // 7 tabs total, each 16 wide. Screen 40 -> sidebar 20, tab_bar 20 wide, avail 17 -> 1 tab.
         let layout = compute_layout(&state, &test_config(), 40, 24);
-        assert_eq!(layout.tab_items.len(), 2);
-        // Active is the last tab (index 6), and expansion goes right first (none), then left.
+        assert_eq!(layout.tab_items.len(), 1);
+        // Active is the last tab (index 6).
         let ws = state.active_workspace().expect("ws");
-        assert_eq!(layout.tab_items[0].tab, ws.tabs[5].id);
-        assert_eq!(layout.tab_items[1].tab, ws.tabs[6].id);
+        assert_eq!(layout.tab_items[0].tab, ws.tabs[6].id);
+        assert_eq!(layout.tab_items[0].rect, Rect::new(20, 0, 16, 2));
+        assert_eq!(layout.add_tab_button, Some(Rect::new(20 + 16, 0, 3, 2)));
         assert!(
             layout
                 .tab_items
@@ -714,23 +889,29 @@ mod tests {
         // Active tab wider than the available area is the only item and is clipped.
         let state = state_with_tabs(&[Some("a very long tab title indeed")]);
         let layout = compute_layout(&state, &test_config(), 41, 24);
-        // sidebar 20 -> tab_bar 21, available 18; active width 21 > 18.
+        // sidebar 20 -> tab_bar 21, available 18; active width 36 > 18.
         assert_eq!(layout.tab_items.len(), 1);
-        assert_eq!(layout.tab_items[0].rect, Rect::new(20, 0, 18, 1));
-        assert_eq!(layout.tab_items[0].close, Rect::new(36, 0, 2, 1));
+        assert_eq!(layout.tab_items[0].rect, Rect::new(20, 0, 18, 2));
+        assert_eq!(layout.tab_items[0].close, Rect::new(33, 0, 3, 1));
+        assert_eq!(layout.add_tab_button, Some(Rect::new(38, 0, 3, 2)));
     }
 
     #[test]
     fn tab_bar_too_narrow_shows_no_tabs_or_add_button() {
         let state = test_state();
         let layout = compute_layout(&state, &test_config(), 42, 24);
-        // sidebar 21 -> tab_bar 21 >= 4; add button exists.
+        // sidebar 21 -> tab_bar 21 >= 4; add button exists right after the tab.
         assert!(layout.add_tab_button.is_some());
 
-        // On screens narrower than 4 columns the tab bar is too small for tabs or "+".
+        // With three free cells the add button alone fits at the start.
         let layout = compute_layout(&state, &test_config(), 3, 5);
         assert_eq!(layout.sidebar.w, 0);
         assert_eq!(layout.tab_bar.w, 3);
+        assert!(layout.tab_items.is_empty());
+        assert_eq!(layout.add_tab_button, Some(Rect::new(0, 0, 3, 2)));
+
+        // With fewer than three cells not even "+" fits.
+        let layout = compute_layout(&state, &test_config(), 2, 5);
         assert!(layout.tab_items.is_empty());
         assert!(layout.add_tab_button.is_none());
     }
@@ -740,8 +921,8 @@ mod tests {
         let layout = computed_layout_for_tests(80, 24);
         assert_eq!(layout.panes.len(), 1);
         let pane = &layout.panes[0];
-        assert_eq!(pane.outer, Rect::new(24, 1, 56, 23));
-        assert_eq!(pane.content, Rect::new(25, 2, 54, 21));
+        assert_eq!(pane.outer, Rect::new(24, 2, 56, 21));
+        assert_eq!(pane.content, Rect::new(25, 3, 54, 19));
         assert_eq!(pane.pane, 3);
         assert!(!pane.floating);
         assert_eq!(pane.z, 0);
@@ -773,18 +954,18 @@ mod tests {
             );
         }
         let layout = compute_layout(&state, &test_config(), 80, 24);
-        // Workspace is (24,1,56,23).
+        // Workspace is (24,2,56,21).
         assert_eq!(layout.panes.len(), 2);
-        assert_eq!(layout.panes[0].outer, Rect::new(24, 1, 28, 23));
-        assert_eq!(layout.panes[0].content, Rect::new(25, 2, 26, 21));
-        assert_eq!(layout.panes[1].outer, Rect::new(52, 1, 28, 23));
-        assert_eq!(layout.panes[1].content, Rect::new(53, 2, 26, 21));
+        assert_eq!(layout.panes[0].outer, Rect::new(24, 2, 28, 21));
+        assert_eq!(layout.panes[0].content, Rect::new(25, 3, 26, 19));
+        assert_eq!(layout.panes[1].outer, Rect::new(52, 2, 28, 21));
+        assert_eq!(layout.panes[1].content, Rect::new(53, 3, 26, 19));
         assert_eq!(layout.dividers.len(), 1);
         let divider = &layout.dividers[0];
         assert_eq!(divider.path, SplitPath(vec![]));
         assert_eq!(divider.axis, Axis::Horizontal);
-        assert_eq!(divider.split_rect, Rect::new(24, 1, 56, 23));
-        assert_eq!(divider.band, Rect::new(24 + 28 - 1, 1, 2, 23));
+        assert_eq!(divider.split_rect, Rect::new(24, 2, 56, 21));
+        assert_eq!(divider.band, Rect::new(24 + 28 - 1, 2, 2, 21));
         // Sum of child widths equals the workspace width.
         assert_eq!(layout.panes[0].outer.w + layout.panes[1].outer.w, 56);
     }
@@ -861,13 +1042,13 @@ mod tests {
                 },
             );
         }
-        // 10 rows total -> workspace height 9. min_outer height = 5+2 = 7, 2*7=14 > 9.
+        // 10 rows total -> workspace height 7. min_outer height = 5+2 = 7, 2*7=14 > 7.
         let layout = compute_layout(&state, &test_config(), 80, 10);
         assert_eq!(layout.panes.len(), 2);
-        // ideal = 9 * 250 / 1000 = 2 -> first 2, second 7.
-        assert_eq!(layout.panes[0].outer.h, 2);
-        assert_eq!(layout.panes[1].outer.h, 7);
-        assert_eq!(layout.dividers[0].band, Rect::new(24, 1 + 2 - 1, 56, 2));
+        // ideal = 7 * 250 / 1000 = 1 -> first 1, second 6.
+        assert_eq!(layout.panes[0].outer.h, 1);
+        assert_eq!(layout.panes[1].outer.h, 6);
+        assert_eq!(layout.dividers[0].band, Rect::new(24, 2, 56, 2));
     }
 
     #[test]
@@ -941,18 +1122,18 @@ mod tests {
         // Total 66 > 56 -> proportional degradation (no clamping).
         // Root ideal = 56 * 500 / 1000 = 28 -> left 28, right 28.
         assert_eq!(layout.panes.len(), 4);
-        assert_eq!(layout.panes[0].outer, Rect::new(24, 1, 28, 11));
-        assert_eq!(layout.panes[1].outer, Rect::new(24, 12, 28, 12));
-        assert_eq!(layout.panes[2].outer, Rect::new(52, 1, 11, 23)); // 28 * 400/1000 = 11
-        assert_eq!(layout.panes[3].outer, Rect::new(63, 1, 17, 23));
+        assert_eq!(layout.panes[0].outer, Rect::new(24, 2, 28, 10));
+        assert_eq!(layout.panes[1].outer, Rect::new(24, 12, 28, 11));
+        assert_eq!(layout.panes[2].outer, Rect::new(52, 2, 11, 21)); // 28 * 400/1000 = 11
+        assert_eq!(layout.panes[3].outer, Rect::new(63, 2, 17, 21));
         assert_eq!(layout.dividers.len(), 3);
         assert_eq!(layout.dividers[0].path, SplitPath(vec![]));
         assert_eq!(layout.dividers[1].path, SplitPath(vec![false]));
         assert_eq!(layout.dividers[1].axis, Axis::Vertical);
         assert_eq!(layout.dividers[2].path, SplitPath(vec![true]));
         assert_eq!(layout.dividers[2].axis, Axis::Horizontal);
-        assert_eq!(layout.dividers[2].split_rect, Rect::new(52, 1, 28, 23));
-        assert_eq!(layout.dividers[2].band, Rect::new(52 + 11 - 1, 1, 2, 23));
+        assert_eq!(layout.dividers[2].split_rect, Rect::new(52, 2, 28, 21));
+        assert_eq!(layout.dividers[2].band, Rect::new(52 + 11 - 1, 2, 2, 21));
     }
 
     #[test]
@@ -973,12 +1154,12 @@ mod tests {
             );
         }
         let layout = compute_layout(&state, &test_config(), 80, 24);
-        // workspace height 23, min_outer height 7: first = clamp(11, 7, 16) = 11.
-        assert_eq!(layout.panes[0].outer, Rect::new(24, 1, 56, 11));
-        assert_eq!(layout.panes[1].outer, Rect::new(24, 12, 56, 12));
+        // workspace height 21, min_outer height 7: ideal 10 -> first 10, second 11.
+        assert_eq!(layout.panes[0].outer, Rect::new(24, 2, 56, 10));
+        assert_eq!(layout.panes[1].outer, Rect::new(24, 12, 56, 11));
         assert_eq!(layout.dividers[0].axis, Axis::Vertical);
-        assert_eq!(layout.dividers[0].band, Rect::new(24, 1 + 11 - 1, 56, 2));
-        assert_eq!(layout.panes[0].outer.h + layout.panes[1].outer.h, 23);
+        assert_eq!(layout.dividers[0].band, Rect::new(24, 2 + 10 - 1, 56, 2));
+        assert_eq!(layout.panes[0].outer.h + layout.panes[1].outer.h, 21);
     }
 
     #[test]
@@ -1074,8 +1255,8 @@ mod tests {
         assert_eq!(first.pane, bottom);
         assert!(first.floating);
         assert_eq!(first.z, 1);
-        assert_eq!(first.outer, Rect::new(24 + 1, 1 + 2, 24, 8));
-        assert_eq!(first.content, Rect::new(26, 4, 22, 6));
+        assert_eq!(first.outer, Rect::new(24 + 1, 2 + 2, 24, 8));
+        assert_eq!(first.content, Rect::new(26, 5, 22, 6));
         let buttons = first
             .buttons
             .as_ref()
@@ -1084,18 +1265,13 @@ mod tests {
             buttons.close,
             Rect::new(first.outer.right() - 4, first.outer.y, 3, 1)
         );
-        assert_eq!(
-            buttons.tile,
-            Rect::new(first.outer.right() - 7, first.outer.y, 3, 1)
-        );
-        // Button rects stay inside the outer rect and leave both corners free.
-        assert!(buttons.tile.x > first.outer.x);
-        assert!(buttons.tile.x + 3 <= buttons.close.x);
+        // The close button stays inside the outer rect and leaves both corners free.
+        assert!(buttons.close.x > first.outer.x);
         assert!(buttons.close.x + 3 < first.outer.right());
         let second = &layout.panes[2];
         assert_eq!(second.pane, top);
         assert_eq!(second.z, 2);
-        assert_eq!(second.outer, Rect::new(24 + 5, 1 + 4, 30, 10));
+        assert_eq!(second.outer, Rect::new(24 + 5, 2 + 4, 30, 10));
     }
 
     #[test]
@@ -1107,9 +1283,9 @@ mod tests {
         let before = state.active_tab().expect("tab").floating.clone();
         let layout = compute_layout(&state, &test_config(), 80, 24);
         let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
-        // min_outer = (22, 7); clamped to workspace: w=22, h=7 at the far corner.
-        assert_eq!(floating.outer, Rect::new(24 + 34, 1 + 16, 22, 7));
-        assert_eq!(floating.content, Rect::new(24 + 35, 1 + 17, 20, 5));
+        // min_outer = (22, 7); clamped to the workspace (24,1,56,22): far corner (58,16).
+        assert_eq!(floating.outer, Rect::new(24 + 34, 1 + 15, 22, 7));
+        assert_eq!(floating.content, Rect::new(24 + 35, 1 + 16, 20, 5));
         assert_eq!(state.active_tab().expect("tab").floating, before);
 
         // Oversized floating pane covers exactly the workspace.
@@ -1129,31 +1305,34 @@ mod tests {
         let mut state = test_state();
         let pane = ops::alloc_id(&mut state);
         add_floating(&mut state, pane, 50, 50, 3, 1, 1);
-        // cols 44 -> sidebar w 22, workspace 22x9.
+        // cols 44 -> sidebar w 22, workspace 22x8.
         let layout = compute_layout(&state, &test_config(), 44, 10);
-        assert_eq!(layout.workspace, Rect::new(22, 1, 22, 9));
+        assert_eq!(layout.workspace, Rect::new(22, 2, 22, 7));
         let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
-        assert_eq!(floating.outer, Rect::new(22, 3, 22, 7));
-        assert_eq!(floating.content, Rect::new(23, 4, 20, 5));
+        assert_eq!(floating.outer, Rect::new(22, 2, 22, 7));
+        assert_eq!(floating.content, Rect::new(23, 3, 20, 5));
         assert!(floating.buttons.is_some());
 
-        // Workspace narrower than min_outer (21 columns) and shorter than min height (2 rows).
-        let layout = compute_layout(&state, &test_config(), 41, 3);
-        assert_eq!(layout.workspace, Rect::new(20, 1, 21, 2));
+        // Workspace narrower than min_outer (21 columns) and only one row high (4 screen rows).
+        let layout = compute_layout(&state, &test_config(), 41, 4);
+        assert_eq!(layout.workspace, Rect::new(20, 2, 21, 1));
         let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
-        assert_eq!(floating.outer, Rect::new(20, 1, 21, 2));
+        assert_eq!(floating.outer, Rect::new(20, 2, 21, 1));
         assert!(floating.content.is_empty());
-        assert!(floating.buttons.is_some(), "21x2 still fits the buttons");
+        assert!(
+            floating.buttons.is_none(),
+            "one row is too short for buttons"
+        );
 
-        // Workspace only 8 columns wide: too small for title-bar buttons.
+        // Workspace only 8 columns wide is still wide enough for the close button.
         let mut state = test_state();
         let pane = ops::alloc_id(&mut state);
         add_floating(&mut state, pane, 0, 0, 4, 2, 1);
-        let layout = compute_layout(&state, &test_config(), 8, 4);
-        assert_eq!(layout.workspace, Rect::new(0, 1, 8, 3));
+        let layout = compute_layout(&state, &test_config(), 8, 5);
+        assert_eq!(layout.workspace, Rect::new(0, 2, 8, 2));
         let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
-        assert_eq!(floating.outer, Rect::new(0, 1, 8, 3));
-        assert!(floating.buttons.is_none());
+        assert_eq!(floating.outer, Rect::new(0, 2, 8, 2));
+        assert!(floating.buttons.is_some());
 
         // Empty workspace: floating panes are skipped entirely.
         let layout = compute_layout(&state, &test_config(), 80, 1);
@@ -1201,14 +1380,42 @@ mod tests {
 
     #[test]
     fn floating_button_rects_require_minimum_space() {
-        assert!(floating_buttons(Rect::new(0, 0, 8, 5)).is_none());
+        assert!(floating_buttons(Rect::new(0, 0, 5, 5)).is_none());
         assert!(floating_buttons(Rect::new(0, 0, 20, 1)).is_none());
-        let buttons = floating_buttons(Rect::new(3, 4, 9, 2)).expect("buttons at minimum size");
-        // Columns: 3 (corner), 4 (title), 5..=7 tile, 8..=10 close, 11 (resize corner).
-        assert_eq!(buttons.tile, Rect::new(5, 4, 3, 1));
-        assert_eq!(buttons.close, Rect::new(8, 4, 3, 1));
+        let buttons = floating_buttons(Rect::new(3, 4, 6, 2)).expect("buttons at minimum size");
+        // Columns: 3 (corner), 4 (title), 5..=7 close, 8 (resize corner).
+        assert_eq!(buttons.close, Rect::new(5, 4, 3, 1));
         let wide = floating_buttons(Rect::new(10, 2, 22, 7)).expect("buttons");
-        assert_eq!(wide.tile, Rect::new(10 + 22 - 7, 2, 3, 1));
         assert_eq!(wide.close, Rect::new(10 + 22 - 4, 2, 3, 1));
+    }
+
+    #[test]
+    fn tab_close_rect_covers_glyph_and_padding_cells() {
+        // 16-wide tab: close hit area spans 3 top-row cells around the glyph at rel 12.
+        let tab = Rect::new(20, 0, 16, 2);
+        let close = tab_close_rect(tab);
+        assert_eq!(close, Rect::new(31, 0, 3, 1));
+        // Narrow tabs clamp the hit rect to the tab width.
+        assert_eq!(tab_close_rect(Rect::new(0, 0, 2, 2)), Rect::new(0, 0, 2, 1));
+        assert_eq!(tab_close_rect(Rect::new(5, 1, 0, 2)), Rect::new(5, 1, 0, 1));
+    }
+
+    #[test]
+    fn tiled_title_span_covers_only_the_label_glyphs() {
+        let outer = Rect::new(10, 2, 80, 10);
+        // Label starts one cell after the corner padding space: x+2.
+        assert_eq!(
+            tiled_title_span(outer, "Shell"),
+            Some(Rect::new(12, 2, 5, 1))
+        );
+        // Clipped to the inner width minus the leading padding space.
+        let narrow = Rect::new(10, 2, 10, 4);
+        assert_eq!(
+            tiled_title_span(narrow, "a very long title"),
+            Some(Rect::new(12, 2, 7, 1))
+        );
+        // Too narrow or empty labels have no draggable title span.
+        assert_eq!(tiled_title_span(Rect::new(0, 0, 3, 2), "Shell"), None);
+        assert_eq!(tiled_title_span(outer, ""), None);
     }
 }

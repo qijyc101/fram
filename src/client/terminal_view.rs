@@ -5,8 +5,10 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
+use crate::config::CursorStyle;
 use crate::protocol::{
-    ATTR_BOLD, ATTR_DIM, ATTR_ITALIC, ATTR_STRIKE, ATTR_UNDERLINE, CellWire, CursorShapeView,
+    ATTR_BOLD, ATTR_DIM, ATTR_ITALIC, ATTR_REVERSE, ATTR_STRIKE, ATTR_UNDERLINE, CellWire,
+    CursorShapeView, DEFAULT_COLOR,
 };
 
 use super::app::ViewportState;
@@ -18,6 +20,15 @@ pub fn rgb_color(value: u32) -> Color {
         ((value >> 8) & 0xff) as u8,
         (value & 0xff) as u8,
     )
+}
+
+/// Converts a wire color into a ratatui color; [`DEFAULT_COLOR`] stays transparent.
+pub fn wire_color(value: u32) -> Color {
+    if value == DEFAULT_COLOR {
+        Color::Reset
+    } else {
+        rgb_color(value)
+    }
 }
 
 /// Builds the ratatui style of a wire cell.
@@ -39,17 +50,42 @@ pub fn cell_style(cell: &CellWire) -> Style {
     if attrs & ATTR_STRIKE != 0 {
         modifiers |= Modifier::CROSSED_OUT;
     }
+    if attrs & ATTR_REVERSE != 0 {
+        modifiers |= Modifier::REVERSED;
+    }
     Style::default()
-        .fg(rgb_color(cell.1))
-        .bg(rgb_color(cell.2))
+        .fg(wire_color(cell.1))
+        .bg(wire_color(cell.2))
         .add_modifier(modifiers)
+}
+
+/// One-cell glyph used for the beam cursor (wide enough to see on a transparent background).
+pub const BEAM_CURSOR_GLYPH: &str = "▏";
+
+/// How the terminal cursor should be drawn for one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorRender {
+    /// Configured cursor shape.
+    pub style: CursorStyle,
+    /// Derived theme color used for the beam cursor glyph.
+    pub color: Color,
+    /// Blink phase: when `false` the cursor is temporarily hidden.
+    pub blink_on: bool,
 }
 
 /// Renders the visible cells and (when `focused`) the cursor of `vp` into `area`.
 ///
 /// The viewport is clipped to `area`. Cells with an empty symbol are the continuation halves of
 /// wide characters (or leading spacers): their style is applied without touching the symbol.
-pub fn render_viewport(buf: &mut Buffer, area: Rect, vp: &ViewportState, focused: bool) {
+/// The displayed cursor shape follows [`CursorRender::style`] and is skipped while blinking off
+/// or when the app hides the cursor.
+pub fn render_viewport(
+    buf: &mut Buffer,
+    area: Rect,
+    vp: &ViewportState,
+    focused: bool,
+    cursor: CursorRender,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -96,31 +132,39 @@ pub fn render_viewport(buf: &mut Buffer, area: Rect, vp: &ViewportState, focused
         }
     }
 
-    if focused && vp.cursor.visible && vp.display_offset == 0 {
-        draw_cursor(buf, area, vp);
+    if focused && cursor.blink_on && vp.cursor.visible && vp.display_offset == 0 {
+        draw_cursor(buf, area, vp, cursor);
     }
 }
 
-fn draw_cursor(buf: &mut Buffer, area: Rect, vp: &ViewportState) {
+fn draw_cursor(buf: &mut Buffer, area: Rect, vp: &ViewportState, cursor: CursorRender) {
     let r = vp.cursor.row;
     let c = vp.cursor.col;
     if r >= vp.rows || c >= vp.cols || r >= area.height || c >= area.width {
         return;
     }
+    if vp.cursor.shape == CursorShapeView::Hidden {
+        return;
+    }
     let Some(cell) = buf.cell_mut((area.x + c, area.y + r)) else {
         return;
     };
-    match vp.cursor.shape {
-        CursorShapeView::Block => {
-            let fg = cell.fg;
-            let bg = cell.bg;
-            cell.set_fg(bg);
-            cell.set_bg(fg);
+    match cursor.style {
+        CursorStyle::Block => {
+            // Reverse the cell instead of swapping colors so the cursor is visible even when the
+            // terminal default colors are transparent.
+            cell.modifier |= Modifier::REVERSED;
         }
-        CursorShapeView::Underline | CursorShapeView::Beam => {
+        CursorStyle::Underline => {
             cell.modifier |= Modifier::UNDERLINED;
         }
-        CursorShapeView::Hidden => {}
+        CursorStyle::Beam => {
+            // A narrow vertical bar at the left edge of the cell, drawn in the accent color.
+            cell.set_symbol(BEAM_CURSOR_GLYPH);
+            cell.set_fg(cursor.color);
+            cell.modifier.remove(Modifier::REVERSED);
+            cell.modifier.remove(Modifier::UNDERLINED);
+        }
     }
 }
 
@@ -148,6 +192,14 @@ mod tests {
         }
     }
 
+    fn cursor(style: CursorStyle) -> CursorRender {
+        CursorRender {
+            style,
+            color: crate::theme::DEFAULT_THEME.cursor,
+            blink_on: true,
+        }
+    }
+
     fn buffer_text(buf: &Buffer, area: Rect) -> Vec<String> {
         (0..area.height)
             .map(|y| {
@@ -169,7 +221,7 @@ mod tests {
         row0.resize(6, blank_cell());
         let vp = viewport(6, 2, vec![row0, vec![blank_cell(); 6]]);
 
-        render_viewport(&mut buf, area, &vp, false);
+        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
 
         assert_eq!(buffer_text(&buf, area), vec!["hello!", "      "]);
         let styled = &buf[(0, 0)];
@@ -192,7 +244,7 @@ mod tests {
         ];
         let vp = viewport(5, 1, vec![row]);
 
-        render_viewport(&mut buf, area, &vp, false);
+        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
 
         assert_eq!(buf[(0, 0)].symbol(), "中");
         assert_eq!(buf[(2, 0)].symbol(), "a");
@@ -209,7 +261,7 @@ mod tests {
         ];
         let vp = viewport(3, 1, vec![row]);
 
-        render_viewport(&mut buf, area, &vp, false);
+        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
 
         assert_eq!(buf[(0, 0)].symbol(), "a");
         assert_eq!(buf[(1, 0)].symbol(), "b");
@@ -218,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn block_cursor_swaps_colors_when_focused() {
+    fn block_cursor_reverses_when_focused() {
         let area = Rect::new(0, 0, 4, 1);
         let mut buf = Buffer::empty(area);
         let row = vec![
@@ -235,48 +287,143 @@ mod tests {
             shape: CursorShapeView::Block,
         };
 
-        render_viewport(&mut buf, area, &vp, true);
+        render_viewport(&mut buf, area, &vp, true, cursor(CursorStyle::Block));
 
         let cursor_cell = &buf[(1, 0)];
         assert_eq!(cursor_cell.symbol(), "b");
-        assert_eq!(cursor_cell.fg, Color::Rgb(0x22, 0x22, 0x22));
-        assert_eq!(cursor_cell.bg, Color::Rgb(0xBB, 0xBB, 0xBB));
+        assert_eq!(cursor_cell.fg, Color::Rgb(0xBB, 0xBB, 0xBB));
+        assert_eq!(cursor_cell.bg, Color::Rgb(0x22, 0x22, 0x22));
+        assert!(cursor_cell.modifier.contains(Modifier::REVERSED));
 
         // Unfocused viewports do not draw the cursor.
         let mut buf = Buffer::empty(area);
-        render_viewport(&mut buf, area, &vp, false);
+        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
         assert_eq!(buf[(1, 0)].fg, Color::Rgb(0xBB, 0xBB, 0xBB));
         assert_eq!(buf[(1, 0)].bg, Color::Rgb(0x22, 0x22, 0x22));
+        assert!(!buf[(1, 0)].modifier.contains(Modifier::REVERSED));
     }
 
     #[test]
-    fn beam_and_underline_cursors_add_underline() {
+    fn cursor_styles_render_distinct_shapes() {
         let area = Rect::new(0, 0, 3, 1);
-        for shape in [CursorShapeView::Beam, CursorShapeView::Underline] {
-            let mut buf = Buffer::empty(area);
-            let mut vp = viewport(3, 1, vec![vec![blank_cell(); 3]]);
+        let make_vp = |shape: CursorShapeView| {
+            let mut vp = viewport(
+                3,
+                1,
+                vec![vec![
+                    cell("a", 0xAAAAAA, 0x111111, 0),
+                    blank_cell(),
+                    blank_cell(),
+                ]],
+            );
             vp.cursor = CursorView {
                 row: 0,
                 col: 0,
                 visible: true,
                 shape,
             };
+            vp
+        };
 
-            render_viewport(&mut buf, area, &vp, true);
+        // Block: reverses the cell, keeps the glyph.
+        let mut buf = Buffer::empty(area);
+        render_viewport(
+            &mut buf,
+            area,
+            &make_vp(CursorShapeView::Block),
+            true,
+            cursor(CursorStyle::Block),
+        );
+        assert_eq!(buf[(0, 0)].symbol(), "a");
+        assert!(buf[(0, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(0, 0)].modifier.contains(Modifier::UNDERLINED));
 
-            assert!(buf[(0, 0)].modifier.contains(Modifier::UNDERLINED));
-        }
+        // Underline: underlines the original glyph, never reversed.
+        let mut buf = Buffer::empty(area);
+        render_viewport(
+            &mut buf,
+            area,
+            &make_vp(CursorShapeView::Underline),
+            true,
+            cursor(CursorStyle::Underline),
+        );
+        assert_eq!(buf[(0, 0)].symbol(), "a");
+        assert!(buf[(0, 0)].modifier.contains(Modifier::UNDERLINED));
+        assert!(!buf[(0, 0)].modifier.contains(Modifier::REVERSED));
+
+        // Beam: replaces the cell with a one-cell vertical bar in the cursor color.
+        let mut buf = Buffer::empty(area);
+        render_viewport(
+            &mut buf,
+            area,
+            &make_vp(CursorShapeView::Beam),
+            true,
+            cursor(CursorStyle::Beam),
+        );
+        assert_eq!(buf[(0, 0)].symbol(), BEAM_CURSOR_GLYPH);
+        assert_eq!(buf[(0, 0)].fg, crate::theme::DEFAULT_THEME.cursor);
+        assert!(!buf[(0, 0)].modifier.contains(Modifier::UNDERLINED));
+        assert!(!buf[(0, 0)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(unicode_width::UnicodeWidthStr::width(BEAM_CURSOR_GLYPH), 1);
+
+        // Block style still overrides an app-requested beam shape.
+        let mut buf = Buffer::empty(area);
+        render_viewport(
+            &mut buf,
+            area,
+            &make_vp(CursorShapeView::Beam),
+            true,
+            cursor(CursorStyle::Block),
+        );
+        assert!(buf[(0, 0)].modifier.contains(Modifier::REVERSED));
     }
 
     #[test]
-    fn hidden_cursor_is_not_drawn() {
+    fn blink_off_and_hidden_cursor_draw_nothing() {
         let area = Rect::new(0, 0, 3, 1);
-        let mut buf = Buffer::empty(area);
+        for style in [
+            CursorStyle::Block,
+            CursorStyle::Underline,
+            CursorStyle::Beam,
+        ] {
+            let mut vp = viewport(
+                3,
+                1,
+                vec![vec![
+                    cell("a", 0xAAAAAA, 0x111111, 0),
+                    blank_cell(),
+                    blank_cell(),
+                ]],
+            );
+            vp.cursor = CursorView {
+                row: 0,
+                col: 0,
+                visible: true,
+                shape: CursorShapeView::Block,
+            };
+            let mut buf = Buffer::empty(area);
+            render_viewport(
+                &mut buf,
+                area,
+                &vp,
+                true,
+                CursorRender {
+                    style,
+                    color: crate::theme::DEFAULT_THEME.cursor,
+                    blink_on: false,
+                },
+            );
+            assert_eq!(buf[(0, 0)].symbol(), "a");
+            assert_eq!(buf[(0, 0)].fg, Color::Rgb(0xAA, 0xAA, 0xAA));
+            assert!(buf[(0, 0)].modifier.is_empty());
+        }
+
+        // The app-hidden cursor never draws even with blink on.
         let mut vp = viewport(
             3,
             1,
             vec![vec![
-                cell("x", 0xAAAAAA, 0x111111, ATTR_BOLD),
+                cell("a", 0xAAAAAA, 0x111111, ATTR_BOLD),
                 blank_cell(),
                 blank_cell(),
             ]],
@@ -287,11 +434,10 @@ mod tests {
             visible: true,
             shape: CursorShapeView::Hidden,
         };
-
-        render_viewport(&mut buf, area, &vp, true);
-
+        let mut buf = Buffer::empty(area);
+        render_viewport(&mut buf, area, &vp, true, cursor(CursorStyle::Beam));
+        assert_eq!(buf[(0, 0)].symbol(), "a");
         assert_eq!(buf[(0, 0)].fg, Color::Rgb(0xAA, 0xAA, 0xAA));
-        assert_eq!(buf[(0, 0)].bg, Color::Rgb(0x11, 0x11, 0x11));
     }
 
     #[test]
@@ -320,7 +466,7 @@ mod tests {
         ];
         let vp = viewport(4, 3, lines);
 
-        render_viewport(&mut buf, area, &vp, false);
+        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
 
         assert_eq!(buf[(2, 1)].symbol(), "1");
         assert_eq!(buf[(4, 1)].symbol(), "3");
@@ -336,13 +482,19 @@ mod tests {
             "x",
             0,
             0,
-            ATTR_BOLD | ATTR_DIM | ATTR_STRIKE | ATTR_UNDERLINE,
+            ATTR_BOLD | ATTR_DIM | ATTR_STRIKE | ATTR_UNDERLINE | ATTR_REVERSE,
         ));
         assert!(styled.add_modifier.contains(Modifier::BOLD));
         assert!(styled.add_modifier.contains(Modifier::DIM));
         assert!(styled.add_modifier.contains(Modifier::CROSSED_OUT));
         assert!(styled.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(styled.add_modifier.contains(Modifier::REVERSED));
         assert!(!styled.add_modifier.contains(Modifier::ITALIC));
+
+        // The default color sentinel maps to a transparent (Reset) ratatui color.
+        let transparent = cell_style(&cell("x", DEFAULT_COLOR, DEFAULT_COLOR, 0));
+        assert_eq!(transparent.fg, Some(Color::Reset));
+        assert_eq!(transparent.bg, Some(Color::Reset));
     }
 
     #[test]
@@ -394,7 +546,7 @@ mod tests {
         assert!(applied);
 
         let mut buf = Buffer::empty(area);
-        render_viewport(&mut buf, area, &vp, false);
+        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
 
         assert_eq!(buffer_text(&buf, area), vec!["wxyz"]);
     }

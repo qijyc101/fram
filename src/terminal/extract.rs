@@ -15,15 +15,16 @@ use alacritty_terminal::vte::ansi::{Color as VteColor, CursorShape, NamedColor, 
 use super::PaneRuntime;
 use crate::model::PaneId;
 use crate::protocol::{
-    ATTR_BOLD, ATTR_DIM, ATTR_ITALIC, ATTR_STRIKE, ATTR_UNDERLINE, CellWire, CursorShapeView,
-    CursorView, DeltaBody, LineUpdate, LineView, MouseReporting, PaneDelta, PaneModes,
+    ATTR_BOLD, ATTR_DIM, ATTR_ITALIC, ATTR_REVERSE, ATTR_STRIKE, ATTR_UNDERLINE, CellWire,
+    CursorShapeView, CursorView, DEFAULT_COLOR, DeltaBody, LineUpdate, LineView, MouseReporting,
+    PaneDelta, PaneModes,
 };
 
-/// Default foreground color (`0x00RRGGBB`).
+/// Fallback foreground RGB used only for explicit palette/default queries (OSC color replies).
 pub const DEFAULT_FG: u32 = 0x00D4_D4D4;
-/// Default background color (`0x00RRGGBB`).
+/// Fallback background RGB used only for explicit palette/default queries (OSC color replies).
 pub const DEFAULT_BG: u32 = 0x001C_1C1C;
-/// Default cursor color (`0x00RRGGBB`).
+/// Fallback cursor RGB used only for explicit palette/default queries (OSC color replies).
 pub const DEFAULT_CURSOR: u32 = 0x00D4_D4D4;
 
 /// Standard 16 ANSI colors (xterm palette).
@@ -83,16 +84,19 @@ pub fn resolve_indexed(index: u8, colors: &Colors) -> u32 {
 }
 
 /// Resolves a named color, preferring the terminal's configured palette overrides.
+///
+/// The terminal default foreground/background/cursor without an explicit palette override
+/// resolve to [`DEFAULT_COLOR`] (transparent), so the client shows the user's terminal background.
 pub fn resolve_named(named: NamedColor, colors: &Colors) -> u32 {
     if let Some(rgb) = colors[named] {
         return rgb_to_u32(rgb);
     }
     match named {
         NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::DimForeground => {
-            DEFAULT_FG
+            DEFAULT_COLOR
         }
-        NamedColor::Background => DEFAULT_BG,
-        NamedColor::Cursor => DEFAULT_CURSOR,
+        NamedColor::Background => DEFAULT_COLOR,
+        NamedColor::Cursor => DEFAULT_COLOR,
         NamedColor::DimBlack => ANSI16[0],
         NamedColor::DimRed => ANSI16[1],
         NamedColor::DimGreen => ANSI16[2],
@@ -119,18 +123,15 @@ pub fn cell_to_wire(cell: &Cell, colors: &Colors) -> CellWire {
     cell_to_wire_selected(cell, colors, false)
 }
 
-/// Converts an alacritty cell into its wire representation, swapping foreground and background
-/// when `selected` is `true` (applied after `INVERSE` handling so selection is always visible).
+/// Converts an alacritty cell into its wire representation.
+///
+/// Reverse video is carried as the [`ATTR_REVERSE`] modifier instead of swapping colors, so
+/// inverse cells and selections stay visible even when the default colors are transparent.
+/// Selecting a cell toggles the reverse flag (`INVERSE XOR selected`).
 pub fn cell_to_wire_selected(cell: &Cell, colors: &Colors, selected: bool) -> CellWire {
     let flags = cell.flags;
-    let mut fg = resolve_color(cell.fg, colors);
-    let mut bg = resolve_color(cell.bg, colors);
-    if flags.contains(Flags::INVERSE) {
-        std::mem::swap(&mut fg, &mut bg);
-    }
-    if selected {
-        std::mem::swap(&mut fg, &mut bg);
-    }
+    let fg = resolve_color(cell.fg, colors);
+    let bg = resolve_color(cell.bg, colors);
 
     let symbol = if flags.contains(Flags::HIDDEN) {
         " ".to_string()
@@ -169,6 +170,9 @@ pub fn cell_to_wire_selected(cell: &Cell, colors: &Colors, selected: bool) -> Ce
     }
     if flags.contains(Flags::STRIKEOUT) {
         attrs |= ATTR_STRIKE;
+    }
+    if flags.contains(Flags::INVERSE) ^ selected {
+        attrs |= ATTR_REVERSE;
     }
 
     CellWire(symbol, fg, bg, attrs)
@@ -245,9 +249,9 @@ pub fn cursor_and_modes<T: EventListener>(
     (cursor, modes)
 }
 
-/// A single blank wire cell with default colors.
+/// A single blank wire cell with transparent (default) colors.
 pub fn blank_wire_cell() -> CellWire {
-    CellWire(" ".to_string(), DEFAULT_FG, DEFAULT_BG, 0)
+    CellWire(" ".to_string(), DEFAULT_COLOR, DEFAULT_COLOR, 0)
 }
 
 /// A row of `cols` blank cells.
@@ -562,20 +566,20 @@ mod tests {
     }
 
     #[test]
-    fn default_colors_are_resolved() {
+    fn default_colors_are_transparent_and_palette_colors_resolve() {
         let colors = Colors::default();
 
         assert_eq!(
             resolve_color(VteColor::Named(NamedColor::Foreground), &colors),
-            DEFAULT_FG
+            DEFAULT_COLOR
         );
         assert_eq!(
             resolve_color(VteColor::Named(NamedColor::Background), &colors),
-            DEFAULT_BG
+            DEFAULT_COLOR
         );
         assert_eq!(
             resolve_color(VteColor::Named(NamedColor::Cursor), &colors),
-            DEFAULT_CURSOR
+            DEFAULT_COLOR
         );
         assert_eq!(
             resolve_color(VteColor::Named(NamedColor::Red), &colors),
@@ -664,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn inverse_swaps_colors_and_underline_variants_set_attr() {
+    fn inverse_sets_reverse_attr_and_underline_variants_set_attr() {
         let colors = Colors::default();
         let cell = Cell {
             c: 'q',
@@ -676,9 +680,9 @@ mod tests {
 
         let wire = cell_to_wire(&cell, &colors);
 
-        assert_eq!(wire.1, ANSI16[4]);
-        assert_eq!(wire.2, ANSI16[1]);
-        assert_eq!(wire.3, ATTR_UNDERLINE);
+        assert_eq!(wire.1, ANSI16[1]);
+        assert_eq!(wire.2, ANSI16[4]);
+        assert_eq!(wire.3, ATTR_UNDERLINE | ATTR_REVERSE);
 
         for flag in [
             Flags::DOUBLE_UNDERLINE,
@@ -1054,7 +1058,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_swaps_colors_and_forces_full_delta() {
+    fn selection_sets_reverse_attr_and_forces_full_delta() {
         let (mut term, mut parser) = test_term();
         let mut caches = DeltaCaches::default();
         let _ = pending_delta_for(&mut term, 1, (TEST_COLS, TEST_ROWS), &mut caches, false)
@@ -1077,18 +1081,21 @@ mod tests {
         };
         let row0 = &lines[0].cells;
         assert_eq!(row0[0].0, "h");
-        assert_eq!((row0[0].1, row0[0].2), (DEFAULT_BG, DEFAULT_FG));
-        assert_eq!((row0[4].1, row0[4].2), (DEFAULT_BG, DEFAULT_FG));
+        assert_eq!((row0[0].1, row0[0].2), (DEFAULT_COLOR, DEFAULT_COLOR));
+        assert_ne!(row0[0].3 & ATTR_REVERSE, 0);
+        assert_ne!(row0[4].3 & ATTR_REVERSE, 0);
         // The next cell is outside the selection.
-        assert_eq!((row0[5].1, row0[5].2), (DEFAULT_FG, DEFAULT_BG));
+        assert_eq!(row0[5].3 & ATTR_REVERSE, 0);
+        assert_eq!((row0[5].1, row0[5].2), (DEFAULT_COLOR, DEFAULT_COLOR));
         // Unselected rows stay untouched.
+        assert_eq!(lines[1].cells[0].3 & ATTR_REVERSE, 0);
         assert_eq!(
             (lines[1].cells[0].1, lines[1].cells[0].2),
-            (DEFAULT_FG, DEFAULT_BG)
+            (DEFAULT_COLOR, DEFAULT_COLOR)
         );
         assert!(selection_range(&term).is_some());
 
-        // Clearing the selection emits a full delta with normal colors.
+        // Clearing the selection emits a full delta with the reverse bit cleared.
         term.selection = None;
         let delta = pending_delta_for(&mut term, 1, (TEST_COLS, TEST_ROWS), &mut caches, false)
             .expect("delta after clearing selection");
@@ -1099,9 +1106,10 @@ mod tests {
         let DeltaBody::Full { lines } = &delta.body else {
             unreachable!();
         };
+        assert_eq!(lines[0].cells[0].3 & ATTR_REVERSE, 0);
         assert_eq!(
             (lines[0].cells[0].1, lines[0].cells[0].2),
-            (DEFAULT_FG, DEFAULT_BG)
+            (DEFAULT_COLOR, DEFAULT_COLOR)
         );
         assert!(selection_range(&term).is_none());
     }
@@ -1139,7 +1147,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_highlight_overrides_inverse_and_wide_spacers() {
+    fn selection_toggles_reverse_and_covers_wide_spacers() {
         let colors = Colors::default();
         let cell = Cell {
             c: 'q',
@@ -1149,10 +1157,12 @@ mod tests {
             ..Cell::default()
         };
         let selected = cell_to_wire_selected(&cell, &colors, true);
-        // INVERSE swaps red/blue, the selection swap restores them so the highlight is visible.
+        // INVERSE XOR selection clears the reverse flag (normal colors), visible as a highlight.
         assert_eq!((selected.1, selected.2), (ANSI16[1], ANSI16[4]));
+        assert_eq!(selected.3 & ATTR_REVERSE, 0);
         let unselected = cell_to_wire_selected(&cell, &colors, false);
-        assert_eq!((unselected.1, unselected.2), (ANSI16[4], ANSI16[1]));
+        assert_eq!((unselected.1, unselected.2), (ANSI16[1], ANSI16[4]));
+        assert_ne!(unselected.3 & ATTR_REVERSE, 0);
 
         // Selecting the first half of a wide character also highlights its trailing spacer.
         let (mut term, mut parser) = test_term();
@@ -1161,8 +1171,16 @@ mod tests {
         let row = extract_row(&term, 0, TEST_COLS, 0);
         assert_eq!(row.cells[0].0, "中");
         assert_eq!(row.cells[1].0, "");
-        assert_eq!((row.cells[0].1, row.cells[0].2), (DEFAULT_BG, DEFAULT_FG));
-        assert_eq!((row.cells[1].1, row.cells[1].2), (DEFAULT_BG, DEFAULT_FG));
-        assert_eq!((row.cells[2].1, row.cells[2].2), (DEFAULT_FG, DEFAULT_BG));
+        assert_eq!(
+            (row.cells[0].1, row.cells[0].2),
+            (DEFAULT_COLOR, DEFAULT_COLOR)
+        );
+        assert_eq!(
+            (row.cells[1].1, row.cells[1].2),
+            (DEFAULT_COLOR, DEFAULT_COLOR)
+        );
+        assert_ne!(row.cells[0].3 & ATTR_REVERSE, 0);
+        assert_ne!(row.cells[1].3 & ATTR_REVERSE, 0);
+        assert_eq!(row.cells[2].3 & ATTR_REVERSE, 0);
     }
 }

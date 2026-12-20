@@ -1,5 +1,7 @@
 //! Read-only view helpers over the model shared by server and client.
 
+use crate::config::Lang;
+use crate::i18n;
 use crate::model::ids::{PaneId, TabId, WorkspaceId};
 use crate::model::state::{Pane, PersistedState, Tab, Workspace};
 
@@ -22,6 +24,28 @@ pub fn tab_custom_title(tab: &Tab) -> Option<&str> {
         .as_deref()
         .map(str::trim)
         .filter(|title| !title.is_empty())
+}
+
+/// Resolves the displayed title label of a pane shared by rendering and hit-testing.
+///
+/// Priority: custom title, then the runtime OSC title, then the localized default pane title.
+/// The localized exited suffix is appended when `exited` is set (with a single space).
+pub fn pane_display_title(
+    custom: Option<&str>,
+    osc_title: Option<&str>,
+    exited: bool,
+    lang: Lang,
+) -> String {
+    let custom = custom.map(str::trim).filter(|title| !title.is_empty());
+    let osc = osc_title.map(str::trim).filter(|title| !title.is_empty());
+    let base = custom
+        .or(osc)
+        .unwrap_or_else(|| i18n::t(lang, "pane.default_title"));
+    if exited {
+        format!("{base} {}", i18n::t(lang, "pane.exited"))
+    } else {
+        base.to_string()
+    }
 }
 
 /// Returns `true` if `pane` belongs to `tab` (tiled, floating or in its pane map).
@@ -74,6 +98,7 @@ mod tests {
             next_id: 1,
             workspaces: Vec::new(),
             active_workspace: None,
+            sidebar_collapsed: false,
         };
         let pane = ops::alloc_id(&mut state);
         let ws_id = ops::new_workspace(&mut state, "proj".to_string(), PathBuf::from("/p"), pane);

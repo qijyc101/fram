@@ -15,8 +15,8 @@ const DEFAULT_SIZE_PERCENT: u32 = 70;
 const CASCADE_STEP: u16 = 2;
 /// The edge drop band is `1 / EDGE_BAND_FRACTION` of the shorter workspace side.
 const EDGE_BAND_FRACTION: u16 = 8;
-/// Smallest title-bar width that fits both buttons, the resize corner and a title cell.
-pub const BUTTONS_MIN_WIDTH: u16 = 9;
+/// Smallest title-bar width that fits the close button, the resize corner and a title cell.
+pub const BUTTONS_MIN_WIDTH: u16 = 6;
 /// Smallest title-bar height: the border row plus at least one row of content/ring.
 pub const BUTTONS_MIN_HEIGHT: u16 = 2;
 /// Number of cells one floating title-bar button occupies.

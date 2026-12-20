@@ -28,6 +28,10 @@ pub const ATTR_ITALIC: u8 = 2;
 pub const ATTR_UNDERLINE: u8 = 4;
 pub const ATTR_DIM: u8 = 8;
 pub const ATTR_STRIKE: u8 = 16;
+pub const ATTR_REVERSE: u8 = 32;
+
+/// Sentinel color value meaning "terminal default / transparent".
+pub const DEFAULT_COLOR: u32 = 0xFFFF_FFFF;
 
 /// Errors produced while encoding or decoding frames.
 #[derive(Debug)]
@@ -385,9 +389,9 @@ pub struct LineView {
 ///
 /// * `symbol` — the grapheme rendered in this cell, or `""` for the trailing half of a wide
 ///   character (and other spacer cells).
-/// * `fg` / `bg` — `0x00RRGGBB`.
+/// * `fg` / `bg` — `0x00RRGGBB`, or [`DEFAULT_COLOR`] for the terminal default (transparent).
 /// * `attrs` — bit flags [`ATTR_BOLD`], [`ATTR_ITALIC`], [`ATTR_UNDERLINE`], [`ATTR_DIM`],
-///   [`ATTR_STRIKE`].
+///   [`ATTR_STRIKE`], [`ATTR_REVERSE`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellWire(pub String, pub u32, pub u32, pub u8);
 

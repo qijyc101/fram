@@ -12,4 +12,6 @@ pub use state::{
     Pos, RATIO_EVEN, RATIO_MAX, RATIO_MIN, STATE_SCHEMA_VERSION, SplitNode, SplitPath, Tab,
     Workspace,
 };
-pub use view::{all_panes, pane_title_custom, tab_custom_title, workspace_name};
+pub use view::{
+    all_panes, pane_display_title, pane_title_custom, tab_custom_title, workspace_name,
+};

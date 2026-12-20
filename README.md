@@ -9,40 +9,102 @@ on every OS.
 
 ## Features
 
-* **Workspaces** — one per project folder, with sidebar add/rename/remove/select.
-* **Tabs** — per workspace, renameable, close button / middle click, drag to reorder, `+` menu.
+* **Workspaces** — one per project folder, with sidebar add/rename/remove/select. The sidebar is
+  borderless with full-width workspace items: drag its rightmost column to resize it live, drag it
+  to the far left to collapse it completely, and click the `›` arrow at the left of the tab bar to
+  expand it back to the standard width (`24` columns, saved to `config.toml`).
+* **Tabs** — per workspace, renameable, close button (`✕`, bold, 3-cell clickable area) / middle
+  click, drag to reorder, `+` menu. Tabs are wider 2-row rounded, bordered widgets
+  (`╭─ title  ✕ ─╮` / `╰───╯`: 3-cell left prefix, title slot 8–28 cells, then a space, the close
+  glyph, a space and a right border piece; 8 cells of overhead) sized from their displayed title
+  with transparent backgrounds. The active tab uses the accent border with a bold title; inactive
+  and hover states use the base border and text tokens. The `+` button follows the last tab
+  immediately and the workspace starts below the 2-row tab bar.
+* **Appearance and theme tokens** — the whole UI is derived from three user-configurable base
+  colors (`text_color`, `border_color`, `accent_color`; defaults white, gray, cyan) in
+  `src/theme.rs`; every other token (dim/disabled text, muted hover borders, error/accent text,
+  dialogs, menus, tabs, toasts, cursor, selection highlight, etc.) is computed deterministically
+  from those three bases, so no unrelated hues or hardcoded colors appear in the client. All
+  backgrounds are transparent (`Color::Reset`) so your terminal's own background shows through,
+  including the tab strip, menus, dialogs, dropdown popups and toasts. Borders are single-line
+  rounded boxes around panes, floating panes, menus, dialogs, tabs and dropdowns (the sidebar has
+  no frame), and menu separators use the exact same color token as the menu outline. Hover
+  feedback is local to the client and never changes server state: tabs, tab close, `+`, menu
+  items, non-title pane borders (using the subtle border hover token), draggable dividers, only
+  the rendered title text cells of a tiled pane (using the drag accent), floating headers and
+  edges, the floating close button, the sidebar resize edge, dropdown options and dialog buttons
+  highlight under the pointer.
 * **Split tree** — panes split horizontally or vertically with draggable dividers, per-mille
   ratios and configurable minimum pane size; each pane has an application-owned 1-cell frame
-  around the terminal content.
+  around the terminal content. Dragging a tiled pane's title text (only a left press landing on
+  the rendered title glyph cells — custom title, OSC title, exited label or default `Shell`) by
+  at least 2 cells detaches it into a floating pane (same pane id, shell/runtime and screen
+  content) when the tab has another tiled pane; a plain click only focuses it, and dragging the
+  last tiled pane's title does nothing. In a vertical split the upper divider row resizes the
+  split; on the lower pane's top border, pressing on the rendered title glyph cells starts a
+  title drag, while pressing on any non-title border cell starts resizing the adjacent vertical
+  divider instead (it never detaches the pane). Hovering the title text highlights just that span
+  with the drag color; hovering the rest of the border behaves like a normal border/divider
+  hover.
 * **Floating panes** — per tab, created from a pane menu / prefix binding, the tab `+` menu, or
-  the empty-workspace context menu; draggable title bar, edge/corner resize, z-order on click,
-  tile-back / close buttons, and "drop on edge" tiling.
+  the empty-workspace context menu; draggable title bar, edge/corner resize, z-order on click, a
+  single `[×]` close button (shown when the pane is at least 6×2 cells), and "drop on edge"
+  tiling. Tile back from the floating context menu, `Ctrl+b f`, or by dropping on a workspace
+  edge. Each tab always keeps at least one tiled pane: the last tiled pane cannot be made
+  floating (the command shows an error toast) or detached by dragging its title (silently
+  ignored), and the last remaining tab cannot be closed.
 * **Full terminal emulation** — `alacritty_terminal` 0.26 grid per pane: alternate screen,
-  10,000 lines of scrollback, wide characters, cursor shapes, OSC title and OSC 7 cwd tracking,
-  synchronized updates (DEC 2026), focus events.
+  10,000 lines of scrollback, wide characters, distinct terminal cursor shapes configured as
+  `block` (reversed cell), `underline` (underlined cell) or `beam` (a `▏` bar in the theme cursor
+  color), blinking with a 500 ms half-period and resetting to visible on key presses, mouse
+  presses, focus changes and terminal output; OSC title and OSC 7 cwd tracking, synchronized
+  updates (DEC 2026), focus events.
 * **Mouse-first terminal handling** — generated mouse events are forwarded to applications that
   enable mouse reporting (`DECSET 1000`/`1002`/`1003`, with SGR `1006`, UTF-8 `1005` or
   legacy X10 encoding), with an **Alt override** that always keeps mouse input local; wheel
   scrollback in the primary screen and alternate-scroll arrow keys in the alternate screen;
-  drag selection with a visual highlight (nothing is copied).
+  drag selection with a visual highlight (nothing is copied). Input is focus-gated: an inactive
+  pane's left click only focuses/raises it and consumes the rest of that gesture, and terminal
+  mouse events (including pointer motion) only reach the focused pane.
 * **No clipboard by design** — fram intentionally has no copy/paste or OS clipboard integration:
   no clipboard dependency, no paste events, no OSC 52 forwarding. Text selection is visual only.
 * **Context menus everywhere** — panes, floating panes, tabs, sidebar and empty workspace. Every
   menu has a localized title in its top border, semantic separators between item groups, a
   **Settings** item (`F2`), and right-aligned shortcut hints for existing bindings; menus open at
   the click point, flip/clamp at screen edges, and may overlap pane content.
-* **Settings screen + TOML config** — language (English / Русский), default shell, prefix key,
-  minimum pane size, sidebar width, path visibility, active/inactive border colors and close
-  behavior; saving from the UI writes `config.toml` preserving comments and applies immediately.
+* **Settings screen + TOML config** — fields grouped into General (language, default shell,
+  prefix key, close behavior), Layout (minimum pane size, sidebar width, path visibility) and
+  Appearance (text, border and accent base colors plus the terminal cursor style `block` /
+  `underline` / `beam`). Single-choice fields use a closed select box (`[ value ▾ ]`) that opens
+  a rounded dropdown list with a `✓` marker, scrolling for long color lists and localized palette
+  names (custom `#rrggbb` values stay as an extra option); saving from the UI writes `config.toml`
+  preserving comments and applies immediately. Dialogs are compact: 1-cell horizontal padding,
+  no blank top/bottom padding rows, collapsible group gaps on short screens (fitting 80×24), a
+  footer separator (`├───┤`) directly above the plain-text localized **Save** / **Cancel** buttons
+  (no bracket labels; click rects match the label width), and the contextual hint line dimmed
+  outside the dialog, directly under its bottom border. The rename dialogs have no label row,
+  start empty with the previous displayed title/name shown dimmed as a placeholder, and saving an
+  empty value is a no-op that keeps the existing title and sends nothing.
+* **Toasts** — top-right rounded bordered boxes at least 3 rows tall and 16–48 columns wide
+  (newest at the top, stacked downward, bounded by the screen), with wrapped text, a transparent
+  background and an accent-colored right border column including the right corners; an info,
+  warning or error message is colored from the derived text/accent tokens. Clicking a toast
+  dismisses it; toasts that cannot fit a 3-row box on a short screen are not shown.
 * **Persistence & recovery** — debounced atomic `state.json`; detaching or losing the client
   keeps the server and shells alive; after a crash or reboot the layout, floating geometry,
   z-order, titles, active workspace/tab/pane and pane working directories are restored with
   fresh shells.
+* **Contextual hint bar** — a one-row bar at the bottom of the screen shows localized shortcut
+  hints for the current context (focused pane, sidebar, tab bar, workspace or menu); layout
+  reserves the row, and the bar updates with the active language and configured prefix.
+  Floating toasts are drawn in the top-right corner of the screen. While a dialog is open the
+  bottom bar stays empty and the dialog's hints (including dropdown controls when a list is
+  open) are drawn under the dialog border.
 * **Localization** — all UI strings go through one small `i18n` module with complete English and
   Russian dictionaries; switching language is live and never needs a restart.
-* Deliberately **not** included: plugins, WASM, built-in web client, themes, marketplaces,
-  network/remote sessions, agent detection, built-in editor, extra languages beyond en/ru, and
-  Linux support.
+* Deliberately **not** included: plugins, WASM, built-in web client, user-installable theme
+  packs, marketplaces, network/remote sessions, agent detection, built-in editor, extra languages
+  beyond en/ru, and Linux support.
 
 ## Status
 
@@ -53,8 +115,10 @@ All milestones **M0–M4** are implemented:
 | **M0** | Cargo project, clap CLI, background server + TUI client over a local socket, PTY + emulator in one pane, full input/output, resize (SIGWINCH / ConPTY), logging, unified `~/.config/fram` paths, attach/detach. |
 | **M1** | Split tree with frames, focus/highlight, mouse resize, tabs, workspace sidebar, input routing (frame → app, content → terminal), context menus, base prefix bindings, layout engine. |
 | **M2** | Persistence (`state.json`, OSC 7 cwd, crash recovery, corrupt/old state → `.bak` + clean start), settings screen, `config.toml` comment-preserving saves, en/ru localization with live switching. |
-| **M3** | Floating panes: three creation paths, make-floating / tile-back preserving the shell and content, drag, resize, z-order, title buttons, context menus, persisted geometry/z-order. |
+| **M3** | Floating panes: three creation paths, make-floating / tile-back preserving the shell and content, drag, resize, z-order, title close button, context menus, persisted geometry/z-order. |
 | **M4** | Mouse reporting passthrough (1000/1002/1003; SGR 1006 / UTF-8 1005 / X10 fallback), Alt override, scrollback and alternate-screen wheel handling, text selection with visual highlight only, focus in/out, error toasts, redesigned titled context menus with click-point placement and this README. |
+| **UI/UX follow-up** | Borderless sidebar with drag/collapse/standard-width toggle, focus-gated mouse routing, hover highlights, title-drag detach to floating, floating close-only button, contextual bottom hint bar, cursor-style setting, padded/adaptive dialogs; logical settings groups with dropdown selects and color palette lists, hints outside the dialog with dimmed tokens, bordered 2-row transparent tabs, last-tab/last-tiled-pane guards. |
+| **UI/UX polish** | Three-base derived theme (`text_color`/`border_color`/`accent_color`), wider bordered tabs with bold accent close glyph (`✕`) and 3-cell hit area, top-right multi-row accent-bordered wrapping toasts, compact dialogs with `├───┤` footer separator and plain-text Save/Cancel buttons, rename placeholder with empty-save no-op, title-text-only drag handle with adjacent-divider resizing on non-title borders, distinct blinking terminal cursor shapes. |
 
 ## Requirements
 
@@ -97,7 +161,9 @@ server if none is running, and opens the TUI.
 All keys go to the focused pane except the prefix chord (default `Ctrl+b`) and the settings keys.
 With no focused pane, keys are dropped; prefix commands and settings still work. Clicking pane
 content, a pane frame or a floating title focuses that pane; clicking empty workspace, tab bar,
-sidebar or a tab clears focus.
+sidebar or a tab clears focus. An inactive pane's first left click only focuses/raises it and is
+consumed (drag/move/release of that gesture are ignored); click again to act in the now-focused
+pane.
 
 | Keys | Action |
 | --- | --- |
@@ -127,28 +193,33 @@ paste shortcut does nothing in fram (there is no clipboard integration; see belo
 
 | Action | Effect |
 | --- | --- |
-| left click pane border, floating header, floating content or button | focus the pane; floating panes are raised to the top of the z-order |
-| left click / drag split divider | focus the pane under the pointer (for a vertical split, clicking the lower pane's title row focuses that pane) and resize the two adjacent panes (per-mille ratio, minimum pane sizes enforced) |
-| left click floating `[⇱]` button | tile the pane back into the split tree |
-| left click floating `[×]` button | close the pane (closing the last pane of a tab replaces the tab) |
+| left click pane border, floating header, floating content or button | focus the pane; floating panes are raised to the top of the z-order. On an inactive pane this click only focuses/raises and consumes the gesture until release |
+| left drag a tiled pane's title text by at least 2 cells | detach the pane into a floating pane at the pointer, preserving pane id, runtime and content; only a left press on the rendered title glyph cells starts this drag; a shorter click only focuses; the last tiled pane of a tab is not detached |
+| left click / drag split divider | focus the pane under the pointer and resize the adjacent panes (per-mille ratio, minimum pane sizes enforced); in a vertical split the upper band row resizes the split, while the lower pane's non-title top border cells resize the adjacent vertical divider; the lower pane's title text cells start a title drag/click instead |
+| hover a tiled pane title text / border | the rendered title text span highlights with the drag highlight; non-title border cells use the subtle border hover (and divider hover on the adjacent vertical split) |
+| left click floating `[×]` button | close the floating pane (the tab keeps its tiled pane); tile back from the floating menu, `Ctrl+b f` or edge drop |
 | left drag floating title bar | move the pane (clamped to the workspace); release inside an edge band to tile it at that edge |
 | left drag floating border / corner | resize within `min_pane_width` / `min_pane_height` and workspace bounds |
 | left click tab / sidebar workspace | select it and clear pane focus |
 | left click empty workspace, tab bar or sidebar | clear pane focus |
+| left drag the sidebar's rightmost column | resize the sidebar live (saved to `config.toml` on release); drag to the far left (4 columns or fewer) to collapse it |
+| left click the `›` expand arrow at the left of the tab bar | expand a collapsed sidebar to the standard width `24` and save it to `config.toml` |
 | left drag a tab | reorder tabs in the active workspace |
-| middle click tab | close that tab |
+| middle click tab | close that tab (closing the last tab of a workspace shows an error toast) |
 | left click `+` on the tab bar | menu: new tab, new floating pane |
-| right click tiled pane border (including the title row of a lower pane in a vertical split) | pane menu: split right, split down / make floating / rename…, close pane / settings |
+| right click tiled pane border (including a lower pane's title text in a vertical split) | pane menu: split right, split down / make floating / rename…, close pane / settings |
 | right click floating header or border | floating pane menu: tile back / rename…, close pane / settings |
 | right click tab, sidebar workspace/empty area, empty workspace | context menu for that region; the empty-workspace menu creates a split pane or a floating pane at the click point |
-| right click pane content | forwarded to the application inside the pane when mouse reporting is enabled and Alt is not held; otherwise nothing happens (no fram menu, not forwarded) |
-| click a toast | dismiss it |
-| left click a settings row / dialog button | focus/toggle the row; activate the button |
+| right click focused pane content | forwarded to the application inside the pane when mouse reporting is enabled and Alt is not held; otherwise nothing happens (no fram menu, not forwarded) |
+| right click inactive pane content | opens that pane's context menu (pane or floating pane) without focusing it and without forwarding |
+| click a toast (top-right box) | dismiss it |
+| left click a settings row / dialog button | focus the row, open its dropdown (clicking an option commits it) or activate the button; any click outside an open list closes it and is consumed |
 
 Context menus open with their **top-left corner at the click point**; near the right or bottom
 screen edge the menu flips left/up and is always clamped fully inside the screen. Menus may
-overlap pane content. Every menu has a localized **title** embedded in its top border
-(`┌─ Pane ─────────┐`), **semantic separators** between groups (`├───────┤`), a **Settings** item
+overlap pane content. Every menu has a localized **title** embedded in its rounded top border
+(`╭─ Pane ─────────╮`), **semantic separators** between groups (`├───────┤`, drawn with the same
+border color token, without dimming), a **Settings** item
 with hint `F2` that opens the settings screen, and **shortcut hints** right-aligned on item rows
 (`Ctrl+b %`, `Ctrl+b "`, `Ctrl+b f`, `Ctrl+b x`, `Ctrl+b c`, `Ctrl+b w`, `F2`) reflecting the
 configured prefix. Keyboard navigation (`↑`/`↓`, `Enter`/`Space`, `Esc`) and mouse hover skip
@@ -158,8 +229,16 @@ clicking outside or right-clicking closes it.
 #### Mouse routing inside pane content
 
 Pane frames, floating title bars, split dividers, tabs, the sidebar and empty workspace belong
-to fram. Everything inside a pane's content rectangle belongs to the terminal application:
+to fram. Everything inside a pane's content rectangle belongs to the terminal application, but
+only when that pane is focused:
 
+* **Focus gating**: an inactive pane's left click only focuses it (and raises it if floating)
+  and consumes the press, drag, motion and release of that gesture. Once focused, terminal mouse
+  events route normally. The client forwards pointer motion only over the focused pane and only
+  when the application enabled `1003` motion reporting; hover highlighting never sends anything
+  to the server.
+* **Right click**: on the focused pane it follows the reporting/Alt rules below. On an inactive
+  pane it opens that pane's context menu without focusing or forwarding.
 * **Mouse reporting enabled** (the inner application turned on `DECSET 1000`, `1002` or `1003`):
   clicks, drags, motion, wheel and right clicks are encoded and written to the pane's PTY.
 
@@ -194,16 +273,18 @@ to fram. Everything inside a pane's content rectangle belongs to the terminal ap
 * **Selection** (local, visual only): press starts an anchor and clears the pane's previous
   selection; drag extends a simple linear selection between the anchor and the pointer (clamped
   to the pane content, also across scrollback while scrolled back); release finalizes it.
-  Selected cells are drawn with foreground and background swapped (after `INVERSE` handling),
+  Selected cells toggle the reverse-video attribute instead of swapping foreground and
+  background colors (so highlighting stays visible even when terminal defaults are transparent),
   and selection changes force a full repaint. A **plain click without dragging only clears the
   selection**. Selecting while scrolled back keeps the selection attached to the history lines.
   Typing into the pane clears its selection. Nothing is copied: fram has no clipboard
   integration, no content menu and no copy/paste shortcuts.
-* **Right click in pane content**: when mouse reporting is enabled and Alt is **not** held, the
-  click (and release) is encoded and forwarded to the inner application. In every other case
-  (reporting off, or Alt held) right click does nothing — it neither opens a fram menu nor
-  reaches the application. Horizontal wheel and pointer motion outside `1003` are not sent to
-  applications.
+* **Right click in focused pane content**: when mouse reporting is enabled and Alt is **not**
+  held, the click (and release) is encoded and forwarded to the inner application. In every other
+  case (reporting off, or Alt held) right click does nothing — it neither opens a fram menu nor
+  reaches the application. Right click on an inactive pane's content opens that pane's menu
+  instead (without focusing or forwarding). Horizontal wheel and pointer motion outside `1003`
+  are not sent to applications.
 * **No clipboard / OSC 52**: `alacritty_terminal`'s OSC 52 handling is set to disabled, so OSC 52
   *store* and *load* requests from applications are ignored; there is no OS clipboard access
   (`arboard` is not a dependency), no paste injection and no bracketed-paste wrapping.
@@ -212,35 +293,78 @@ to fram. Everything inside a pane's content rectangle belongs to the terminal ap
   open). Bracketed-paste mode (`DECSET 2004`) is still reported by the emulator in pane modes,
   but fram does not paste.
 
+### Contextual hint bar
+
+The bottom screen row is a one-row hint bar (the layout reserves it: the workspace is three rows
+shorter than the screen — 2-row tab bar plus hint bar — and the sidebar one row shorter; toasts
+are drawn top-right over the screen). It shows localized key hints with the configured prefix
+for the active context:
+
+* **Pane** when a pane is focused (new tab, splits, floating/tile back, close, focus, tab switch,
+  detach, settings);
+* **Sidebar**, **Tab bar** or **Workspace** when no pane is focused, selected by the last clicked
+  UI area (workspace also when clicking the hint bar or empty workspace);
+* **Menu** while a context menu is open.
+
+While a dialog is open the bottom bar is empty; the dialog's own hints are drawn dimmed on the
+row directly below the dialog's bottom border. That hint line switches to dropdown controls
+(choose / confirm / close) while a settings select list is open. Labels come from the
+English/Russian dictionaries, and the line truncates cleanly on narrow terminals.
+
 ### Dialogs and settings screen
 
 Workspace, tab and pane rename dialogs and the new-workspace dialog have text fields with typing,
 cursor movement, `Tab` to switch fields, `Enter` to submit and `Esc` to cancel; invalid input
-shows a localized message next to the field and keeps the dialog open. Clipboard paste is not
-available in dialogs either.
+shows a localized message next to the field and keeps the dialog open. Dialogs are centered and
+compact: 1 cell of horizontal padding inside the border, no blank padding rows at the top or
+bottom, group gaps between fields (collapsed first on short screens), and a footer separator
+(`├───┤`) directly above the plain-text localized **Save** / **Cancel** buttons (no brackets;
+click areas cover just the label text). The rename dialogs have no label row, their input starts
+empty with the previous displayed title/name rendered dimmed as a placeholder, and saving empty
+input is a no-op that keeps the existing title and sends nothing. The settings dialog fits
+80×24 and clamps cleanly on smaller screens; the dimmed hint line is drawn outside the dialog,
+directly below its bottom border (the bottom hint bar stays empty while a dialog is open).
+Clipboard paste is not available in dialogs either.
 
-The settings screen (`F2` / `Ctrl+,`) edits:
+The settings screen (`F2` / `Ctrl+,`) edits fields grouped into three sections (separated by a
+blank row on tall screens):
 
-| Field | Default | Range / values |
-| --- | --- | --- |
-| Interface language | `en` | English / Русский (applied immediately) |
-| Default shell | *(platform default)* | program path/name; empty = platform default |
-| Prefix key | `C-b` | chord such as `C-a`, `A-Space` |
-| Min pane width | `20` | integer `4..=200` cells |
-| Min pane height | `5` | integer `2..=100` cells |
-| Sidebar width | `24` | integer `8..=80` cells |
-| Show workspace paths | Yes | Yes / No |
-| Active border color | `cyan` | color name or `#rrggbb` |
-| Inactive border color | `darkgray` | color name or `#rrggbb` |
-| On close | Detach | Detach / Quit server |
+| Group | Field | Default | Range / values |
+| --- | --- | --- | --- |
+| General | Interface language | `en` | English / Русский (applied after saving) |
+| General | Default shell | *(platform default)* | program path/name; empty = platform default |
+| General | Prefix key | `C-b` | chord such as `C-a`, `A-Space` |
+| General | On close | Detach | Detach / Quit server |
+| Layout | Min pane width | `20` | integer `4..=200` cells |
+| Layout | Min pane height | `5` | integer `2..=100` cells |
+| Layout | Sidebar width | `24` | integer `8..=80` cells |
+| Layout | Show workspace paths | Yes | Yes / No |
+| Appearance | Text color | `white` | palette list or custom `#rrggbb` |
+| Appearance | Border color | `gray` | palette list or custom `#rrggbb` |
+| Appearance | Accent color | `cyan` | palette list or custom `#rrggbb` |
+| Appearance | Cursor style | `block` | Block / Underline / Beam |
 
-Settings keys: `↑`/`↓` or `Tab`/`Shift+Tab` move between fields (wrapping), `←`/`→` change
-toggles or move the text cursor, `Space` toggles (or inserts a space in text fields), text fields
-support typing, `Backspace`/`Delete`, `Home`/`End` and `Ctrl+U`; `Enter` or **Save**
-validates and sends the configuration, `Esc` or **Cancel** closes without changes. After the
-server confirms the save, the dialog closes and language, colors, minimum sizes, sidebar width
-and prefix switch live. A server-side save failure shows an error toast and keeps the dialog
-open.
+Single-choice fields (language, on close, show paths, the three base colors, cursor style) are
+rendered as a closed select box `[ value ▾ ]`. `Space` or `Alt+Down` opens a rounded dropdown
+list anchored below the field (flipping above or clamping at screen edges and scrolling when the
+list is tall), with the current value marked by `✓` and the highlighted option shown in a
+subtle hover style. Color lists show the 16 built-in palette colors (canonical lowercase names
+stored in `config.toml`, labels localized); a custom `#rrggbb` value is preserved and appears
+as a final extra option.
+
+Settings keys: `↑`/`↓` or `Tab`/`Shift+Tab` move between fields (wrapping) and close any open
+list without committing; on a closed select, `Space`/`Alt+Down` opens the list; inside an open
+list, `↑`/`↓` move the highlight (wrapping), `Enter` or `Space` confirms and closes it, and `Esc`
+closes only the list; typed characters are ignored while a list is open. In text fields,
+`←`/`→` move the cursor (they do not change select values), typing inserts text, and
+`Backspace`/`Delete`, `Home`/`End` and `Ctrl+U` edit the value. `Enter` or **Save** on a closed
+field validates and sends the configuration, `Esc` or **Cancel** closes the dialog without
+changes. After the server confirms the save, the dialog closes and language, colors, minimum
+sizes, sidebar width, cursor style and prefix switch live. A server-side save failure shows an
+error toast and keeps the dialog open. With the mouse, clicking a select row opens its list,
+clicking an option commits it, hovering highlights it, and any click outside an open list closes
+the popup and is consumed. Dialog buttons, menu items and dropdown options highlight under the
+pointer (hover is client-local and never changes server state).
 
 ### Workspaces, tabs, panes and floating panes
 
@@ -249,15 +373,22 @@ open.
   in the home directory.
 * **Tabs** are created with `+` → **New tab** or `Ctrl+b c`, renamed/closed from their context
   menu or close glyph, reordered by dragging, selected with `Ctrl+b [`/`]` or `Ctrl+b 1..9`.
-  Closing the last pane of a tab replaces the tab; closing the last tab replaces the workspace.
+  Closing the last tab of a workspace is rejected with a localized error toast, and the last
+  tiled pane of a tab cannot be closed either — closing a non-last tab or pane works normally,
+  and closing a floating pane is always allowed (the tab keeps its tiled pane).
 * **Splits** are created from the pane border menu (**Split right** / **Split down**), the
   empty-workspace menu, or `Ctrl+b %` / `"`; dividers resize by drag.
 * **Floating panes** can be created three ways: from a tiled pane's menu or `Ctrl+b f`
   (**Make floating**, keeping the shell process and screen content), from the `+`/tab-bar menu
   (**New floating pane**, cascaded), or from the empty-workspace context menu (at the click
-  point, with optional cwd). They show a title and `[⇱]`/`[×]` buttons when at least 9×2 cells
-  wide, sit above the tiled grid in z-order, and can be moved, resized, raised, tiled back
-  (menu, button, `Ctrl+b f`, or by dropping on a workspace edge) or closed.
+  point, with optional cwd). They can also be created by dragging a tiled pane's rendered title
+  text (only presses on the title glyph cells start the drag) by at least 2 cells when the tab
+  has at least one other tiled pane; making the last tiled pane
+  floating shows an error toast, and dragging its title is silently ignored. Floating panes show
+  a title and a single `[×]` close button when at least 6×2 cells wide, sit above the tiled grid
+  in z-order, and can be moved, resized, raised, tiled back (floating context menu, `Ctrl+b f`,
+  or by dropping on a workspace edge) or closed. An inactive pane's first left click focuses it
+  before any button action.
 
 ## Configuration
 
@@ -290,12 +421,18 @@ is read by the server at start; changes from the settings screen are applied liv
 # Show workspace paths in the sidebar.
 # show_paths = true
 
-# Border colors of the focused and unfocused panes (color name or "#RRGGBB").
-# active_border = "cyan"
-# inactive_border = "darkgray"
+# Three base colors for the whole UI (color name or "#RRGGBB"). Every other theme token is
+# derived from them: text (labels, hints), border (menus, dialogs, inactive tabs) and accent
+# (focused pane, active tab, key shortcuts, selection, errors).
+# text_color = "white"
+# border_color = "gray"
+# accent_color = "cyan"
 
 # What happens when the client closes: "detach" keeps the server running, "quit" stops it.
 # on_close = "detach"
+
+# Terminal cursor shape: "block", "underline" or "beam".
+# cursor_style = "block"
 ```
 
 | Key | Values | Default | Meaning |
@@ -305,11 +442,13 @@ is read by the server at start; changes from the settings screen are applied liv
 | `prefix` | chord, e.g. `"C-b"`, `"C-a"`, `"A-Space"` | `"C-b"` | prefix key |
 | `min_pane_width` | integer `4..=200` (cells) | `20` | minimum width of a terminal pane |
 | `min_pane_height` | integer `2..=100` (cells) | `5` | minimum height of a terminal pane |
-| `sidebar_width` | integer `8..=80` (cells) | `24` | sidebar width (the sidebar is hidden below 40 total columns) |
+| `sidebar_width` | integer `8..=80` (cells) | `24` | sidebar width; updated live when dragging the sidebar's rightmost column and saved on release (the sidebar is hidden below 40 total columns or when collapsed; clicking `›` to expand resets it to `24`) |
 | `show_paths` | `true` / `false` | `true` | show workspace paths in the sidebar |
-| `active_border` | color name or `"#rrggbb"` | `"cyan"` | border color of the focused pane |
-| `inactive_border` | color name or `"#rrggbb"` | `"darkgray"` | border color of unfocused panes |
+| `text_color` | color name or `"#rrggbb"` | `"white"` | base text color (labels, hints, normal text); other text tokens (dim, disabled, hover) are derived from it |
+| `border_color` | color name or `"#rrggbb"` | `"gray"` | base border color (menus, dialogs, inactive tabs, floating edges, toast outline) |
+| `accent_color` | color name or `"#rrggbb"` | `"cyan"` | base accent color (focused pane, active tab, key shortcuts, cursor, selection, errors, toast right border) |
 | `on_close` | `"detach"` or `"quit"` | `"detach"` | what happens to the server when the client detaches, closes or loses its connection |
+| `cursor_style` | `"block"`, `"underline"` or `"beam"` | `"block"` | terminal cursor shape drawn in focused panes (app-requested hidden cursors stay hidden); invalid values fall back to the default during sanitization |
 
 **Chord syntax**: zero or more modifiers `C`/`Ctrl`, `A`/`Alt`, `S`/`Shift` (case-insensitive)
 separated by `-`, followed by one character (`b`, `,`, `%`, …) or a key name: `Space`, `Tab`,
@@ -319,6 +458,17 @@ separated by `-`, followed by one character (`b`, `,`, `%`, …) or a key name: 
 **Color names** (case-insensitive): `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`,
 `gray`/`grey`, `darkgray`/`darkgrey`, `lightred`, `lightgreen`, `lightyellow`, `lightblue`,
 `lightmagenta`, `lightcyan`, `white`. Hex colors are `#rrggbb` (no short `#rgb` form).
+
+**Theme and transparency**: the client takes every color from the token struct in
+`src/theme.rs`. The theme is built from exactly three base colors — `text_color` (default
+`white`), `border_color` (default `gray`) and `accent_color` (default `cyan`) — and every other
+token is derived deterministically from them (dim/disabled/hover text, muted accent borders,
+hover/drag highlights, error text, dialog/menu/tab/toast/cursor tokens) so the UI never
+introduces unrelated hues. The old `active_border` / `inactive_border` keys are ignored.
+Terminal default foreground/background/cursor cells are sent as a transparent sentinel and
+rendered with `Color::Reset`, so the terminal's own background is visible; UI panels, menus,
+dialogs, toasts, dropdowns, the 2-row tab strip, workspace areas and floating panes keep
+transparent backgrounds (`Color::Reset`).
 
 ## Files and paths
 
@@ -332,7 +482,7 @@ No `~/Library/Application Support`, no `%APPDATA%`.
 | Path | Purpose |
 | --- | --- |
 | `~/.config/fram/config.toml` | configuration (optional; atomic, comment-preserving saves from the settings screen) |
-| `~/.config/fram/state.json` | persisted layout, panes, floating geometry/z-order and active workspace/tab/pane (atomic, debounced writes) |
+| `~/.config/fram/state.json` | persisted layout, panes, floating geometry/z-order, sidebar collapsed flag and active workspace/tab/pane (atomic, debounced writes) |
 | `~/.config/fram/state.json.bak` | previous `state.json` moved aside when it was corrupt, unreadable or had an unsupported schema version |
 | `~/.config/fram/logs/fram-server.log` | server log (`tracing`) |
 | `~/.config/fram/logs/fram-client.log` | client log (`tracing`) |
@@ -354,7 +504,8 @@ client is rejected with a localized `AlreadyAttached` fatal error.
 The server owns all state and serializes it to `state.json` (schema version `1`): workspaces (id,
 name, path), tabs (id, title, split tree with per-mille ratios, pane metadata, active pane),
 per-pane metadata (saved `cwd`, optional explicit `argv`, title), floating panes (pane id,
-workspace-relative `x`/`y`/`w`/`h`, stacking `z`), active workspace, active tab and active pane.
+workspace-relative `x`/`y`/`w`/`h`, stacking `z`), sidebar collapsed flag, active workspace,
+active tab and active pane.
 Every mutation marks the state dirty and schedules an atomic write (temp file in the same
 directory, sync, rename) after a ~500 ms debounce. Detach and shutdown flush pending state
 immediately; a clean shutdown writes it before terminating the shells.
@@ -460,13 +611,13 @@ in `src/platform/` differ:
   for character composition or do not include Alt in mouse events (notably Terminal.app), in
   which case the override may be unavailable in that terminal.
 * **Selection** is a simple linear character selection (no word/line/block modes); selected cells
-  are highlighted by swapping colors, and a drag that stays within one cell selects that single
-  character. The highlight is visual only; nothing is copied or exported.
+  are highlighted by toggling reverse video (no color swap), and a drag that stays within one cell
+  selects that single character. The highlight is visual only; nothing is copied or exported.
 * **Scrollback** is limited to 10,000 lines per pane; synchronized output (DEC 2026) is buffered
   until the application's end marker or a short timeout.
-* **Linux is not a supported target.** No status bar, themes, plugins, WASM, web client,
-  network/remote sessions, built-in editor, agent detection, or languages other than English and
-  Russian.
+* **Linux is not a supported target.** No status bar, user-installable theme packs, plugins,
+  WASM, web client, network/remote sessions, built-in editor, agent detection, or languages other
+  than English and Russian.
 * **Config `default_shell`** is a program path/name only; extra arguments are not supported.
   A pane's explicit `argv` (persisted state) is run as-is.
 * **CLI output** (`fram ls`, errors before the TUI starts) is English; all TUI strings are
@@ -484,9 +635,9 @@ Module map (roughly):
 | `src/input/` | key chords, xterm key encoding, prefix state machine, mouse conversion + mouse-report encoding, routing |
 | `src/terminal/` | PTY runtime, `alacritty_terminal` extraction (cells, cursor, modes, selection highlight, deltas), OSC 7 sniffer |
 | `src/server/` | core actor: connections, commands, input routing, mouse/selection handling, persistence scheduler, status |
-| `src/client/` | TUI: app state, rendering, terminal view, dialogs, settings, menus, overlays |
+| `src/client/` | TUI: app state, rendering, terminal view, dialogs, settings, menus, overlays, hint bar |
 | `src/platform/` | thin Unix/Windows adapters (see above) |
-| `src/config.rs`, `src/i18n.rs`, `src/theme.rs`, `src/paths.rs`, `src/cli.rs` | configuration, en/ru dictionaries, color parsing, paths, CLI |
+| `src/config.rs`, `src/i18n.rs`, `src/theme.rs`, `src/paths.rs`, `src/cli.rs` | configuration, en/ru dictionaries, color parsing + the built-in theme token palette, paths, CLI |
 
 Checks:
 
@@ -515,14 +666,21 @@ Tests:
   (including Alt override), terminal extraction (cursor, modes, scrollback, wide chars,
   synchronized updates, selection highlight), protocol framing/serde compatibility, i18n
   dictionary parity/sorting, client menu model/placement/rendering, dialog/settings/right-click
-  routing.
+  routing, settings grouping, select dropdown state/geometry/rendering and color palette labels,
+  theme derivation from three bases, focus-area/hint contexts, hover rendering (title span vs.
+  border/divider), compact dialog layout with footer separator, plain buttons and rename
+  placeholders, top-right multi-row wrapped toasts, tab geometry/close hit rects, cursor shape
+  rendering and blink phase transitions, adaptive dialog layout with outside hints, and
+  title-text-only dragging vs. adjacent divider dragging.
 * **Integration smoke tests** (`tests/server_smoke.rs`, Unix only) spawn the real `fram __server`
   binary with an isolated config directory, a real PTY and a real socket, and drive the protocol
   directly: attach/I/O/resize/detach/reattach/status/kill, layout/tabs/workspaces/mouse, state
   persistence with OSC 7 restore after `SIGKILL`, settings/config saves, `on_close`, corrupt/old
   state recovery, floating panes (creation, drag, resize, z-order, edge tiling, persistence),
-  scrollback wheel, selection highlight/replace/clear on typing, mouse reporting passthrough +
-  Alt override, alternate-screen wheel arrows, bracketed-paste mode reporting, and ignored
+  last-tab and last-tiled-pane guards (close/floating/drag-detach rejection), scrollback wheel,
+  selection highlight/replace/clear on typing, mouse reporting passthrough + Alt override,
+  alternate-screen wheel arrows, bracketed-paste mode reporting, focus-gated inactive clicks,
+  title-text-only drag detach and non-title lower-border adjacent-divider resizing, and ignored
   OSC 52 stores. Clipboard/paste features are intentionally absent.
 
 ## License

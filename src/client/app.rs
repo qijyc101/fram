@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::Color;
 
 use crate::config::{Config, Lang};
 use crate::i18n;
@@ -15,20 +14,22 @@ use crate::input::{
     parse_chord,
 };
 use crate::layout::{self, Hit};
+use crate::model::view::pane_title_custom;
 use crate::model::{Axis, PaneId, Pos};
 use crate::protocol::{
-    CellWire, ClientMsg, Command, CursorView, DeltaBody, ErrorCode, InputEvent, KeyChord, LineView,
-    Mods, MouseButtonDto, MouseInput, MouseKindDto, MouseReporting, PaneDelta, PaneModes,
-    ServerMsg, SessionView, Toast, ToastLevel,
+    CellWire, ClientMsg, Command, CursorShapeView, CursorView, DEFAULT_COLOR, DeltaBody, ErrorCode,
+    InputEvent, KeyChord, LineView, Mods, MouseButtonDto, MouseInput, MouseKindDto, MouseReporting,
+    PaneDelta, PaneModes, ServerMsg, SessionView, Toast, ToastLevel,
 };
-use crate::terminal::extract::{DEFAULT_BG, DEFAULT_FG};
 use crate::terminal::{MIN_COLS, MIN_ROWS};
-use crate::theme;
+use crate::theme::Theme;
 
 use super::connect::Conn;
 use super::dialogs::{
     DialogState, NewWorkspaceDialog, RenameDialog, RenameTarget, TextInput, dialog_layout,
+    select_popup_layout,
 };
+use super::hints::{FocusArea, HintContext};
 use super::menu::{
     DialogKind, MenuAction, MenuContext, MenuKind, MenuState, build_menu, menu_size,
 };
@@ -43,6 +44,8 @@ pub const MAX_TOASTS: usize = 4;
 pub const TOAST_TTL: Duration = Duration::from_secs(4);
 /// Lifetime of an error toast.
 pub const TOAST_ERROR_TTL: Duration = Duration::from_secs(8);
+/// Cursor blink half-period (visible and hidden phases).
+pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Seam for sending frames to the server (implemented by [`Conn`], faked in tests).
 pub trait ClientTransport {
@@ -66,43 +69,9 @@ pub fn default_prefix_chord() -> KeyChord {
     })
 }
 
-/// A blank cell used for padding.
+/// A blank cell used for padding (transparent default colors).
 pub fn blank_cell() -> CellWire {
-    CellWire(" ".to_string(), DEFAULT_FG, DEFAULT_BG, 0)
-}
-
-/// Chrome colors derived from the view's configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Theme {
-    pub active_border: Color,
-    pub inactive_border: Color,
-}
-
-impl Theme {
-    pub fn from_config(config: &Config) -> Theme {
-        Theme {
-            active_border: theme_color(
-                &config.active_border,
-                "active_border",
-                Color::Rgb(0x00, 0xCD, 0xCD),
-            ),
-            inactive_border: theme_color(
-                &config.inactive_border,
-                "inactive_border",
-                Color::Rgb(0x7F, 0x7F, 0x7F),
-            ),
-        }
-    }
-}
-
-fn theme_color(value: &str, field: &'static str, fallback: Color) -> Color {
-    match theme::parse_color(value) {
-        Some(rgb) => Color::Rgb(rgb.r, rgb.g, rgb.b),
-        None => {
-            tracing::warn!(color = value, field, "invalid theme color; using fallback");
-            fallback
-        }
-    }
+    CellWire(" ".to_string(), DEFAULT_COLOR, DEFAULT_COLOR, 0)
 }
 
 /// How long a toast of the given level stays visible.
@@ -264,8 +233,16 @@ pub struct ClientApp {
     pub menu: Option<MenuState>,
     pub dialog: Option<DialogState>,
     pub theme: Theme,
+    /// Last mouse pointer cell, used for hover highlighting.
+    pub pointer: Option<(u16, u16)>,
+    /// Last client-side UI area clicked (used for hints when no pane is focused).
+    pub focus_area: FocusArea,
     /// Configuration sent with the last save while waiting for the server's matching View.
     pub pending_config: Option<Config>,
+    /// Current cursor blink phase (`true` = visible).
+    pub blink_visible: bool,
+    /// When the blink phase last toggled (or was reset by input).
+    blink_last_toggle: Instant,
     transport: Box<dyn ClientTransport>,
 }
 
@@ -304,13 +281,73 @@ impl ClientApp {
             menu: None,
             dialog: None,
             theme,
+            pointer: None,
+            focus_area: FocusArea::default(),
             pending_config: None,
+            blink_visible: true,
+            blink_last_toggle: Instant::now(),
             transport,
+        }
+    }
+
+    /// Advances the cursor blink timer. Marks the app dirty only when the phase toggles and the
+    /// focused pane has a visible cursor.
+    pub fn tick(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.blink_last_toggle) < CURSOR_BLINK_INTERVAL {
+            return;
+        }
+        self.blink_visible = !self.blink_visible;
+        self.blink_last_toggle = now;
+        if self.focused_has_visible_cursor() {
+            self.dirty = true;
+        }
+    }
+
+    fn focused_has_visible_cursor(&self) -> bool {
+        self.focused_viewport().is_some_and(|viewport| {
+            viewport.cursor.visible
+                && viewport.cursor.shape != CursorShapeView::Hidden
+                && viewport.display_offset == 0
+        })
+    }
+
+    /// Makes the cursor visible again and restarts the blink interval (called on user input and
+    /// terminal updates so typing feels responsive).
+    fn reset_blink(&mut self) {
+        self.blink_last_toggle = Instant::now();
+        if !self.blink_visible {
+            self.blink_visible = true;
+            self.dirty = true;
         }
     }
 
     pub fn lang(&self) -> Lang {
         self.view.config.language
+    }
+
+    /// Effective hint-bar context from the open overlay and focus state.
+    pub fn hint_context(&self) -> HintContext {
+        if let Some(dialog) = &self.dialog {
+            return match dialog {
+                DialogState::Settings(form) if form.open_select.is_some() => {
+                    HintContext::SettingsDropdown
+                }
+                DialogState::Settings(_) => HintContext::Settings,
+                _ => HintContext::Dialog,
+            };
+        }
+        if self.menu.is_some() {
+            HintContext::Menu
+        } else if self.view.focused.is_some() {
+            HintContext::Pane
+        } else {
+            match self.focus_area {
+                FocusArea::Pane => HintContext::Pane,
+                FocusArea::Sidebar => HintContext::Sidebar,
+                FocusArea::TabBar => HintContext::TabBar,
+                FocusArea::Workspace => HintContext::Workspace,
+            }
+        }
     }
 
     /// The focused pane when its viewport is known.
@@ -375,6 +412,7 @@ impl ClientApp {
         self.dialog = None;
         self.pending_config = None;
         self.refresh_config();
+        self.reset_blink();
         self.dirty = true;
     }
 
@@ -427,6 +465,7 @@ impl ClientApp {
         if let Some(viewport) = self.viewports.get_mut(&pane) {
             if viewport.apply(&delta) {
                 self.pending_resync.remove(&pane);
+                self.reset_blink();
                 self.dirty = true;
             } else {
                 tracing::debug!(
@@ -444,6 +483,7 @@ impl ClientApp {
         if let Some(viewport) = ViewportState::from_full(&delta) {
             self.viewports.insert(pane, viewport);
             self.pending_resync.remove(&pane);
+            self.reset_blink();
             self.dirty = true;
         } else {
             self.request_resync(pane);
@@ -490,6 +530,7 @@ impl ClientApp {
                 if key.kind == KeyEventKind::Release {
                     return;
                 }
+                self.reset_blink();
                 let chord = key_event_to_chord(&key);
                 if is_settings_key(&chord) {
                     // F2 / Ctrl+, opens the settings screen unless another dialog is already
@@ -509,6 +550,14 @@ impl ClientApp {
             }
             Event::Mouse(mouse) => {
                 let input = mouse_event_to_input(&mouse);
+                let position = Some((input.col, input.row));
+                if input.kind == MouseKindDto::Down {
+                    self.reset_blink();
+                }
+                if self.pointer != position || input.kind == MouseKindDto::Move {
+                    self.dirty = true;
+                }
+                self.pointer = position;
                 if self.dialog.is_some() {
                     self.handle_dialog_mouse(input);
                 } else if self.menu.is_some() {
@@ -529,11 +578,13 @@ impl ClientApp {
                 self.dirty = true;
             }
             Event::FocusGained => {
+                self.reset_blink();
                 if self.dialog.is_none() {
                     self.send(ClientMsg::Input(InputEvent::Focus { focused: true }));
                 }
             }
             Event::FocusLost => {
+                self.reset_blink();
                 if self.dialog.is_none() {
                     self.send(ClientMsg::Input(InputEvent::Focus { focused: false }));
                 }
@@ -702,6 +753,7 @@ impl ClientApp {
                     return;
                 }
                 let hit = layout::hit_test(&self.view.layout, m.col, m.row);
+                self.update_focus_area(&hit);
                 if matches!(hit, Hit::TabAdd) {
                     self.open_menu(MenuKind::TabsAdd, Pos { x: m.col, y: m.row });
                     return;
@@ -723,6 +775,22 @@ impl ClientApp {
         }
     }
 
+    fn update_focus_area(&mut self, hit: &Hit) {
+        self.focus_area = match hit {
+            Hit::SidebarItem(_) | Hit::SidebarEmpty | Hit::SidebarResize | Hit::SidebarToggle => {
+                FocusArea::Sidebar
+            }
+            Hit::Tab(_) | Hit::TabClose(_) | Hit::TabAdd | Hit::TabBarEmpty => FocusArea::TabBar,
+            Hit::HintBar | Hit::WorkspaceEmpty { .. } | Hit::Outside | Hit::Divider { .. } => {
+                FocusArea::Workspace
+            }
+            Hit::PaneBorder { .. }
+            | Hit::PaneContent { .. }
+            | Hit::FloatingHeader { .. }
+            | Hit::FloatingButton { .. } => FocusArea::Pane,
+        };
+    }
+
     /// Whether mouse events inside `pane` belong to the local terminal (selection, scrollback):
     /// mouse reporting is off or Alt is held.
     fn content_mouse_is_local(&self, pane: PaneId, alt: bool) -> bool {
@@ -739,6 +807,7 @@ impl ClientApp {
     fn handle_mouse_move(&mut self, m: &MouseInput) {
         let hit = layout::hit_test(&self.view.layout, m.col, m.row);
         if let Hit::PaneContent { pane, .. } = hit
+            && self.view.focused == Some(pane)
             && self
                 .viewports
                 .get(&pane)
@@ -748,15 +817,31 @@ impl ClientApp {
         }
     }
 
-    /// Right click inside pane content belongs to the application inside the pane when mouse
-    /// reporting is enabled and Alt is not held; otherwise it does nothing (fram opens no menu
-    /// over pane content and does not forward local right clicks).
+    /// Right click inside the focused pane's content belongs to the application inside the pane
+    /// when mouse reporting is enabled and Alt is not held; otherwise it does nothing. Right
+    /// click on an inactive pane opens that pane's context menu (as if its title was clicked)
+    /// without focusing it.
     fn handle_right_click(&mut self, m: &MouseInput) {
         let hit = layout::hit_test(&self.view.layout, m.col, m.row);
         if let Hit::PaneContent { pane, .. } = hit {
-            if !self.content_mouse_is_local(pane, m.mods.alt) {
-                self.send(ClientMsg::Input(InputEvent::Mouse(m.clone())));
+            if self.view.focused == Some(pane) {
+                if !self.content_mouse_is_local(pane, m.mods.alt) {
+                    self.send(ClientMsg::Input(InputEvent::Mouse(m.clone())));
+                }
+                return;
             }
+            let floating = self
+                .view
+                .layout
+                .panes
+                .iter()
+                .any(|layout_pane| layout_pane.pane == pane && layout_pane.floating);
+            let kind = if floating {
+                MenuKind::FloatingPane { pane }
+            } else {
+                MenuKind::PaneBorder { pane }
+            };
+            self.open_menu(kind, Pos { x: m.col, y: m.row });
             return;
         }
         self.open_context_menu(m);
@@ -790,6 +875,9 @@ impl ClientApp {
             | Hit::Divider { .. }
             | Hit::TabClose(_)
             | Hit::FloatingButton { .. }
+            | Hit::SidebarResize
+            | Hit::SidebarToggle
+            | Hit::HintBar
             | Hit::Outside => None,
         };
         if let Some(kind) = kind {
@@ -951,11 +1039,13 @@ impl ClientApp {
                 };
                 DialogState::Rename(RenameDialog {
                     target: RenameTarget::Workspace(id),
-                    input: TextInput::new(ws.name.clone()),
+                    placeholder: ws.name.clone(),
+                    input: TextInput::new(String::new()),
                     error: None,
                 })
             }
             DialogKind::RenameTab(id) => {
+                let lang = self.lang();
                 let Some(tab) = self
                     .view
                     .state
@@ -964,24 +1054,33 @@ impl ClientApp {
                 else {
                     return;
                 };
+                let placeholder = super::render::tab_display_title(&self.view, tab, lang);
                 DialogState::Rename(RenameDialog {
                     target: RenameTarget::Tab(id),
-                    input: TextInput::new(tab.title.clone().unwrap_or_default()),
+                    placeholder,
+                    input: TextInput::new(String::new()),
                     error: None,
                 })
             }
             DialogKind::RenamePane(id) => {
-                let Some(pane) = self
-                    .view
-                    .state
-                    .active_tab()
-                    .and_then(|tab| tab.panes.get(&id))
-                else {
+                let lang = self.lang();
+                let Some(tab) = self.view.state.active_tab() else {
                     return;
                 };
+                let Some(pane) = tab.panes.get(&id) else {
+                    return;
+                };
+                let runtime = self.view.runtime.iter().find(|runtime| runtime.pane == id);
+                let placeholder = crate::model::view::pane_display_title(
+                    pane_title_custom(pane),
+                    runtime.and_then(|runtime| runtime.osc_title.as_deref()),
+                    runtime.is_some_and(|runtime| runtime.exited.is_some()),
+                    lang,
+                );
                 DialogState::Rename(RenameDialog {
                     target: RenameTarget::Pane(id),
-                    input: TextInput::new(pane.title.clone().unwrap_or_default()),
+                    placeholder,
+                    input: TextInput::new(String::new()),
                     error: None,
                 })
             }
@@ -1094,6 +1193,51 @@ impl ClientApp {
     }
 
     fn handle_settings_key(&mut self, key: &KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let sup = key.modifiers.contains(KeyModifiers::SUPER);
+
+        let dropdown_open = matches!(
+            &self.dialog,
+            Some(DialogState::Settings(form)) if form.open_select.is_some()
+        );
+        if dropdown_open {
+            let Some(DialogState::Settings(form)) = self.dialog.as_mut() else {
+                return;
+            };
+            let option_count = form.open_select_option_count().unwrap_or(0);
+            let mut changed = false;
+            let mut dirty = true;
+            match key.code {
+                KeyCode::Up => form.move_highlight(-1, option_count),
+                KeyCode::Down => form.move_highlight(1, option_count),
+                KeyCode::Enter => {
+                    changed = form.commit_highlight();
+                }
+                KeyCode::Char(' ') if !ctrl && !alt && !sup => {
+                    changed = form.commit_highlight();
+                }
+                KeyCode::Esc => form.close_select(),
+                KeyCode::Tab => {
+                    form.close_select();
+                    form.move_field(1);
+                }
+                KeyCode::BackTab => {
+                    form.close_select();
+                    form.move_field(-1);
+                }
+                // Everything else (typing, Left/Right, ...) is ignored while the list is open.
+                _ => dirty = false,
+            }
+            if changed {
+                form.clear_error();
+            }
+            if dirty || changed {
+                self.dirty = true;
+            }
+            return;
+        }
+
         match key.code {
             KeyCode::Esc => {
                 self.close_dialog();
@@ -1103,12 +1247,19 @@ impl ClientApp {
                 self.submit_settings();
                 return;
             }
+            KeyCode::Down if alt => {
+                let Some(DialogState::Settings(form)) = self.dialog.as_mut() else {
+                    return;
+                };
+                if form.open_active_select() {
+                    form.clear_error();
+                    self.dirty = true;
+                }
+                return;
+            }
             _ => {}
         }
 
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let sup = key.modifiers.contains(KeyModifiers::SUPER);
         let mut changed = false;
         let mut navigated = false;
         let Some(DialogState::Settings(form)) = self.dialog.as_mut() else {
@@ -1126,15 +1277,7 @@ impl ClientApp {
             }
             KeyCode::Left | KeyCode::Right => {
                 let forward = key.code == KeyCode::Right;
-                let active_toggle = form
-                    .fields
-                    .get(form.active_field)
-                    .is_some_and(SettingsValue::is_toggle);
-                if active_toggle {
-                    let active = form.active_field;
-                    form.toggle_field(active);
-                    changed = true;
-                } else if let Some(input) = form.active_text_mut() {
+                if let Some(input) = form.active_text_mut() {
                     if forward {
                         input.right();
                     } else {
@@ -1142,10 +1285,12 @@ impl ClientApp {
                     }
                     navigated = true;
                 }
+                // Select fields ignore Left/Right; they no longer cycle values.
             }
             KeyCode::Char(' ') if !ctrl && !alt && !sup => {
-                if form.toggle_active() {
-                    changed = true;
+                if form.active_is_select() {
+                    form.open_active_select();
+                    navigated = true;
                 } else if let Some(input) = form.active_text_mut() {
                     input.insert_char(' ');
                     changed = true;
@@ -1227,13 +1372,62 @@ impl ClientApp {
     }
 
     fn handle_dialog_mouse(&mut self, m: MouseInput) {
+        let layout = {
+            let Some(dialog) = self.dialog.as_ref() else {
+                return;
+            };
+            dialog_layout(dialog, self.lang(), self.size)
+        };
+
+        // Pointer movement while a dropdown is open highlights the option under the cursor.
+        if m.kind == MouseKindDto::Move {
+            let hovered = {
+                let Some(DialogState::Settings(form)) = self.dialog.as_ref() else {
+                    return;
+                };
+                let Some(popup) = select_popup_layout(form, &layout, self.lang(), self.size) else {
+                    return;
+                };
+                popup.option_at(m.col, m.row)
+            };
+            if let Some(option) = hovered
+                && let Some(DialogState::Settings(form)) = self.dialog.as_mut()
+                && form.highlighted_option != option
+            {
+                form.highlighted_option = option;
+                self.dirty = true;
+            }
+            return;
+        }
         if m.kind != MouseKindDto::Down || m.button != Some(MouseButtonDto::Left) {
             return;
         }
-        let Some(dialog) = self.dialog.as_ref() else {
-            return;
+
+        // An open dropdown swallows clicks: an option click commits it, any other click only
+        // closes the dropdown without activating the control underneath.
+        let open_popup = match self.dialog.as_ref() {
+            Some(DialogState::Settings(form)) => {
+                select_popup_layout(form, &layout, self.lang(), self.size)
+            }
+            _ => None,
         };
-        let layout = dialog_layout(dialog, self.lang(), self.size);
+        if let Some(popup) = open_popup {
+            if let Some(option) = popup.option_at(m.col, m.row)
+                && let Some(DialogState::Settings(form)) = self.dialog.as_mut()
+            {
+                form.highlighted_option = option;
+                let _ = form.commit_highlight();
+                form.clear_error();
+                self.dirty = true;
+                return;
+            }
+            if let Some(DialogState::Settings(form)) = self.dialog.as_mut() {
+                form.close_select();
+            }
+            self.dirty = true;
+            return;
+        }
+
         if rect_contains(layout.save, m.col, m.row) {
             self.submit_dialog();
             return;
@@ -1254,8 +1448,12 @@ impl ClientApp {
                 && let Some(DialogState::Settings(form)) = self.dialog.as_mut()
             {
                 form.active_field = index;
-                form.toggle_field(index);
                 form.clear_error();
+                if form.fields.get(index).is_some_and(SettingsValue::is_select) {
+                    form.open_active_select();
+                } else {
+                    form.close_select();
+                }
                 self.dirty = true;
             }
             return;
@@ -1303,28 +1501,31 @@ impl ClientApp {
                 };
                 self.send(ClientMsg::Command(Command::AddWorkspace { name, path }));
             }
-            DialogState::Rename(mut rename) => {
+            DialogState::Rename(rename) => {
                 let text = rename.input.value.trim().to_string();
+                if text.is_empty() {
+                    // Empty input keeps the existing title unchanged (no command is sent).
+                    self.dirty = true;
+                    return;
+                }
                 match rename.target {
                     RenameTarget::Workspace(id) => {
-                        if text.is_empty() {
-                            rename.error = Some(i18n::t(lang, "error.name_required").to_string());
-                            self.dialog = Some(DialogState::Rename(rename));
-                            self.dirty = true;
-                            return;
-                        }
                         self.send(ClientMsg::Command(Command::RenameWorkspace {
                             workspace: id,
                             name: text,
                         }));
                     }
                     RenameTarget::Tab(id) => {
-                        let title = if text.is_empty() { None } else { Some(text) };
-                        self.send(ClientMsg::Command(Command::RenameTab { tab: id, title }));
+                        self.send(ClientMsg::Command(Command::RenameTab {
+                            tab: id,
+                            title: Some(text),
+                        }));
                     }
                     RenameTarget::Pane(id) => {
-                        let title = if text.is_empty() { None } else { Some(text) };
-                        self.send(ClientMsg::Command(Command::RenamePane { pane: id, title }));
+                        self.send(ClientMsg::Command(Command::RenamePane {
+                            pane: id,
+                            title: Some(text),
+                        }));
                     }
                 }
             }
@@ -1384,6 +1585,7 @@ mod tests {
     use crate::model::ops;
     use crate::model::{PersistedState, TabId};
     use crate::protocol::{CursorShapeView, LineUpdate, PaneRuntimeView, SessionView};
+    use ratatui::style::Color;
     use std::cell::RefCell;
     use std::path::Path;
     use std::rc::Rc;
@@ -1432,7 +1634,7 @@ mod tests {
     }
 
     fn cell(symbol: &str) -> CellWire {
-        CellWire(symbol.to_string(), DEFAULT_FG, DEFAULT_BG, 0)
+        CellWire(symbol.to_string(), DEFAULT_COLOR, DEFAULT_COLOR, 0)
     }
 
     fn row(symbols: &[&str], cols: u16) -> LineView {
@@ -2115,7 +2317,7 @@ mod tests {
     #[test]
     fn settings_navigation_and_validation_errors() {
         use crate::client::settings::{
-            FIELD_ACTIVE_BORDER, FIELD_LANGUAGE, FIELD_MIN_PANE_WIDTH, FIELD_PREFIX,
+            FIELD_LANGUAGE, FIELD_MIN_PANE_WIDTH, FIELD_PREFIX, FIELD_TEXT_COLOR,
         };
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
@@ -2132,7 +2334,10 @@ mod tests {
         press_key(&mut app, KeyCode::BackTab, KeyModifiers::NONE);
         assert_eq!(settings_form(&app).active_field, FIELD_LANGUAGE);
         press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
-        assert_eq!(settings_form(&app).active_field, 9);
+        assert_eq!(
+            settings_form(&app).active_field,
+            crate::client::settings::FIELD_CURSOR_STYLE
+        );
         press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(settings_form(&app).active_field, FIELD_LANGUAGE);
 
@@ -2173,6 +2378,7 @@ mod tests {
         type_text(&mut app, "C-a");
 
         // An out-of-range number reports a range error with bounds.
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE); // on_close
         press_key(&mut app, KeyCode::Down, KeyModifiers::NONE); // min_pane_width
         assert_eq!(settings_form(&app).active_field, FIELD_MIN_PANE_WIDTH);
         clear_active_text(&mut app);
@@ -2193,16 +2399,24 @@ mod tests {
         clear_active_text(&mut app);
         type_text(&mut app, "24");
 
-        // Invalid border color is reported on the active_border field.
-        for _ in 0..(FIELD_ACTIVE_BORDER - FIELD_MIN_PANE_WIDTH) {
+        // Invalid text color is reported on the text_color field.
+        for _ in 0..(FIELD_TEXT_COLOR - FIELD_MIN_PANE_WIDTH) {
             press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
         }
-        assert_eq!(settings_form(&app).active_field, FIELD_ACTIVE_BORDER);
-        clear_active_text(&mut app);
-        type_text(&mut app, "neon");
+        assert_eq!(settings_form(&app).active_field, FIELD_TEXT_COLOR);
+        // Typing on a select field is ignored; the palette cannot produce invalid values, so
+        // simulate a corrupted custom color directly in the form.
+        press_char(&mut app, 'x');
+        assert_eq!(
+            settings_form(&app).fields[FIELD_TEXT_COLOR],
+            SettingsValue::Color("white".to_string())
+        );
+        if let Some(DialogState::Settings(form)) = app.dialog.as_mut() {
+            form.fields[FIELD_TEXT_COLOR] = SettingsValue::Color("neon".to_string());
+        }
         press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         let (field, message) = settings_form(&app).error.clone().expect("color error");
-        assert_eq!(field, FIELD_ACTIVE_BORDER);
+        assert_eq!(field, FIELD_TEXT_COLOR);
         assert_eq!(message, i18n::t(Lang::En, "settings.error_color"));
         assert!(transport.sent.borrow().is_empty());
     }
@@ -2210,14 +2424,20 @@ mod tests {
     #[test]
     fn settings_save_sends_config_and_matching_view_applies_it() {
         use crate::client::settings::{
-            FIELD_ACTIVE_BORDER, FIELD_LANGUAGE, FIELD_SHOW_PATHS, FIELD_SIDEBAR_WIDTH,
+            FIELD_LANGUAGE, FIELD_SHOW_PATHS, FIELD_SIDEBAR_WIDTH, FIELD_TEXT_COLOR,
         };
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
         press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
 
-        // Language: Space toggles English -> Русский on the first field.
+        // Language: Space opens the dropdown, Down highlights Русский, Enter commits.
         press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).open_select, Some(FIELD_LANGUAGE));
+        assert_eq!(settings_form(&app).highlighted_option, 0);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).highlighted_option, 1);
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(settings_form(&app).open_select.is_none());
         assert_eq!(
             settings_form(&app).fields[FIELD_LANGUAGE],
             SettingsValue::Language(Lang::Ru)
@@ -2229,21 +2449,36 @@ mod tests {
         assert_eq!(settings_form(&app).active_field, FIELD_SIDEBAR_WIDTH);
         clear_active_text(&mut app);
         type_text(&mut app, "30");
-        // show_paths toggles with Space or Right.
+        // show_paths: Space opens the list, Down selects "No" and Enter commits.
         press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(settings_form(&app).active_field, FIELD_SHOW_PATHS);
-        press_key(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
             settings_form(&app).fields[FIELD_SHOW_PATHS],
             SettingsValue::Bool(false)
         );
-        // Active border color.
+        // Text color: pick lightblue (palette entry 12) from the color list.
         press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
-        assert_eq!(settings_form(&app).active_field, FIELD_ACTIVE_BORDER);
-        clear_active_text(&mut app);
-        type_text(&mut app, "lightblue");
-        // Up from active_border back to prefix, change C-b to C-a.
-        for _ in 0..(FIELD_ACTIVE_BORDER - 2) {
+        assert_eq!(settings_form(&app).active_field, FIELD_TEXT_COLOR);
+        press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(
+            settings_form(&app).highlighted_option,
+            15,
+            "white is the current text color"
+        );
+        for _ in 0..3 {
+            press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        }
+        assert_eq!(settings_form(&app).highlighted_option, 12);
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            settings_form(&app).fields[FIELD_TEXT_COLOR],
+            SettingsValue::Color("lightblue".to_string())
+        );
+        // Up from text_color back to prefix, change C-b to C-a.
+        for _ in 0..(FIELD_TEXT_COLOR - 2) {
             press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
         }
         assert_eq!(settings_form(&app).active_field, 2);
@@ -2256,7 +2491,7 @@ mod tests {
             prefix: "C-a".to_string(),
             sidebar_width: 30,
             show_paths: false,
-            active_border: "lightblue".to_string(),
+            text_color: "lightblue".to_string(),
             ..Config::default()
         };
 
@@ -2290,7 +2525,7 @@ mod tests {
         assert!(app.pending_config.is_none());
         assert_eq!(app.lang(), Lang::Ru);
         assert_eq!(
-            app.theme.active_border,
+            app.theme.text,
             Color::Rgb(0x5C, 0x5C, 0xFF),
             "lightblue resolves to ANSI bright blue"
         );
@@ -2343,7 +2578,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_mouse_click_toggles_marks_and_saves() {
+    fn settings_mouse_click_opens_selects_and_saves() {
         use crate::client::settings::{FIELD_LANGUAGE, FIELD_SHOW_PATHS, FIELD_SIDEBAR_WIDTH};
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
@@ -2355,9 +2590,10 @@ mod tests {
             .expect("settings layout")
             .rows
             .clone();
-        assert_eq!(rows.len(), 10);
+        assert_eq!(rows.len(), 12);
 
-        // Click the language row: it becomes active and toggles to Russian.
+        // Click the language row: it becomes active and opens its dropdown; click the second
+        // option (Русский) in the popup to commit it.
         send_mouse(
             &mut app,
             mouse(
@@ -2368,11 +2604,32 @@ mod tests {
             ),
         );
         assert_eq!(settings_form(&app).active_field, FIELD_LANGUAGE);
+        assert_eq!(settings_form(&app).open_select, Some(FIELD_LANGUAGE));
+        let popup = {
+            let dialog = app.dialog.as_ref().expect("dialog");
+            let layout = dialog_layout(dialog, app.lang(), app.size);
+            let DialogState::Settings(form) = dialog else {
+                panic!("settings");
+            };
+            select_popup_layout(form, &layout, app.lang(), app.size).expect("popup")
+        };
+        let option = popup.option_rect(1);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                option.x + 1,
+                option.y,
+            ),
+        );
+        assert!(settings_form(&app).open_select.is_none());
         assert_eq!(
             settings_form(&app).fields[FIELD_LANGUAGE],
             SettingsValue::Language(Lang::Ru)
         );
-        // Click the show_paths row: toggles to false.
+
+        // Click the show_paths row and choose "No" from its dropdown.
         send_mouse(
             &mut app,
             mouse(
@@ -2383,10 +2640,30 @@ mod tests {
             ),
         );
         assert_eq!(settings_form(&app).active_field, FIELD_SHOW_PATHS);
+        assert_eq!(settings_form(&app).open_select, Some(FIELD_SHOW_PATHS));
+        let popup = {
+            let dialog = app.dialog.as_ref().expect("dialog");
+            let layout = dialog_layout(dialog, Lang::Ru, app.size);
+            let DialogState::Settings(form) = dialog else {
+                panic!("settings");
+            };
+            select_popup_layout(form, &layout, Lang::Ru, app.size).expect("popup")
+        };
+        let option = popup.option_rect(1);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                option.x + 1,
+                option.y,
+            ),
+        );
         assert_eq!(
             settings_form(&app).fields[FIELD_SHOW_PATHS],
             SettingsValue::Bool(false)
         );
+
         // Click a text row: only focuses it, value is not changed.
         send_mouse(
             &mut app,
@@ -2398,6 +2675,7 @@ mod tests {
             ),
         );
         assert_eq!(settings_form(&app).active_field, FIELD_SIDEBAR_WIDTH);
+        assert!(settings_form(&app).open_select.is_none());
         assert_eq!(
             settings_form(&app)
                 .text(FIELD_SIDEBAR_WIDTH)
@@ -2412,7 +2690,7 @@ mod tests {
         );
         assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
 
-        // Click Save: sends the config derived from the toggles (language=ru, show_paths=false).
+        // Click Save: sends the config derived from the selections (language=ru, show_paths=false).
         let save = layout.save;
         send_mouse(
             &mut app,
@@ -2464,26 +2742,40 @@ mod tests {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
         press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
-        // Toggle language twice with Left/Right and Space then cancel with Esc.
+        // Left/Right no longer cycle select values.
         press_key(&mut app, KeyCode::Right, KeyModifiers::NONE);
-        assert_eq!(
-            settings_form(&app).fields[0],
-            SettingsValue::Language(Lang::Ru)
-        );
-        press_key(&mut app, KeyCode::Left, KeyModifiers::NONE);
         assert_eq!(
             settings_form(&app).fields[0],
             SettingsValue::Language(Lang::En)
         );
-        // Toggle on_close with Space and show_paths with Right.
+        // Space opens the list, Down highlights Russian, Enter commits.
+        press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
-        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
-        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE); // min width (text)
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            settings_form(&app).fields[0],
+            SettingsValue::Language(Lang::Ru)
+        );
+        // Reopen, Up highlights English, Enter commits it back.
+        press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).highlighted_option, 1);
+        press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            settings_form(&app).fields[0],
+            SettingsValue::Language(Lang::En)
+        );
+        // Move to min_pane_width (index 4), type 'x' and insert a space.
+        for _ in 0..4 {
+            press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
         press_key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
-        // Space in a text field inserts a space.
         press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         assert_eq!(
-            settings_form(&app).text(3).expect("min width").value,
+            settings_form(&app)
+                .text(crate::client::settings::FIELD_MIN_PANE_WIDTH)
+                .expect("min width")
+                .value,
             "20x "
         );
         // Escape cancels and discards everything.
@@ -2523,6 +2815,78 @@ mod tests {
             ClientMsg::Input(InputEvent::Focus { focused: false })
         );
         assert_eq!(app.size, (60, 20));
+    }
+
+    #[test]
+    fn cursor_blink_toggles_at_interval_and_resets_on_input() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        assert!(app.blink_visible);
+        app.dirty = false;
+
+        let t0 = Instant::now();
+        // Before the interval nothing changes and no redraw is requested.
+        app.tick(t0 + CURSOR_BLINK_INTERVAL - Duration::from_millis(1));
+        assert!(app.blink_visible);
+        assert!(!app.dirty);
+
+        // First interval hides the cursor and marks the app dirty.
+        app.tick(t0 + CURSOR_BLINK_INTERVAL);
+        assert!(!app.blink_visible);
+        assert!(app.dirty);
+
+        // A tick inside the same phase does not request another redraw.
+        app.dirty = false;
+        app.tick(t0 + CURSOR_BLINK_INTERVAL + Duration::from_millis(10));
+        assert!(!app.blink_visible);
+        assert!(!app.dirty);
+
+        // Next interval shows the cursor again.
+        app.tick(t0 + CURSOR_BLINK_INTERVAL * 2);
+        assert!(app.blink_visible);
+        assert!(app.dirty);
+
+        // Hide again, then a key press resets the phase to visible immediately.
+        app.tick(t0 + CURSOR_BLINK_INTERVAL * 3);
+        assert!(!app.blink_visible);
+        app.dirty = false;
+        press_char(&mut app, 'x');
+        assert!(app.blink_visible);
+        assert!(app.dirty);
+
+        // Hide again and reset with a mouse click.
+        let t1 = Instant::now();
+        app.tick(t1 + CURSOR_BLINK_INTERVAL);
+        assert!(!app.blink_visible);
+        app.dirty = false;
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 5),
+        );
+        assert!(app.blink_visible);
+        assert!(app.dirty);
+    }
+
+    #[test]
+    fn blink_tick_does_not_redraw_without_a_visible_cursor() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.view.focused = None;
+        app.dirty = false;
+        let t0 = Instant::now();
+        app.tick(t0 + CURSOR_BLINK_INTERVAL);
+        assert!(!app.blink_visible, "phase still advances");
+        assert!(!app.dirty, "no focused pane cursor -> no redraw");
+
+        // A focused pane with an app-hidden cursor does not redraw either.
+        app.view.focused = Some(3);
+        if let Some(viewport) = app.viewports.get_mut(&3) {
+            viewport.cursor.shape = CursorShapeView::Hidden;
+        }
+        app.dirty = false;
+        app.tick(t0 + CURSOR_BLINK_INTERVAL * 2);
+        assert!(app.blink_visible);
+        assert!(!app.dirty, "hidden cursor -> no redraw");
     }
 
     #[test]
@@ -3094,11 +3458,18 @@ mod tests {
     }
 
     #[test]
-    fn rename_dialog_submits_and_allows_empty_title_for_tabs_and_panes() {
+    fn rename_dialog_submits_and_empty_input_keeps_title_unchanged() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
-        // Pane rename: prefill empty, type name.
+        // Pane rename: input starts empty with the previous title as placeholder.
         app.open_dialog(DialogKind::RenamePane(3));
+        match app.dialog.as_ref() {
+            Some(DialogState::Rename(rename)) => {
+                assert_eq!(rename.input.value, "");
+                assert_eq!(rename.placeholder, "Shell");
+            }
+            other => panic!("expected rename dialog, got {other:?}"),
+        }
         press_char(&mut app, 'e');
         press_char(&mut app, 'd');
         app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
@@ -3110,7 +3481,8 @@ mod tests {
             }))
         );
 
-        // Tab rename: empty title clears the custom title.
+        // Tab rename: placeholder is the effective tab title; empty save keeps it unchanged
+        // and sends nothing.
         let tab = app
             .view
             .state
@@ -3118,30 +3490,61 @@ mod tests {
             .and_then(|ws| ws.active_tab)
             .expect("active tab");
         app.open_dialog(DialogKind::RenameTab(tab));
+        match app.dialog.as_ref() {
+            Some(DialogState::Rename(rename)) => {
+                assert_eq!(rename.input.value, "");
+                assert_eq!(rename.placeholder, "Tab");
+            }
+            other => panic!("expected rename dialog, got {other:?}"),
+        }
+        let sent_before = transport.sent.borrow().len();
+        app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(app.dialog.is_none());
+        assert_eq!(transport.sent.borrow().len(), sent_before);
+
+        // Non-empty tab title sets the custom title.
+        app.open_dialog(DialogKind::RenameTab(tab));
+        press_char(&mut app, 'l');
+        press_char(&mut app, 's');
         app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
         assert_eq!(
             transport.sent.borrow().last(),
-            Some(&ClientMsg::Command(Command::RenameTab { tab, title: None }))
+            Some(&ClientMsg::Command(Command::RenameTab {
+                tab,
+                title: Some("ls".to_string())
+            }))
         );
 
-        // Workspace rename: empty name is rejected with an error.
+        // Workspace rename: empty input is a no-op that keeps the existing name.
         app.open_dialog(DialogKind::RenameWorkspace(1));
-        if let Some(DialogState::Rename(rename)) = app.dialog.as_mut() {
-            rename.input.clear();
-        }
-        app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
         match app.dialog.as_ref() {
             Some(DialogState::Rename(rename)) => {
-                assert_eq!(
-                    rename.error.as_deref(),
-                    Some(i18n::t(Lang::En, "error.name_required"))
-                );
+                assert_eq!(rename.input.value, "");
+                assert_eq!(rename.placeholder, "ws");
             }
-            other => panic!("expected dialog to stay open, got {other:?}"),
+            other => panic!("expected rename dialog, got {other:?}"),
         }
+        let sent_before = transport.sent.borrow().len();
         app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
-        assert!(transport.sent.borrow().last().is_some());
-        assert_eq!(transport.sent.borrow().len(), 2);
+        assert!(app.dialog.is_none());
+        assert_eq!(transport.sent.borrow().len(), sent_before);
+
+        // Placeholders follow the UI language.
+        app.view.config.language = Lang::Ru;
+        app.open_dialog(DialogKind::RenamePane(3));
+        match app.dialog.as_ref() {
+            Some(DialogState::Rename(rename)) => {
+                assert_eq!(rename.placeholder, "Оболочка");
+            }
+            other => panic!("expected rename dialog, got {other:?}"),
+        }
+        app.open_dialog(DialogKind::RenameTab(tab));
+        match app.dialog.as_ref() {
+            Some(DialogState::Rename(rename)) => {
+                assert_eq!(rename.placeholder, "Вкладка");
+            }
+            other => panic!("expected rename dialog, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3449,10 +3852,13 @@ mod tests {
                 floating_layout.content.y + 1,
             ),
         );
-        assert!(
-            app.menu.is_none(),
-            "right click on floating content opens no menu when reporting is off"
+        // Right click on an inactive floating pane's content opens that pane's menu (as if
+        // its title was clicked) without forwarding anything.
+        assert_eq!(
+            app.menu.as_ref().expect("floating menu").kind,
+            MenuKind::FloatingPane { pane: floating }
         );
+        app.menu = None;
         assert!(transport.sent.borrow().is_empty());
 
         // The tiled pane border still opens the tiled pane menu.
@@ -3506,13 +3912,14 @@ mod tests {
         assert_eq!(app.view.layout.panes.len(), 2);
         let col = bottom.outer.x + 4;
         let row = bottom.outer.y;
-        // The divider band covers this title row, so a plain hit test sees a divider.
+        // The lower row of a vertical divider band is the lower pane's title row.
         assert!(matches!(
             layout::hit_test(&app.view.layout, col, row),
-            Hit::Divider {
-                axis: Axis::Vertical,
-                ..
-            }
+            Hit::PaneBorder {
+                pane,
+                floating: false,
+                edges,
+            } if pane == bottom.pane && edges.contains(crate::model::Edge::Top)
         ));
         send_mouse(
             &mut app,
@@ -3622,14 +4029,14 @@ mod tests {
             level: ToastLevel::Error,
             message: "boom".to_string(),
         });
-        // Toast is drawn at the bottom-right of the 60x16 screen: " boom " is 6 wide.
+        // Toast box is drawn top-right (minimum 16 wide, 3 rows tall): x 44..60, y 0..3.
         send_mouse(
             &mut app,
             mouse(
                 MouseKindDto::Down,
                 Some(MouseButtonDto::Left),
                 TEST_SIZE.0 - 2,
-                TEST_SIZE.1 - 1,
+                1,
             ),
         );
         assert!(app.toasts.is_empty());
@@ -3637,5 +4044,322 @@ mod tests {
             transport.sent.borrow().is_empty(),
             "click on toast is swallowed"
         );
+    }
+    #[test]
+    fn right_click_on_inactive_tiled_content_opens_its_menu_without_focusing() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with_vertical_split(&transport);
+        assert_eq!(app.view.focused, Some(3));
+        let inactive = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane != 3)
+            .expect("second pane")
+            .clone();
+        let col = inactive.content.x + 1;
+        let row = inactive.content.y + 1;
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Down, Some(MouseButtonDto::Right), col, row),
+        );
+        let menu = app.menu.as_ref().expect("inactive pane menu");
+        assert_eq!(
+            menu.kind,
+            MenuKind::PaneBorder {
+                pane: inactive.pane
+            }
+        );
+        assert_eq!(app.view.focused, Some(3), "right click must not focus");
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "inactive right click must not be forwarded"
+        );
+    }
+
+    #[test]
+    fn focus_area_and_pointer_drive_hint_context_without_server_state() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        assert_eq!(app.hint_context(), HintContext::Pane);
+
+        // Moving the pointer updates hover state locally and never sends a message.
+        let sidebar_item = app.view.layout.sidebar_items[0].rect;
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Move, None, sidebar_item.x, sidebar_item.y),
+        );
+        assert_eq!(app.pointer, Some((sidebar_item.x, sidebar_item.y)));
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "hover must not change server state"
+        );
+
+        // With no focused pane, the last clicked UI area selects the hint context.
+        app.view.focused = None;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                sidebar_item.x,
+                sidebar_item.y,
+            ),
+        );
+        assert_eq!(app.focus_area, FocusArea::Sidebar);
+        assert_eq!(app.hint_context(), HintContext::Sidebar);
+
+        let tab = app.view.layout.tab_items[0].rect;
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), tab.x, tab.y),
+        );
+        assert_eq!(app.focus_area, FocusArea::TabBar);
+        assert_eq!(app.hint_context(), HintContext::TabBar);
+
+        let hint_bar = app.view.layout.hint_bar;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                hint_bar.x,
+                hint_bar.y,
+            ),
+        );
+        assert_eq!(app.focus_area, FocusArea::Workspace);
+        assert_eq!(app.hint_context(), HintContext::Workspace);
+
+        // Overlays take precedence over the clicked area and focus state.
+        app.open_menu(MenuKind::PaneBorder { pane: 3 }, Pos { x: 4, y: 4 });
+        assert_eq!(app.hint_context(), HintContext::Menu);
+        app.menu = None;
+        app.open_settings();
+        assert_eq!(app.hint_context(), HintContext::Settings);
+        if let Some(DialogState::Settings(form)) = app.dialog.as_mut() {
+            form.open_active_select();
+        }
+        assert_eq!(app.hint_context(), HintContext::SettingsDropdown);
+    }
+
+    #[test]
+    fn move_events_only_forward_over_the_focused_pane_with_motion_reporting() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with_vertical_split(&transport);
+        let top = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == 3)
+            .expect("top pane")
+            .clone();
+        let bottom = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane != 3)
+            .expect("bottom pane")
+            .clone();
+        set_mouse_reporting(&mut app, top.pane, MouseReporting::Motion);
+        set_mouse_reporting(&mut app, bottom.pane, MouseReporting::Motion);
+        let top_at = (top.content.x + 1, top.content.y + 1);
+        let bottom_at = (bottom.content.x + 1, bottom.content.y + 1);
+
+        // Focused pane (3) forwards motion; the unfocused pane is ignored by the client.
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Move, None, top_at.0, top_at.1),
+        );
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Move, None, bottom_at.0, bottom_at.1),
+        );
+        assert_eq!(transport.sent.borrow().len(), 1);
+
+        // Focus the bottom pane: only its motion is forwarded now.
+        app.view.focused = Some(bottom.pane);
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Move, None, top_at.0, top_at.1),
+        );
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Move, None, bottom_at.0, bottom_at.1),
+        );
+        let sent = transport.sent.borrow();
+        assert_eq!(sent.len(), 2);
+        assert!(matches!(
+            &sent[1],
+            ClientMsg::Input(InputEvent::Mouse(m))
+                if m.kind == MouseKindDto::Move && m.col == bottom_at.0 && m.row == bottom_at.1
+        ));
+    }
+
+    #[test]
+    fn settings_cursor_style_selects_all_values_and_saves() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(
+            settings_form(&app).active_field,
+            crate::client::settings::FIELD_CURSOR_STYLE
+        );
+        assert_eq!(
+            settings_form(&app).fields[crate::client::settings::FIELD_CURSOR_STYLE],
+            SettingsValue::Cursor(Config::default().cursor_style)
+        );
+        // Open the list, highlight Underline (index 1), commit.
+        press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            settings_form(&app).fields[crate::client::settings::FIELD_CURSOR_STYLE],
+            SettingsValue::Cursor(crate::config::CursorStyle::Underline)
+        );
+        // Reopen (highlight starts on Underline), move to Beam and commit.
+        press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).highlighted_option, 1);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(
+            settings_form(&app).fields[crate::client::settings::FIELD_CURSOR_STYLE],
+            SettingsValue::Cursor(crate::config::CursorStyle::Beam)
+        );
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let expected = Config {
+            cursor_style: crate::config::CursorStyle::Beam,
+            ..Config::default()
+        };
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::SetConfig(Box::new(expected)))
+        );
+    }
+
+    #[test]
+    fn settings_dropdown_keyboard_cancel_escape_and_tab_close_the_list() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        // Open the language list and close it with Esc: only the dropdown closes.
+        press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).open_select, Some(0));
+        press_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
+        assert!(settings_form(&app).open_select.is_none());
+        assert_eq!(
+            settings_form(&app).fields[0],
+            SettingsValue::Language(Lang::En)
+        );
+        // Typing is ignored while the list is open.
+        press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press_char(&mut app, 'x');
+        assert!(settings_form(&app).open_select.is_some());
+        // Tab closes the list without committing and moves to the next field.
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert!(settings_form(&app).open_select.is_none());
+        assert_eq!(settings_form(&app).active_field, 1);
+        assert_eq!(
+            settings_form(&app).fields[0],
+            SettingsValue::Language(Lang::En)
+        );
+        // Alt+Down opens the list on a select field; Left/Right still edit text fields.
+        press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::ALT);
+        assert_eq!(settings_form(&app).open_select, Some(0));
+        press_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    }
+
+    #[test]
+    fn settings_dropdown_mouse_hover_outside_click_and_color_commit() {
+        use crate::client::settings::{FIELD_LANGUAGE, FIELD_TEXT_COLOR};
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        let rows = layout
+            .settings
+            .as_ref()
+            .expect("settings layout")
+            .rows
+            .clone();
+        // Open text_color color list.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                rows[FIELD_TEXT_COLOR].x,
+                rows[FIELD_TEXT_COLOR].y,
+            ),
+        );
+        assert_eq!(settings_form(&app).open_select, Some(FIELD_TEXT_COLOR));
+        let popup = {
+            let dialog = app.dialog.as_ref().expect("dialog");
+            let layout = dialog_layout(dialog, app.lang(), app.size);
+            let DialogState::Settings(form) = dialog else {
+                panic!("settings");
+            };
+            select_popup_layout(form, &layout, app.lang(), app.size).expect("popup")
+        };
+        // Hover the first visible option and check the highlight follows it.
+        let target = popup.first_visible;
+        let option_row = popup.option_rect(0);
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Move, None, option_row.x, option_row.y),
+        );
+        assert_eq!(settings_form(&app).highlighted_option, target);
+        // Clicking outside the popup closes it and consumes the click (does not activate a row).
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                rows[FIELD_LANGUAGE].x,
+                rows[FIELD_LANGUAGE].y,
+            ),
+        );
+        assert!(settings_form(&app).open_select.is_none());
+        assert_eq!(settings_form(&app).active_field, FIELD_TEXT_COLOR);
+        // Reopen, click the first visible option and check canonical lowercase storage.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                rows[FIELD_TEXT_COLOR].x,
+                rows[FIELD_TEXT_COLOR].y,
+            ),
+        );
+        let popup = {
+            let dialog = app.dialog.as_ref().expect("dialog");
+            let layout = dialog_layout(dialog, app.lang(), app.size);
+            let DialogState::Settings(form) = dialog else {
+                panic!("settings");
+            };
+            select_popup_layout(form, &layout, app.lang(), app.size).expect("popup")
+        };
+        let option_row = popup.option_rect(0);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                option_row.x,
+                option_row.y,
+            ),
+        );
+        assert_eq!(
+            settings_form(&app).fields[FIELD_TEXT_COLOR],
+            SettingsValue::Color(crate::theme::COLOR_PALETTE[target].to_string())
+        );
+        assert!(settings_form(&app).open_select.is_none());
+        assert!(transport.sent.borrow().is_empty());
     }
 }

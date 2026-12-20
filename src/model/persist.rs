@@ -373,6 +373,7 @@ mod tests {
             next_id: 50,
             workspaces: Vec::new(),
             active_workspace: None,
+            sidebar_collapsed: false,
         };
         fs::write(&path, serde_json::to_string(&state).expect("json")).expect("write state");
 

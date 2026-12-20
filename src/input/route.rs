@@ -23,33 +23,36 @@ pub enum Route {
 ///
 /// * Anything outside pane content (borders, dividers, tabs, sidebar, empty workspace) is
 ///   always [`Route::App`].
-/// * Inside pane content: when the pane's application enabled mouse reporting and Alt is not
-///   held, all mouse events go to the application ([`Route::TerminalReport`]). Otherwise they
-///   are handled by the client-local terminal behavior ([`Route::TerminalLocal`]).
+/// * Inside pane content: events only reach the terminal/application when that pane is focused;
+///   otherwise the event is dropped ([`Route::Ignore`]). For the focused pane, when its
+///   application enabled mouse reporting and Alt is not held, all mouse events go to the
+///   application ([`Route::TerminalReport`]). Otherwise they are handled by the client-local
+///   terminal behavior ([`Route::TerminalLocal`]).
 /// * If no runtime modes are available for the pane, the event is dropped.
-///
-/// The focused pane, event kind and button are accepted for future routing rules and do not
-/// change the classification in M1.
 pub fn route_mouse(
     hit: &Hit,
     focused: Option<PaneId>,
     modes: Option<&PaneModes>,
     mods: Mods,
-    kind: MouseKindDto,
-    button: Option<MouseButtonDto>,
+    _kind: MouseKindDto,
+    _button: Option<MouseButtonDto>,
 ) -> Route {
-    let _ = (focused, kind, button);
     match hit {
-        Hit::PaneContent { .. } => match modes {
-            Some(pane_modes) => {
-                if pane_modes.mouse_reporting != MouseReporting::Off && !mods.alt {
-                    Route::TerminalReport
-                } else {
-                    Route::TerminalLocal
-                }
+        Hit::PaneContent { pane, .. } => {
+            if focused != Some(*pane) {
+                return Route::Ignore;
             }
-            None => Route::Ignore,
-        },
+            match modes {
+                Some(pane_modes) => {
+                    if pane_modes.mouse_reporting != MouseReporting::Off && !mods.alt {
+                        Route::TerminalReport
+                    } else {
+                        Route::TerminalLocal
+                    }
+                }
+                None => Route::Ignore,
+            }
+        }
         _ => Route::App,
     }
 }
@@ -73,10 +76,13 @@ mod tests {
             Hit::Outside,
             Hit::SidebarItem(1),
             Hit::SidebarEmpty,
+            Hit::SidebarResize,
+            Hit::SidebarToggle,
             Hit::Tab(2),
             Hit::TabClose(2),
             Hit::TabAdd,
             Hit::TabBarEmpty,
+            Hit::HintBar,
             Hit::Divider {
                 path: SplitPath(vec![]),
                 axis: Axis::Horizontal,
@@ -165,6 +171,11 @@ mod tests {
                         Route::TerminalLocal
                     };
                     for focused in [None, Some(3), Some(9)] {
+                        let expected = if focused == Some(3) {
+                            expected
+                        } else {
+                            Route::Ignore
+                        };
                         assert_eq!(
                             route_mouse(&hit, focused, Some(&pane_modes), mods, kind, button),
                             expected,

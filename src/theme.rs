@@ -1,9 +1,18 @@
-//! Color parsing shared by the configuration sanitizer and the TUI theme.
+//! Color parsing and the derived TUI theme.
 //!
 //! Supported color values are the classic 16 xterm color names (case-insensitive) and `#rrggbb`
-//! hex literals. The returned [`RgbColor`] is converted to a ratatui color by the client and does
+//! hex literals. The returned [`RgbColor`] is converted to a ratatui color by the theme and does
 //! not depend on ratatui itself.
+//!
+//! The interface is built from exactly three user-configurable base colors: **text**, **border**
+//! and **accent**. Every other token is derived deterministically from those bases (dimmed text,
+//! muted accent borders, slight hover steps, ...), so the UI never introduces unrelated hues.
+//! All background tokens are transparent ([`Color::Reset`]) so the user's terminal background
+//! shows through; tabs and dialogs are outlined with borders instead of filled backgrounds.
 
+use ratatui::style::Color;
+
+use crate::config::Config;
 use crate::terminal::extract::ANSI16;
 
 /// An sRGB color.
@@ -16,9 +25,83 @@ pub struct RgbColor {
 
 impl RgbColor {
     /// Packs the color into `0x00RRGGBB`.
-    pub fn to_u32(self) -> u32 {
+    pub const fn to_u32(self) -> u32 {
         ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
     }
+
+    /// Scales every channel by `num / den`, clamping to `0..=255`.
+    const fn scale(self, num: u32, den: u32) -> RgbColor {
+        RgbColor {
+            r: scale_channel(self.r, num, den),
+            g: scale_channel(self.g, num, den),
+            b: scale_channel(self.b, num, den),
+        }
+    }
+
+    /// Blends `num / den` of `other` into `self` per channel.
+    const fn mix(self, other: RgbColor, num: i32, den: i32) -> RgbColor {
+        RgbColor {
+            r: mix_channel(self.r, other.r, num, den),
+            g: mix_channel(self.g, other.g, num, den),
+            b: mix_channel(self.b, other.b, num, den),
+        }
+    }
+}
+
+const fn scale_channel(value: u8, num: u32, den: u32) -> u8 {
+    if den == 0 {
+        return value;
+    }
+    let scaled = (value as u32 * num + den / 2) / den;
+    if scaled > 255 { 255 } else { scaled as u8 }
+}
+
+const fn mix_channel(a: u8, b: u8, num: i32, den: i32) -> u8 {
+    if den == 0 {
+        return a;
+    }
+    let value = a as i32 + ((b as i32 - a as i32) * num) / den;
+    if value < 0 {
+        0
+    } else if value > 255 {
+        255
+    } else {
+        value as u8
+    }
+}
+
+/// Canonical palette color names accepted by [`parse_color`], in xterm order.
+///
+/// The settings screen offers these colors in its color dropdowns. Selecting a palette entry
+/// stores its canonical lowercase name.
+pub const COLOR_PALETTE: &[&str] = &[
+    "black",
+    "red",
+    "green",
+    "yellow",
+    "blue",
+    "magenta",
+    "cyan",
+    "gray",
+    "darkgray",
+    "lightred",
+    "lightgreen",
+    "lightyellow",
+    "lightblue",
+    "lightmagenta",
+    "lightcyan",
+    "white",
+];
+
+/// Returns the canonical palette name for `s` when it is one of [`COLOR_PALETTE`].
+///
+/// Matching is trimmed and case-insensitive; aliases such as `grey` are not canonical entries.
+pub fn canonical_color_name(s: &str) -> Option<&'static str> {
+    let lower = s.trim().to_ascii_lowercase();
+    COLOR_PALETTE
+        .iter()
+        .copied()
+        .find(|name| *name == lower.as_str())
 }
 
 /// Named colors and their ANSI palette index in [`ANSI16`].
@@ -42,6 +125,14 @@ const NAMED_COLORS: &[(&str, usize)] = &[
     ("lightcyan", 14),
     ("white", 15),
 ];
+
+fn rgb_from_u32(value: u32) -> RgbColor {
+    RgbColor {
+        r: (value >> 16) as u8,
+        g: (value >> 8) as u8,
+        b: value as u8,
+    }
+}
 
 /// Parses a color name (`cyan`, `darkgray`, `lightblue`, ...) or a `#rrggbb` hex literal.
 ///
@@ -68,17 +159,343 @@ pub fn parse_color(s: &str) -> Option<RgbColor> {
     Some(RgbColor { r, g, b })
 }
 
-fn rgb_from_u32(value: u32) -> RgbColor {
-    RgbColor {
-        r: (value >> 16) as u8,
-        g: (value >> 8) as u8,
-        b: value as u8,
+/// Converts a parsed sRGB color into a ratatui color.
+pub const fn rgb_color(color: RgbColor) -> Color {
+    Color::Rgb(color.r, color.g, color.b)
+}
+
+/// Default base colors matching the default configuration strings.
+pub const DEFAULT_TEXT_RGB: RgbColor = RgbColor {
+    r: 0xFF,
+    g: 0xFF,
+    b: 0xFF,
+};
+pub const DEFAULT_BORDER_RGB: RgbColor = RgbColor {
+    r: 0xE5,
+    g: 0xE5,
+    b: 0xE5,
+};
+pub const DEFAULT_ACCENT_RGB: RgbColor = RgbColor {
+    r: 0x00,
+    g: 0xCD,
+    b: 0xCD,
+};
+
+/// The three base colors from which every theme token is derived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeColors {
+    pub text: RgbColor,
+    pub border: RgbColor,
+    pub accent: RgbColor,
+}
+
+impl ThemeColors {
+    /// The built-in default bases: white text, gray borders, cyan accent.
+    pub const DEFAULT: ThemeColors = ThemeColors {
+        text: DEFAULT_TEXT_RGB,
+        border: DEFAULT_BORDER_RGB,
+        accent: DEFAULT_ACCENT_RGB,
+    };
+}
+
+/// All color tokens used by the TUI.
+///
+/// Every token is computed from the three base colors ([`Theme::text`], [`Theme::border`] and
+/// [`Theme::accent`]) by [`Theme::from_colors`]; all background tokens are [`Color::Reset`]
+/// (transparent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Theme {
+    /// Global screen background (transparent).
+    pub background: Color,
+    /// Base text color.
+    pub text: Color,
+    /// Base border color (menus, dialogs, inactive tabs, floating edges).
+    pub border: Color,
+    /// Base accent color (focused pane, active tab, keys, selection).
+    pub accent: Color,
+    /// Focused pane border.
+    pub border_focused: Color,
+    /// Unfocused pane border (muted accent).
+    pub border_unfocused: Color,
+    /// Hovered inactive pane border.
+    pub border_hover: Color,
+    /// Highlighted draggable border / edge under the pointer.
+    pub border_drag_hover: Color,
+    /// Default body text.
+    pub text_dim: Color,
+    /// Disabled / very dim text.
+    pub text_disabled: Color,
+    /// Accent text.
+    pub text_accent: Color,
+    /// Error text (derived from the accent).
+    pub text_error: Color,
+    /// Terminal cursor glyph color for the beam cursor.
+    pub cursor: Color,
+
+    /// Sidebar normal workspace name.
+    pub sidebar_fg: Color,
+    /// Sidebar workspace path.
+    pub sidebar_dim: Color,
+    /// Sidebar active workspace name.
+    pub sidebar_active_fg: Color,
+    /// Sidebar active workspace background (transparent).
+    pub sidebar_active_bg: Color,
+    /// Sidebar frame border.
+    pub sidebar_border: Color,
+    /// Sidebar expand arrow.
+    pub sidebar_toggle_fg: Color,
+    /// Hovered sidebar expand arrow.
+    pub sidebar_toggle_hover_fg: Color,
+
+    /// Active tab title.
+    pub tab_active_fg: Color,
+    /// Active tab outline border.
+    pub tab_active_border: Color,
+    /// Inactive tab title.
+    pub tab_inactive_fg: Color,
+    /// Inactive tab outline border.
+    pub tab_inactive_border: Color,
+    /// Hovered inactive tab title.
+    pub tab_hover_fg: Color,
+    /// Hovered inactive tab outline border.
+    pub tab_hover_border: Color,
+    /// Hovered active tab title.
+    pub tab_active_hover_fg: Color,
+    /// Hovered active tab outline border.
+    pub tab_active_hover_border: Color,
+    /// Tab close glyph.
+    pub tab_close_fg: Color,
+    /// Hovered tab close glyph.
+    pub tab_close_hover_fg: Color,
+    /// Add-tab button glyph.
+    pub tab_add_fg: Color,
+    /// Hovered add-tab glyph.
+    pub tab_add_hover_fg: Color,
+
+    /// Menu item label.
+    pub menu_fg: Color,
+    /// Menu title embedded in the top border.
+    pub menu_title: Color,
+    /// Menu outline border.
+    pub menu_border: Color,
+    /// Menu separator line.
+    pub menu_separator: Color,
+    /// Right-aligned shortcut hint.
+    pub menu_hint: Color,
+    /// Disabled menu item.
+    pub menu_disabled: Color,
+    /// Highlighted menu item text.
+    pub menu_selected_fg: Color,
+    /// Highlighted menu item background (transparent).
+    pub menu_selected_bg: Color,
+
+    /// Dialog body text.
+    pub dialog_fg: Color,
+    /// Dialog labels and hints.
+    pub dialog_dim: Color,
+    /// Dialog error text.
+    pub dialog_error: Color,
+    /// Dialog outline border.
+    pub dialog_border: Color,
+    /// Dialog title on the top border.
+    pub dialog_title: Color,
+    /// Inactive form field text.
+    pub dialog_field_fg: Color,
+    /// Active form field text.
+    pub dialog_field_active_fg: Color,
+    /// Form field background (transparent).
+    pub dialog_field_bg: Color,
+    /// Active form field background (transparent).
+    pub dialog_field_active_bg: Color,
+    /// Secondary dialog button text.
+    pub dialog_button_fg: Color,
+    /// Primary dialog button text.
+    pub dialog_button_primary_fg: Color,
+    /// Dialog button background (transparent).
+    pub dialog_button_bg: Color,
+    /// Hovered dialog button text.
+    pub dialog_button_hover_fg: Color,
+
+    /// Dropdown option text.
+    pub select_fg: Color,
+    /// Currently selected dropdown option text.
+    pub select_selected_fg: Color,
+    /// Highlighted (keyboard or hover) dropdown option text.
+    pub select_hover_fg: Color,
+    /// Dropdown popup outline border.
+    pub select_border: Color,
+    /// Dropdown popup background (transparent).
+    pub select_bg: Color,
+
+    /// Floating pane close button when hovered.
+    pub floating_close_hover_fg: Color,
+
+    /// Hint bar labels.
+    pub hint_bar_fg: Color,
+    /// Hint bar key names.
+    pub hint_bar_key_fg: Color,
+    /// Hint bar separator dots.
+    pub hint_bar_sep_fg: Color,
+
+    /// Info toast text.
+    pub toast_fg: Color,
+    /// Warning toast text.
+    pub toast_warn_fg: Color,
+    /// Error toast text.
+    pub toast_error_fg: Color,
+    /// Toast background (transparent).
+    pub toast_bg: Color,
+}
+
+impl Theme {
+    /// Derives every token deterministically from the three base colors.
+    pub const fn from_colors(colors: ThemeColors) -> Theme {
+        let text_rgb = colors.text;
+        let border_rgb = colors.border;
+        let accent_rgb = colors.accent;
+        let text = rgb_color(text_rgb);
+        let border = rgb_color(border_rgb);
+        let accent = rgb_color(accent_rgb);
+        // Text group: dimmed text for secondary labels, dimmer for disabled states.
+        let text_dim_rgb = text_rgb.scale(11, 20);
+        let text_dim = rgb_color(text_dim_rgb);
+        let text_disabled = rgb_color(text_rgb.scale(7, 20));
+        let text_hover = rgb_color(text_dim_rgb.mix(text_rgb, 1, 2));
+        // Accent steps: one brighter tint toward text and one softer tint.
+        let accent_bright = rgb_color(accent_rgb.mix(text_rgb, 1, 4));
+        let accent_soft = rgb_color(accent_rgb.mix(text_rgb, 1, 2));
+        let accent_muted_rgb = accent_rgb.scale(3, 5);
+        let accent_muted = rgb_color(accent_muted_rgb);
+        // Border group: active borders are accent, inactive borders a muted accent; UI chrome
+        // borders use the base border color slightly tinted toward the accent on hover.
+        let border_hover = rgb_color(accent_muted_rgb.mix(accent_rgb, 2, 5));
+        let border_subtle = rgb_color(border_rgb.mix(accent_rgb, 1, 2));
+        let transparent = Color::Reset;
+        Theme {
+            background: transparent,
+            text,
+            border,
+            accent,
+            border_focused: accent,
+            border_unfocused: accent_muted,
+            border_hover,
+            border_drag_hover: accent_bright,
+            text_dim,
+            text_disabled,
+            text_accent: accent,
+            text_error: accent_bright,
+            cursor: accent,
+            sidebar_fg: text,
+            sidebar_dim: text_dim,
+            sidebar_active_fg: accent,
+            sidebar_active_bg: transparent,
+            sidebar_border: border,
+            sidebar_toggle_fg: accent,
+            sidebar_toggle_hover_fg: accent_bright,
+            tab_active_fg: accent,
+            tab_active_border: accent,
+            tab_inactive_fg: text_dim,
+            tab_inactive_border: border,
+            tab_hover_fg: text_hover,
+            tab_hover_border: border_subtle,
+            tab_active_hover_fg: accent_bright,
+            tab_active_hover_border: accent_bright,
+            tab_close_fg: text_dim,
+            tab_close_hover_fg: accent,
+            tab_add_fg: accent,
+            tab_add_hover_fg: accent_bright,
+            menu_fg: text,
+            menu_title: accent,
+            menu_border: border,
+            menu_separator: border,
+            menu_hint: text_dim,
+            menu_disabled: text_disabled,
+            menu_selected_fg: accent,
+            menu_selected_bg: transparent,
+            dialog_fg: text,
+            dialog_dim: text_dim,
+            dialog_error: accent_bright,
+            dialog_border: border,
+            dialog_title: accent,
+            dialog_field_fg: text,
+            dialog_field_active_fg: text,
+            dialog_field_bg: transparent,
+            dialog_field_active_bg: transparent,
+            dialog_button_fg: text_dim,
+            dialog_button_primary_fg: accent,
+            dialog_button_bg: transparent,
+            dialog_button_hover_fg: accent_bright,
+            select_fg: text,
+            select_selected_fg: accent,
+            select_hover_fg: accent_soft,
+            select_border: border,
+            select_bg: transparent,
+            floating_close_hover_fg: accent,
+            hint_bar_fg: text_dim,
+            hint_bar_key_fg: accent,
+            hint_bar_sep_fg: text_disabled,
+            toast_fg: text,
+            toast_warn_fg: accent_soft,
+            toast_error_fg: accent_bright,
+            toast_bg: transparent,
+        }
     }
+
+    /// Builds the live theme from the three configured base colors.
+    ///
+    /// Invalid values log a warning and fall back to the default base color.
+    pub fn from_config(config: &Config) -> Theme {
+        let text = parse_base_color(&config.text_color, "text_color", DEFAULT_TEXT_RGB);
+        let border = parse_base_color(&config.border_color, "border_color", DEFAULT_BORDER_RGB);
+        let accent = parse_base_color(&config.accent_color, "accent_color", DEFAULT_ACCENT_RGB);
+        Theme::from_colors(ThemeColors {
+            text,
+            border,
+            accent,
+        })
+    }
+}
+
+fn parse_base_color(value: &str, field: &'static str, fallback: RgbColor) -> RgbColor {
+    match parse_color(value) {
+        Some(rgb) => rgb,
+        None => {
+            tracing::warn!(
+                color = value,
+                field,
+                "invalid theme color; using default base color"
+            );
+            fallback
+        }
+    }
+}
+
+/// The single built-in default theme, derived from the default base colors.
+pub const DEFAULT_THEME: Theme = Theme::from_colors(ThemeColors::DEFAULT);
+
+/// All built-in themes (exactly one at the moment).
+pub const BUILTIN_THEMES: &[(&str, Theme)] = &[("default", DEFAULT_THEME)];
+
+/// Looks up a built-in theme by name.
+pub fn builtin_theme(name: &str) -> Option<&'static Theme> {
+    BUILTIN_THEMES
+        .iter()
+        .find(|(theme_name, _)| *theme_name == name)
+        .map(|(_, theme)| theme)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+
+    fn colors(text: &str, border: &str, accent: &str) -> ThemeColors {
+        ThemeColors {
+            text: parse_color(text).expect("valid text color"),
+            border: parse_color(border).expect("valid border color"),
+            accent: parse_color(accent).expect("valid accent color"),
+        }
+    }
 
     #[test]
     fn parses_named_colors_case_insensitively() {
@@ -162,5 +579,120 @@ mod tests {
             b: 0x56,
         };
         assert_eq!(color.to_u32(), 0x0012_3456);
+    }
+
+    #[test]
+    fn builtin_theme_lookup_has_one_default() {
+        assert_eq!(BUILTIN_THEMES.len(), 1);
+        assert_eq!(builtin_theme("default"), Some(&DEFAULT_THEME));
+        assert_eq!(builtin_theme("missing"), None);
+        assert_eq!(DEFAULT_THEME, Theme::from_colors(ThemeColors::DEFAULT));
+    }
+
+    #[test]
+    fn default_theme_backgrounds_are_transparent() {
+        let t = &DEFAULT_THEME;
+        assert_eq!(t.background, Color::Reset);
+        assert_eq!(t.sidebar_active_bg, Color::Reset);
+        assert_eq!(t.menu_selected_bg, Color::Reset);
+        assert_eq!(t.dialog_field_bg, Color::Reset);
+        assert_eq!(t.dialog_field_active_bg, Color::Reset);
+        assert_eq!(t.dialog_button_bg, Color::Reset);
+        assert_eq!(t.select_bg, Color::Reset);
+        assert_eq!(t.toast_bg, Color::Reset);
+        assert_eq!(t.menu_separator, t.menu_border);
+    }
+
+    #[test]
+    fn tokens_are_derived_from_the_three_base_colors() {
+        let default_theme = Theme::from_colors(ThemeColors::DEFAULT);
+        // Base tokens reflect the configured bases exactly.
+        assert_eq!(default_theme.text, rgb_color(DEFAULT_TEXT_RGB));
+        assert_eq!(default_theme.border, rgb_color(DEFAULT_BORDER_RGB));
+        assert_eq!(default_theme.accent, rgb_color(DEFAULT_ACCENT_RGB));
+        // Hint/text-dim is dimmer than the text base.
+        let sum = |c: Color| match c {
+            Color::Rgb(r, g, b) => u32::from(r) + u32::from(g) + u32::from(b),
+            _ => 0,
+        };
+        assert!(sum(default_theme.text_dim) < sum(default_theme.text));
+        assert!(sum(default_theme.text_disabled) < sum(default_theme.text_dim));
+        // Active borders and selection follow the accent; inactive is a muted accent.
+        assert_eq!(default_theme.border_focused, default_theme.accent);
+        assert_eq!(default_theme.tab_active_border, default_theme.accent);
+        assert_eq!(default_theme.menu_selected_fg, default_theme.accent);
+        assert_eq!(default_theme.hint_bar_key_fg, default_theme.accent);
+        assert_ne!(default_theme.border_unfocused, default_theme.accent);
+        assert!(sum(default_theme.border_unfocused) < sum(default_theme.accent));
+        assert_ne!(default_theme.border_hover, default_theme.border_unfocused);
+        assert_ne!(default_theme.tab_close_fg, default_theme.tab_close_hover_fg);
+        // UI chrome borders (menus, dialogs, select popups) use the border base.
+        assert_eq!(default_theme.menu_border, default_theme.border);
+        assert_eq!(default_theme.dialog_border, default_theme.border);
+        assert_eq!(default_theme.select_border, default_theme.border);
+
+        // Changing a base changes the derived tokens in the matching group only.
+        let changed_text = Theme::from_colors(colors("#ff0000", "gray", "cyan"));
+        assert_ne!(changed_text.text_dim, default_theme.text_dim);
+        assert_eq!(changed_text.border_focused, default_theme.border_focused);
+        assert_eq!(changed_text.menu_border, default_theme.menu_border);
+
+        let changed_border = Theme::from_colors(colors("white", "#ff0000", "cyan"));
+        assert_ne!(changed_border.menu_border, default_theme.menu_border);
+        assert_eq!(changed_border.border_focused, default_theme.border_focused);
+
+        let changed_accent = Theme::from_colors(colors("white", "gray", "#00ff00"));
+        assert_ne!(changed_accent.border_focused, default_theme.border_focused);
+        assert_ne!(
+            changed_accent.menu_selected_fg,
+            default_theme.menu_selected_fg
+        );
+        assert_ne!(changed_accent.tab_active_fg, default_theme.tab_active_fg);
+        assert_ne!(
+            changed_accent.hint_bar_key_fg,
+            default_theme.hint_bar_key_fg
+        );
+        assert_ne!(changed_accent.cursor, default_theme.cursor);
+        assert_eq!(changed_accent.menu_border, default_theme.menu_border);
+        assert_eq!(changed_accent.text_dim, default_theme.text_dim);
+    }
+
+    #[test]
+    fn palette_lists_canonical_color_names() {
+        assert_eq!(COLOR_PALETTE.len(), 16);
+        for name in COLOR_PALETTE {
+            assert_eq!(canonical_color_name(name), Some(*name));
+            assert_eq!(canonical_color_name(&name.to_uppercase()), Some(*name));
+            assert!(parse_color(name).is_some(), "{name}");
+        }
+        assert_eq!(canonical_color_name("  Cyan "), Some("cyan"));
+        assert_eq!(canonical_color_name("grey"), None);
+        assert_eq!(canonical_color_name("#ff8800"), None);
+    }
+
+    #[test]
+    fn from_config_uses_three_bases_and_falls_back_on_invalid_values() {
+        let config = Config {
+            text_color: "#123456".to_string(),
+            border_color: "lightblue".to_string(),
+            accent_color: "red".to_string(),
+            ..Config::default()
+        };
+        let theme = Theme::from_config(&config);
+        assert_eq!(theme.text, Color::Rgb(0x12, 0x34, 0x56));
+        assert_eq!(theme.border, Color::Rgb(0x5C, 0x5C, 0xFF));
+        assert_eq!(theme.accent, Color::Rgb(0xCD, 0x00, 0x00));
+        assert_eq!(theme.border_focused, Color::Rgb(0xCD, 0x00, 0x00));
+        assert_eq!(theme.tab_active_border, Color::Rgb(0xCD, 0x00, 0x00));
+        assert_eq!(theme.menu_border, Color::Rgb(0x5C, 0x5C, 0xFF));
+
+        let invalid = Config {
+            text_color: "neon".to_string(),
+            border_color: String::new(),
+            accent_color: "rgb(1,2,3)".to_string(),
+            ..Config::default()
+        };
+        let fallback = Theme::from_config(&invalid);
+        assert_eq!(fallback, DEFAULT_THEME);
     }
 }

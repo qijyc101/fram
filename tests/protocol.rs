@@ -29,9 +29,11 @@ fn sample_snapshot() -> Snapshot {
         min_pane_height: 6,
         sidebar_width: 30,
         show_paths: true,
-        active_border: "#00ffcc".to_string(),
-        inactive_border: "darkgray".to_string(),
+        text_color: "#00ffcc".to_string(),
+        border_color: "darkgray".to_string(),
+        accent_color: "#ff8800".to_string(),
         on_close: OnClose::Quit,
+        cursor_style: Default::default(),
     };
     let layout = fram::layout::compute_layout(&state, &config, 100, 30);
     let view = SessionView {
@@ -549,49 +551,56 @@ fn snapshot_carries_layout_geometry_on_the_wire() {
     let snapshot = ServerMsg::Snapshot(Box::new(sample_snapshot()));
     let value = serde_json::to_value(&snapshot).expect("json");
     let layout = &value["view"]["layout"];
-    // 100x30 screen: sidebar 30 (cols/2), tab bar 70x1, workspace 70x29.
+    // 100x30 screen: sidebar 30 (cols/2) x 29, tab bar 70x2, workspace 70x27 at y=2, hint bar 1 row.
     assert_eq!(layout["cols"], 100);
     assert_eq!(layout["rows"], 30);
     assert_eq!(
         layout["sidebar"],
-        serde_json::json!({"x":0,"y":0,"w":30,"h":30})
+        serde_json::json!({"x":0,"y":0,"w":30,"h":29})
     );
     assert_eq!(
         layout["tab_bar"],
-        serde_json::json!({"x":30,"y":0,"w":70,"h":1})
+        serde_json::json!({"x":30,"y":0,"w":70,"h":2})
     );
     assert_eq!(
         layout["workspace"],
-        serde_json::json!({"x":30,"y":1,"w":70,"h":29})
+        serde_json::json!({"x":30,"y":2,"w":70,"h":27})
+    );
+    assert_eq!(
+        layout["hint_bar"],
+        serde_json::json!({"x":0,"y":29,"w":100,"h":1})
     );
     assert_eq!(layout["sidebar_items"][0]["workspace"], 1);
+    // Sidebar items fill the full sidebar width; the sidebar has no frame.
     assert_eq!(
         layout["sidebar_items"][0]["rect"],
         serde_json::json!({"x":0,"y":0,"w":30,"h":2})
     );
     assert_eq!(layout["sidebar_items"][0]["show_path"], true);
-    // Untitled tab: 1 title cell + 3.
+    assert_eq!(layout["sidebar_toggle"], serde_json::Value::Null);
+    // Untitled tab in Russian ("Вкладка", 7 cells) -> min title slot 8 + 8 overhead = width 16.
     assert_eq!(layout["tab_items"][0]["tab"], 2);
     assert_eq!(
         layout["tab_items"][0]["rect"],
-        serde_json::json!({"x":30,"y":0,"w":4,"h":1})
+        serde_json::json!({"x":30,"y":0,"w":16,"h":2})
     );
     assert_eq!(
         layout["tab_items"][0]["close"],
-        serde_json::json!({"x":32,"y":0,"w":2,"h":1})
+        serde_json::json!({"x":41,"y":0,"w":3,"h":1})
     );
+    // The "+" button (3x2) follows the last tab immediately.
     assert_eq!(
         layout["add_tab_button"],
-        serde_json::json!({"x":97,"y":0,"w":3,"h":1})
+        serde_json::json!({"x":46,"y":0,"w":3,"h":2})
     );
     assert_eq!(layout["panes"][0]["pane"], 3);
     assert_eq!(
         layout["panes"][0]["outer"],
-        serde_json::json!({"x":30,"y":1,"w":70,"h":29})
+        serde_json::json!({"x":30,"y":2,"w":70,"h":27})
     );
     assert_eq!(
         layout["panes"][0]["content"],
-        serde_json::json!({"x":31,"y":2,"w":68,"h":27})
+        serde_json::json!({"x":31,"y":3,"w":68,"h":25})
     );
     assert_eq!(layout["panes"][0]["floating"], false);
     assert_eq!(layout["panes"][0]["z"], 0);
@@ -670,6 +679,7 @@ fn model_types_used_by_protocol_serialize_inside_state() {
     let state = PersistedState {
         schema_version: 1,
         next_id: 10,
+        sidebar_collapsed: false,
         workspaces: vec![Workspace {
             id: 1,
             name: "ws".to_string(),

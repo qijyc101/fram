@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::input::parse_chord;
 
 pub const DEFAULT_PREFIX: &str = "C-b";
-pub const DEFAULT_ACTIVE_BORDER: &str = "cyan";
-pub const DEFAULT_INACTIVE_BORDER: &str = "darkgray";
+pub const DEFAULT_TEXT_COLOR: &str = "white";
+pub const DEFAULT_BORDER_COLOR: &str = "gray";
+pub const DEFAULT_ACCENT_COLOR: &str = "cyan";
 
 pub const MIN_PANE_WIDTH_RANGE: (u16, u16) = (4, 200);
 pub const MIN_PANE_HEIGHT_RANGE: (u16, u16) = (2, 100);
@@ -41,6 +42,16 @@ impl Lang {
     }
 }
 
+/// Terminal cursor shape chosen in the settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorStyle {
+    #[default]
+    Block,
+    Underline,
+    Beam,
+}
+
 /// What happens to the server when the client closes or detaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -65,9 +76,12 @@ pub struct Config {
     pub min_pane_height: u16,
     pub sidebar_width: u16,
     pub show_paths: bool,
-    pub active_border: String,
-    pub inactive_border: String,
+    pub text_color: String,
+    pub border_color: String,
+    pub accent_color: String,
     pub on_close: OnClose,
+    #[serde(default)]
+    pub cursor_style: CursorStyle,
 }
 
 impl Default for Config {
@@ -80,9 +94,11 @@ impl Default for Config {
             min_pane_height: DEFAULT_MIN_PANE_HEIGHT,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             show_paths: true,
-            active_border: DEFAULT_ACTIVE_BORDER.to_string(),
-            inactive_border: DEFAULT_INACTIVE_BORDER.to_string(),
+            text_color: DEFAULT_TEXT_COLOR.to_string(),
+            border_color: DEFAULT_BORDER_COLOR.to_string(),
+            accent_color: DEFAULT_ACCENT_COLOR.to_string(),
             on_close: OnClose::Detach,
+            cursor_style: CursorStyle::Block,
         }
     }
 }
@@ -166,15 +182,21 @@ impl Config {
         }
 
         sanitize_color(
-            "active_border",
-            &mut self.active_border,
-            DEFAULT_ACTIVE_BORDER,
+            "text_color",
+            &mut self.text_color,
+            DEFAULT_TEXT_COLOR,
             &mut warnings,
         );
         sanitize_color(
-            "inactive_border",
-            &mut self.inactive_border,
-            DEFAULT_INACTIVE_BORDER,
+            "border_color",
+            &mut self.border_color,
+            DEFAULT_BORDER_COLOR,
+            &mut warnings,
+        );
+        sanitize_color(
+            "accent_color",
+            &mut self.accent_color,
+            DEFAULT_ACCENT_COLOR,
             &mut warnings,
         );
 
@@ -293,14 +315,20 @@ impl Config {
         );
         set_document_value(
             &mut document,
-            "active_border",
-            toml_edit::Value::from(self.active_border.as_str()),
+            "text_color",
+            toml_edit::Value::from(self.text_color.as_str()),
             &mut deferred_prefix,
         );
         set_document_value(
             &mut document,
-            "inactive_border",
-            toml_edit::Value::from(self.inactive_border.as_str()),
+            "border_color",
+            toml_edit::Value::from(self.border_color.as_str()),
+            &mut deferred_prefix,
+        );
+        set_document_value(
+            &mut document,
+            "accent_color",
+            toml_edit::Value::from(self.accent_color.as_str()),
             &mut deferred_prefix,
         );
         let on_close = match self.on_close {
@@ -311,6 +339,17 @@ impl Config {
             &mut document,
             "on_close",
             toml_edit::Value::from(on_close),
+            &mut deferred_prefix,
+        );
+        let cursor_style = match self.cursor_style {
+            CursorStyle::Block => "block",
+            CursorStyle::Underline => "underline",
+            CursorStyle::Beam => "beam",
+        };
+        set_document_value(
+            &mut document,
+            "cursor_style",
+            toml_edit::Value::from(cursor_style),
             &mut deferred_prefix,
         );
 
@@ -473,12 +512,18 @@ pub const CONFIG_TEMPLATE: &str = r##"# fram configuration
 # Show workspace paths in the sidebar.
 # show_paths = true
 
-# Border colors of the focused and unfocused panes (color name or "#RRGGBB").
-# active_border = "cyan"
-# inactive_border = "darkgray"
+# Base UI colors (color name or "#RRGGBB"). Every other token is derived from these three:
+# text (labels, hints), border (menus, dialogs, inactive tabs) and accent (focused pane,
+# active tab, key shortcuts, selection, errors).
+# text_color = "white"
+# border_color = "gray"
+# accent_color = "cyan"
 
 # What happens when the client closes: "detach" keeps the server running, "quit" stops it.
 # on_close = "detach"
+
+# Terminal cursor shape: "block", "underline" or "beam".
+# cursor_style = "block"
 "##;
 
 #[cfg(test)]
@@ -496,9 +541,11 @@ mod tests {
         assert_eq!(config.min_pane_height, 5);
         assert_eq!(config.sidebar_width, 24);
         assert!(config.show_paths);
-        assert_eq!(config.active_border, "cyan");
-        assert_eq!(config.inactive_border, "darkgray");
+        assert_eq!(config.text_color, "white");
+        assert_eq!(config.border_color, "gray");
+        assert_eq!(config.accent_color, "cyan");
         assert_eq!(config.on_close, OnClose::Detach);
+        assert_eq!(config.cursor_style, CursorStyle::Block);
         assert_eq!(Lang::En.as_str(), "en");
         assert_eq!(Lang::Ru.as_str(), "ru");
     }
@@ -528,7 +575,22 @@ mod tests {
         assert!(!config.show_paths);
         assert_eq!(config.on_close, OnClose::Quit);
         assert_eq!(config.min_pane_width, 20);
-        assert_eq!(config.active_border, "cyan");
+        assert_eq!(config.accent_color, "cyan");
+    }
+
+    #[test]
+    fn old_border_keys_are_ignored_gracefully() {
+        let config = Config::from_toml_str(
+            r#"
+            active_border = "red"
+            inactive_border = "blue"
+            accent_color = "green"
+            "#,
+        )
+        .expect("legacy keys are ignored");
+        assert_eq!(config.accent_color, "green");
+        assert_eq!(config.text_color, "white");
+        assert_eq!(config.border_color, "gray");
     }
 
     #[test]
@@ -562,17 +624,19 @@ mod tests {
     fn sanitize_resets_invalid_prefix_and_colors() {
         let mut config = Config {
             prefix: "not-a-chord-".to_string(),
-            active_border: "neon".to_string(),
-            inactive_border: String::new(),
+            text_color: "neon".to_string(),
+            border_color: String::new(),
+            accent_color: "rgb(1,2,3)".to_string(),
             ..Config::default()
         };
 
         let warnings = config.sanitize();
 
         assert_eq!(config.prefix, "C-b");
-        assert_eq!(config.active_border, "cyan");
-        assert_eq!(config.inactive_border, "darkgray");
-        assert_eq!(warnings.len(), 3);
+        assert_eq!(config.text_color, "white");
+        assert_eq!(config.border_color, "gray");
+        assert_eq!(config.accent_color, "cyan");
+        assert_eq!(warnings.len(), 4);
     }
 
     #[test]
@@ -659,9 +723,11 @@ mod tests {
             "min_pane_height",
             "sidebar_width",
             "show_paths",
-            "active_border",
-            "inactive_border",
+            "text_color",
+            "border_color",
+            "accent_color",
             "on_close",
+            "cursor_style",
         ];
 
         for key in keys {
@@ -687,9 +753,11 @@ mod tests {
             min_pane_height: 7,
             sidebar_width: 32,
             show_paths: false,
-            active_border: "#ff8800".to_string(),
-            inactive_border: "blue".to_string(),
+            text_color: "#ff8800".to_string(),
+            border_color: "blue".to_string(),
+            accent_color: "magenta".to_string(),
             on_close: OnClose::Quit,
+            cursor_style: CursorStyle::Beam,
         }
     }
 
@@ -702,9 +770,11 @@ mod tests {
         assert_eq!(document["min_pane_height"].as_integer(), Some(7));
         assert_eq!(document["sidebar_width"].as_integer(), Some(32));
         assert_eq!(document["show_paths"].as_bool(), Some(false));
-        assert_eq!(document["active_border"].as_str(), Some("#ff8800"));
-        assert_eq!(document["inactive_border"].as_str(), Some("blue"));
+        assert_eq!(document["text_color"].as_str(), Some("#ff8800"));
+        assert_eq!(document["border_color"].as_str(), Some("blue"));
+        assert_eq!(document["accent_color"].as_str(), Some("magenta"));
         assert_eq!(document["on_close"].as_str(), Some("quit"));
+        assert_eq!(document["cursor_style"].as_str(), Some("beam"));
         assert_eq!(Config::from_toml_str(text).expect("parses"), *config);
     }
 
@@ -721,7 +791,7 @@ mod tests {
         assert!(text.contains("# fram configuration"));
         assert!(text.contains("# Interface language: \"en\" or \"ru\""));
         assert!(text.contains("# Prefix key chord, for example"));
-        assert!(text.contains("# Border colors of the focused"));
+        assert!(text.contains("# Base UI colors"));
         assert!(text.contains("# What happens when the client closes"));
         assert_document_has_values(&text, &config);
         assert_eq!(Config::load(&path), (config, None));
@@ -819,8 +889,9 @@ language = \"en\" # language note
             min_pane_height: 500,
             sidebar_width: 2,
             prefix: "bogus-".to_string(),
-            active_border: "neon".to_string(),
-            inactive_border: String::new(),
+            text_color: "neon".to_string(),
+            border_color: String::new(),
+            accent_color: "bogus".to_string(),
             ..Config::default()
         };
         assert!(!config.sanitize().is_empty());
@@ -844,9 +915,11 @@ language = \"en\" # language note
             min_pane_height: 8,
             sidebar_width: 32,
             show_paths: false,
-            active_border: "#ff8800".to_string(),
-            inactive_border: "darkgray".to_string(),
+            text_color: "#ff8800".to_string(),
+            border_color: "darkgray".to_string(),
+            accent_color: "lightcyan".to_string(),
             on_close: OnClose::Quit,
+            cursor_style: CursorStyle::Underline,
         };
         let json = serde_json::to_string(&config).expect("serialize");
         let parsed: Config = serde_json::from_str(&json).expect("deserialize");

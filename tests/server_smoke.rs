@@ -113,6 +113,7 @@ struct Screen {
     rows: u16,
     lines: Vec<Vec<String>>,
     colors: Vec<Vec<(u32, u32)>>,
+    attrs: Vec<Vec<u8>>,
     display_offset: u32,
     modes: PaneModes,
 }
@@ -132,6 +133,9 @@ impl Screen {
                 self.colors = (0..delta.rows as usize)
                     .map(|row| line_colors(lines.get(row), cols))
                     .collect();
+                self.attrs = (0..delta.rows as usize)
+                    .map(|row| line_attrs(lines.get(row), cols))
+                    .collect();
             }
             DeltaBody::Partial { lines } => {
                 if self.cols != delta.cols || self.rows != delta.rows {
@@ -144,6 +148,9 @@ impl Screen {
                     if let Some(row) = self.colors.get_mut(update.row as usize) {
                         *row = line_colors(Some(&update.line), cols);
                     }
+                    if let Some(row) = self.attrs.get_mut(update.row as usize) {
+                        *row = line_attrs(Some(&update.line), cols);
+                    }
                 }
             }
         }
@@ -155,6 +162,20 @@ impl Screen {
             .get(row as usize)
             .and_then(|cells| cells.get(col as usize))
             .copied()
+    }
+
+    /// Attribute bits of a content-local cell.
+    fn cell_attrs(&self, col: u16, row: u16) -> Option<u8> {
+        self.attrs
+            .get(row as usize)
+            .and_then(|cells| cells.get(col as usize))
+            .copied()
+    }
+
+    /// Whether the cell has the reverse attribute (used for selection and inverse video).
+    fn cell_reversed(&self, col: u16, row: u16) -> bool {
+        self.cell_attrs(col, row)
+            .is_some_and(|attrs| attrs & ATTR_REVERSE != 0)
     }
 
     fn text(&self) -> String {
@@ -205,7 +226,15 @@ fn line_colors(line: Option<&LineView>, cols: usize) -> Vec<(u32, u32)> {
                 .collect()
         })
         .unwrap_or_default();
-    row.resize(cols, (0, 0));
+    row.resize(cols, (DEFAULT_COLOR, DEFAULT_COLOR));
+    row
+}
+
+fn line_attrs(line: Option<&LineView>, cols: usize) -> Vec<u8> {
+    let mut row: Vec<u8> = line
+        .map(|line| line.cells.iter().take(cols).map(|cell| cell.3).collect())
+        .unwrap_or_default();
+    row.resize(cols, 0);
     row
 }
 
@@ -355,22 +384,22 @@ fn m0_attach_io_resize_detach_reattach_status_kill() {
     assert_eq!(panes.len(), 1);
 
     // The pane inside the 1-cell application frame owns the terminal: 80x24 screen minus a
-    // 24-column sidebar, a 1-row tab bar and 1-cell borders on every side -> 54x21.
-    assert_eq!(view.layout.sidebar, Rect::new(0, 0, 24, 24));
-    assert_eq!(view.layout.tab_bar, Rect::new(24, 0, 56, 1));
-    assert_eq!(view.layout.workspace, Rect::new(24, 1, 56, 23));
+    // 24-column sidebar, a 2-row tab bar and 1-cell borders on every side -> 54x19.
+    assert_eq!(view.layout.sidebar, Rect::new(0, 0, 24, 23));
+    assert_eq!(view.layout.tab_bar, Rect::new(24, 0, 56, 2));
+    assert_eq!(view.layout.workspace, Rect::new(24, 2, 56, 21));
     let first_delta = &panes[0];
     let pane_id = first_delta.pane;
     assert_eq!(view.focused, Some(pane_id));
     assert_eq!(view.layout.panes.len(), 1);
     let layout_pane = &view.layout.panes[0];
     assert_eq!(layout_pane.pane, pane_id);
-    assert_eq!(layout_pane.outer, Rect::new(24, 1, 56, 23));
-    assert_eq!(layout_pane.content, Rect::new(25, 2, 54, 21));
-    assert_eq!((first_delta.cols, first_delta.rows), (54, 21));
+    assert_eq!(layout_pane.outer, Rect::new(24, 2, 56, 21));
+    assert_eq!(layout_pane.content, Rect::new(25, 3, 54, 19));
+    assert_eq!((first_delta.cols, first_delta.rows), (54, 19));
     match &first_delta.body {
         DeltaBody::Full { lines } => {
-            assert_eq!(lines.len(), 21);
+            assert_eq!(lines.len(), 19);
             assert!(lines.iter().all(|line| line.cells.len() == 54));
         }
         other => panic!("expected a full snapshot delta, got {other:?}"),
@@ -430,8 +459,8 @@ fn m0_attach_io_resize_detach_reattach_status_kill() {
         .find(|pane| pane.pane == pane_id)
         .expect("pane in resized layout")
         .content;
-    // 50x12: sidebar stays 24, tab bar 26x1, workspace 26x11, content 24x9.
-    assert_eq!(expected_resized, Rect::new(25, 2, 24, 9));
+    // 50x12: sidebar stays 24, tab bar 26x2, workspace 26x9, content 24x7.
+    assert_eq!(expected_resized, Rect::new(25, 3, 24, 7));
 
     let resize_deadline = Instant::now() + FRAME_TIMEOUT;
     let mut resized_view: Option<SessionView> = None;
@@ -466,8 +495,8 @@ fn m0_attach_io_resize_detach_reattach_status_kill() {
     let resized_view = resized_view.expect("server sent a view after resize");
     assert_eq!(resized_view.layout.cols, 50);
     assert_eq!(resized_view.layout.rows, 12);
-    assert_eq!(resized_view.layout.tab_bar, Rect::new(24, 0, 26, 1));
-    assert_eq!(resized_view.layout.workspace, Rect::new(24, 1, 26, 11));
+    assert_eq!(resized_view.layout.tab_bar, Rect::new(24, 0, 26, 2));
+    assert_eq!(resized_view.layout.workspace, Rect::new(24, 2, 26, 9));
     assert_eq!(resized_view.layout.panes[0].content, expected_resized);
 
     type_conn(&conn, "stty size\n");
@@ -475,8 +504,8 @@ fn m0_attach_io_resize_detach_reattach_status_kill() {
         &conn,
         &mut screen,
         FRAME_TIMEOUT,
-        |screen| screen.has_exact_row("9 24"),
-        "stty size output '9 24' (PTY resize to content area)",
+        |screen| screen.has_exact_row("7 24"),
+        "stty size output '7 24' (PTY resize to content area)",
     );
 
     // ---- 4) Detach and reattach: shell and history survive -----------------------------------
@@ -493,7 +522,7 @@ fn m0_attach_io_resize_detach_reattach_status_kill() {
     assert_eq!(snapshot_delta.pane, pane_id);
     assert_eq!(view.layout.panes.len(), 1);
     let content = view.layout.panes[0].content;
-    assert_eq!(content, Rect::new(25, 2, 24, 9));
+    assert_eq!(content, Rect::new(25, 3, 24, 7));
     assert_eq!(
         (snapshot_delta.cols, snapshot_delta.rows),
         (content.w, content.h)
@@ -872,19 +901,21 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
     let mut client = TestClient::attach(&paths, 100, 30);
     assert_eq!(client.view.config.sidebar_width, 20);
     let layout = &client.view.layout;
-    assert_eq!(layout.sidebar, Rect::new(0, 0, 20, 30));
-    assert_eq!(layout.tab_bar, Rect::new(20, 0, 80, 1));
-    assert_eq!(layout.workspace, Rect::new(20, 1, 80, 29));
+    assert_eq!(layout.sidebar, Rect::new(0, 0, 20, 29));
+    assert_eq!(layout.tab_bar, Rect::new(20, 0, 80, 2));
+    assert_eq!(layout.workspace, Rect::new(20, 2, 80, 27));
     assert_eq!(layout.sidebar_items.len(), 1);
     assert_eq!(layout.sidebar_items[0].rect, Rect::new(0, 0, 20, 2));
     assert!(layout.sidebar_items[0].show_path);
+    assert_eq!(layout.sidebar_toggle, None);
     assert_eq!(layout.tab_items.len(), 1);
-    assert_eq!(layout.tab_items[0].rect, Rect::new(20, 0, 4, 1));
-    assert_eq!(layout.tab_items[0].close, Rect::new(22, 0, 2, 1));
-    assert_eq!(layout.add_tab_button, Some(Rect::new(97, 0, 3, 1)));
+    assert_eq!(layout.tab_items[0].rect, Rect::new(20, 0, 16, 2));
+    assert_eq!(layout.tab_items[0].close, Rect::new(31, 0, 3, 1));
+    // The "+" button follows the tab immediately.
+    assert_eq!(layout.add_tab_button, Some(Rect::new(36, 0, 3, 2)));
     assert_eq!(layout.panes.len(), 1);
-    assert_eq!(layout.panes[0].outer, Rect::new(20, 1, 80, 29));
-    assert_eq!(layout.panes[0].content, Rect::new(21, 2, 78, 27));
+    assert_eq!(layout.panes[0].outer, Rect::new(20, 2, 80, 27));
+    assert_eq!(layout.panes[0].content, Rect::new(21, 3, 78, 25));
     assert!(layout.dividers.is_empty());
 
     let ws0 = client.view.state.workspaces[0].id;
@@ -892,8 +923,8 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
     let pane0 = layout.panes[0].pane;
     assert_eq!(client.view.focused, Some(pane0));
     let screen0 = client.screens.get(&pane0).expect("initial screen");
-    assert_eq!((screen0.cols, screen0.rows), (78, 27));
-    assert_eq!(screen0.lines.len(), 27);
+    assert_eq!((screen0.cols, screen0.rows), (78, 25));
+    assert_eq!(screen0.lines.len(), 25);
     assert!(screen0.lines.iter().all(|row| row.len() == 78));
 
     client.type_text("echo m1_ready\n");
@@ -921,16 +952,16 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
         }
     }
     let layout = &client.view.layout;
-    assert_eq!(layout.panes[0].outer, Rect::new(20, 1, 40, 29));
-    assert_eq!(layout.panes[0].content, Rect::new(21, 2, 38, 27));
-    assert_eq!(layout.panes[1].outer, Rect::new(60, 1, 40, 29));
-    assert_eq!(layout.panes[1].content, Rect::new(61, 2, 38, 27));
+    assert_eq!(layout.panes[0].outer, Rect::new(20, 2, 40, 27));
+    assert_eq!(layout.panes[0].content, Rect::new(21, 3, 38, 25));
+    assert_eq!(layout.panes[1].outer, Rect::new(60, 2, 40, 27));
+    assert_eq!(layout.panes[1].content, Rect::new(61, 3, 38, 25));
     assert_eq!(layout.dividers.len(), 1);
     assert_eq!(layout.dividers[0].path, SplitPath(vec![]));
     assert_eq!(layout.dividers[0].axis, Axis::Horizontal);
-    assert_eq!(layout.dividers[0].band, Rect::new(59, 1, 2, 29));
+    assert_eq!(layout.dividers[0].band, Rect::new(59, 2, 2, 27));
 
-    client.wait_screen_geometry(new_pane, 38, 27);
+    client.wait_screen_geometry(new_pane, 38, 25);
     client.type_text("echo split_ok\n");
     client.wait_screen_row(new_pane, "split_ok");
 
@@ -980,13 +1011,13 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
             && view.focused == Some(pane0)
     });
     let layout = &client.view.layout;
-    assert_eq!(layout.panes[0].outer, Rect::new(20, 1, 56, 29));
-    assert_eq!(layout.panes[0].content, Rect::new(21, 2, 54, 27));
-    assert_eq!(layout.panes[1].outer, Rect::new(76, 1, 24, 29));
-    assert_eq!(layout.panes[1].content, Rect::new(77, 2, 22, 27));
-    assert_eq!(layout.dividers[0].band, Rect::new(75, 1, 2, 29));
-    client.wait_screen_geometry(pane0, 54, 27);
-    client.wait_screen_geometry(new_pane, 22, 27);
+    assert_eq!(layout.panes[0].outer, Rect::new(20, 2, 56, 27));
+    assert_eq!(layout.panes[0].content, Rect::new(21, 3, 54, 25));
+    assert_eq!(layout.panes[1].outer, Rect::new(76, 2, 24, 27));
+    assert_eq!(layout.panes[1].content, Rect::new(77, 3, 22, 25));
+    assert_eq!(layout.dividers[0].band, Rect::new(75, 2, 2, 27));
+    client.wait_screen_geometry(pane0, 54, 25);
+    client.wait_screen_geometry(new_pane, 22, 25);
     // Clicking the divider focused the pane under the pointer (the left pane); focus the
     // right pane again before typing into it.
     client.command(Command::FocusPane {
@@ -996,7 +1027,7 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
         view.focused == Some(new_pane)
     });
     client.type_text("stty size\n");
-    client.wait_screen_row(new_pane, "27 22");
+    client.wait_screen_row(new_pane, "25 22");
 
     // ---- 3) Tabs: new tab, rename, selection, focus, close -----------------------------------
     client.command(Command::NewTab {
@@ -1027,9 +1058,9 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
     assert_eq!(client.view.layout.panes.len(), 1);
     assert_eq!(
         client.view.layout.panes[0].content,
-        Rect::new(21, 2, 78, 27)
+        Rect::new(21, 3, 78, 25)
     );
-    client.wait_screen_geometry(tab1_pane, 78, 27);
+    client.wait_screen_geometry(tab1_pane, 78, 25);
     client.type_text("echo tab_one_ok\n");
     client.wait_screen_row(tab1_pane, "tab_one_ok");
 
@@ -1042,11 +1073,11 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
             .active_tab()
             .is_some_and(|tab| tab.title.as_deref() == Some("logs"))
             && view.layout.tab_items.len() == 2
-            && view.layout.tab_items[1].rect == Rect::new(24, 0, 7, 1)
+            && view.layout.tab_items[1].rect == Rect::new(36, 0, 16, 2)
     });
     assert_eq!(
         client.view.layout.tab_items[1].close,
-        Rect::new(29, 0, 2, 1)
+        Rect::new(47, 0, 3, 1)
     );
     // Clearing the title with whitespace restores the untitled width.
     client.command(Command::RenameTab {
@@ -1057,7 +1088,7 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
         view.state
             .active_tab()
             .is_some_and(|tab| tab.title.is_none())
-            && view.layout.tab_items[1].rect == Rect::new(24, 0, 4, 1)
+            && view.layout.tab_items[1].rect == Rect::new(36, 0, 16, 2)
     });
 
     // Clicking the active tab clears the focus from its pane.
@@ -1090,8 +1121,8 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
         view.state.active_tab().is_some_and(|tab| tab.id == tab0) && view.focused.is_none()
     });
     assert_eq!(client.view.layout.panes.len(), 2);
-    assert_eq!(client.view.layout.panes[0].outer, Rect::new(20, 1, 56, 29));
-    assert_eq!(client.view.layout.panes[1].outer, Rect::new(76, 1, 24, 29));
+    assert_eq!(client.view.layout.panes[0].outer, Rect::new(20, 2, 56, 27));
+    assert_eq!(client.view.layout.panes[1].outer, Rect::new(76, 2, 24, 27));
 
     // Keys without focus are dropped without error; selecting another tab keeps focus clear.
     client.input(InputEvent::Key(KeyChord {
@@ -1151,24 +1182,31 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
     });
     assert_eq!(client.view.layout.tab_items.len(), 1);
 
-    // Closing the last tab creates a fresh replacement tab.
+    // Closing the last tab is rejected with a localized error toast; state and shell stay live.
+    let ws_before = client.view.state.active_workspace().cloned();
     client.command(Command::CloseTab { tab: tab1 });
-    client.wait_view(
-        FRAME_TIMEOUT,
-        "close last tab creates replacement",
-        |view| {
-            view.state.active_workspace().is_some_and(|ws| {
-                ws.tabs.len() == 1 && ws.tabs[0].id != tab1 && ws.tabs[0].panes.len() == 1
-            }) && view.focused.is_some()
-        },
+    let toast = client.wait_toast(FRAME_TIMEOUT, "close last tab rejected", |toast| {
+        toast.level == ToastLevel::Error && toast.message == i18n::t(Lang::En, "error.last_tab")
+    });
+    assert_eq!(toast.message, i18n::t(Lang::En, "error.last_tab"));
+    assert_eq!(client.view.state.active_workspace(), ws_before.as_ref());
+    assert_eq!(
+        client.view.focused, None,
+        "focus was cleared by the tab click"
     );
-    let replacement_pane = client.view.focused.expect("replacement pane");
+    let replacement_pane = tab1_pane;
+    client.command(Command::FocusPane {
+        pane: Some(replacement_pane),
+    });
+    client.wait_view(FRAME_TIMEOUT, "refocus surviving pane", |view| {
+        view.focused == Some(replacement_pane)
+    });
     assert_eq!(client.view.layout.panes.len(), 1);
     assert_eq!(
         client.view.layout.panes[0].content,
-        Rect::new(21, 2, 78, 27)
+        Rect::new(21, 3, 78, 25)
     );
-    client.wait_screen_geometry(replacement_pane, 78, 27);
+    client.wait_screen_geometry(replacement_pane, 78, 25);
     client.type_text("echo replacement_ok\n");
     client.wait_screen_row(replacement_pane, "replacement_ok");
 
@@ -1196,17 +1234,17 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
         }
     }
     let layout = &client.view.layout;
-    assert_eq!(layout.panes[0].outer, Rect::new(20, 1, 80, 14));
-    assert_eq!(layout.panes[0].content, Rect::new(21, 2, 78, 12));
-    assert_eq!(layout.panes[1].outer, Rect::new(20, 15, 80, 15));
-    assert_eq!(layout.panes[1].content, Rect::new(21, 16, 78, 13));
+    assert_eq!(layout.panes[0].outer, Rect::new(20, 2, 80, 13));
+    assert_eq!(layout.panes[0].content, Rect::new(21, 3, 78, 11));
+    assert_eq!(layout.panes[1].outer, Rect::new(20, 15, 80, 14));
+    assert_eq!(layout.panes[1].content, Rect::new(21, 16, 78, 12));
     assert_eq!(layout.dividers.len(), 1);
     assert_eq!(layout.dividers[0].path, SplitPath(vec![]));
     assert_eq!(layout.dividers[0].axis, Axis::Vertical);
     assert_eq!(layout.dividers[0].band, Rect::new(20, 14, 80, 2));
     let top_layout = layout.panes[0].clone();
     let bottom_layout = layout.panes[1].clone();
-    client.wait_screen_geometry(second_pane, 78, 13);
+    client.wait_screen_geometry(second_pane, 78, 12);
 
     // Clicking the lower pane's title row (covered by the vertical divider band) focuses the
     // lower pane while the divider drag path stays available.
@@ -1272,24 +1310,21 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
         view.focused == Some(replacement_pane)
     });
 
-    // Closing the only pane of the last tab creates a replacement tab and pane.
+    // Closing the only pane of the last tab is rejected; the shell stays alive.
     client.command(Command::ClosePane {
         pane: replacement_pane,
     });
-    client.wait_view(
-        FRAME_TIMEOUT,
-        "close last pane creates replacement tab",
-        |view| {
-            view.state.active_workspace().is_some_and(|ws| {
-                ws.tabs.len() == 1
-                    && ws.tabs[0].panes.len() == 1
-                    && !ws.tabs[0].panes.contains_key(&replacement_pane)
-            }) && view.focused.is_some()
-        },
-    );
-    let live_pane = client.view.focused.expect("live pane in workspace 0");
+    let toast = client.wait_toast(FRAME_TIMEOUT, "close last pane rejected", |toast| {
+        toast.level == ToastLevel::Error && toast.message == i18n::t(Lang::En, "error.last_pane")
+    });
+    assert_eq!(toast.message, i18n::t(Lang::En, "error.last_pane"));
+    assert_eq!(client.view.focused, Some(replacement_pane));
     assert_eq!(client.view.layout.panes.len(), 1);
-    assert_eq!(client.view.layout.panes[0].pane, live_pane);
+    assert_eq!(client.view.layout.panes[0].pane, replacement_pane);
+    let live_pane = replacement_pane;
+    // The shell was not killed: typing still produces output.
+    client.type_text("echo still_alive_ok\n");
+    client.wait_screen_row(live_pane, "still_alive_ok");
 
     // ---- 5) Workspaces: validation, add, rename, sidebar mouse, remove ----------------------
     let missing = base.join("missing-dir");
@@ -1351,7 +1386,7 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
     assert_eq!(client.view.layout.panes.len(), 1);
     assert_eq!(
         client.view.layout.panes[0].content,
-        Rect::new(21, 2, 78, 27)
+        Rect::new(21, 3, 78, 25)
     );
     assert_eq!(
         client
@@ -1362,7 +1397,7 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
             .map(|pane| pane.cwd.clone()),
         Some(dir_a.clone())
     );
-    client.wait_screen_geometry(alpha_pane, 78, 27);
+    client.wait_screen_geometry(alpha_pane, 78, 25);
     client.type_text("echo alpha_ok\n");
     client.wait_screen_row(alpha_pane, "alpha_ok");
 
@@ -1416,7 +1451,7 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
         client.view.layout.sidebar_items[2].rect,
         Rect::new(0, 4, 20, 2)
     );
-    client.wait_screen_geometry(beta_pane, 78, 27);
+    client.wait_screen_geometry(beta_pane, 78, 25);
     client.type_text("echo beta_ok\n");
     client.wait_screen_row(beta_pane, "beta_ok");
     assert_eq!(client.view.state.workspaces.len(), 3);
@@ -1453,17 +1488,53 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
     assert!(proj_b_status.panes[0].pid.is_some());
     drop(status_conn);
 
-    // Sidebar mouse clicks switch workspaces and clear focus.
-    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 1, 0);
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 1, 0);
+    // Sidebar mouse clicks switch workspaces and clear focus (items live inside the border).
+    let ws0_item = client
+        .view
+        .layout
+        .sidebar_items
+        .iter()
+        .find(|item| item.workspace == ws0)
+        .expect("ws0 sidebar item")
+        .rect;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        ws0_item.x + 1,
+        ws0_item.y,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        ws0_item.x + 1,
+        ws0_item.y,
+    );
     client.wait_view(FRAME_TIMEOUT, "sidebar click selects ws0", |view| {
         view.state.active_workspace == Some(ws0) && view.focused.is_none()
     });
     assert_eq!(client.view.layout.panes.len(), 1);
     assert_eq!(client.view.layout.panes[0].pane, live_pane);
 
-    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 1, 2);
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 1, 2);
+    let alpha_item = client
+        .view
+        .layout
+        .sidebar_items
+        .iter()
+        .find(|item| item.workspace == alpha_ws)
+        .expect("alpha sidebar item")
+        .rect;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        alpha_item.x + 1,
+        alpha_item.y,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        alpha_item.x + 1,
+        alpha_item.y,
+    );
     client.wait_view(FRAME_TIMEOUT, "sidebar click selects alpha", |view| {
         view.state.active_workspace == Some(alpha_ws) && view.focused.is_none()
     });
@@ -1567,60 +1638,166 @@ fn floating_layouts(view: &SessionView) -> Vec<(PaneId, Rect, u32)> {
 }
 
 #[test]
-fn m3_closing_the_only_floating_pane_replaces_the_tab() {
+fn m3_last_tab_and_last_tiled_pane_guards() {
     let server = TestServer::start_with_config("sidebar_width = 20\n");
     let paths = server.paths.clone();
     let mut client = TestClient::attach(&paths, 100, 30);
     let pane0 = client.view.focused.expect("initial pane");
+    let tab_id = client.view.state.active_tab().expect("tab").id;
+    let pid0 = status_pane(&paths, pane0).pid.expect("pane pid");
+
+    // 1) The last tiled pane cannot be made floating.
     client.command(Command::MakeFloating {
         pane: pane0,
         at: None,
     });
-    client.wait_view(FRAME_TIMEOUT, "make pane0 floating", |view| {
+    let toast = client.wait_toast(FRAME_TIMEOUT, "make last pane floating rejected", |toast| {
+        toast.level == ToastLevel::Error && toast.message == i18n::t(Lang::En, "error.last_pane")
+    });
+    assert_eq!(toast.message, i18n::t(Lang::En, "error.last_pane"));
+    assert_eq!(client.view.layout.panes.len(), 1);
+    assert!(!client.view.layout.panes[0].floating);
+    assert_eq!(client.view.layout.panes[0].pane, pane0);
+    {
+        let tab = client.view.state.active_tab().expect("tab");
+        assert_eq!(tab.root, SplitNode::leaf(pane0));
+        assert!(tab.floating.is_empty());
+    }
+    assert_eq!(client.view.focused, Some(pane0));
+    assert_eq!(status_pane(&paths, pane0).pid, Some(pid0));
+
+    // 2) Dragging the title of the last tiled pane does not detach it.
+    let outer = client.view.layout.panes[0].outer;
+    let title_col = outer.x + 5;
+    let title_row = outer.y;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        title_col,
+        title_row,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        title_col + 6,
+        title_row + 4,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        title_col + 6,
+        title_row + 4,
+    );
+    client.drain(Duration::from_millis(100));
+    {
+        let tab = client.view.state.active_tab().expect("tab");
+        assert!(tab.floating.is_empty(), "last tiled pane must not detach");
+        assert_eq!(tab.root, SplitNode::leaf(pane0));
+    }
+    assert!(client.view.layout.panes.iter().all(|pane| !pane.floating));
+
+    // 3) The last tiled pane cannot be closed; the process and state stay intact.
+    client.command(Command::ClosePane { pane: pane0 });
+    let toast = client.wait_toast(FRAME_TIMEOUT, "close last pane rejected", |toast| {
+        toast.level == ToastLevel::Error && toast.message == i18n::t(Lang::En, "error.last_pane")
+    });
+    assert_eq!(toast.message, i18n::t(Lang::En, "error.last_pane"));
+    assert_eq!(client.view.state.active_tab().expect("tab").id, tab_id);
+    let status = status_pane(&paths, pane0);
+    assert_eq!(status.pid, Some(pid0));
+    assert!(!status.exited);
+    client.type_text("echo guard_alive\n");
+    client.wait_screen_row(pane0, "guard_alive");
+
+    // 4) The last tab cannot be closed.
+    client.command(Command::CloseTab { tab: tab_id });
+    let toast = client.wait_toast(FRAME_TIMEOUT, "close last tab rejected", |toast| {
+        toast.level == ToastLevel::Error && toast.message == i18n::t(Lang::En, "error.last_tab")
+    });
+    assert_eq!(toast.message, i18n::t(Lang::En, "error.last_tab"));
+    assert_eq!(
+        client.view.state.active_workspace().expect("ws").tabs.len(),
+        1
+    );
+    assert_eq!(client.view.state.active_tab().expect("tab").id, tab_id);
+
+    // 5) With a second tiled pane, closing it works; then floating the first pane leaves the
+    //    second as the only tiled pane, which cannot be closed or floated, while the floating
+    //    pane can be closed.
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split for guard release", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    let second = client.view.focused.expect("second tiled pane");
+    client.command(Command::ClosePane { pane: second });
+    client.wait_view(FRAME_TIMEOUT, "close non-last pane works", |view| {
+        view.layout.panes.len() == 1 && view.layout.panes[0].pane == pane0
+    });
+
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split again", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    let tiled = client.view.focused.expect("remaining tiled pane");
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "float pane0 with second tiled", |view| {
         view.focused == Some(pane0)
             && view
                 .state
                 .active_tab()
-                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::Empty)
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(tiled))
     });
-    let tab_id = client.view.state.active_tab().expect("tab").id;
-
-    client.command(Command::ClosePane { pane: pane0 });
-    client.wait_view(
+    client.command(Command::ClosePane { pane: tiled });
+    let toast = client.wait_toast(
         FRAME_TIMEOUT,
-        "closing the only floating pane replaces the tab",
-        |view| {
-            view.state.active_tab().is_some_and(|tab| {
-                tab.id != tab_id
-                    && tab.floating.is_empty()
-                    && tab.root != SplitNode::Empty
-                    && tab.panes.len() == 1
-                    && tab.active_pane.is_some()
-            }) && view.layout.panes.len() == 1
-                && !view.layout.panes[0].floating
-                && view.focused.is_some_and(|pane| pane != pane0)
+        "last tiled with floating rejected",
+        |toast| {
+            toast.level == ToastLevel::Error
+                && toast.message == i18n::t(Lang::En, "error.last_pane")
         },
     );
-    let restored_tab = client.view.state.active_tab().expect("replacement tab");
-    let replacement = restored_tab.active_pane.expect("replacement pane");
-    assert_eq!(restored_tab.root, SplitNode::leaf(replacement));
-    let status = read_status(&paths);
-    assert!(
-        status
-            .workspaces
-            .iter()
-            .flat_map(|ws| ws.panes.iter())
-            .all(|pane| pane.id != pane0),
-        "closed floating pane disappears from status"
+    assert_eq!(toast.message, i18n::t(Lang::En, "error.last_pane"));
+    assert_eq!(
+        client.view.state.active_tab().expect("tab").root,
+        SplitNode::leaf(tiled)
     );
-    assert!(
-        status
-            .workspaces
-            .iter()
-            .flat_map(|ws| ws.panes.iter())
-            .any(|pane| pane.id == replacement && pane.pid.is_some()),
-        "replacement pane spawned a shell"
-    );
+    client.command(Command::ClosePane { pane: pane0 });
+    client.wait_view(FRAME_TIMEOUT, "close floating pane allowed", |view| {
+        view.state
+            .active_tab()
+            .is_some_and(|tab| tab.floating.is_empty() && tab.root == SplitNode::leaf(tiled))
+            && view.layout.panes.len() == 1
+            && !view.layout.panes[0].floating
+    });
+
+    // Closing a non-last tab works.
+    client.command(Command::NewTab {
+        workspace: None,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "second tab for close", |view| {
+        view.state
+            .active_workspace()
+            .is_some_and(|ws| ws.tabs.len() == 2)
+    });
+    let open_tab = client.view.state.active_tab().expect("new tab").id;
+    client.command(Command::CloseTab { tab: open_tab });
+    client.wait_view(FRAME_TIMEOUT, "close non-last tab works", |view| {
+        view.state
+            .active_workspace()
+            .is_some_and(|ws| ws.tabs.len() == 1)
+    });
 }
 
 #[test]
@@ -1632,10 +1809,21 @@ fn m3_floating_creation_make_tile_back_and_new_floating() {
 
     let mut client = TestClient::attach(&paths, 100, 30);
     let pane0 = client.view.focused.expect("initial pane");
-    client.wait_screen_geometry(pane0, 78, 27);
+    client.wait_screen_geometry(pane0, 78, 25);
     client.type_text("echo before_float\n");
     client.wait_screen_row(pane0, "before_float");
     let pid_before = status_pane(&paths, pane0).pid.expect("initial pane pid");
+
+    // A second tiled pane is required before pane0 can be floated.
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split before floating", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    let anchor = client.view.focused.expect("second tiled pane");
 
     // ---- MakeFloating: removes from the tree, keeps pane id, process and content ----------
     client.command(Command::MakeFloating {
@@ -1644,26 +1832,31 @@ fn m3_floating_creation_make_tile_back_and_new_floating() {
     });
     client.wait_view(FRAME_TIMEOUT, "make pane0 floating", |view| {
         view.focused == Some(pane0)
-            && view.layout.panes.len() == 1
-            && view.layout.panes[0].floating
+            && view.layout.panes.len() == 2
             && view
                 .state
                 .active_tab()
-                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::Empty)
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
     });
-    let floating_layout = client.view.layout.panes[0].clone();
+    let floating_layout = client
+        .view
+        .layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == pane0 && pane.floating)
+        .expect("floating layout")
+        .clone();
     assert_eq!(floating_layout.pane, pane0);
-    // Workspace is (20,1,80,29); default floating size is 70% -> 56x20.
-    assert_eq!(floating_layout.outer, Rect::new(20, 1, 56, 20));
-    assert_eq!(floating_layout.content, Rect::new(21, 2, 54, 18));
+    // Workspace is (20,2,80,27); default floating size is 70% -> 56x18.
+    assert_eq!(floating_layout.outer, Rect::new(20, 2, 56, 18));
+    assert_eq!(floating_layout.content, Rect::new(21, 3, 54, 16));
     assert_eq!(floating_layout.z, 1);
     let buttons = floating_layout.buttons.clone().expect("floating buttons");
-    assert_eq!(buttons.close, Rect::new(72, 1, 3, 1));
-    assert_eq!(buttons.tile, Rect::new(69, 1, 3, 1));
+    assert_eq!(buttons.close, Rect::new(72, 2, 3, 1));
     let entry = floating_entry(&client.view, pane0).expect("floating entry");
     assert_eq!(
         (entry.x, entry.y, entry.w, entry.h, entry.z),
-        (0, 0, 56, 20, 1)
+        (0, 0, 56, 18, 1)
     );
     let tab = client.view.state.active_tab().expect("tab");
     assert_eq!(tab.active_pane, Some(pane0));
@@ -1672,47 +1865,45 @@ fn m3_floating_creation_make_tile_back_and_new_floating() {
     let status = status_pane(&paths, pane0);
     assert!(status.floating);
     assert_eq!(status.pid, Some(pid_before));
-    client.wait_screen_geometry(pane0, 54, 18);
+    client.wait_screen_geometry(pane0, 54, 16);
     client.wait_screen_text(pane0, "before_float");
 
-    // ---- TileBack with an empty root turns the floating pane back into the only leaf -----
+    // ---- TileBack beside the remaining tiled pane splits the tree again -------------------
     client.command(Command::TileBack {
         pane: pane0,
         zone: None,
     });
     client.wait_view(FRAME_TIMEOUT, "tile pane0 back", |view| {
         view.focused == Some(pane0)
-            && view.layout.panes.len() == 1
-            && !view.layout.panes[0].floating
-            && view
-                .state
-                .active_tab()
-                .is_some_and(|tab| tab.floating.is_empty() && tab.root == SplitNode::leaf(pane0))
+            && view.layout.panes.len() == 2
+            && view.layout.panes.iter().all(|pane| !pane.floating)
+            && view.state.active_tab().is_some_and(|tab| {
+                tab.floating.is_empty()
+                    && tab.root
+                        == SplitNode::Split {
+                            axis: Axis::Horizontal,
+                            ratio: 500,
+                            first: Box::new(SplitNode::leaf(anchor)),
+                            second: Box::new(SplitNode::leaf(pane0)),
+                        }
+            })
     });
-    assert_eq!(client.view.layout.panes[0].outer, Rect::new(20, 1, 80, 29));
-    assert_eq!(
-        client.view.layout.panes[0].content,
-        Rect::new(21, 2, 78, 27)
-    );
+    let right = client
+        .view
+        .layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == pane0)
+        .expect("tiled pane0")
+        .clone();
+    assert_eq!(right.outer, Rect::new(60, 2, 40, 27));
+    assert_eq!(right.content, Rect::new(61, 3, 38, 25));
     assert_eq!(status_pane(&paths, pane0).pid, Some(pid_before));
     assert!(!status_pane(&paths, pane0).floating);
-    client.wait_screen_geometry(pane0, 78, 27);
+    client.wait_screen_geometry(pane0, 38, 25);
     client.wait_screen_text(pane0, "before_float");
 
-    // ---- Split one tiled pane, then create floating panes with NewFloating ----------------
-    client.command(Command::SplitPane {
-        pane: Some(pane0),
-        axis: Axis::Horizontal,
-        cwd: None,
-    });
-    client.wait_view(FRAME_TIMEOUT, "split before floating", |view| {
-        view.layout.panes.len() == 2
-            && view.focused.is_some_and(|pane| pane != pane0)
-            && view.layout.dividers.len() == 1
-    });
-    let pane1 = client.view.focused.expect("split pane");
-
-    // NewFloating at a click position (workspace-relative (14,5)), with an explicit cwd.
+    // ---- NewFloating at a click position (workspace-relative (14,4)), with an explicit cwd
     client.command(Command::NewFloating {
         workspace: None,
         at: Some(Pos { x: 34, y: 6 }),
@@ -1744,12 +1935,12 @@ fn m3_floating_creation_make_tile_back_and_new_floating() {
         .find(|pane| pane.pane == pane2 && pane.floating)
         .expect("new floating layout")
         .clone();
-    assert_eq!(layout2.outer, Rect::new(34, 6, 56, 20));
-    assert_eq!(layout2.content, Rect::new(35, 7, 54, 18));
+    assert_eq!(layout2.outer, Rect::new(34, 6, 56, 18));
+    assert_eq!(layout2.content, Rect::new(35, 7, 54, 16));
     let entry2 = floating_entry(&client.view, pane2).expect("floating entry");
     assert_eq!(
         (entry2.x, entry2.y, entry2.w, entry2.h, entry2.z),
-        (14, 5, 56, 20, 1)
+        (14, 4, 56, 18, 1)
     );
     let tab = client.view.state.active_tab().expect("tab");
     assert_eq!(tab.active_pane, Some(pane2));
@@ -1758,7 +1949,7 @@ fn m3_floating_creation_make_tile_back_and_new_floating() {
     assert!(status2.floating);
     assert!(status2.pid.is_some(), "new floating pane spawned a shell");
     assert_eq!(Path::new(&status2.cwd), alt_dir.as_path());
-    client.wait_screen_geometry(pane2, 54, 18);
+    client.wait_screen_geometry(pane2, 54, 16);
     client.type_text("echo floating_shell_ok\n");
     client.wait_screen_row(pane2, "floating_shell_ok");
 
@@ -1785,52 +1976,46 @@ fn m3_floating_creation_make_tile_back_and_new_floating() {
     let entry3 = floating_entry(&client.view, pane3).expect("floating entry");
     assert_eq!(
         (entry3.x, entry3.y, entry3.w, entry3.h, entry3.z),
-        (2, 2, 56, 20, 2)
+        (2, 2, 56, 18, 2)
     );
     assert_eq!(
         floating_layouts(&client.view),
         vec![
-            (pane2, Rect::new(34, 6, 56, 20), 1),
-            (pane3, Rect::new(22, 3, 56, 20), 2),
+            (pane2, Rect::new(34, 6, 56, 18), 1),
+            (pane3, Rect::new(22, 4, 56, 18), 2),
         ],
         "floating panes come after tiled panes in ascending z order"
     );
     assert_eq!(client.view.layout.panes.len(), 4);
-    client.wait_screen_geometry(pane3, 54, 18);
+    client.wait_screen_geometry(pane3, 54, 16);
 
     // ---- MakeFloating a tiled pane next to existing floating panes goes on top -----------
+    // Two tiled panes remain (anchor and pane0) before floating one, so pane0 can be floated.
     client.command(Command::MakeFloating {
-        pane: pane1,
+        pane: pane0,
         at: None,
     });
-    client.wait_view(FRAME_TIMEOUT, "make pane1 floating", |view| {
-        view.focused == Some(pane1)
+    client.wait_view(FRAME_TIMEOUT, "make pane0 floating again", |view| {
+        view.focused == Some(pane0)
             && view
                 .state
                 .active_tab()
-                .is_some_and(|tab| tab.floating.len() == 3)
-            && view
-                .layout
-                .panes
-                .iter()
-                .filter(|pane| pane.floating)
-                .count()
-                == 3
+                .is_some_and(|tab| tab.floating.len() == 3 && tab.root == SplitNode::leaf(anchor))
     });
-    let entry1 = floating_entry(&client.view, pane1).expect("pane1 floating entry");
+    let entry0 = floating_entry(&client.view, pane0).expect("pane0 floating entry");
     assert_eq!(
-        (entry1.x, entry1.y, entry1.w, entry1.h, entry1.z),
-        (4, 4, 56, 20, 3)
+        (entry0.x, entry0.y, entry0.w, entry0.h, entry0.z),
+        (4, 4, 56, 18, 3)
     );
     assert_eq!(
         floating_layouts(&client.view),
         vec![
-            (pane2, Rect::new(34, 6, 56, 20), 1),
-            (pane3, Rect::new(22, 3, 56, 20), 2),
-            (pane1, Rect::new(24, 5, 56, 20), 3),
+            (pane2, Rect::new(34, 6, 56, 18), 1),
+            (pane3, Rect::new(22, 4, 56, 18), 2),
+            (pane0, Rect::new(24, 6, 56, 18), 3),
         ]
     );
-    // Only pane0 remains tiled; the collapsed split gives it the whole workspace.
+    // Only the anchor remains tiled; it fills the whole workspace.
     let tiled: Vec<&fram::layout::PaneLayout> = client
         .view
         .layout
@@ -1839,8 +2024,22 @@ fn m3_floating_creation_make_tile_back_and_new_floating() {
         .filter(|pane| !pane.floating)
         .collect();
     assert_eq!(tiled.len(), 1);
-    assert_eq!(tiled[0].pane, pane0);
-    assert_eq!(tiled[0].outer, Rect::new(20, 1, 80, 29));
+    assert_eq!(tiled[0].pane, anchor);
+    assert_eq!(tiled[0].outer, Rect::new(20, 2, 80, 27));
+
+    // The last tiled pane cannot be floated.
+    client.command(Command::MakeFloating {
+        pane: anchor,
+        at: None,
+    });
+    let toast = client.wait_toast(FRAME_TIMEOUT, "last tiled pane float rejected", |toast| {
+        toast.level == ToastLevel::Error && toast.message == i18n::t(Lang::En, "error.last_pane")
+    });
+    assert_eq!(toast.message, i18n::t(Lang::En, "error.last_pane"));
+    assert_eq!(
+        client.view.state.active_tab().expect("tab").root,
+        SplitNode::leaf(anchor)
+    );
 }
 
 #[test]
@@ -1850,15 +2049,31 @@ fn m3_floating_mouse_drag_resize_raise_and_buttons() {
     let mut client = TestClient::attach(&paths, 100, 30);
     let pane0 = client.view.focused.expect("initial pane");
 
-    // pane0 becomes floating at (0,0,56,20) -> outer (20,1,56,20), z=1.
+    // Keep a tiled anchor pane so pane0 can be floated.
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split before floating", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    let anchor = client.view.focused.expect("anchor pane");
+
+    // pane0 becomes floating at (0,0,56,18) -> outer (20,2,56,18), z=1.
     client.command(Command::MakeFloating {
         pane: pane0,
         at: None,
     });
     client.wait_view(FRAME_TIMEOUT, "make pane0 floating", |view| {
-        view.focused == Some(pane0) && floating_layouts(view).len() == 1
+        view.focused == Some(pane0)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
+            && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
     });
-    // pane1 is created floating at cascade index 1 -> (2,2,56,20) -> outer (22,3,56,20), z=2.
+    // pane1 is created floating at cascade index 1 -> (2,2,56,18) -> outer (22,4,56,18), z=2.
     client.command(Command::NewFloating {
         workspace: None,
         at: None,
@@ -1874,14 +2089,14 @@ fn m3_floating_mouse_drag_resize_raise_and_buttons() {
     assert_eq!(
         floating_layouts(&client.view),
         vec![
-            (pane0, Rect::new(20, 1, 56, 20), 1),
-            (pane1, Rect::new(22, 3, 56, 20), 2),
+            (pane0, Rect::new(20, 2, 56, 18), 1),
+            (pane1, Rect::new(22, 4, 56, 18), 2),
         ]
     );
 
     // ---- Clicking the header of the lower-z pane raises it above the other one ----------
-    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 40, 1);
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 40, 1);
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 40, 2);
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 40, 2);
     client.wait_view(FRAME_TIMEOUT, "header click raises pane0", |view| {
         view.focused == Some(pane0)
             && view.state.active_tab().is_some_and(|tab| {
@@ -1895,18 +2110,18 @@ fn m3_floating_mouse_drag_resize_raise_and_buttons() {
     assert_eq!(
         floating_layouts(&client.view),
         vec![
-            (pane1, Rect::new(22, 3, 56, 20), 1),
-            (pane0, Rect::new(20, 1, 56, 20), 2),
+            (pane1, Rect::new(22, 4, 56, 18), 1),
+            (pane0, Rect::new(20, 2, 56, 18), 2),
         ]
     );
     // Geometry did not change from the click without movement.
     let entry0 = floating_entry(&client.view, pane0).expect("pane0 entry");
-    assert_eq!((entry0.x, entry0.y, entry0.w, entry0.h), (0, 0, 56, 20));
+    assert_eq!((entry0.x, entry0.y, entry0.w, entry0.h), (0, 0, 56, 18));
 
     // Clicking content that is only covered by the now-lower pane1 raises pane1 again.
-    // pane1 outer (22,3,56,20) is visible past pane0's right edge (x >= 76) at (76, 20).
-    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 76, 20);
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 76, 20);
+    // pane1 outer (22,4,56,18) is visible past pane0's right edge (x >= 76) at (76, 19).
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 76, 19);
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 76, 19);
     client.wait_view(FRAME_TIMEOUT, "content click raises pane1", |view| {
         view.focused == Some(pane1)
             && view.state.active_tab().is_some_and(|tab| {
@@ -1927,14 +2142,14 @@ fn m3_floating_mouse_drag_resize_raise_and_buttons() {
                 .is_some_and(|(pane, _, z)| *pane == pane1 && *z == 2)
     });
 
-    // ---- Drag the header to move: (30,3) -> (34,8) shifts pane1 by (+4,+5) --------------
-    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 3);
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 34, 8);
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 34, 8);
+    // ---- Drag the header to move: (30,4) -> (34,9) shifts pane1 by (+4,+5) --------------
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 4);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 34, 9);
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 34, 9);
     client.wait_view(FRAME_TIMEOUT, "drag header moves pane1", |view| {
         floating_entry(view, pane1)
-            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (6, 7, 56, 20))
-            && floating_layouts(view).contains(&(pane1, Rect::new(26, 8, 56, 20), 2))
+            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (6, 7, 56, 18))
+            && floating_layouts(view).contains(&(pane1, Rect::new(26, 9, 56, 18), 2))
     });
     sleep_until(
         Instant::now() + Duration::from_secs(6),
@@ -1949,19 +2164,19 @@ fn m3_floating_mouse_drag_resize_raise_and_buttons() {
                         .find(|entry| entry.pane == pane1)
                         .map(|entry| (entry.x, entry.y, entry.w, entry.h))
                 })
-                .is_some_and(|rect| rect == (6, 7, 56, 20))
+                .is_some_and(|rect| rect == (6, 7, 56, 18))
         },
         "state.json records the moved floating pane",
     );
 
-    // ---- Resize the right edge: outer (26,8,56,20), right border col 81 -> drag +5 ------
+    // ---- Resize the right edge: outer (26,9,56,18), right border col 81 -> drag +5 ------
     client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 81, 13);
     client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 86, 13);
     client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 86, 13);
     client.wait_view(FRAME_TIMEOUT, "resize right edge grows width", |view| {
         floating_entry(view, pane1)
-            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (6, 7, 61, 20))
-            && floating_layouts(view).contains(&(pane1, Rect::new(26, 8, 61, 20), 2))
+            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (6, 7, 61, 18))
+            && floating_layouts(view).contains(&(pane1, Rect::new(26, 9, 61, 18), 2))
     });
     let resized = client
         .view
@@ -1971,9 +2186,9 @@ fn m3_floating_mouse_drag_resize_raise_and_buttons() {
         .find(|pane| pane.pane == pane1 && pane.floating)
         .expect("pane1 layout")
         .clone();
-    assert_eq!(resized.content, Rect::new(27, 9, 59, 18));
+    assert_eq!(resized.content, Rect::new(27, 10, 59, 16));
 
-    // ---- Resize the left edge: outer (26,8,61,20), left border col 26 -> drag -4 ---------
+    // ---- Resize the left edge: outer (26,9,61,18), left border col 26 -> drag -4 ---------
     client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 26, 13);
     client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 22, 13);
     client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 22, 13);
@@ -1982,35 +2197,35 @@ fn m3_floating_mouse_drag_resize_raise_and_buttons() {
         "resize left edge grows width leftwards",
         |view| {
             floating_entry(view, pane1)
-                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (2, 7, 65, 20))
-                && floating_layouts(view).contains(&(pane1, Rect::new(22, 8, 65, 20), 2))
+                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (2, 7, 65, 18))
+                && floating_layouts(view).contains(&(pane1, Rect::new(22, 9, 65, 18), 2))
         },
     );
 
-    // ---- Resize the bottom edge: outer (22,8,65,20), bottom row 27 -> drag -2 ------------
-    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 50, 27);
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 50, 25);
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 50, 25);
+    // ---- Resize the bottom edge: outer (22,9,65,18), bottom row 26 -> drag -2 ------------
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 50, 26);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 50, 24);
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 50, 24);
     client.wait_view(FRAME_TIMEOUT, "resize bottom edge shrinks height", |view| {
         floating_entry(view, pane1)
-            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (2, 7, 65, 18))
-            && floating_layouts(view).contains(&(pane1, Rect::new(22, 8, 65, 18), 2))
+            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (2, 7, 65, 16))
+            && floating_layouts(view).contains(&(pane1, Rect::new(22, 9, 65, 16), 2))
     });
 
-    // ---- Resize via the top-left corner: outer (22,8,65,18), TOP|LEFT handles at (22,8) -
-    // Dragging to (24,6) moves the left edge +2 and the top edge -2, growing height by 2.
-    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 22, 8);
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 24, 6);
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 24, 6);
+    // ---- Resize via the top-left corner: outer (22,9,65,16), TOP|LEFT handles at (22,9) -
+    // Dragging to (24,7) moves the left edge +2 and the top edge -2, growing height by 2.
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 22, 9);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 24, 7);
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 24, 7);
     client.wait_view(FRAME_TIMEOUT, "resize top-left corner", |view| {
         floating_entry(view, pane1)
-            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (4, 5, 63, 20))
-            && floating_layouts(view).contains(&(pane1, Rect::new(24, 6, 63, 20), 2))
+            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (4, 5, 63, 18))
+            && floating_layouts(view).contains(&(pane1, Rect::new(24, 7, 63, 18), 2))
     });
-    // The resized pane's PTY followed the new content size (63-2 x 20-2).
-    client.wait_screen_geometry(pane1, 61, 18);
+    // The resized pane's PTY followed the new content size (63-2 x 18-2).
+    client.wait_screen_geometry(pane1, 61, 16);
 
-    // ---- Tile back button: outer (24,6,63,20), tile button at cols 80..=82, row 6 -------
+    // ---- Tile back: outer (24,7,63,18), close button at cols 83..=85, row 7 -------------
     let pane1_layout = client
         .view
         .layout
@@ -2020,50 +2235,62 @@ fn m3_floating_mouse_drag_resize_raise_and_buttons() {
         .expect("pane1 layout")
         .clone();
     let buttons = pane1_layout.buttons.clone().expect("buttons");
-    assert_eq!(buttons.tile, Rect::new(80, 6, 3, 1));
-    assert_eq!(buttons.close, Rect::new(83, 6, 3, 1));
-    client.mouse(
-        MouseKindDto::Down,
-        Some(MouseButtonDto::Left),
-        buttons.tile.x + 1,
-        buttons.tile.y,
-    );
-    client.mouse(
-        MouseKindDto::Up,
-        Some(MouseButtonDto::Left),
-        buttons.tile.x + 1,
-        buttons.tile.y,
-    );
-    client.wait_view(FRAME_TIMEOUT, "tile back button", |view| {
+    assert_eq!(buttons.close, Rect::new(83, 7, 3, 1));
+    // Floating pane chrome has no tile-back button; tiling back happens through the menu/prefix.
+    client.command(Command::TileBack {
+        pane: pane1,
+        zone: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "tile back command", |view| {
         view.focused == Some(pane1)
             && view.state.active_tab().is_some_and(|tab| {
                 tab.floating.len() == 1
                     && tab.floating[0].pane == pane0
-                    && tab.root == SplitNode::leaf(pane1)
+                    && tab.root
+                        == SplitNode::Split {
+                            axis: Axis::Horizontal,
+                            ratio: 500,
+                            first: Box::new(SplitNode::leaf(anchor)),
+                            second: Box::new(SplitNode::leaf(pane1)),
+                        }
             })
-            && view.layout.panes.len() == 2
+            && view.layout.panes.len() == 3
             && view.layout.panes.iter().any(|pane| {
-                pane.pane == pane1 && !pane.floating && pane.outer == Rect::new(20, 1, 80, 29)
+                pane.pane == pane1 && !pane.floating && pane.outer == Rect::new(60, 2, 40, 27)
             })
     });
-    // pane0 keeps its persisted geometry (0,0,56,20) -> outer (20,1,56,20) and is now z=1.
+    // pane0 keeps its persisted geometry (0,0,56,18) -> outer (20,2,56,18) and is now z=1.
     assert_eq!(
         floating_layouts(&client.view),
-        vec![(pane0, Rect::new(20, 1, 56, 20), 1)]
+        vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
     );
-    client.wait_screen_geometry(pane1, 78, 27);
+    client.wait_screen_geometry(pane1, 38, 25);
 
-    // ---- Close button on the remaining floating pane0: close at cols 72..=74, row 1 ----
-    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 73, 1);
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 73, 1);
+    // ---- Close button on the remaining floating pane0: close at cols 72..=74, row 2 ----
+    // The first click only focuses the inactive floating pane; the second press closes it.
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 73, 2);
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 73, 2);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "inactive floating pane click focuses",
+        |view| {
+            view.focused == Some(pane0)
+                && view
+                    .state
+                    .active_tab()
+                    .is_some_and(|tab| tab.is_floating(pane0))
+        },
+    );
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 73, 2);
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 73, 2);
     client.wait_view(FRAME_TIMEOUT, "close button removes pane0", |view| {
         view.state
             .active_tab()
             .is_some_and(|tab| tab.floating.is_empty() && !tab.panes.contains_key(&pane0))
             && view.focused.is_none()
-            && view.layout.panes.len() == 1
-            && view.layout.panes[0].pane == pane1
-            && !view.layout.panes[0].floating
+            && view.layout.panes.len() == 2
+            && view.layout.panes.iter().all(|pane| !pane.floating)
+            && view.layout.panes.iter().any(|pane| pane.pane == pane1)
     });
     let status = read_status(&paths);
     assert!(
@@ -2103,11 +2330,11 @@ fn m3_drag_floating_header_to_edge_tiles_at_that_edge() {
                 .state
                 .active_tab()
                 .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(pane1))
-            && floating_layouts(view) == vec![(pane0, Rect::new(20, 1, 56, 20), 1)]
+            && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
     });
 
     // Drag the header (grab offset +10,0) and release near the left workspace edge (col 21).
-    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 1);
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 2);
     client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 21, 10);
     client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 21, 10);
     client.wait_view(
@@ -2128,11 +2355,11 @@ fn m3_drag_floating_header_to_edge_tiles_at_that_edge() {
                 && view.layout.panes.len() == 2
                 && view.layout.panes.iter().all(|pane| !pane.floating)
                 && view.layout.panes[0].pane == pane0
-                && view.layout.panes[0].outer == Rect::new(20, 1, 40, 29)
-                && view.layout.panes[1].outer == Rect::new(60, 1, 40, 29)
+                && view.layout.panes[0].outer == Rect::new(20, 2, 40, 27)
+                && view.layout.panes[1].outer == Rect::new(60, 2, 40, 27)
         },
     );
-    client.wait_screen_geometry(pane0, 38, 27);
+    client.wait_screen_geometry(pane0, 38, 25);
 
     // Now float pane1 and drop it at the bottom workspace edge.
     client.command(Command::MakeFloating {
@@ -2145,10 +2372,10 @@ fn m3_drag_floating_header_to_edge_tiles_at_that_edge() {
                 .state
                 .active_tab()
                 .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(pane0))
-            && floating_layouts(view) == vec![(pane1, Rect::new(20, 1, 56, 20), 1)]
+            && floating_layouts(view) == vec![(pane1, Rect::new(20, 2, 56, 18), 1)]
     });
-    // Drag header down to the bottom edge band (workspace rows 1..=29, band rows 27..=29).
-    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 1);
+    // Drag header down to the bottom edge band (workspace rows 2..=28, band rows 26..=28).
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 2);
     client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 50, 28);
     client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 50, 28);
     client.wait_view(FRAME_TIMEOUT, "drop at bottom edge tiles pane1", |view| {
@@ -2167,10 +2394,10 @@ fn m3_drag_floating_header_to_edge_tiles_at_that_edge() {
             && view.layout.panes.iter().all(|pane| !pane.floating)
             && view.layout.panes[0].pane == pane0
             && view.layout.panes[1].pane == pane1
-            && view.layout.panes[0].outer == Rect::new(20, 1, 80, 14)
-            && view.layout.panes[1].outer == Rect::new(20, 15, 80, 15)
+            && view.layout.panes[0].outer == Rect::new(20, 2, 80, 13)
+            && view.layout.panes[1].outer == Rect::new(20, 15, 80, 14)
     });
-    client.wait_screen_geometry(pane1, 78, 13);
+    client.wait_screen_geometry(pane1, 78, 12);
 }
 
 #[test]
@@ -2184,14 +2411,29 @@ fn m3_floating_geometry_and_z_order_persist_across_crash_restart() {
     server.wait_ready();
     let mut client = TestClient::attach(&paths, 100, 30);
     let pane0 = client.view.focused.expect("initial pane");
+    // Keep a tiled anchor so pane0 can be floated.
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split before floating", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    let anchor = client.view.focused.expect("anchor pane");
 
-    // Floating pane0 at cascade index 0 -> (0,0,56,20), then pane1 at index 1 -> (2,2,56,20).
+    // Floating pane0 at cascade index 0 -> (0,0,56,18), then pane1 at index 1 -> (2,2,56,18).
     client.command(Command::MakeFloating {
         pane: pane0,
         at: None,
     });
     client.wait_view(FRAME_TIMEOUT, "make pane0 floating", |view| {
-        view.focused == Some(pane0) && floating_layouts(view).len() == 1
+        view.focused == Some(pane0)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.root == SplitNode::leaf(anchor))
+            && floating_layouts(view).len() == 1
     });
     client.command(Command::NewFloating {
         workspace: None,
@@ -2206,36 +2448,36 @@ fn m3_floating_geometry_and_z_order_persist_across_crash_restart() {
     });
     let pane1 = client.view.focused.expect("pane1");
 
-    // Move pane1 by (+6,+5): outer (22,3,56,20) -> (28,8,56,20), workspace-relative (8,7).
-    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 3);
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 36, 8);
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 36, 8);
+    // Move pane1 by (+6,+5): outer (22,4,56,18) -> (28,9,56,18), workspace-relative (8,7).
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 4);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 36, 9);
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 36, 9);
     client.wait_view(FRAME_TIMEOUT, "move pane1", |view| {
         floating_entry(view, pane1)
-            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (8, 7, 56, 20))
-            && floating_layouts(view).contains(&(pane1, Rect::new(28, 8, 56, 20), 2))
+            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (8, 7, 56, 18))
+            && floating_layouts(view).contains(&(pane1, Rect::new(28, 9, 56, 18), 2))
     });
 
-    // Resize pane1's right edge by +5: outer (28,8,56,20) -> (28,8,61,20).
+    // Resize pane1's right edge by +5: outer (28,9,56,18) -> (28,9,61,18).
     client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 83, 13);
     client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 88, 13);
     client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 88, 13);
     client.wait_view(FRAME_TIMEOUT, "resize pane1", |view| {
         floating_entry(view, pane1)
-            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (8, 7, 61, 20))
-            && floating_layouts(view).contains(&(pane1, Rect::new(28, 8, 61, 20), 2))
+            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (8, 7, 61, 18))
+            && floating_layouts(view).contains(&(pane1, Rect::new(28, 9, 61, 18), 2))
     });
 
-    // Raise pane0 by clicking its header (row 1, above every floating pane).
-    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 1);
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 30, 1);
+    // Raise pane0 by clicking its header (row 2, above every floating pane).
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 30, 2);
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 30, 2);
     let expected = vec![
         FloatingPane {
             pane: pane1,
             x: 8,
             y: 7,
             w: 61,
-            h: 20,
+            h: 18,
             z: 1,
         },
         FloatingPane {
@@ -2243,7 +2485,7 @@ fn m3_floating_geometry_and_z_order_persist_across_crash_restart() {
             x: 0,
             y: 0,
             w: 56,
-            h: 20,
+            h: 18,
             z: 2,
         },
     ];
@@ -2255,8 +2497,8 @@ fn m3_floating_geometry_and_z_order_persist_across_crash_restart() {
                 .is_some_and(|tab| tab.floating == expected && tab.active_pane == Some(pane0))
             && floating_layouts(view)
                 == vec![
-                    (pane1, Rect::new(28, 8, 61, 20), 1),
-                    (pane0, Rect::new(20, 1, 56, 20), 2),
+                    (pane1, Rect::new(28, 9, 61, 18), 1),
+                    (pane0, Rect::new(20, 2, 56, 18), 2),
                 ]
     });
 
@@ -2291,14 +2533,14 @@ fn m3_floating_geometry_and_z_order_persist_across_crash_restart() {
     assert_eq!(
         floating_layouts(&client2.view),
         vec![
-            (pane1, Rect::new(28, 8, 61, 20), 1),
-            (pane0, Rect::new(20, 1, 56, 20), 2),
+            (pane1, Rect::new(28, 9, 61, 18), 1),
+            (pane0, Rect::new(20, 2, 56, 18), 2),
         ],
         "restored layout keeps floating geometry and z-order"
     );
     // Restored floating panes each got a fresh shell sized to their content rectangles.
-    client2.wait_screen_geometry(pane0, 54, 18);
-    client2.wait_screen_geometry(pane1, 59, 18);
+    client2.wait_screen_geometry(pane0, 54, 16);
+    client2.wait_screen_geometry(pane1, 59, 16);
     let status0 = status_pane(&paths, pane0);
     let status1 = status_pane(&paths, pane1);
     assert!(status0.floating && status0.pid.is_some() && !status0.exited);
@@ -2683,7 +2925,7 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
     server.wait_ready();
     let mut client = TestClient::attach(&paths, 100, 30);
     assert_eq!(client.view.config, Config::default());
-    assert_eq!(client.view.layout.sidebar, Rect::new(0, 0, 24, 30));
+    assert_eq!(client.view.layout.sidebar, Rect::new(0, 0, 24, 29));
 
     let new_config = Config {
         language: Lang::Ru,
@@ -2693,9 +2935,11 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         min_pane_height: 6,
         sidebar_width: 30,
         show_paths: false,
-        active_border: "#ff8800".to_string(),
-        inactive_border: "blue".to_string(),
+        text_color: "#ff8800".to_string(),
+        border_color: "blue".to_string(),
+        accent_color: "magenta".to_string(),
         on_close: fram::config::OnClose::Detach,
+        cursor_style: fram::config::CursorStyle::Beam,
     };
     client.send(ClientMsg::SetConfig(Box::new(new_config.clone())));
 
@@ -2706,8 +2950,8 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
     };
     assert_eq!(view.config, new_config);
     assert_eq!(view.config_warning, None);
-    assert_eq!(view.layout.sidebar, Rect::new(0, 0, 30, 30));
-    assert_eq!(view.layout.tab_bar, Rect::new(30, 0, 70, 1));
+    assert_eq!(view.layout.sidebar, Rect::new(0, 0, 30, 29));
+    assert_eq!(view.layout.tab_bar, Rect::new(30, 0, 70, 2));
     client.view = view;
     let toast = match recv_non_pane(&client.conn, FRAME_TIMEOUT) {
         ServerMsg::Toast(toast) => toast,
@@ -2730,9 +2974,11 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         "min_pane_height = 6",
         "sidebar_width = 30",
         "show_paths = false",
-        "active_border = \"#ff8800\"",
-        "inactive_border = \"blue\"",
+        "text_color = \"#ff8800\"",
+        "border_color = \"blue\"",
+        "accent_color = \"magenta\"",
         "on_close = \"detach\"",
+        "cursor_style = \"beam\"",
     ] {
         assert!(
             saved.contains(needle),
@@ -2758,9 +3004,11 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         min_pane_height: 1000,
         sidebar_width: 1,
         show_paths: true,
-        active_border: "neon".to_string(),
-        inactive_border: String::new(),
+        text_color: "neon".to_string(),
+        border_color: String::new(),
+        accent_color: "bogus".to_string(),
         on_close: fram::config::OnClose::Detach,
+        cursor_style: Default::default(),
     };
     client.send(ClientMsg::SetConfig(Box::new(bad_config)));
     client.wait_view(FRAME_TIMEOUT, "sanitized config view", |view| {
@@ -2770,8 +3018,9 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
     assert_eq!(sanitized.language, Lang::Ru);
     assert_eq!(sanitized.min_pane_height, 100);
     assert_eq!(sanitized.sidebar_width, 8);
-    assert_eq!(sanitized.active_border, "cyan");
-    assert_eq!(sanitized.inactive_border, "darkgray");
+    assert_eq!(sanitized.text_color, "white");
+    assert_eq!(sanitized.border_color, "gray");
+    assert_eq!(sanitized.accent_color, "cyan");
     assert!(sanitized.show_paths);
     let warning = client
         .view
@@ -2783,8 +3032,9 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         "min_pane_width",
         "min_pane_height",
         "sidebar_width",
-        "active_border",
-        "inactive_border",
+        "text_color",
+        "border_color",
+        "accent_color",
     ] {
         assert!(warning.contains(key), "warning missing {key}: {warning}");
     }
@@ -2807,9 +3057,11 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         "min_pane_width = 4",
         "min_pane_height = 100",
         "sidebar_width = 8",
-        "active_border = \"cyan\"",
-        "inactive_border = \"darkgray\"",
+        "text_color = \"white\"",
+        "border_color = \"gray\"",
+        "accent_color = \"cyan\"",
         "on_close = \"detach\"",
+        "cursor_style = \"block\"",
     ] {
         assert!(
             saved.contains(needle),
@@ -3188,7 +3440,8 @@ fn m4_selection_highlight_replaces_and_clears_on_typing() {
     client.wait_screen_row(pane, "sel_done");
     client.drain(Duration::from_millis(100));
 
-    // Locate both tokens and remember their normal (unselected) colors.
+    // Locate both tokens and remember their normal (unselected) colors. Default terminal
+    // colors are the transparent DEFAULT_COLOR sentinel.
     let (row1, col1) =
         find_text_cell(&client.screens[&pane], "select_me_123").expect("first token");
     let baseline1 = client.screens[&pane]
@@ -3198,12 +3451,15 @@ fn m4_selection_highlight_replaces_and_clears_on_typing() {
     let baseline2 = client.screens[&pane]
         .cell_colors(col2, row2)
         .expect("cell colors");
-    assert_ne!(
-        baseline1.0, baseline1.1,
-        "default colors are distinguishable"
+    assert_eq!(
+        baseline1,
+        (DEFAULT_COLOR, DEFAULT_COLOR),
+        "default terminal colors are transparent"
     );
+    assert!(!client.screens[&pane].cell_reversed(col1, row1));
 
-    // Drag over "select_me_123": its cells swap fg/bg (selection highlight is visual only).
+    // Drag over "select_me_123": its cells get the reverse attribute (selection highlight is
+    // visual only) while colors stay untouched.
     let start_col = content.x + col1;
     let start_row = content.y + row1;
     let end_col = start_col + u16::try_from("select_me_123".len() - 1).expect("len");
@@ -3225,18 +3481,23 @@ fn m4_selection_highlight_replaces_and_clears_on_typing() {
         end_col,
         start_row,
     );
-    let swapped1 = (baseline1.1, baseline1.0);
     client.wait_screen(
         pane,
         FRAME_TIMEOUT,
         "selection highlight on first token",
-        |screen| screen.cell_colors(col1, row1) == Some(swapped1),
+        |screen| screen.cell_reversed(col1, row1),
+    );
+    assert_eq!(
+        client.screens[&pane].cell_colors(col1, row1),
+        Some(baseline1),
+        "selection does not swap or paint colors"
     );
     assert_eq!(
         client.screens[&pane].cell_colors(col2, row2),
         Some(baseline2),
         "cells outside the selection stay untouched"
     );
+    assert!(!client.screens[&pane].cell_reversed(col2, row2));
     assert!(client.toasts.is_empty(), "toasts: {:?}", client.toasts);
 
     // A second drag replaces the selection; dragging right-to-left selects in reading order.
@@ -3261,13 +3522,13 @@ fn m4_selection_highlight_replaces_and_clears_on_typing() {
         first_col,
         row2_abs,
     );
-    let swapped2 = (baseline2.1, baseline2.0);
     client.wait_screen(
         pane,
         FRAME_TIMEOUT,
         "selection replaced with second token",
         |screen| {
-            screen.cell_colors(col2, row2) == Some(swapped2)
+            screen.cell_reversed(col2, row2)
+                && !screen.cell_reversed(col1, row1)
                 && screen.cell_colors(col1, row1) == Some(baseline1)
         },
     );
@@ -3286,7 +3547,7 @@ fn m4_selection_highlight_replaces_and_clears_on_typing() {
         content.y + 10,
     );
     client.wait_screen(pane, FRAME_TIMEOUT, "click clears selection", |screen| {
-        screen.cell_colors(col2, row2) == Some(baseline2)
+        !screen.cell_reversed(col2, row2) && screen.cell_colors(col2, row2) == Some(baseline2)
     });
 
     // Selecting again and then typing clears the highlight.
@@ -3312,12 +3573,12 @@ fn m4_selection_highlight_replaces_and_clears_on_typing() {
         pane,
         FRAME_TIMEOUT,
         "selection active before typing",
-        |screen| screen.cell_colors(col1, row1) == Some(swapped1),
+        |screen| screen.cell_reversed(col1, row1),
     );
     type_keys(&client, "echo typed_ok\n");
     client.wait_screen_row(pane, "typed_ok");
     client.wait_screen(pane, FRAME_TIMEOUT, "typing clears selection", |screen| {
-        screen.cell_colors(col1, row1) == Some(baseline1)
+        !screen.cell_reversed(col1, row1) && screen.cell_colors(col1, row1) == Some(baseline1)
     });
     assert!(client.toasts.is_empty(), "toasts: {:?}", client.toasts);
 }
@@ -3415,9 +3676,8 @@ fn m4_mouse_reporting_passthrough_and_alt_override() {
         start_row,
         alt_mods,
     );
-    let swapped = (baseline.1, baseline.0);
     client.wait_screen(pane, FRAME_TIMEOUT, "alt selection highlighted", |screen| {
-        screen.cell_colors(col, row) == Some(swapped)
+        screen.cell_reversed(col, row) && screen.cell_colors(col, row) == Some(baseline)
     });
     client.drain(Duration::from_millis(150));
     let screen_after_alt = client.screens[&pane].text();
@@ -3521,4 +3781,516 @@ fn m4_osc52_store_is_ignored() {
     client.wait_screen_row(pane, "osc52_ignored");
     client.drain(Duration::from_millis(150));
     assert!(client.toasts.is_empty(), "toasts: {:?}", client.toasts);
+}
+
+#[test]
+fn m1_sidebar_resize_collapse_toggle_and_persist() {
+    let dir = temp_config_dir("fram-m1-sidebar-");
+    let paths = Paths::from_config_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("create config dirs");
+    std::fs::write(
+        paths.config_file(),
+        "# header comment\nsidebar_width = 20 # keep sidebar comment\n",
+    )
+    .expect("write config");
+
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    assert_eq!(client.view.config.sidebar_width, 20);
+    assert_eq!(client.view.layout.sidebar, Rect::new(0, 0, 20, 29));
+    assert_eq!(client.view.layout.sidebar_toggle, None);
+    let tab_rect = client.view.layout.tab_items[0].rect;
+    assert_eq!(tab_rect.x, 20);
+    // "+" follows the tab immediately.
+    let add = client.view.layout.add_tab_button.expect("add button");
+    assert_eq!(add.x, tab_rect.right());
+
+    // ---- Drag the right sidebar border to the right: live width change ---------------------
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 19, 5);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 29, 5);
+    client.wait_view(FRAME_TIMEOUT, "sidebar width grows live", |view| {
+        view.layout.sidebar.w == 30
+            && view.config.sidebar_width == 30
+            && view.layout.tab_items[0].rect.x == 30
+            && view.layout.panes[0].content.x == 31
+    });
+    // config.toml is saved on release, preserving comments.
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 29, 5);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    sleep_until(
+        deadline,
+        || {
+            std::fs::read_to_string(paths.config_file())
+                .is_ok_and(|text| text.contains("sidebar_width = 30"))
+        },
+        "config.toml updated after sidebar resize release",
+    );
+    let config_text = std::fs::read_to_string(paths.config_file()).expect("read config");
+    assert!(config_text.contains("# header comment"));
+    assert!(
+        config_text.contains("sidebar_width = 30 # keep sidebar comment"),
+        "config comments were not preserved:\n{config_text}"
+    );
+
+    // ---- Drag far left: collapse the sidebar, keep the expanded width ------------------------
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 29, 5);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 0, 5);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "sidebar collapses when dragged left",
+        |view| {
+            view.layout.sidebar.w == 0
+                && view.state.sidebar_collapsed
+                && view.config.sidebar_width == 30
+                && view.layout.sidebar_toggle == Some(Rect::new(0, 0, 3, 2))
+                && view
+                    .layout
+                    .tab_items
+                    .first()
+                    .is_some_and(|item| item.rect.x == 3)
+        },
+    );
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 0, 5);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    sleep_until(
+        deadline,
+        || read_saved_state(&paths).is_some_and(|state| state.sidebar_collapsed),
+        "collapsed flag persisted to state.json",
+    );
+
+    // ---- Click the expand arrow: sidebar returns to the standard width (24), not 30 --------
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 1, 0);
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 1, 0);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "expand arrow restores standard width",
+        |view| {
+            view.layout.sidebar.w == fram::config::DEFAULT_SIDEBAR_WIDTH
+                && view.config.sidebar_width == fram::config::DEFAULT_SIDEBAR_WIDTH
+                && !view.state.sidebar_collapsed
+                && view.layout.sidebar_toggle.is_none()
+                && view.layout.tab_items[0].rect.x == 24
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    sleep_until(
+        deadline,
+        || {
+            std::fs::read_to_string(paths.config_file())
+                .is_ok_and(|text| text.contains("sidebar_width = 24"))
+        },
+        "config.toml updated to the standard width after expand",
+    );
+    let config_text = std::fs::read_to_string(paths.config_file()).expect("read config");
+    assert!(config_text.contains("# header comment"));
+    assert!(
+        config_text.contains("sidebar_width = 24 # keep sidebar comment"),
+        "config comments were not preserved after expand:\n{config_text}"
+    );
+
+    // ---- Collapse again, detach, restart: collapsed state and width 24 persist ---------------
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 23, 5);
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 0, 5);
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 0, 5);
+    client.wait_view(FRAME_TIMEOUT, "collapse before restart", |view| {
+        view.layout.sidebar.w == 0 && view.state.sidebar_collapsed
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    sleep_until(
+        deadline,
+        || read_saved_state(&paths).is_some_and(|state| state.sidebar_collapsed),
+        "collapsed flag persisted before restart",
+    );
+    client.send(ClientMsg::Detach);
+    match client.conn.recv_until(FRAME_TIMEOUT, |msg| {
+        matches!(msg, ServerMsg::Detached { .. })
+    }) {
+        ServerMsg::Detached { reason } => assert_eq!(reason, DetachReason::ClientRequest),
+        other => panic!("expected Detached, got {other:?}"),
+    }
+    drop(client);
+    server.kill_hard();
+
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut restored = TestClient::attach(&paths, 100, 30);
+    assert_eq!(restored.view.config.sidebar_width, 24);
+    assert!(restored.view.state.sidebar_collapsed);
+    assert_eq!(restored.view.layout.sidebar.w, 0);
+    assert_eq!(
+        restored.view.layout.sidebar_toggle,
+        Some(Rect::new(0, 0, 3, 2))
+    );
+    assert_eq!(restored.view.layout.tab_items[0].rect.x, 3);
+    // Clicking the restored expand arrow brings the sidebar back to the standard width.
+    restored.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 1, 0);
+    restored.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 1, 0);
+    restored.wait_view(
+        FRAME_TIMEOUT,
+        "restored sidebar expands on arrow click",
+        |view| {
+            view.layout.sidebar.w == 24
+                && view.config.sidebar_width == 24
+                && !view.state.sidebar_collapsed
+                && view.layout.sidebar_toggle.is_none()
+                && view.layout.tab_items[0].rect.x == 24
+        },
+    );
+    drop(restored);
+    server.kill_hard();
+}
+
+#[test]
+fn m5_focus_gated_mouse_title_drag_detach_and_hint_bar_layout() {
+    let server = TestServer::start_with_config("sidebar_width = 20\n");
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+
+    // The bottom row is reserved for the contextual hint bar.
+    assert_eq!(client.view.layout.sidebar, Rect::new(0, 0, 20, 29));
+    assert_eq!(client.view.layout.workspace, Rect::new(20, 2, 80, 27));
+    assert_eq!(
+        client.view.layout.hint_bar,
+        Rect::new(0, 29, 100, 1),
+        "hint bar takes the bottom row"
+    );
+
+    let top_pane = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(top_pane),
+        axis: Axis::Vertical,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "vertical split for title drag", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some() && view.focused != Some(top_pane)
+    });
+    let bottom_pane = client.view.focused.expect("new bottom pane");
+    let layout = &client.view.layout;
+    let top = layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == top_pane)
+        .expect("top pane")
+        .clone();
+    let bottom = layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == bottom_pane)
+        .expect("bottom pane")
+        .clone();
+    assert_eq!(top.outer, Rect::new(20, 2, 80, 13));
+    assert_eq!(bottom.outer, Rect::new(20, 15, 80, 14));
+    let divider = layout.dividers.first().expect("divider").clone();
+    assert_eq!(divider.axis, Axis::Vertical);
+    assert_eq!(divider.band, Rect::new(20, 14, 80, 2));
+
+    // Enable mouse reporting in the top pane and echo raw input so forwarded reports are visible.
+    client.command(Command::FocusPane {
+        pane: Some(top_pane),
+    });
+    client.wait_view(FRAME_TIMEOUT, "focus top pane", |view| {
+        view.focused == Some(top_pane)
+    });
+    client.type_text("printf '\\033[?1000h\\033[?1006h'; cat -v\n");
+    client.wait_screen(top_pane, FRAME_TIMEOUT, "top mouse reporting", |screen| {
+        screen.modes.mouse_reporting == MouseReporting::Click && screen.modes.mouse_sgr
+    });
+
+    // ---- Inactive pane left click only focuses and consumes the whole gesture ----------------
+    client.command(Command::FocusPane {
+        pane: Some(bottom_pane),
+    });
+    client.wait_view(FRAME_TIMEOUT, "focus bottom pane", |view| {
+        view.focused == Some(bottom_pane)
+    });
+    let col = top.content.x + 2;
+    let row = top.content.y + 2;
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), col, row);
+    client.wait_view(FRAME_TIMEOUT, "inactive click focuses top pane", |view| {
+        view.focused == Some(top_pane)
+    });
+    // Drag, move and release of the consumed gesture must not reach the inner application.
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), col + 1, row);
+    client.mouse(MouseKindDto::Move, None, col + 2, row);
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), col + 2, row);
+    client.drain(Duration::from_millis(200));
+    assert!(
+        !client
+            .screens
+            .get(&top_pane)
+            .is_some_and(|screen| screen.contains_wrapped("^[[<0;")),
+        "consumed focus click must not forward mouse reports:\n{}",
+        client
+            .screens
+            .get(&top_pane)
+            .map(Screen::text)
+            .unwrap_or_default()
+    );
+
+    // A click on the now-focused pane reaches the application.
+    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), col, row);
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), col, row);
+    client.wait_screen_text(top_pane, "^[[<0;");
+
+    // ---- Clicking an inactive title focuses without detaching --------------------------------
+    client.command(Command::FocusPane {
+        pane: Some(bottom_pane),
+    });
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "focus bottom before inactive title click",
+        |view| view.focused == Some(bottom_pane),
+    );
+    let title_col = top.outer.x + 3;
+    let title_row = top.outer.y;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        title_col,
+        title_row,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        title_col + 4,
+        title_row + 3,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        title_col + 4,
+        title_row + 3,
+    );
+    client.wait_view(FRAME_TIMEOUT, "inactive title click only focuses", |view| {
+        view.focused == Some(top_pane)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.is_empty())
+            && view.layout.panes.iter().all(|pane| !pane.floating)
+    });
+
+    // A plain click on the focused pane's title (below the drag threshold) does not detach.
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        title_col,
+        title_row,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        title_col + 1,
+        title_row,
+    );
+    client.drain(Duration::from_millis(100));
+    assert!(
+        client
+            .view
+            .state
+            .active_tab()
+            .is_some_and(|tab| tab.floating.is_empty()),
+        "plain title click must not detach"
+    );
+
+    // ---- Dragging the lower pane's title row detaches it into a floating pane ----------------
+    // The lower band row (bottom.outer.y) is the lower pane's title, not a divider drag.
+    client.command(Command::FocusPane {
+        pane: Some(bottom_pane),
+    });
+    client.wait_view(FRAME_TIMEOUT, "focus bottom for title drag", |view| {
+        view.focused == Some(bottom_pane)
+    });
+    let pid_before = status_pane(&paths, bottom_pane).pid;
+    let drag_col = bottom.outer.x + 6;
+    let drag_row = bottom.outer.y;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        drag_col,
+        drag_row,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        drag_col + 3,
+        drag_row - 2,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        drag_col + 3,
+        drag_row - 2,
+    );
+    client.wait_view(FRAME_TIMEOUT, "lower title drag detaches pane", |view| {
+        view.focused == Some(bottom_pane)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(top_pane))
+            && floating_entry(view, bottom_pane)
+                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 11, 80, 14))
+    });
+    assert_eq!(status_pane(&paths, bottom_pane).pid, pid_before);
+    let floating_layout = client
+        .view
+        .layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == bottom_pane)
+        .expect("floating layout")
+        .clone();
+    assert!(floating_layout.floating);
+    assert_eq!(floating_layout.outer, Rect::new(20, 13, 80, 14));
+    // The tiled pane fills the workspace again after the detach.
+    let tiled = client
+        .view
+        .layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == top_pane)
+        .expect("tiled pane");
+    assert_eq!(tiled.outer, Rect::new(20, 2, 80, 27));
+
+    // The detached pane keeps its shell/runtime: typing still reaches it and the title remains.
+    client.type_text("echo float_alive_ok\n");
+    client.wait_screen_row(bottom_pane, "float_alive_ok");
+}
+
+#[test]
+fn m5_title_text_drag_detaches_and_non_title_lower_border_resizes_split() {
+    let server = TestServer::start_with_config("sidebar_width = 20\n");
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+
+    let top_pane = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(top_pane),
+        axis: Axis::Vertical,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "vertical split", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some() && view.focused != Some(top_pane)
+    });
+    let bottom_pane = client.view.focused.expect("bottom pane");
+    client.command(Command::FocusPane {
+        pane: Some(bottom_pane),
+    });
+    client.wait_view(FRAME_TIMEOUT, "focus bottom pane", |view| {
+        view.focused == Some(bottom_pane)
+    });
+    let bottom = client
+        .view
+        .layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == bottom_pane)
+        .expect("bottom layout")
+        .clone();
+    assert_eq!(bottom.outer, Rect::new(20, 15, 80, 14));
+
+    // Dragging the non-title part of the lower pane's top border resizes the vertical split.
+    let border_col = bottom.outer.x + 20;
+    let border_row = bottom.outer.y;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        border_col,
+        border_row,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        border_col,
+        10,
+    );
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), border_col, 10);
+    client.wait_view(FRAME_TIMEOUT, "lower top border resizes split", |view| {
+        view.state.active_tab().is_some_and(|tab| {
+            tab.floating.is_empty()
+                && matches!(
+                    &tab.root,
+                    SplitNode::Split { axis: Axis::Vertical, ratio, .. } if *ratio != 500
+                )
+        })
+    });
+    assert!(
+        client.view.layout.panes.iter().all(|pane| !pane.floating),
+        "non-title border drag must not detach the pane"
+    );
+
+    // Layout after resize: top height 7, bottom outer y = 9 and still full width.
+    let layout = &client.view.layout;
+    let top = layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == top_pane)
+        .expect("top layout")
+        .clone();
+    let bottom = layout
+        .panes
+        .iter()
+        .find(|pane| pane.pane == bottom_pane)
+        .expect("bottom layout")
+        .clone();
+    assert_eq!(top.outer, Rect::new(20, 2, 80, 7));
+    assert_eq!(bottom.outer, Rect::new(20, 9, 80, 20));
+
+    // Plain click on the title text focuses the inactive lower pane without detaching.
+    client.command(Command::FocusPane {
+        pane: Some(top_pane),
+    });
+    client.wait_view(FRAME_TIMEOUT, "focus top pane", |view| {
+        view.focused == Some(top_pane)
+    });
+    let title_col = bottom.outer.x + 3; // inside the rendered "Shell" label (x+2..=x+6)
+    let title_row = bottom.outer.y;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        title_col,
+        title_row,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        title_col,
+        title_row,
+    );
+    client.wait_view(FRAME_TIMEOUT, "title text click focuses", |view| {
+        view.focused == Some(bottom_pane)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.is_empty())
+    });
+
+    // Dragging specifically on the title text glyphs detaches the pane to floating.
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        title_col,
+        title_row,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        title_col + 3,
+        title_row - 4,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        title_col + 3,
+        title_row - 4,
+    );
+    client.wait_view(FRAME_TIMEOUT, "title text drag detaches", |view| {
+        view.focused == Some(bottom_pane)
+            && view.state.active_tab().is_some_and(|tab| {
+                tab.floating.len() == 1
+                    && tab.floating[0].pane == bottom_pane
+                    && tab.root == SplitNode::leaf(top_pane)
+            })
+    });
 }

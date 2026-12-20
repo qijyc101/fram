@@ -9,6 +9,7 @@ pub mod app;
 pub mod connect;
 pub mod dialogs;
 pub mod events;
+pub mod hints;
 pub mod menu;
 pub mod overlays;
 pub mod render;
@@ -128,7 +129,9 @@ fn run_attach_inner(paths: &Paths) -> Result<(), String> {
             }
         }
 
-        app.expire_toasts(Instant::now());
+        let now = Instant::now();
+        app.expire_toasts(now);
+        app.tick(now);
 
         if let Some(reason) = app.should_quit.take() {
             break Some(reason);

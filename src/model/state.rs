@@ -229,6 +229,9 @@ pub struct PersistedState {
     pub next_id: u64,
     pub workspaces: Vec<Workspace>,
     pub active_workspace: Option<WorkspaceId>,
+    /// Whether the user collapsed the sidebar to the expand arrow on the tab bar.
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
 }
 
 impl PersistedState {
@@ -275,6 +278,7 @@ impl PersistedState {
             next_id: ids.peek(),
             workspaces: vec![workspace],
             active_workspace: Some(workspace_id),
+            sidebar_collapsed: false,
         };
 
         (state, pane_id)

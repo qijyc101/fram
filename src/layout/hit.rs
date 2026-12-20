@@ -42,7 +42,6 @@ fn edge_bit(edge: Edge) -> u8 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FloatingButton {
-    TileBack,
     Close,
 }
 
@@ -53,10 +52,16 @@ pub enum Hit {
     Outside,
     SidebarItem(WorkspaceId),
     SidebarEmpty,
+    /// Right border of the visible sidebar (drag to resize/collapse).
+    SidebarResize,
+    /// Expand arrow shown at the left of the tab bar while the sidebar is collapsed.
+    SidebarToggle,
     Tab(TabId),
     TabClose(TabId),
     TabAdd,
     TabBarEmpty,
+    /// Bottom contextual key-hint bar.
+    HintBar,
     Divider {
         path: SplitPath,
         axis: Axis,
@@ -107,6 +112,10 @@ fn hit_test_impl(layout: &LayoutSnapshot, col: u16, row: u16, ignore_dividers: b
     }
 
     if layout.sidebar.contains(col, row) {
+        // The right border column is the resize handle and wins over the items.
+        if col.saturating_add(1) == layout.sidebar.right() {
+            return Hit::SidebarResize;
+        }
         for item in &layout.sidebar_items {
             if item.rect.contains(col, row) {
                 return Hit::SidebarItem(item.workspace);
@@ -115,7 +124,16 @@ fn hit_test_impl(layout: &LayoutSnapshot, col: u16, row: u16, ignore_dividers: b
         return Hit::SidebarEmpty;
     }
 
+    if layout.hint_bar.contains(col, row) {
+        return Hit::HintBar;
+    }
+
     if layout.tab_bar.contains(col, row) {
+        if let Some(toggle) = layout.sidebar_toggle
+            && toggle.contains(col, row)
+        {
+            return Hit::SidebarToggle;
+        }
         if let Some(add) = layout.add_tab_button
             && add.contains(col, row)
         {
@@ -144,19 +162,13 @@ fn hit_test_impl(layout: &LayoutSnapshot, col: u16, row: u16, ignore_dividers: b
         // Floating panes sit above dividers and tiled panes; iterate in reverse layout order
         // (ascending z in the layout) so the highest floating pane wins for overlaps.
         for pane in layout.panes.iter().rev().filter(|pane| pane.floating) {
-            if let Some(buttons) = &pane.buttons {
-                if buttons.close.contains(col, row) {
-                    return Hit::FloatingButton {
-                        pane: pane.pane,
-                        button: FloatingButton::Close,
-                    };
-                }
-                if buttons.tile.contains(col, row) {
-                    return Hit::FloatingButton {
-                        pane: pane.pane,
-                        button: FloatingButton::TileBack,
-                    };
-                }
+            if let Some(buttons) = &pane.buttons
+                && buttons.close.contains(col, row)
+            {
+                return Hit::FloatingButton {
+                    pane: pane.pane,
+                    button: FloatingButton::Close,
+                };
             }
             if !pane.outer.contains(col, row) {
                 continue;
@@ -186,7 +198,10 @@ fn hit_test_impl(layout: &LayoutSnapshot, col: u16, row: u16, ignore_dividers: b
 
         if !ignore_dividers {
             for divider in &layout.dividers {
-                if divider.band.contains(col, row) {
+                // Vertical split bands are two rows high: the upper row is the shared resize
+                // handle, the lower row is the lower pane's title row (drag-to-float handle).
+                let is_drag_row = divider.axis != Axis::Vertical || row == divider.band.y;
+                if divider.band.contains(col, row) && is_drag_row {
                     return Hit::Divider {
                         path: divider.path.clone(),
                         axis: divider.axis,
@@ -274,10 +289,50 @@ mod tests {
         let state = test_state();
         let config = test_config();
         let layout = super::super::compute_layout(&state, &config, 60, 20);
-        // Sidebar is 24 wide; first item (2 rows with paths) starts at (0,0).
+        // Sidebar is 24 wide without a frame; the first item is at (0,0,24,2).
         assert_eq!(hit_test(&layout, 0, 0), Hit::SidebarItem(1));
-        assert_eq!(hit_test(&layout, 23, 1), Hit::SidebarItem(1));
+        assert_eq!(hit_test(&layout, 1, 1), Hit::SidebarItem(1));
+        assert_eq!(hit_test(&layout, 22, 2), Hit::SidebarEmpty);
+        // The rightmost column is the resize handle for the whole sidebar height.
+        assert_eq!(hit_test(&layout, 23, 0), Hit::SidebarResize);
+        assert_eq!(hit_test(&layout, 23, 18), Hit::SidebarResize);
         assert_eq!(hit_test(&layout, 5, 10), Hit::SidebarEmpty);
+    }
+
+    #[test]
+    fn hit_test_hint_bar_owns_the_bottom_row() {
+        let state = test_state();
+        let config = test_config();
+        let layout = super::super::compute_layout(&state, &config, 60, 20);
+        assert_eq!(layout.hint_bar, Rect::new(0, 19, 60, 1));
+        assert_eq!(hit_test(&layout, 0, 19), Hit::HintBar);
+        assert_eq!(hit_test(&layout, 30, 19), Hit::HintBar);
+        assert_eq!(hit_test(&layout, 59, 19), Hit::HintBar);
+        // The row above is still sidebar resize, tab bar and workspace.
+        assert_eq!(hit_test(&layout, 23, 18), Hit::SidebarResize);
+    }
+
+    #[test]
+    fn hit_test_collapsed_sidebar_toggle() {
+        let mut state = test_state();
+        state.sidebar_collapsed = true;
+        let config = test_config();
+        let layout = super::super::compute_layout(&state, &config, 60, 20);
+        assert_eq!(layout.sidebar_toggle, Some(Rect::new(0, 0, 3, 2)));
+        for row in 0..2 {
+            for col in 0..3 {
+                assert_eq!(hit_test(&layout, col, row), Hit::SidebarToggle);
+            }
+        }
+        assert_eq!(hit_test(&layout, 3, 0), Hit::Tab(layout.tab_items[0].tab));
+        assert_eq!(hit_test(&layout, 3, 1), Hit::Tab(layout.tab_items[0].tab));
+        assert!(matches!(
+            hit_test(&layout, 0, 2),
+            Hit::PaneBorder {
+                floating: false,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -286,18 +341,27 @@ mod tests {
         let config = test_config();
         let layout = super::super::compute_layout(&state, &config, 80, 24);
         let item = layout.tab_items.first().expect("tab item");
-        assert_eq!(
-            hit_test(&layout, item.close.x, item.close.y),
-            Hit::TabClose(item.tab)
-        );
+        // The whole 3-cell close hit rect (padding + glyph) closes the tab.
+        assert_eq!(item.close.w, 3);
+        for x in item.close.x..item.close.x + item.close.w {
+            assert_eq!(hit_test(&layout, x, item.close.y), Hit::TabClose(item.tab));
+        }
         assert_eq!(
             hit_test(&layout, item.rect.x, item.rect.y),
             Hit::Tab(item.tab)
         );
+        // Both rows of the tab widget belong to the tab; the close rect only covers the × cell.
+        assert_eq!(
+            hit_test(&layout, item.rect.x, item.rect.y + 1),
+            Hit::Tab(item.tab)
+        );
         let add = layout.add_tab_button.expect("add button");
+        assert_eq!(add.h, 2);
         assert_eq!(hit_test(&layout, add.x + 1, add.y), Hit::TabAdd);
-        // Cell between the tab and the add button.
-        assert_eq!(hit_test(&layout, add.x - 1, 0), Hit::TabBarEmpty);
+        assert_eq!(hit_test(&layout, add.x + 1, add.y + 1), Hit::TabAdd);
+        // Cell after the add button is empty tab bar.
+        assert_eq!(hit_test(&layout, add.right() + 1, 0), Hit::TabBarEmpty);
+        assert_eq!(hit_test(&layout, add.right() + 1, 1), Hit::TabBarEmpty);
     }
 
     #[test]
@@ -372,14 +436,18 @@ mod tests {
         let divider = layout.dividers.first().expect("divider");
         assert_eq!(divider.axis, Axis::Horizontal);
         assert_eq!(divider.path, SplitPath(vec![]));
-        let hit = hit_test(&layout, divider.band.x, divider.band.y + 1);
-        assert_eq!(
-            hit,
-            Hit::Divider {
-                path: SplitPath(vec![]),
-                axis: Axis::Horizontal
+        for col in [divider.band.x, divider.band.x + 1] {
+            for row in [divider.band.y, divider.band.y + 1] {
+                assert_eq!(
+                    hit_test(&layout, col, row),
+                    Hit::Divider {
+                        path: SplitPath(vec![]),
+                        axis: Axis::Horizontal
+                    },
+                    "horizontal divider band both columns and rows ({col}, {row})"
+                );
             }
-        );
+        }
 
         // Right pane content still resolves correctly.
         let hit = hit_test(&layout, right.content.x, right.content.y);
@@ -398,12 +466,14 @@ mod tests {
         let layout = LayoutSnapshot {
             cols: 30,
             rows: 10,
-            sidebar: Rect::new(0, 0, 0, 10),
+            sidebar: Rect::new(0, 0, 0, 9),
             tab_bar: Rect::new(0, 0, 30, 1),
-            workspace: Rect::new(0, 1, 30, 9),
+            workspace: Rect::new(0, 1, 30, 8),
+            hint_bar: Rect::new(0, 9, 30, 1),
             sidebar_items: Vec::new(),
             tab_items: Vec::new(),
             add_tab_button: None,
+            sidebar_toggle: None,
             dividers: Vec::new(),
             panes: vec![PaneLayout {
                 pane: 7,
@@ -446,12 +516,14 @@ mod tests {
         let layout = LayoutSnapshot {
             cols: 40,
             rows: 12,
-            sidebar: Rect::new(0, 0, 0, 12),
+            sidebar: Rect::new(0, 0, 0, 11),
             tab_bar: Rect::new(0, 0, 40, 1),
-            workspace: Rect::new(0, 1, 40, 11),
+            workspace: Rect::new(0, 1, 40, 10),
+            hint_bar: Rect::new(0, 11, 40, 1),
             sidebar_items: Vec::new(),
             tab_items: Vec::new(),
             add_tab_button: None,
+            sidebar_toggle: None,
             dividers: Vec::new(),
             panes: vec![
                 PaneLayout {
@@ -469,7 +541,6 @@ mod tests {
                     floating: true,
                     z: 1,
                     buttons: Some(super::super::FloatingButtons {
-                        tile: Rect::new(10, 3, 2, 1),
                         close: Rect::new(14, 3, 2, 1),
                     }),
                 },
@@ -480,13 +551,6 @@ mod tests {
             Hit::FloatingButton {
                 pane: 2,
                 button: FloatingButton::Close
-            }
-        );
-        assert_eq!(
-            hit_test(&layout, 10, 3),
-            Hit::FloatingButton {
-                pane: 2,
-                button: FloatingButton::TileBack
             }
         );
         assert_eq!(hit_test(&layout, 8, 3), Hit::FloatingHeader { pane: 2 });
@@ -531,12 +595,14 @@ mod tests {
         LayoutSnapshot {
             cols: 40,
             rows: 12,
-            sidebar: Rect::new(0, 0, 0, 12),
+            sidebar: Rect::new(0, 0, 0, 11),
             tab_bar: Rect::new(0, 0, 40, 1),
-            workspace: Rect::new(0, 1, 40, 11),
+            workspace: Rect::new(0, 1, 40, 10),
+            hint_bar: Rect::new(0, 11, 40, 1),
             sidebar_items: Vec::new(),
             tab_items: Vec::new(),
             add_tab_button: None,
+            sidebar_toggle: None,
             panes,
             dividers: vec![super::super::DividerLayout {
                 path: SplitPath(vec![]),
@@ -690,9 +756,8 @@ mod tests {
 
     #[test]
     fn hit_test_floating_buttons_corners_header_content_and_edges() {
-        // outer (5,3,12,6): corner 5, title 6..9, tile 10..12, close 13..15, corner 16.
+        // outer (5,3,12,6): corner 5, title 6..12, close 13..15, corner 16.
         let buttons = super::super::FloatingButtons {
-            tile: Rect::new(10, 3, 3, 1),
             close: Rect::new(13, 3, 3, 1),
         };
         let layout = floating_layout(vec![floating_pane(
@@ -701,15 +766,6 @@ mod tests {
             1,
             Some(buttons),
         )]);
-        for x in [10, 11, 12] {
-            assert_eq!(
-                hit_test(&layout, x, 3),
-                Hit::FloatingButton {
-                    pane: 2,
-                    button: FloatingButton::TileBack
-                }
-            );
-        }
         for x in [13, 14, 15] {
             assert_eq!(
                 hit_test(&layout, x, 3),
@@ -741,8 +797,8 @@ mod tests {
                 other => panic!("expected corner border at {x},3, got {other:?}"),
             }
         }
-        // Remaining top-row cells between the left corner and the tile button are the header.
-        for x in [6, 7, 8, 9] {
+        // Remaining top-row cells between the corners and the close button are the header.
+        for x in [6, 7, 8, 9, 10, 11, 12] {
             assert_eq!(hit_test(&layout, x, 3), Hit::FloatingHeader { pane: 2 });
         }
         // All four ring sides.
@@ -953,10 +1009,11 @@ mod tests {
         ));
         assert!(matches!(
             hit_test(&layout, col, bottom_row),
-            Hit::Divider {
-                axis: Axis::Vertical,
-                ..
-            }
+            Hit::PaneBorder {
+                pane,
+                floating: false,
+                edges,
+            } if pane == bottom.pane && edges.contains(crate::model::Edge::Top)
         ));
         match hit_test_ignoring_dividers(&layout, col, top_row) {
             Hit::PaneBorder {

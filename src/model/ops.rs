@@ -97,6 +97,9 @@ pub fn close_tab(ws: &mut Workspace, tab: TabId) -> Vec<PaneId> {
     let Some(index) = ws.tabs.iter().position(|t| t.id == tab) else {
         return Vec::new();
     };
+    if ws.tabs.len() <= 1 {
+        return Vec::new();
+    }
     let was_active = ws.active_tab == Some(tab);
     let removed = ws.tabs.remove(index);
     let panes = tab_pane_ids(&removed);
@@ -275,12 +278,21 @@ pub fn normalize_floating_z(tab: &mut Tab) {
     }
 }
 
-/// Removes a tiled pane from the split tree and pushes it to the top of the floating list.
-pub fn make_floating(tab: &mut Tab, pane: PaneId, rect: (u16, u16, u16, u16)) -> bool {
+/// Whether `pane` can be detached from the tiling: it must be a tiled leaf and at least one
+/// other tiled pane must remain in the tab.
+pub fn can_make_floating(tab: &Tab, pane: PaneId) -> bool {
     if tab.floating.iter().any(|f| f.pane == pane) {
         return false;
     }
-    if !tiled_panes(&tab.root).contains(&pane) {
+    let tiled = tiled_panes(&tab.root);
+    tiled.contains(&pane) && tiled.len() > 1
+}
+
+/// Removes a tiled pane from the split tree and pushes it to the top of the floating list.
+///
+/// Refuses to float the last remaining tiled pane so every tab always keeps one regular pane.
+pub fn make_floating(tab: &mut Tab, pane: PaneId, rect: (u16, u16, u16, u16)) -> bool {
+    if !can_make_floating(tab, pane) {
         return false;
     }
     if !remove_leaf(&mut tab.root, pane) {
@@ -368,8 +380,28 @@ pub fn tile_back_with(
     true
 }
 
+/// Whether `pane` may be removed from `tab`.
+///
+/// Tiled panes need at least one other tiled pane; floating panes may only be closed while a
+/// tiled pane exists. Unknown/orphan entries are always removable.
+pub fn can_remove_pane(tab: &Tab, pane: PaneId) -> bool {
+    let tiled = tiled_panes(&tab.root);
+    if tiled.contains(&pane) {
+        return tiled.len() > 1;
+    }
+    if tab.floating.iter().any(|f| f.pane == pane) {
+        return !tiled.is_empty();
+    }
+    true
+}
+
 /// Removes a pane from the split tree, the floating list and the pane map.
+///
+/// Refuses to remove the last tiled pane of a tab (the tree is left untouched).
 pub fn remove_pane_everywhere(tab: &mut Tab, pane: PaneId) -> bool {
+    if !can_remove_pane(tab, pane) {
+        return false;
+    }
     let mut removed = remove_leaf(&mut tab.root, pane);
     let floating_before = tab.floating.len();
     tab.floating.retain(|f| f.pane != pane);
@@ -719,6 +751,7 @@ mod tests {
             next_id: FIRST_ID,
             workspaces: Vec::new(),
             active_workspace: None,
+            sidebar_collapsed: false,
         }
     }
 
@@ -826,10 +859,13 @@ mod tests {
             Some(tab1),
             "previous tab is selected at the end"
         );
+        // The last tab of a workspace cannot be closed.
         let panes = close_tab(ws, tab1);
-        assert_eq!(panes, vec![first]);
-        assert!(ws.tabs.is_empty());
-        assert_eq!(ws.active_tab, None);
+        assert!(panes.is_empty());
+        assert_eq!(ws.tabs.len(), 1);
+        assert_eq!(ws.tabs[0].id, tab1);
+        assert_eq!(ws.active_tab, Some(tab1));
+        assert_eq!(first, ws.tabs[0].active_pane.unwrap_or(0));
     }
 
     #[test]
@@ -862,15 +898,23 @@ mod tests {
         let ws = new_workspace(&mut state, "w".to_string(), PathBuf::from("/w"), first);
         let tab = state.workspaces[0].tabs[0].id;
         let extra = alloc_id(&mut state);
-        let ws = state
-            .workspaces
-            .iter_mut()
-            .find(|w| w.id == ws)
-            .expect("ws");
-        let tab_ref = ws.tabs.iter_mut().find(|t| t.id == tab).expect("tab");
-        assert!(make_floating(tab_ref, first, (1, 1, 10, 5)));
-        insert_root_pane(&mut tab_ref.root, extra);
-        assert_eq!(close_tab(ws, tab), vec![extra, first]);
+        let other_pane = alloc_id(&mut state);
+        let other_tab = alloc_id(&mut state);
+        {
+            let ws = state
+                .workspaces
+                .iter_mut()
+                .find(|w| w.id == ws)
+                .expect("ws");
+            let tab_ref = ws.tabs.iter_mut().find(|t| t.id == tab).expect("tab");
+            insert_root_pane(&mut tab_ref.root, extra);
+            assert!(make_floating(tab_ref, first, (1, 1, 10, 5)));
+            // A workspace needs at least two tabs to close one of them.
+            new_tab(ws, other_tab, None, other_pane);
+            assert_eq!(close_tab(ws, tab), vec![extra, first]);
+            assert_eq!(ws.tabs.len(), 1);
+            assert_eq!(ws.tabs[0].id, other_tab);
+        }
     }
 
     #[test]
@@ -1124,25 +1168,18 @@ mod tests {
                 z: 1
             }
         );
-        assert!(make_floating(&mut tab, 2, (4, 5, 10, 4)));
-        assert_eq!(tab.floating[1].z, 2);
-        assert_eq!(tab.root, SplitNode::Empty);
+        // The last remaining tiled pane cannot be floated.
+        assert!(!make_floating(&mut tab, 2, (4, 5, 10, 4)));
+        assert_eq!(tree_ids(&tab.root), vec![2]);
+        assert_eq!(tab.floating.len(), 1);
         // Already floating.
         assert!(!make_floating(&mut tab, 1, (0, 0, 1, 1)));
     }
 
     #[test]
     fn tile_back_reinserts_beside_last_leaf() {
-        let mut tab = Tab {
-            id: 1,
-            title: None,
-            root: SplitNode::leaf(1),
-            floating: Vec::new(),
-            panes: BTreeMap::new(),
-            active_pane: Some(1),
-        };
-        assert!(make_floating(&mut tab, 1, (0, 0, 5, 5)));
-        assert_eq!(tab.root, SplitNode::Empty);
+        // With an empty tree the tiled pane becomes the single root leaf.
+        let mut tab = empty_tab(SplitNode::Empty, vec![floating_at(1)]);
         assert!(tile_back(&mut tab, 1));
         assert_eq!(tab.root, SplitNode::leaf(1));
         assert_eq!(tab.active_pane, Some(1));
@@ -1152,7 +1189,7 @@ mod tests {
         // With an existing tiled leaf it is split beside the last leaf.
         let mut root = SplitNode::leaf(2);
         assert!(split_leaf(&mut root, 2, Axis::Horizontal, 3, 500));
-        tab.root = root;
+        let mut tab = empty_tab(root, Vec::new());
         assert!(make_floating(&mut tab, 3, (0, 0, 5, 5)));
         assert_eq!(tree_ids(&tab.root), vec![2]);
         assert!(tile_back(&mut tab, 3));
@@ -1199,8 +1236,52 @@ mod tests {
         assert!(remove_pane_everywhere(&mut tab, 1));
         assert_eq!(tab.root, SplitNode::leaf(2));
         assert!(!remove_pane_everywhere(&mut tab, 42));
+        // The last tiled pane cannot be closed; the tree stays intact.
+        assert!(!remove_pane_everywhere(&mut tab, 2));
+        assert_eq!(tab.root, SplitNode::leaf(2));
+        assert!(tab.panes.contains_key(&2));
+    }
+
+    #[test]
+    fn last_tiled_pane_cannot_close_or_float_but_floating_can_close() {
+        let mut tab = empty_tab(SplitNode::leaf(1), Vec::new());
+        tab.active_pane = Some(1);
+        assert!(!can_remove_pane(&tab, 1));
+        assert!(!can_make_floating(&tab, 1));
+        assert!(!remove_pane_everywhere(&mut tab, 1));
+        assert!(!make_floating(&mut tab, 1, (0, 0, 10, 5)));
+        assert_eq!(tab.root, SplitNode::leaf(1));
+        assert!(tab.floating.is_empty());
+
+        // A floating pane may close while a tiled pane remains.
+        let mut tab = empty_tab(SplitNode::leaf(1), vec![floating_at(2)]);
+        tab.active_pane = Some(2);
+        assert!(can_remove_pane(&tab, 2));
         assert!(remove_pane_everywhere(&mut tab, 2));
-        assert_eq!(tab.root, SplitNode::Empty);
+        assert_eq!(tab.root, SplitNode::leaf(1));
+        assert!(tab.floating.is_empty());
+
+        // With two tiled panes both closing one and floating one succeed.
+        let root = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 500,
+            first: Box::new(SplitNode::leaf(1)),
+            second: Box::new(SplitNode::leaf(2)),
+        };
+        let mut tab = empty_tab(root, Vec::new());
+        assert!(can_make_floating(&tab, 1));
+        assert!(make_floating(&mut tab, 1, (0, 0, 10, 5)));
+        assert_eq!(tree_ids(&tab.root), vec![2]);
+        assert!(!can_remove_pane(&tab, 2));
+        let root = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 500,
+            first: Box::new(SplitNode::leaf(1)),
+            second: Box::new(SplitNode::leaf(2)),
+        };
+        let mut tab = empty_tab(root, Vec::new());
+        assert!(remove_pane_everywhere(&mut tab, 1));
+        assert_eq!(tree_ids(&tab.root), vec![2]);
     }
 
     #[test]

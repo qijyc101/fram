@@ -1,53 +1,65 @@
 //! Settings screen form: editable fields, validation and conversion to [`Config`].
 //!
-//! The field order is fixed and shared by rendering, keyboard navigation and mouse hit-testing:
-//! 0 language, 1 default shell, 2 prefix, 3 min pane width, 4 min pane height, 5 sidebar width,
-//! 6 show paths, 7 active border, 8 inactive border, 9 on close.
+//! Fields are grouped logically and their fixed order is shared by rendering, keyboard navigation
+//! and mouse hit-testing:
+//! - General: 0 language, 1 default shell, 2 prefix, 3 on close
+//! - Layout: 4 min pane width, 5 min pane height, 6 sidebar width, 7 show paths
+//! - Appearance: 8 text color, 9 border color, 10 accent color, 11 cursor style
 
 use crate::config::{
-    Config, Lang, MIN_PANE_HEIGHT_RANGE, MIN_PANE_WIDTH_RANGE, OnClose, SIDEBAR_WIDTH_RANGE,
-    is_valid_color,
+    Config, CursorStyle, Lang, MIN_PANE_HEIGHT_RANGE, MIN_PANE_WIDTH_RANGE, OnClose,
+    SIDEBAR_WIDTH_RANGE, is_valid_color,
 };
 use crate::i18n;
 use crate::input::parse_chord;
+use crate::theme::{COLOR_PALETTE, canonical_color_name};
 
 use super::dialogs::TextInput;
 
 /// Number of fields on the settings screen.
-pub const FIELD_COUNT: usize = 10;
-/// Field index of the interface language toggle.
+pub const FIELD_COUNT: usize = 12;
+/// Field index of the interface language select.
 pub const FIELD_LANGUAGE: usize = 0;
 /// Field index of the default shell text input.
 pub const FIELD_DEFAULT_SHELL: usize = 1;
 /// Field index of the prefix chord text input.
 pub const FIELD_PREFIX: usize = 2;
+/// Field index of the on-close select.
+pub const FIELD_ON_CLOSE: usize = 3;
 /// Field index of the minimum pane width input.
-pub const FIELD_MIN_PANE_WIDTH: usize = 3;
+pub const FIELD_MIN_PANE_WIDTH: usize = 4;
 /// Field index of the minimum pane height input.
-pub const FIELD_MIN_PANE_HEIGHT: usize = 4;
+pub const FIELD_MIN_PANE_HEIGHT: usize = 5;
 /// Field index of the sidebar width input.
-pub const FIELD_SIDEBAR_WIDTH: usize = 5;
-/// Field index of the show-paths toggle.
-pub const FIELD_SHOW_PATHS: usize = 6;
-/// Field index of the active border color input.
-pub const FIELD_ACTIVE_BORDER: usize = 7;
-/// Field index of the inactive border color input.
-pub const FIELD_INACTIVE_BORDER: usize = 8;
-/// Field index of the on-close toggle.
-pub const FIELD_ON_CLOSE: usize = 9;
+pub const FIELD_SIDEBAR_WIDTH: usize = 6;
+/// Field index of the show-paths select.
+pub const FIELD_SHOW_PATHS: usize = 7;
+/// Field index of the text color select.
+pub const FIELD_TEXT_COLOR: usize = 8;
+/// Field index of the border color select.
+pub const FIELD_BORDER_COLOR: usize = 9;
+/// Field index of the accent color select.
+pub const FIELD_ACCENT_COLOR: usize = 10;
+/// Field index of the cursor-style select.
+pub const FIELD_CURSOR_STYLE: usize = 11;
+
+/// Field indices that start a new logical group (and get a blank separator row above them).
+pub const FIELD_GROUP_STARTS: &[usize] = &[FIELD_MIN_PANE_WIDTH, FIELD_TEXT_COLOR];
 
 /// Localized label key of every field in fixed order.
 pub const FIELD_LABEL_KEYS: [&str; FIELD_COUNT] = [
     "settings.language",
     "settings.default_shell",
     "settings.prefix",
+    "settings.on_close",
     "settings.min_pane_width",
     "settings.min_pane_height",
     "settings.sidebar_width",
     "settings.show_paths",
-    "settings.active_border",
-    "settings.inactive_border",
-    "settings.on_close",
+    "settings.text_color",
+    "settings.border_color",
+    "settings.accent_color",
+    "settings.cursor_style",
 ];
 
 /// Label key of `field` or a safe fallback for out-of-range indices.
@@ -56,6 +68,42 @@ pub fn label_key(field: usize) -> &'static str {
         .get(field)
         .copied()
         .unwrap_or("settings.title")
+}
+
+/// Returns `true` when `field` starts a new logical settings group.
+pub fn starts_group(field: usize) -> bool {
+    FIELD_GROUP_STARTS.contains(&field)
+}
+
+/// Localization key of a canonical palette color name.
+pub fn color_label_key(name: &str) -> &'static str {
+    match name {
+        "black" => "settings.color_black",
+        "red" => "settings.color_red",
+        "green" => "settings.color_green",
+        "yellow" => "settings.color_yellow",
+        "blue" => "settings.color_blue",
+        "magenta" => "settings.color_magenta",
+        "cyan" => "settings.color_cyan",
+        "gray" => "settings.color_gray",
+        "darkgray" => "settings.color_darkgray",
+        "lightred" => "settings.color_lightred",
+        "lightgreen" => "settings.color_lightgreen",
+        "lightyellow" => "settings.color_lightyellow",
+        "lightblue" => "settings.color_lightblue",
+        "lightmagenta" => "settings.color_lightmagenta",
+        "lightcyan" => "settings.color_lightcyan",
+        "white" => "settings.color_white",
+        _ => "settings.title",
+    }
+}
+
+/// Localized display text of a color value (palette name or raw custom value).
+pub fn color_display_label(raw: &str, lang: Lang) -> String {
+    match canonical_color_name(raw) {
+        Some(name) => i18n::t(lang, color_label_key(name)).to_string(),
+        None => raw.to_string(),
+    }
 }
 
 /// Numeric range of a field when it is one of the numeric settings.
@@ -75,35 +123,19 @@ pub enum SettingsValue {
     Text(TextInput),
     Bool(bool),
     OnClose(OnClose),
+    Cursor(CursorStyle),
+    /// Theme base color: either a canonical palette name or a custom raw value (for example
+    /// hex).
+    Color(String),
 }
 
 impl SettingsValue {
-    /// Whether this field is a two-valued toggle instead of a text input.
-    pub fn is_toggle(&self) -> bool {
+    /// Whether this field is a dropdown select instead of a text input.
+    pub fn is_select(&self) -> bool {
         !matches!(self, SettingsValue::Text(_))
     }
 
-    /// Cycles a toggle field to its other value. No-op for text fields.
-    pub fn toggle(&mut self) {
-        match self {
-            SettingsValue::Language(lang) => {
-                *lang = match lang {
-                    Lang::En => Lang::Ru,
-                    Lang::Ru => Lang::En,
-                };
-            }
-            SettingsValue::Bool(value) => *value = !*value,
-            SettingsValue::OnClose(on_close) => {
-                *on_close = match on_close {
-                    OnClose::Detach => OnClose::Quit,
-                    OnClose::Quit => OnClose::Detach,
-                };
-            }
-            SettingsValue::Text(_) => {}
-        }
-    }
-
-    /// Localized display text of a toggle value; `None` for text fields.
+    /// Localized display text of the currently selected value; `None` for text fields.
     pub fn display_label(&self, lang: Lang) -> Option<String> {
         match self {
             SettingsValue::Language(value) => {
@@ -128,7 +160,135 @@ impl SettingsValue {
                 };
                 Some(i18n::t(lang, key).to_string())
             }
+            SettingsValue::Cursor(value) => {
+                let key = match value {
+                    CursorStyle::Block => "settings.value_cursor_block",
+                    CursorStyle::Underline => "settings.value_cursor_underline",
+                    CursorStyle::Beam => "settings.value_cursor_beam",
+                };
+                Some(i18n::t(lang, key).to_string())
+            }
+            SettingsValue::Color(raw) => Some(color_display_label(raw, lang)),
             SettingsValue::Text(_) => None,
+        }
+    }
+
+    /// Index of the currently selected dropdown option.
+    pub fn option_index(&self) -> usize {
+        match self {
+            SettingsValue::Language(Lang::En) => 0,
+            SettingsValue::Language(Lang::Ru) => 1,
+            SettingsValue::Bool(true) => 0,
+            SettingsValue::Bool(false) => 1,
+            SettingsValue::OnClose(OnClose::Detach) => 0,
+            SettingsValue::OnClose(OnClose::Quit) => 1,
+            SettingsValue::Cursor(CursorStyle::Block) => 0,
+            SettingsValue::Cursor(CursorStyle::Underline) => 1,
+            SettingsValue::Cursor(CursorStyle::Beam) => 2,
+            SettingsValue::Color(raw) => match canonical_color_name(raw) {
+                Some(name) => COLOR_PALETTE
+                    .iter()
+                    .position(|candidate| *candidate == name)
+                    .unwrap_or(0),
+                None => COLOR_PALETTE.len(),
+            },
+            SettingsValue::Text(_) => 0,
+        }
+    }
+
+    /// Localized labels of every dropdown option in display order.
+    pub fn option_labels(&self, lang: Lang) -> Vec<String> {
+        match self {
+            SettingsValue::Language(_) => vec![
+                i18n::t(lang, "settings.value_en").to_string(),
+                i18n::t(lang, "settings.value_ru").to_string(),
+            ],
+            SettingsValue::Bool(_) => vec![
+                i18n::t(lang, "settings.value_yes").to_string(),
+                i18n::t(lang, "settings.value_no").to_string(),
+            ],
+            SettingsValue::OnClose(_) => vec![
+                i18n::t(lang, "settings.value_detach").to_string(),
+                i18n::t(lang, "settings.value_quit").to_string(),
+            ],
+            SettingsValue::Cursor(_) => vec![
+                i18n::t(lang, "settings.value_cursor_block").to_string(),
+                i18n::t(lang, "settings.value_cursor_underline").to_string(),
+                i18n::t(lang, "settings.value_cursor_beam").to_string(),
+            ],
+            SettingsValue::Color(raw) => {
+                let mut labels: Vec<String> = COLOR_PALETTE
+                    .iter()
+                    .map(|name| i18n::t(lang, color_label_key(name)).to_string())
+                    .collect();
+                if canonical_color_name(raw).is_none() {
+                    labels.push(raw.clone());
+                }
+                labels
+            }
+            SettingsValue::Text(_) => Vec::new(),
+        }
+    }
+
+    /// Selects the dropdown option at `index`; returns `false` for invalid indices or text fields.
+    pub fn select_option(&mut self, index: usize) -> bool {
+        match self {
+            SettingsValue::Language(lang) => match index {
+                0 => {
+                    *lang = Lang::En;
+                    true
+                }
+                1 => {
+                    *lang = Lang::Ru;
+                    true
+                }
+                _ => false,
+            },
+            SettingsValue::Bool(value) => match index {
+                0 => {
+                    *value = true;
+                    true
+                }
+                1 => {
+                    *value = false;
+                    true
+                }
+                _ => false,
+            },
+            SettingsValue::OnClose(on_close) => match index {
+                0 => {
+                    *on_close = OnClose::Detach;
+                    true
+                }
+                1 => {
+                    *on_close = OnClose::Quit;
+                    true
+                }
+                _ => false,
+            },
+            SettingsValue::Cursor(style) => match index {
+                0 => {
+                    *style = CursorStyle::Block;
+                    true
+                }
+                1 => {
+                    *style = CursorStyle::Underline;
+                    true
+                }
+                2 => {
+                    *style = CursorStyle::Beam;
+                    true
+                }
+                _ => false,
+            },
+            SettingsValue::Color(raw) => {
+                if let Some(name) = COLOR_PALETTE.get(index) {
+                    *raw = (*name).to_string();
+                    return true;
+                }
+                index == COLOR_PALETTE.len() && canonical_color_name(raw).is_none()
+            }
+            SettingsValue::Text(_) => false,
         }
     }
 }
@@ -160,6 +320,10 @@ pub struct SettingsForm {
     pub active_field: usize,
     /// Field index and localized message of the last failed save attempt.
     pub error: Option<(usize, String)>,
+    /// Index of the field whose dropdown is currently open.
+    pub open_select: Option<usize>,
+    /// Highlighted option inside the open dropdown.
+    pub highlighted_option: usize,
 }
 
 impl SettingsForm {
@@ -169,22 +333,26 @@ impl SettingsForm {
             SettingsValue::Language(config.language),
             SettingsValue::Text(TextInput::new(config.default_shell.clone())),
             SettingsValue::Text(TextInput::new(config.prefix.clone())),
+            SettingsValue::OnClose(config.on_close),
             SettingsValue::Text(TextInput::new(config.min_pane_width.to_string())),
             SettingsValue::Text(TextInput::new(config.min_pane_height.to_string())),
             SettingsValue::Text(TextInput::new(config.sidebar_width.to_string())),
             SettingsValue::Bool(config.show_paths),
-            SettingsValue::Text(TextInput::new(config.active_border.clone())),
-            SettingsValue::Text(TextInput::new(config.inactive_border.clone())),
-            SettingsValue::OnClose(config.on_close),
+            SettingsValue::Color(config.text_color.clone()),
+            SettingsValue::Color(config.border_color.clone()),
+            SettingsValue::Color(config.accent_color.clone()),
+            SettingsValue::Cursor(config.cursor_style),
         ];
         SettingsForm {
             fields,
             active_field: FIELD_LANGUAGE,
             error: None,
+            open_select: None,
+            highlighted_option: 0,
         }
     }
 
-    /// Moves the active field by `delta`, wrapping around the ten fields.
+    /// Moves the active field by `delta`, wrapping around the field count and closing any dropdown.
     pub fn move_field(&mut self, delta: isize) {
         let count = self.fields.len().max(1) as isize;
         let current = (self.active_field as isize).rem_euclid(count);
@@ -192,6 +360,7 @@ impl SettingsForm {
         if self.active_field >= self.fields.len() {
             self.active_field = 0;
         }
+        self.close_select();
     }
 
     /// The mutable value of the active field, if the form is well-formed.
@@ -199,7 +368,7 @@ impl SettingsForm {
         self.fields.get_mut(self.active_field)
     }
 
-    /// The text input of the active field, or `None` when a toggle is active.
+    /// The text input of the active field, or `None` when a select is active.
     pub fn active_text_mut(&mut self) -> Option<&mut TextInput> {
         match self.fields.get_mut(self.active_field) {
             Some(SettingsValue::Text(input)) => Some(input),
@@ -223,21 +392,65 @@ impl SettingsForm {
         }
     }
 
-    /// Toggles a toggle field; returns `false` for text fields or bad indices.
-    pub fn toggle_field(&mut self, field: usize) -> bool {
-        match self.fields.get_mut(field) {
-            Some(value) if value.is_toggle() => {
-                value.toggle();
-                true
-            }
-            _ => false,
-        }
+    /// Whether the active field is a dropdown select.
+    pub fn active_is_select(&self) -> bool {
+        self.fields
+            .get(self.active_field)
+            .is_some_and(SettingsValue::is_select)
     }
 
-    /// Toggles the active field when it is a toggle; returns `true` when it changed.
-    pub fn toggle_active(&mut self) -> bool {
-        let active = self.active_field;
-        self.toggle_field(active)
+    /// Opens the dropdown of the active select field, highlighting its current option.
+    ///
+    /// Returns `false` for text fields or bad indices.
+    pub fn open_active_select(&mut self) -> bool {
+        let Some(value) = self.fields.get(self.active_field) else {
+            return false;
+        };
+        if !value.is_select() {
+            return false;
+        }
+        self.open_select = Some(self.active_field);
+        self.highlighted_option = value.option_index();
+        true
+    }
+
+    /// Closes any open dropdown and resets its highlight.
+    pub fn close_select(&mut self) {
+        self.open_select = None;
+        self.highlighted_option = 0;
+    }
+
+    /// Number of options in the open dropdown, or `None` when no dropdown is open.
+    pub fn open_select_option_count(&self) -> Option<usize> {
+        let field = self.open_select?;
+        self.fields
+            .get(field)
+            .map(|value| value.option_labels(Lang::En).len())
+    }
+
+    /// Moves the dropdown highlight by `delta`, wrapping around `option_count`.
+    pub fn move_highlight(&mut self, delta: isize, option_count: usize) {
+        if option_count == 0 {
+            self.highlighted_option = 0;
+            return;
+        }
+        let count = option_count as isize;
+        let current = (self.highlighted_option.min(option_count - 1)) as isize;
+        self.highlighted_option = (current + delta).rem_euclid(count) as usize;
+    }
+
+    /// Commits the highlighted option of the open dropdown and closes it.
+    pub fn commit_highlight(&mut self) -> bool {
+        let Some(field) = self.open_select else {
+            return false;
+        };
+        let option = self.highlighted_option;
+        let applied = match self.fields.get_mut(field) {
+            Some(value) => value.select_option(option),
+            None => false,
+        };
+        self.close_select();
+        applied
     }
 
     /// Clears the validation error (called whenever the user edits a field).
@@ -271,14 +484,20 @@ impl SettingsForm {
     }
 
     fn color(&self, field: usize) -> Result<String, SettingsError> {
-        let raw = self.text_value(field)?;
-        if raw.is_empty() || !is_valid_color(&raw) {
+        let Some(SettingsValue::Color(raw)) = self.fields.get(field) else {
+            return Err(SettingsError {
+                field,
+                key: "settings.error_color",
+            });
+        };
+        let value = raw.trim().to_string();
+        if value.is_empty() || !is_valid_color(&value) {
             return Err(SettingsError {
                 field,
                 key: "settings.error_color",
             });
         }
-        Ok(raw)
+        Ok(value)
     }
 
     /// Validates the fields and builds a [`Config`] ready to send to the server.
@@ -286,7 +505,7 @@ impl SettingsForm {
     /// All values are validated against the same constraints [`Config::sanitize`] enforces, so
     /// a successful conversion is already sanitized.
     pub fn to_config(&self) -> Result<Config, SettingsError> {
-        let language = match self.fields.first() {
+        let language = match self.fields.get(FIELD_LANGUAGE) {
             Some(SettingsValue::Language(lang)) => *lang,
             _ => Lang::default(),
         };
@@ -307,6 +526,11 @@ impl SettingsForm {
             });
         }
 
+        let on_close = match self.fields.get(FIELD_ON_CLOSE) {
+            Some(SettingsValue::OnClose(value)) => *value,
+            _ => OnClose::Detach,
+        };
+
         let min_pane_width = self.number_in_range(FIELD_MIN_PANE_WIDTH, MIN_PANE_WIDTH_RANGE)?;
         let min_pane_height = self.number_in_range(FIELD_MIN_PANE_HEIGHT, MIN_PANE_HEIGHT_RANGE)?;
         let sidebar_width = self.number_in_range(FIELD_SIDEBAR_WIDTH, SIDEBAR_WIDTH_RANGE)?;
@@ -316,12 +540,13 @@ impl SettingsForm {
             _ => true,
         };
 
-        let active_border = self.color(FIELD_ACTIVE_BORDER)?;
-        let inactive_border = self.color(FIELD_INACTIVE_BORDER)?;
+        let text_color = self.color(FIELD_TEXT_COLOR)?;
+        let border_color = self.color(FIELD_BORDER_COLOR)?;
+        let accent_color = self.color(FIELD_ACCENT_COLOR)?;
 
-        let on_close = match self.fields.get(FIELD_ON_CLOSE) {
-            Some(SettingsValue::OnClose(value)) => *value,
-            _ => OnClose::Detach,
+        let cursor_style = match self.fields.get(FIELD_CURSOR_STYLE) {
+            Some(SettingsValue::Cursor(value)) => *value,
+            _ => CursorStyle::Block,
         };
 
         Ok(Config {
@@ -332,9 +557,11 @@ impl SettingsForm {
             min_pane_height,
             sidebar_width,
             show_paths,
-            active_border,
-            inactive_border,
+            text_color,
+            border_color,
+            accent_color,
             on_close,
+            cursor_style,
         })
     }
 }
@@ -359,6 +586,7 @@ mod tests {
         assert_eq!(form.fields.len(), FIELD_COUNT);
         assert_eq!(form.active_field, FIELD_LANGUAGE);
         assert!(form.error.is_none());
+        assert!(form.open_select.is_none());
         assert_eq!(form.to_config(), Ok(config));
     }
 
@@ -372,12 +600,24 @@ mod tests {
             min_pane_height: 8,
             sidebar_width: 40,
             show_paths: false,
-            active_border: "#ff8800".to_string(),
-            inactive_border: "blue".to_string(),
+            text_color: "#ff8800".to_string(),
+            border_color: "blue".to_string(),
+            accent_color: "magenta".to_string(),
             on_close: OnClose::Quit,
+            cursor_style: CursorStyle::Beam,
         };
         let form = SettingsForm::from_config(&config);
         assert_eq!(form.to_config(), Ok(config.clone()));
+
+        // A custom hex color is preserved across open/save with no changes.
+        let custom = form.fields[FIELD_TEXT_COLOR].clone();
+        assert_eq!(custom.display_label(Lang::En).as_deref(), Some("#ff8800"));
+        let mut reopened = form.clone();
+        reopened.active_field = FIELD_TEXT_COLOR;
+        assert!(reopened.open_active_select());
+        assert_eq!(reopened.highlighted_option, COLOR_PALETTE.len());
+        assert!(reopened.commit_highlight(), "custom option stays selected");
+        assert_eq!(reopened.to_config().expect("valid").text_color, "#ff8800");
 
         let mut padded = SettingsForm::from_config(&Config::default());
         padded
@@ -389,15 +629,81 @@ mod tests {
             .text_mut(FIELD_PREFIX)
             .expect("prefix")
             .insert_str(" C-a ");
-        padded.text_mut(FIELD_ACTIVE_BORDER).expect("color").clear();
-        padded
-            .text_mut(FIELD_ACTIVE_BORDER)
-            .expect("color")
-            .insert_str(" lightblue ");
         let built = padded.to_config().expect("trimmed values are valid");
         assert_eq!(built.default_shell, "");
         assert_eq!(built.prefix, "C-a");
-        assert_eq!(built.active_border, "lightblue");
+    }
+
+    #[test]
+    fn custom_color_option_keeps_raw_value_and_palette_choice_stores_canonical_name() {
+        let mut form = SettingsForm::from_config(&Config {
+            text_color: " #FF8800 ".to_string(),
+            ..Config::default()
+        });
+        // Custom color is the last extra option after the 16 palette entries.
+        assert_eq!(
+            form.fields[FIELD_TEXT_COLOR].option_labels(Lang::En).len(),
+            COLOR_PALETTE.len() + 1
+        );
+        assert_eq!(
+            form.fields[FIELD_TEXT_COLOR]
+                .option_labels(Lang::En)
+                .last()
+                .map(String::as_str),
+            Some(" #FF8800 ")
+        );
+        form.active_field = FIELD_TEXT_COLOR;
+        assert!(form.open_active_select());
+        assert_eq!(form.highlighted_option, COLOR_PALETTE.len());
+        // Selecting a palette entry stores its canonical lowercase name.
+        let blue_index = COLOR_PALETTE
+            .iter()
+            .position(|name| *name == "blue")
+            .expect("blue");
+        form.highlighted_option = blue_index;
+        assert!(form.commit_highlight());
+        assert_eq!(
+            form.fields[FIELD_TEXT_COLOR],
+            SettingsValue::Color("blue".to_string())
+        );
+        assert!(form.open_select.is_none());
+    }
+
+    #[test]
+    fn select_options_are_localized_for_every_select_field() {
+        let form = SettingsForm::from_config(&Config::default());
+        assert_eq!(form.fields.len(), FIELD_COUNT);
+        for (field, value) in form.fields.iter().enumerate() {
+            if !value.is_select() {
+                assert!(value.option_labels(Lang::En).is_empty());
+                continue;
+            }
+            let en = value.option_labels(Lang::En);
+            let ru = value.option_labels(Lang::Ru);
+            assert!(!en.is_empty(), "field {field}");
+            assert_eq!(en.len(), ru.len(), "field {field}");
+            assert!(
+                value.option_index() < en.len(),
+                "current index inside options for field {field}"
+            );
+            assert_eq!(
+                value.display_label(Lang::En).as_deref(),
+                Some(en[value.option_index()].as_str())
+            );
+            // Localized labels differ between languages, except language self-names
+            // ("English"/"Русский" are intentionally shown in both languages).
+            for (en_label, ru_label) in en.iter().zip(ru.iter()) {
+                if field == FIELD_LANGUAGE {
+                    continue;
+                }
+                assert_ne!(en_label, ru_label, "field {field}: {en_label}");
+            }
+        }
+        // Palette color labels are localized, not raw English names.
+        let cyan = i18n::t(Lang::Ru, color_label_key("cyan"));
+        assert_ne!(cyan, "cyan");
+        let labels = SettingsValue::Color("cyan".to_string()).option_labels(Lang::Ru);
+        assert!(labels.iter().any(|label| label == cyan));
     }
 
     #[test]
@@ -424,9 +730,12 @@ mod tests {
 
     #[test]
     fn invalid_colors_are_reported_on_their_fields() {
-        for field in [FIELD_ACTIVE_BORDER, FIELD_INACTIVE_BORDER] {
+        for field in [FIELD_TEXT_COLOR, FIELD_BORDER_COLOR, FIELD_ACCENT_COLOR] {
             for bad in ["neon", "", "#fff", "#gggggg", " light gray"] {
-                let form = form_with_text(field, bad);
+                let mut form = SettingsForm::from_config(&Config::default());
+                if let Some(SettingsValue::Color(raw)) = form.fields.get_mut(field) {
+                    *raw = bad.to_string();
+                }
                 let error = form.to_config().expect_err("invalid color");
                 assert_eq!(error.field, field, "field {field} value {bad:?}");
                 assert_eq!(error.key, "settings.error_color");
@@ -479,40 +788,72 @@ mod tests {
     }
 
     #[test]
-    fn toggles_cycle_between_values() {
+    fn selects_commit_every_value_and_reject_text_fields() {
         let mut form = SettingsForm::from_config(&Config::default());
-        assert_eq!(
-            form.fields[FIELD_LANGUAGE],
-            SettingsValue::Language(Lang::En)
-        );
-        assert!(form.toggle_field(FIELD_LANGUAGE));
+        form.active_field = FIELD_LANGUAGE;
+        assert!(form.open_active_select());
+        assert_eq!(form.open_select, Some(FIELD_LANGUAGE));
+        assert_eq!(form.highlighted_option, 0);
+        form.move_highlight(1, 2);
+        assert_eq!(form.highlighted_option, 1);
+        assert!(form.commit_highlight());
         assert_eq!(
             form.fields[FIELD_LANGUAGE],
             SettingsValue::Language(Lang::Ru)
         );
-        assert!(form.toggle_field(FIELD_LANGUAGE));
-        assert_eq!(
-            form.fields[FIELD_LANGUAGE],
-            SettingsValue::Language(Lang::En)
-        );
-        assert!(form.toggle_field(FIELD_SHOW_PATHS));
+        assert!(form.open_select.is_none());
+
+        form.active_field = FIELD_SHOW_PATHS;
+        assert!(form.open_active_select());
+        form.move_highlight(1, 2);
+        assert!(form.commit_highlight());
         assert_eq!(form.fields[FIELD_SHOW_PATHS], SettingsValue::Bool(false));
-        assert!(form.toggle_field(FIELD_ON_CLOSE));
+
+        form.active_field = FIELD_ON_CLOSE;
+        assert!(form.open_active_select());
+        form.move_highlight(1, 2);
+        assert!(form.commit_highlight());
         assert_eq!(
             form.fields[FIELD_ON_CLOSE],
             SettingsValue::OnClose(OnClose::Quit)
         );
-        assert!(
-            !form.toggle_field(FIELD_PREFIX),
-            "text fields do not toggle"
+
+        form.active_field = FIELD_CURSOR_STYLE;
+        assert!(form.open_active_select());
+        assert_eq!(form.highlighted_option, 0);
+        form.move_highlight(1, 3);
+        assert!(form.commit_highlight());
+        assert_eq!(
+            form.fields[FIELD_CURSOR_STYLE],
+            SettingsValue::Cursor(CursorStyle::Underline)
         );
+        assert!(form.open_active_select());
+        form.move_highlight(1, 3);
+        assert!(form.commit_highlight());
+        assert_eq!(
+            form.fields[FIELD_CURSOR_STYLE],
+            SettingsValue::Cursor(CursorStyle::Beam)
+        );
+        assert!(form.open_active_select());
+        form.move_highlight(1, 3);
+        assert!(form.commit_highlight());
+        assert_eq!(
+            form.fields[FIELD_CURSOR_STYLE],
+            SettingsValue::Cursor(CursorStyle::Block)
+        );
+
+        // Text fields never open a dropdown.
+        form.active_field = FIELD_PREFIX;
+        assert!(!form.open_active_select());
+        assert!(!form.commit_highlight());
+        assert!(!form.fields[FIELD_DEFAULT_SHELL].select_option(0));
     }
 
     #[test]
-    fn move_field_wraps_and_tracks_active_value() {
+    fn move_field_wraps_and_closes_open_dropdown() {
         let mut form = SettingsForm::from_config(&Config::default());
         form.move_field(-1);
-        assert_eq!(form.active_field, FIELD_ON_CLOSE);
+        assert_eq!(form.active_field, FIELD_CURSOR_STYLE);
         form.move_field(1);
         assert_eq!(form.active_field, FIELD_LANGUAGE);
         for _ in 0..FIELD_COUNT {
@@ -520,10 +861,16 @@ mod tests {
         }
         assert_eq!(form.active_field, FIELD_LANGUAGE);
         form.active_value_mut().expect("active value");
-        assert!(form.active_text_mut().is_none(), "language is a toggle");
+        assert!(form.active_text_mut().is_none(), "language is a select");
         form.active_field = FIELD_PREFIX;
         assert!(form.active_text_mut().is_some());
-        assert!(!form.toggle_active());
+
+        form.active_field = FIELD_LANGUAGE;
+        assert!(form.open_active_select());
+        form.move_field(1);
+        assert_eq!(form.active_field, FIELD_DEFAULT_SHELL);
+        assert!(form.open_select.is_none());
+        assert_eq!(form.highlighted_option, 0);
     }
 
     #[test]
@@ -539,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn toggle_display_labels_are_localized() {
+    fn select_display_labels_are_localized() {
         let label = |value: SettingsValue, lang: Lang| value.display_label(lang);
         assert_eq!(
             label(SettingsValue::Language(Lang::En), Lang::Ru).as_deref(),
@@ -566,6 +913,30 @@ mod tests {
             Some("Отсоединить")
         );
         assert_eq!(
+            label(SettingsValue::Cursor(CursorStyle::Block), Lang::En).as_deref(),
+            Some("Block")
+        );
+        assert_eq!(
+            label(SettingsValue::Cursor(CursorStyle::Underline), Lang::Ru).as_deref(),
+            Some("Подчёркивание")
+        );
+        assert_eq!(
+            label(SettingsValue::Cursor(CursorStyle::Beam), Lang::En).as_deref(),
+            Some("Beam")
+        );
+        assert_eq!(
+            label(SettingsValue::Color("cyan".to_string()), Lang::En).as_deref(),
+            Some("Cyan")
+        );
+        assert_eq!(
+            label(SettingsValue::Color("cyan".to_string()), Lang::Ru).as_deref(),
+            Some("Голубой")
+        );
+        assert_eq!(
+            label(SettingsValue::Color("#ff8800".to_string()), Lang::En).as_deref(),
+            Some("#ff8800")
+        );
+        assert_eq!(
             label(SettingsValue::Text(TextInput::new("x")), Lang::En),
             None
         );
@@ -579,5 +950,14 @@ mod tests {
             assert_ne!(i18n::t(Lang::En, key), i18n::t(Lang::Ru, key), "{key}");
             assert_ne!(i18n::t(Lang::En, key), key, "missing translation for {key}");
         }
+        for name in COLOR_PALETTE {
+            let key = color_label_key(name);
+            assert_ne!(i18n::t(Lang::En, key), i18n::t(Lang::Ru, key), "{key}");
+            assert_ne!(i18n::t(Lang::En, key), key, "missing translation for {key}");
+        }
+        assert!(starts_group(FIELD_MIN_PANE_WIDTH));
+        assert!(starts_group(FIELD_TEXT_COLOR));
+        assert!(!starts_group(FIELD_LANGUAGE));
+        assert!(!starts_group(FIELD_CURSOR_STYLE));
     }
 }
