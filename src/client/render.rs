@@ -391,7 +391,6 @@ mod tests {
             cursor: CursorView::default(),
             modes: PaneModes::default(),
             display_offset: 0,
-            has_selection: false,
         }
     }
 
@@ -637,41 +636,32 @@ mod tests {
     }
 
     #[test]
-    fn open_pane_menu_is_drawn_inside_the_screen_and_off_content() {
+    fn open_pane_menu_is_drawn_at_the_click_point_with_title_and_hints() {
         let size = (90, 24);
         let (view, panes) = sample_view(size);
         let layout = view.layout.clone();
         let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
         let left = layout.panes[0].outer;
+        let anchor = crate::model::Pos {
+            x: left.x,
+            y: left.y,
+        };
         app.open_menu(
             MenuKind::PaneBorder {
                 pane: layout.panes[0].pane,
             },
-            crate::model::Pos {
-                x: left.x,
-                y: left.y,
-            },
+            anchor,
         );
-        let rect = app.menu.as_ref().expect("menu").rect;
+        let menu = app.menu.as_ref().expect("menu");
+        let rect = menu.rect;
+        assert_eq!((rect.x, rect.y), (anchor.x, anchor.y));
         assert!(rect.x + rect.width <= size.0 && rect.y + rect.height <= size.1);
-        for pane in &layout.panes {
-            let content = Rect::new(
-                pane.content.x,
-                pane.content.y,
-                pane.content.w,
-                pane.content.h,
-            );
-            assert!(
-                !(rect.x < content.x + content.width
-                    && content.x < rect.x + rect.width
-                    && rect.y < content.y + content.height
-                    && content.y < rect.y + rect.height),
-                "menu {rect:?} overlaps content {content:?}"
-            );
-        }
         let buf = render(&app, size);
-        let menu_row = row_string(&buf, rect.y, size.0);
-        assert!(menu_row.contains("┌"), "menu border missing: {menu_row:?}");
+        let title_row = row_string(&buf, rect.y, size.0);
+        assert!(
+            title_row.contains("┌─ Pane "),
+            "menu title missing: {title_row:?}"
+        );
         let first_item_row: String = (0..rect.width)
             .map(|x| buf[(rect.x + x, rect.y + 1)].symbol().to_string())
             .collect();
@@ -679,60 +669,28 @@ mod tests {
             first_item_row.contains("Split right"),
             "menu row: {first_item_row:?}"
         );
-        // Content is still rendered outside the menu.
-        let left_content_row = row_string(&buf, layout.panes[0].content.y, size.0);
-        assert!(left_content_row.contains("one"));
-    }
-
-    #[test]
-    fn open_content_menu_is_drawn_inside_the_screen_and_off_all_content() {
-        let size = (90, 24);
-        let (view, panes) = sample_view(size);
-        let layout = view.layout.clone();
-        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
-        let content = layout.panes[0].content;
-        app.open_menu(
-            MenuKind::PaneContent {
-                pane: layout.panes[0].pane,
-            },
-            crate::model::Pos {
-                x: content.x + 1,
-                y: content.y + 1,
-            },
-        );
-        let menu = app.menu.as_ref().expect("content menu");
-        let rect = menu.rect;
-        assert!(rect.x + rect.width <= size.0 && rect.y + rect.height <= size.1);
-        for pane in &layout.panes {
-            let content = Rect::new(
-                pane.content.x,
-                pane.content.y,
-                pane.content.w,
-                pane.content.h,
-            );
-            assert!(
-                !(rect.x < content.x + content.width
-                    && content.x < rect.x + rect.width
-                    && rect.y < content.y + content.height
-                    && content.y < rect.y + rect.height),
-                "content menu {rect:?} overlaps pane content {content:?}"
-            );
-        }
-        let buf = render(&app, size);
-        let first_item_row: String = (0..rect.width)
-            .map(|x| buf[(rect.x + x, rect.y + 1)].symbol().to_string())
-            .collect();
-        let second_item_row: String = (0..rect.width)
-            .map(|x| buf[(rect.x + x, rect.y + 2)].symbol().to_string())
-            .collect();
-        assert!(first_item_row.contains("Copy"), "row: {first_item_row:?}");
         assert!(
-            second_item_row.contains("Paste"),
-            "row: {second_item_row:?}"
+            first_item_row.contains("Ctrl+b %"),
+            "menu hint missing: {first_item_row:?}"
         );
-        // Pane content outside the menu is still rendered.
-        let left_content_row = row_string(&buf, layout.panes[0].content.y, size.0);
-        assert!(left_content_row.contains("one"));
+        // The last row is the Settings item with its F2 hint.
+        let settings_row: String = (0..rect.width)
+            .map(|x| {
+                buf[(rect.x + x, rect.y + rect.height - 2)]
+                    .symbol()
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            settings_row.contains("Settings") && settings_row.contains("F2"),
+            "settings row: {settings_row:?}"
+        );
+        // Content is still rendered outside the menu (the right pane is past its right edge).
+        let right_content_row = row_string(&buf, layout.panes[1].content.y, size.0);
+        assert!(
+            right_content_row.contains("two"),
+            "row: {right_content_row:?}"
+        );
     }
 
     #[test]

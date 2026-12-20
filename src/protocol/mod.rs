@@ -305,9 +305,6 @@ pub enum ServerMsg {
     View(Box<SessionView>),
     Pane(Box<PaneDelta>),
     Toast(Toast),
-    ClipboardSet {
-        text: String,
-    },
     Status(Box<StatusInfo>),
     Detached {
         reason: DetachReason,
@@ -363,9 +360,6 @@ pub struct PaneDelta {
     pub cursor: CursorView,
     pub modes: PaneModes,
     pub display_offset: u32,
-    /// Whether the pane currently has a non-empty text selection.
-    #[serde(default)]
-    pub has_selection: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -470,7 +464,6 @@ pub enum MouseButtonDto {
 pub enum InputEvent {
     Key(KeyChord),
     Mouse(MouseInput),
-    Paste { pane: Option<PaneId>, text: String },
     Focus { focused: bool },
 }
 
@@ -552,8 +545,8 @@ pub struct Toast {
     pub message: String,
 }
 
-/// High-level commands. Workspace, tab, pane, split, floating-pane and clipboard commands are
-/// executed by the server.
+/// High-level commands. Workspace, tab, pane, split and floating-pane commands are executed by
+/// the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "c", rename_all = "snake_case")]
 pub enum Command {
@@ -615,9 +608,6 @@ pub enum Command {
     TileBack {
         pane: PaneId,
         zone: Option<Edge>,
-    },
-    CopySelection {
-        pane: PaneId,
     },
     Quit,
 }
@@ -802,22 +792,13 @@ mod tests {
             serde_json::json!({ "t": "input", "e": "focus", "focused": true })
         );
 
-        let paste = ClientMsg::Input(InputEvent::Paste {
-            pane: None,
-            text: "ls\n".to_string(),
-        });
-        assert_eq!(
-            serde_json::to_value(&paste).expect("json"),
-            serde_json::json!({ "t": "input", "e": "paste", "pane": null, "text": "ls\n" })
-        );
-
         let quit = ClientMsg::Command(Command::Quit);
         assert_eq!(
             serde_json::to_value(&quit).expect("json"),
             serde_json::json!({ "t": "command", "c": "quit" })
         );
 
-        for msg in [hello, key, focus, paste, quit] {
+        for msg in [hello, key, focus, quit] {
             let frame = encode_frame(&msg).expect("encode");
             let decoded: ClientMsg = decode_frame(&frame).expect("decode");
             assert_eq!(decoded, msg);
@@ -838,7 +819,6 @@ mod tests {
             cursor: CursorView::default(),
             modes: PaneModes::default(),
             display_offset: 0,
-            has_selection: true,
         }
     }
 
@@ -847,20 +827,11 @@ mod tests {
     }
 
     #[test]
-    fn pane_delta_has_selection_roundtrips_and_defaults_to_false() {
+    fn pane_delta_roundtrips_without_selection_flag() {
         let delta = sample_delta();
-        let mut value = serde_json::to_value(&delta).expect("json");
-        assert_eq!(value["has_selection"], serde_json::json!(true));
-        let decoded: PaneDelta = serde_json::from_value(value.clone()).expect("decode");
+        let value = serde_json::to_value(&delta).expect("json");
+        assert!(value.get("has_selection").is_none());
+        let decoded: PaneDelta = serde_json::from_value(value).expect("decode");
         assert_eq!(decoded, delta);
-
-        // Old peers that do not send the field decode as "no selection".
-        value
-            .as_object_mut()
-            .expect("object")
-            .remove("has_selection");
-        let decoded: PaneDelta = serde_json::from_value(value).expect("decode legacy");
-        assert!(!decoded.has_selection);
-        assert_eq!(decoded.pane, 1);
     }
 }

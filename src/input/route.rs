@@ -289,7 +289,7 @@ mod tests {
             alt: true,
             ..Mods::default()
         };
-        // Reporting off: right-click is terminal-local (opens the content menu client-side).
+        // Reporting off: right-click is terminal-local (no fram menu, not forwarded).
         assert_eq!(
             route_mouse(
                 &hit,

@@ -8,12 +8,12 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::config::Lang;
 use crate::i18n;
-use crate::layout::truncate_to_width;
+use crate::layout::{display_width, truncate_to_width};
 use crate::protocol::ToastLevel;
 
 use super::app::{MAX_TOASTS, ToastEntry};
 use super::dialogs::{DialogLayout, DialogState, SETTINGS_LABEL_WIDTH, TextInput, dialog_layout};
-use super::menu::MenuState;
+use super::menu::{LABEL_HINT_GAP, MenuEntry, MenuState};
 use super::settings::{SettingsForm, SettingsValue, label_key};
 
 pub const DIALOG_BG: Color = Color::Rgb(0x1F, 0x24, 0x2C);
@@ -213,33 +213,100 @@ pub fn draw_toasts(buf: &mut Buffer, area: Rect, toasts: &[ToastEntry]) {
 // Menus
 // ---------------------------------------------------------------------------------------------
 
-/// Draws an open context menu: opaque background, border, items and the highlighted row.
+/// Draws an open context menu: opaque background, box border with an embedded title, items,
+/// semantic separators, right-aligned shortcut hints and the highlighted row.
 pub fn draw_menu(buf: &mut Buffer, menu: &MenuState) {
     let base = Style::default()
         .fg(Color::Rgb(0xE0, 0xE0, 0xE0))
         .bg(MENU_BG);
     let border = Style::default().fg(MENU_BORDER).bg(MENU_BG);
-    fill_rect(buf, menu.rect, base);
-    draw_box(buf, menu.rect, border, false);
+    let rect = menu.rect;
+    fill_rect(buf, rect, base);
+    draw_box(buf, rect, border, false);
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
 
-    let highlighted = menu.highlighted();
-    for (index, item) in menu.items.iter().enumerate() {
+    // Title embedded in the top border: `┌─ Title ────┐`.
+    let title_width = usize::from(rect.width.saturating_sub(2));
+    if title_width > 0 && !menu.title.is_empty() {
+        let title = format!("─ {} ", menu.title);
+        let clipped = truncate_to_width(&title, title_width);
+        let title_style = border.add_modifier(Modifier::BOLD);
+        draw_text(
+            buf,
+            rect.x.saturating_add(1),
+            rect.y,
+            &clipped,
+            title_width,
+            title_style,
+        );
+    }
+
+    let highlighted = menu.highlighted_entry();
+    let separator_style = Style::default()
+        .fg(MENU_BORDER)
+        .bg(MENU_BG)
+        .add_modifier(Modifier::DIM);
+    let left_border_x = rect.x;
+    let right_border_x = rect.x.saturating_add(rect.width.saturating_sub(1));
+    for (index, entry) in menu.entries.iter().enumerate() {
         let row = menu.item_rect(index);
-        let style = if !item.enabled {
-            Style::default()
-                .fg(Color::Rgb(0x70, 0x70, 0x70))
-                .bg(MENU_BG)
-        } else if index == highlighted {
-            Style::default()
-                .fg(Color::Rgb(0xFF, 0xFF, 0xFF))
-                .bg(MENU_HIGHLIGHT_BG)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            base
-        };
-        fill_rect(buf, row, style);
-        let text = format!(" {} ", item.label);
-        draw_text(buf, row.x, row.y, &text, usize::from(row.width), style);
+        match entry {
+            MenuEntry::Separator => {
+                let interior_end = row.x.saturating_add(row.width);
+                for x in row.x..interior_end {
+                    put_cell(buf, x, row.y, "─", separator_style);
+                }
+                put_cell(buf, left_border_x, row.y, "├", separator_style);
+                put_cell(buf, right_border_x, row.y, "┤", separator_style);
+            }
+            MenuEntry::Item(item) => {
+                let style = if !item.enabled {
+                    Style::default()
+                        .fg(Color::Rgb(0x70, 0x70, 0x70))
+                        .bg(MENU_BG)
+                } else if index == highlighted {
+                    Style::default()
+                        .fg(Color::Rgb(0xFF, 0xFF, 0xFF))
+                        .bg(MENU_HIGHLIGHT_BG)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    base
+                };
+                fill_rect(buf, row, style);
+
+                let label_x = rect.x.saturating_add(2);
+                let hint_info = item.hint.as_ref().map(|hint| {
+                    let hint_width = display_width(hint);
+                    let hint_x = rect
+                        .x
+                        .saturating_add(rect.width)
+                        .saturating_sub(2)
+                        .saturating_sub(u16::try_from(hint_width).unwrap_or(u16::MAX));
+                    (hint, hint_width, hint_x)
+                });
+                let max_label = match &hint_info {
+                    Some((_, _, hint_x)) => hint_x
+                        .saturating_sub(label_x)
+                        .saturating_sub(u16::try_from(LABEL_HINT_GAP).unwrap_or(u16::MAX))
+                        as usize,
+                    None => {
+                        let right_padding = right_border_x.saturating_sub(1);
+                        right_padding.saturating_sub(label_x) as usize
+                    }
+                };
+                let label = truncate_to_width(&item.label, max_label);
+                draw_text(buf, label_x, row.y, &label, max_label, style);
+
+                if let Some((hint, hint_width, hint_x)) = hint_info {
+                    let hint_room = usize::from(rect.width);
+                    let clipped = truncate_to_width(hint, hint_width.min(hint_room));
+                    let draw_width = hint_width.min(hint_room);
+                    draw_text(buf, hint_x, row.y, &clipped, draw_width, style);
+                }
+            }
+        }
     }
 }
 
@@ -610,17 +677,9 @@ fn draw_input(buf: &mut Buffer, rect: Rect, input: &TextInput, active: bool, acc
 mod tests {
     use super::*;
     use crate::client::dialogs::{NewWorkspaceDialog, RenameDialog, RenameTarget};
-    use crate::client::menu::{MenuContext, MenuKind, MenuState, build_menu};
+    use crate::client::menu::{MenuContext, MenuEntry, MenuKind, MenuState, build_menu, menu_size};
     use crate::protocol::Toast;
     use std::time::{Duration, Instant};
-
-    fn cell_style(buf: &Buffer, x: u16, y: u16) -> Style {
-        let cell = &buf[(x, y)];
-        Style::default()
-            .fg(cell.fg)
-            .bg(cell.bg)
-            .add_modifier(cell.modifier)
-    }
 
     fn row_text(buf: &Buffer, y: u16, width: u16) -> String {
         (0..width)
@@ -718,38 +777,142 @@ mod tests {
     }
 
     #[test]
-    fn menu_renders_highlighted_item_and_border() {
-        let items = build_menu(
-            &MenuKind::PaneBorder { pane: 3 },
-            Lang::En,
-            &MenuContext::default(),
-        );
-        let rect = Rect::new(2, 1, 20, 7);
-        let mut menu = MenuState::new(MenuKind::PaneBorder { pane: 3 }, items, rect);
+    fn menu_renders_title_separators_hints_highlight_and_settings() {
+        let ctx = MenuContext::default();
+        let kind = MenuKind::PaneBorder { pane: 3 };
+        let (title, entries) = build_menu(&kind, Lang::En, &ctx);
+        let size = menu_size(&title, &entries);
+        let rect = Rect::new(2, 1, size.0, size.1);
+        let mut menu = MenuState::new(kind, title, entries, rect);
+        // Entry 1 is "Split down"; entry 2 is the first separator.
         menu.selected = 1;
-        let mut buf = Buffer::empty(Rect::new(0, 0, 26, 10));
+        let mut buf = Buffer::empty(Rect::new(
+            0,
+            0,
+            rect.x + rect.width + 2,
+            rect.y + rect.height + 2,
+        ));
         draw_menu(&mut buf, &menu);
 
-        assert_eq!(buf[(2, 1)].symbol(), "┌");
-        assert_eq!(buf[(21, 1)].symbol(), "┐");
-        assert_eq!(buf[(2, 7)].symbol(), "└");
-        assert_eq!(buf[(21, 7)].symbol(), "┘");
-        let first = row_text(&buf, 2, 22);
-        assert!(first.contains("Split right"), "row: {first:?}");
-        let second = row_text(&buf, 3, 22);
-        assert!(second.contains("Split down"), "row: {second:?}");
-        let third = row_text(&buf, 4, 22);
-        assert!(third.contains("Make floating"), "row: {third:?}");
-        // Selected row has the highlight background.
-        assert_eq!(cell_style(&buf, 4, 3).bg, Some(MENU_HIGHLIGHT_BG));
-        let last = row_text(&buf, 6, 22);
-        assert!(last.contains("Close pane"), "row: {last:?}");
+        let right = rect.x + rect.width - 1;
+        let bottom = rect.y + rect.height - 1;
+        assert_eq!(buf[(rect.x, rect.y)].symbol(), "┌");
+        assert_eq!(buf[(right, rect.y)].symbol(), "┐");
+        assert_eq!(buf[(rect.x, bottom)].symbol(), "└");
+        assert_eq!(buf[(right, bottom)].symbol(), "┘");
+        let top_row: String = (rect.x..=right)
+            .map(|x| buf[(x, rect.y)].symbol().to_string())
+            .collect();
+        assert!(
+            top_row.starts_with("┌─ Pane "),
+            "title not embedded in top border: {top_row:?}"
+        );
+
+        let row_text_of = |row: u16| -> String {
+            (rect.x..=right)
+                .map(|x| buf[(x, row)].symbol().to_string())
+                .collect()
+        };
+        // First item row (entry 0).
+        let split_right = row_text_of(rect.y + 1);
+        assert!(split_right.contains("Split right"), "row: {split_right:?}");
+        assert!(split_right.contains("Ctrl+b %"), "hint: {split_right:?}");
+        assert_eq!(
+            buf[(rect.x + 1, rect.y + 1)].bg,
+            MENU_BG,
+            "interior filled with menu background"
+        );
+        // Selected row (entry 1).
+        let split_down = row_text_of(rect.y + 2);
+        assert!(split_down.contains("Split down"), "row: {split_down:?}");
+        assert!(split_down.contains("Ctrl+b \""), "hint: {split_down:?}");
+        assert_eq!(
+            buf[(rect.x + 1, rect.y + 2)].bg,
+            MENU_HIGHLIGHT_BG,
+            "selected row highlighted across interior"
+        );
+        assert_eq!(
+            buf[(rect.x + rect.width - 2, rect.y + 2)].bg,
+            MENU_HIGHLIGHT_BG
+        );
+
+        // Hint is right-aligned: last hint cell is rect.x + width - 3 and the cell before the
+        // right border is a padding space.
+        let hint = "Ctrl+b \"";
+        let hint_width = display_width(hint) as u16;
+        let hint_x = rect.x + rect.width - 2 - hint_width;
+        let rendered: String = (hint_x..hint_x + hint_width)
+            .map(|x| buf[(x, rect.y + 2)].symbol().to_string())
+            .collect();
+        assert_eq!(rendered, hint);
+        assert_eq!(buf[(rect.x + rect.width - 2, rect.y + 2)].symbol(), " ");
+        // Label starts at rect.x + 2.
+        assert_eq!(buf[(rect.x + 2, rect.y + 2)].symbol(), "S");
+
+        // Separator row (entry 2) uses ├ / ┤ and a ─ interior.
+        let sep_y = rect.y + 3;
+        assert_eq!(buf[(rect.x, sep_y)].symbol(), "├");
+        assert_eq!(buf[(right, sep_y)].symbol(), "┤");
+        for x in rect.x + 1..right {
+            assert_eq!(buf[(x, sep_y)].symbol(), "─", "separator cell x={x}");
+        }
+
+        // Last entry is Settings with F2.
+        let settings_y = rect.y + 1 + (menu.entries.len() as u16 - 1);
+        let settings_row = row_text_of(settings_y);
+        assert!(settings_row.contains("Settings"), "row: {settings_row:?}");
+        assert!(settings_row.contains("F2"), "hint: {settings_row:?}");
+
         // Everything outside the menu stays untouched.
         assert_eq!(buf[(0, 0)].symbol(), " ");
 
         // Drawing partially off-screen is clipped safely.
         let mut small = Buffer::empty(Rect::new(0, 0, 10, 4));
         draw_menu(&mut small, &menu);
+    }
+
+    #[test]
+    fn menu_renders_disabled_items_dim_and_handles_wide_titles() {
+        let kind = MenuKind::TabsAdd;
+        let title = "Очень длинное название меню".to_string();
+        let entries = vec![
+            MenuEntry::Item(crate::client::menu::MenuItem {
+                label: "Disabled".to_string(),
+                hint: Some("F2".to_string()),
+                action: crate::client::menu::MenuAction::OpenSettings,
+                enabled: false,
+            }),
+            MenuEntry::Separator,
+            MenuEntry::Item(crate::client::menu::MenuItem {
+                label: "日本語".to_string(),
+                hint: None,
+                action: crate::client::menu::MenuAction::Detach,
+                enabled: true,
+            }),
+        ];
+        let size = menu_size(&title, &entries);
+        let rect = Rect::new(1, 1, size.0, size.1);
+        let menu = MenuState::new(kind, title, entries, rect);
+        let mut buf = Buffer::empty(Rect::new(
+            0,
+            0,
+            rect.x + rect.width + 1,
+            rect.y + rect.height + 1,
+        ));
+        draw_menu(&mut buf, &menu);
+        // Wide Russian title is clipped to the menu width and never overwrites the corner.
+        let right = rect.x + rect.width - 1;
+        assert_eq!(buf[(right, rect.y)].symbol(), "┐");
+        // Disabled row uses the dim foreground and menu background.
+        let disabled_cell = &buf[(rect.x + 2, rect.y + 1)];
+        assert_eq!(disabled_cell.symbol(), "D");
+        assert_eq!(disabled_cell.bg, MENU_BG);
+        assert_ne!(disabled_cell.fg, Color::Rgb(0xE0, 0xE0, 0xE0));
+        let second_row: String = (rect.x..=right)
+            .map(|x| buf[(x, rect.y + 3)].symbol().to_string())
+            .collect();
+        let compact: String = second_row.split_whitespace().collect();
+        assert!(compact.contains("日本語"), "row: {second_row:?}");
     }
 
     fn sample_new_ws(error: Option<&str>) -> DialogState {

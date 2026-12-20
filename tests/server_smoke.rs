@@ -100,7 +100,6 @@ fn short_name(message: &ServerMsg) -> String {
         ServerMsg::View(_) => "view".to_string(),
         ServerMsg::Pane(delta) => format!("pane({}x{} rev {})", delta.cols, delta.rows, delta.rev),
         ServerMsg::Toast(toast) => format!("toast({:?})", toast.level),
-        ServerMsg::ClipboardSet { .. } => "clipboard".to_string(),
         ServerMsg::Status(_) => "status".to_string(),
         ServerMsg::Detached { reason } => format!("detached({reason:?})"),
         ServerMsg::Fatal { code, .. } => format!("fatal({code:?})"),
@@ -113,8 +112,8 @@ struct Screen {
     cols: u16,
     rows: u16,
     lines: Vec<Vec<String>>,
+    colors: Vec<Vec<(u32, u32)>>,
     display_offset: u32,
-    has_selection: bool,
     modes: PaneModes,
 }
 
@@ -122,7 +121,6 @@ impl Screen {
     fn apply(&mut self, delta: &PaneDelta) {
         let cols = delta.cols as usize;
         self.display_offset = delta.display_offset;
-        self.has_selection = delta.has_selection;
         self.modes = delta.modes.clone();
         match &delta.body {
             DeltaBody::Full { lines } => {
@@ -130,6 +128,9 @@ impl Screen {
                 self.rows = delta.rows;
                 self.lines = (0..delta.rows as usize)
                     .map(|row| line_symbols(lines.get(row), cols))
+                    .collect();
+                self.colors = (0..delta.rows as usize)
+                    .map(|row| line_colors(lines.get(row), cols))
                     .collect();
             }
             DeltaBody::Partial { lines } => {
@@ -140,9 +141,20 @@ impl Screen {
                     if let Some(row) = self.lines.get_mut(update.row as usize) {
                         *row = line_symbols(Some(&update.line), cols);
                     }
+                    if let Some(row) = self.colors.get_mut(update.row as usize) {
+                        *row = line_colors(Some(&update.line), cols);
+                    }
                 }
             }
         }
+    }
+
+    /// `(fg, bg)` of a content-local cell.
+    fn cell_colors(&self, col: u16, row: u16) -> Option<(u32, u32)> {
+        self.colors
+            .get(row as usize)
+            .and_then(|cells| cells.get(col as usize))
+            .copied()
     }
 
     fn text(&self) -> String {
@@ -180,6 +192,20 @@ fn line_symbols(line: Option<&LineView>, cols: usize) -> Vec<String> {
         })
         .unwrap_or_default();
     row.resize(cols, " ".to_string());
+    row
+}
+
+fn line_colors(line: Option<&LineView>, cols: usize) -> Vec<(u32, u32)> {
+    let mut row: Vec<(u32, u32)> = line
+        .map(|line| {
+            line.cells
+                .iter()
+                .take(cols)
+                .map(|cell| (cell.1, cell.2))
+                .collect()
+        })
+        .unwrap_or_default();
+    row.resize(cols, (0, 0));
     row
 }
 
@@ -367,17 +393,14 @@ fn m0_attach_io_resize_detach_reattach_status_kill() {
     }
     drop(second);
 
-    // ---- 2) Input: paste and key events reach the shell --------------------------------------
-    conn.send(&ClientMsg::Input(InputEvent::Paste {
-        pane: None,
-        text: "echo fram_m0_ok\n".to_string(),
-    }));
+    // ---- 2) Input: key events reach the shell ------------------------------------------------
+    type_conn(&conn, "echo fram_m0_ok\n");
     wait_for_screen(
         &conn,
         &mut screen,
         FRAME_TIMEOUT,
         |screen| screen.has_exact_row("fram_m0_ok"),
-        "paste output 'fram_m0_ok'",
+        "typed output 'fram_m0_ok'",
     );
 
     for ch in "echo keys_ok".chars() {
@@ -447,10 +470,7 @@ fn m0_attach_io_resize_detach_reattach_status_kill() {
     assert_eq!(resized_view.layout.workspace, Rect::new(24, 1, 26, 11));
     assert_eq!(resized_view.layout.panes[0].content, expected_resized);
 
-    conn.send(&ClientMsg::Input(InputEvent::Paste {
-        pane: None,
-        text: "stty size\n".to_string(),
-    }));
+    type_conn(&conn, "stty size\n");
     wait_for_screen(
         &conn,
         &mut screen,
@@ -502,24 +522,18 @@ fn m0_attach_io_resize_detach_reattach_status_kill() {
         screen.text()
     );
 
-    conn.send(&ClientMsg::Input(InputEvent::Paste {
-        pane: None,
-        text: "echo second_ok\n".to_string(),
-    }));
+    type_conn(&conn, "echo second_ok\n");
     wait_for_screen(
         &conn,
         &mut screen,
         FRAME_TIMEOUT,
         |screen| screen.has_exact_row("second_ok"),
-        "paste output 'second_ok' after reattach",
+        "typed output 'second_ok' after reattach",
     );
 
     // A synchronized update (DEC 2026) that is never terminated must still be flushed by the
     // server's timer (vte's sync timeout is 150 ms), so the command output becomes visible.
-    conn.send(&ClientMsg::Input(InputEvent::Paste {
-        pane: None,
-        text: "printf '\\033[?2026h'; echo sync_ok\n".to_string(),
-    }));
+    type_conn(&conn, "printf '\\033[?2026h'; echo sync_ok\n");
     wait_for_screen(
         &conn,
         &mut screen,
@@ -629,7 +643,6 @@ struct TestClient {
     view: SessionView,
     screens: BTreeMap<PaneId, Screen>,
     toasts: Vec<Toast>,
-    clipboards: Vec<String>,
 }
 
 impl TestClient {
@@ -647,7 +660,6 @@ impl TestClient {
             view,
             screens,
             toasts: Vec::new(),
-            clipboards: Vec::new(),
         }
     }
 
@@ -684,11 +696,9 @@ impl TestClient {
         }));
     }
 
-    fn paste(&self, pane: Option<PaneId>, text: &str) {
-        self.input(InputEvent::Paste {
-            pane,
-            text: text.to_string(),
-        });
+    /// Types `text` into the focused pane using key events (`\n` becomes Enter).
+    fn type_text(&self, text: &str) {
+        send_text_keys(|event| self.input(event), text);
     }
 
     fn process(&mut self, message: ServerMsg) {
@@ -699,7 +709,6 @@ impl TestClient {
                 screen.apply(&delta);
             }
             ServerMsg::Toast(toast) => self.toasts.push(toast),
-            ServerMsg::ClipboardSet { text } => self.clipboards.push(text),
             ServerMsg::Welcome { .. } | ServerMsg::Snapshot(_) | ServerMsg::Status(_) => {
                 panic!("unexpected post-attach message: {message:?}");
             }
@@ -788,53 +797,6 @@ impl TestClient {
         });
     }
 
-    fn wait_clipboard(
-        &mut self,
-        timeout: Duration,
-        what: &str,
-        mut predicate: impl FnMut(&str) -> bool,
-    ) -> String {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(text) = self.clipboards.iter().find(|text| predicate(text)).cloned() {
-                return text;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !remaining.is_zero(),
-                "timed out waiting for {what}; clipboards: {:?}; toasts: {:?}",
-                self.clipboards,
-                self.toasts
-            );
-            let message = self
-                .conn
-                .recv(remaining)
-                .unwrap_or_else(|| panic!("timed out waiting for {what}"));
-            self.process(message);
-        }
-    }
-
-    fn wait_clipboard_count(&mut self, timeout: Duration, count: usize, what: &str) {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if self.clipboards.len() >= count {
-                return;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !remaining.is_zero(),
-                "timed out waiting for {what}; clipboards: {:?}; toasts: {:?}",
-                self.clipboards,
-                self.toasts
-            );
-            let message = self
-                .conn
-                .recv(remaining)
-                .unwrap_or_else(|| panic!("timed out waiting for {what}"));
-            self.process(message);
-        }
-    }
-
     /// Processes all pending messages until the connection has been idle for `duration`.
     fn drain(&mut self, duration: Duration) {
         let deadline = Instant::now() + duration;
@@ -874,6 +836,24 @@ impl TestClient {
             self.process(message);
         }
     }
+}
+
+fn send_text_keys(mut send: impl FnMut(InputEvent), text: &str) {
+    for ch in text.chars() {
+        let code = if ch == '\n' {
+            KeyCodeDto::Enter
+        } else {
+            KeyCodeDto::Char(ch)
+        };
+        send(InputEvent::Key(KeyChord {
+            code,
+            mods: Mods::default(),
+        }));
+    }
+}
+
+fn type_conn(conn: &TestConn, text: &str) {
+    send_text_keys(|event| conn.send(&ClientMsg::Input(event)), text);
 }
 
 #[test]
@@ -916,10 +896,10 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
     assert_eq!(screen0.lines.len(), 27);
     assert!(screen0.lines.iter().all(|row| row.len() == 78));
 
-    client.paste(None, "echo m1_ready\n");
+    client.type_text("echo m1_ready\n");
     client.wait_screen_row(pane0, "m1_ready");
 
-    // ---- 2) Horizontal split, focus, paste targeting and divider drag ------------------------
+    // ---- 2) Horizontal split, focus and divider drag ------------------------------------------
     client.command(Command::SplitPane {
         pane: Some(pane0),
         axis: Axis::Horizontal,
@@ -951,7 +931,7 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
     assert_eq!(layout.dividers[0].band, Rect::new(59, 1, 2, 29));
 
     client.wait_screen_geometry(new_pane, 38, 27);
-    client.paste(Some(new_pane), "echo split_ok\n");
+    client.type_text("echo split_ok\n");
     client.wait_screen_row(new_pane, "split_ok");
 
     // Focus moves to the left pane, then input without an explicit pane follows focus.
@@ -959,7 +939,7 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
     client.wait_view(FRAME_TIMEOUT, "focus left", |view| {
         view.focused == Some(pane0)
     });
-    client.paste(None, "echo left_ok\n");
+    client.type_text("echo left_ok\n");
     client.wait_screen_row(pane0, "left_ok");
     client.command(Command::FocusDir { dir: Dir::Right });
     client.wait_view(FRAME_TIMEOUT, "focus right", |view| {
@@ -997,6 +977,7 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
             .panes
             .first()
             .is_some_and(|pane| pane.outer.w == 56)
+            && view.focused == Some(pane0)
     });
     let layout = &client.view.layout;
     assert_eq!(layout.panes[0].outer, Rect::new(20, 1, 56, 29));
@@ -1006,7 +987,15 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
     assert_eq!(layout.dividers[0].band, Rect::new(75, 1, 2, 29));
     client.wait_screen_geometry(pane0, 54, 27);
     client.wait_screen_geometry(new_pane, 22, 27);
-    client.paste(Some(new_pane), "stty size\n");
+    // Clicking the divider focused the pane under the pointer (the left pane); focus the
+    // right pane again before typing into it.
+    client.command(Command::FocusPane {
+        pane: Some(new_pane),
+    });
+    client.wait_view(FRAME_TIMEOUT, "focus right pane again", |view| {
+        view.focused == Some(new_pane)
+    });
+    client.type_text("stty size\n");
     client.wait_screen_row(new_pane, "27 22");
 
     // ---- 3) Tabs: new tab, rename, selection, focus, close -----------------------------------
@@ -1041,7 +1030,7 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
         Rect::new(21, 2, 78, 27)
     );
     client.wait_screen_geometry(tab1_pane, 78, 27);
-    client.paste(None, "echo tab_one_ok\n");
+    client.type_text("echo tab_one_ok\n");
     client.wait_screen_row(tab1_pane, "tab_one_ok");
 
     client.command(Command::RenameTab {
@@ -1180,7 +1169,7 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
         Rect::new(21, 2, 78, 27)
     );
     client.wait_screen_geometry(replacement_pane, 78, 27);
-    client.paste(None, "echo replacement_ok\n");
+    client.type_text("echo replacement_ok\n");
     client.wait_screen_row(replacement_pane, "replacement_ok");
 
     // ---- 4) Vertical split, pane rename, pane close and replacement --------------------------
@@ -1215,7 +1204,44 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
     assert_eq!(layout.dividers[0].path, SplitPath(vec![]));
     assert_eq!(layout.dividers[0].axis, Axis::Vertical);
     assert_eq!(layout.dividers[0].band, Rect::new(20, 14, 80, 2));
+    let top_layout = layout.panes[0].clone();
+    let bottom_layout = layout.panes[1].clone();
     client.wait_screen_geometry(second_pane, 78, 13);
+
+    // Clicking the lower pane's title row (covered by the vertical divider band) focuses the
+    // lower pane while the divider drag path stays available.
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        top_layout.content.x + 1,
+        top_layout.content.y + 1,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        top_layout.content.x + 1,
+        top_layout.content.y + 1,
+    );
+    client.wait_view(FRAME_TIMEOUT, "click focuses upper pane", |view| {
+        view.focused == Some(replacement_pane)
+    });
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        bottom_layout.outer.x + 4,
+        bottom_layout.outer.y,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        bottom_layout.outer.x + 4,
+        bottom_layout.outer.y,
+    );
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "click on lower pane title focuses lower pane",
+        |view| view.focused == Some(second_pane),
+    );
 
     client.command(Command::RenamePane {
         pane: second_pane,
@@ -1337,7 +1363,7 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
         Some(dir_a.clone())
     );
     client.wait_screen_geometry(alpha_pane, 78, 27);
-    client.paste(None, "echo alpha_ok\n");
+    client.type_text("echo alpha_ok\n");
     client.wait_screen_row(alpha_pane, "alpha_ok");
 
     client.command(Command::RenameWorkspace {
@@ -1391,15 +1417,8 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
         Rect::new(0, 4, 20, 2)
     );
     client.wait_screen_geometry(beta_pane, 78, 27);
-    client.paste(None, "echo beta_ok\n");
+    client.type_text("echo beta_ok\n");
     client.wait_screen_row(beta_pane, "beta_ok");
-
-    // CopySelection without a selection answers with a localized warning.
-    client.command(Command::CopySelection { pane: beta_pane });
-    client.wait_toast(FRAME_TIMEOUT, "nothing selected toast", |toast| {
-        toast.level == ToastLevel::Warn
-            && toast.message == i18n::t(Lang::En, "toast.nothing_selected")
-    });
     assert_eq!(client.view.state.workspaces.len(), 3);
 
     // Status reports all workspaces, their tabs and panes.
@@ -1614,7 +1633,7 @@ fn m3_floating_creation_make_tile_back_and_new_floating() {
     let mut client = TestClient::attach(&paths, 100, 30);
     let pane0 = client.view.focused.expect("initial pane");
     client.wait_screen_geometry(pane0, 78, 27);
-    client.paste(None, "echo before_float\n");
+    client.type_text("echo before_float\n");
     client.wait_screen_row(pane0, "before_float");
     let pid_before = status_pane(&paths, pane0).pid.expect("initial pane pid");
 
@@ -1740,7 +1759,7 @@ fn m3_floating_creation_make_tile_back_and_new_floating() {
     assert!(status2.pid.is_some(), "new floating pane spawned a shell");
     assert_eq!(Path::new(&status2.cwd), alt_dir.as_path());
     client.wait_screen_geometry(pane2, 54, 18);
-    client.paste(None, "echo floating_shell_ok\n");
+    client.type_text("echo floating_shell_ok\n");
     client.wait_screen_row(pane2, "floating_shell_ok");
 
     // NewFloating without a position cascades by the number of floating panes.
@@ -2285,7 +2304,7 @@ fn m3_floating_geometry_and_z_order_persist_across_crash_restart() {
     assert!(status0.floating && status0.pid.is_some() && !status0.exited);
     assert!(status1.floating && status1.pid.is_some() && !status1.exited);
     // The restored shells are interactive: type into the restored active floating pane.
-    client2.paste(None, "echo restored_probe\n");
+    client2.type_text("echo restored_probe\n");
     client2.wait_screen_row(pane0, "restored_probe");
 }
 
@@ -2534,7 +2553,7 @@ fn m2_state_persists_osc7_cwd_and_restores_after_server_kill() {
     client.wait_view(FRAME_TIMEOUT, "focus alpha pane", |view| {
         view.focused == Some(alpha_pane)
     });
-    client.paste(None, "printf '\\033]7;file://host/tmp\\007'\n");
+    client.type_text("printf '\\033]7;file://host/tmp\\007'\n");
 
     let deadline = Instant::now() + Duration::from_secs(6);
     let saved = loop {
@@ -2626,7 +2645,7 @@ fn m2_state_persists_osc7_cwd_and_restores_after_server_kill() {
     restored.wait_view(FRAME_TIMEOUT, "focus restored alpha pane", |view| {
         view.focused == Some(alpha_pane)
     });
-    restored.paste(None, "pwd\n");
+    restored.type_text("pwd\n");
     let canonical_tmp = std::fs::canonicalize("/tmp").expect("canonical /tmp");
     restored.wait_screen_text(alpha_pane, &canonical_tmp.display().to_string());
 
@@ -2637,7 +2656,7 @@ fn m2_state_persists_osc7_cwd_and_restores_after_server_kill() {
     restored.wait_view(FRAME_TIMEOUT, "focus restored split pane", |view| {
         view.focused == Some(split_pane)
     });
-    restored.paste(None, "pwd\n");
+    restored.type_text("pwd\n");
     let dir_a_text = std::fs::canonicalize(&dir_a)
         .expect("canonical workspace dir")
         .display()
@@ -2963,7 +2982,7 @@ fn m2_corrupt_old_and_repaired_state_start_safely() {
     );
     // The fresh server is fully functional and rewrites a valid state.json.
     let pane = client.view.focused.expect("default pane");
-    client.paste(None, "echo fresh_ok\n");
+    client.type_text("echo fresh_ok\n");
     client.wait_screen_row(pane, "fresh_ok");
     let deadline = Instant::now() + Duration::from_secs(4);
     sleep_until(
@@ -3082,17 +3101,7 @@ fn ctrl_c(client: &TestClient) {
 }
 
 fn type_keys(client: &TestClient, text: &str) {
-    for ch in text.chars() {
-        let code = if ch == '\n' {
-            KeyCodeDto::Enter
-        } else {
-            KeyCodeDto::Char(ch)
-        };
-        client.input(InputEvent::Key(KeyChord {
-            code,
-            mods: Mods::default(),
-        }));
-    }
+    client.type_text(text);
 }
 
 #[test]
@@ -3103,7 +3112,7 @@ fn m4_wheel_scrolls_primary_screen_scrollback() {
     let pane = client.view.focused.expect("focused pane");
     let (col, row) = content_center(&client, pane);
 
-    client.paste(Some(pane), "seq 1 100; echo scroll_done\n");
+    client.type_text("seq 1 100; echo scroll_done\n");
     client.wait_screen_row(pane, "scroll_done");
     // Wait for the shell prompt so no further output arrives while scrolling.
     client.wait_screen(pane, FRAME_TIMEOUT, "shell prompt", |screen| {
@@ -3168,27 +3177,35 @@ fn m4_wheel_scrolls_primary_screen_scrollback() {
 }
 
 #[test]
-fn m4_selection_auto_copy_replaces_and_clears_on_typing() {
+fn m4_selection_highlight_replaces_and_clears_on_typing() {
     let server = TestServer::start();
     let paths = server.paths.clone();
     let mut client = TestClient::attach(&paths, 80, 24);
     let pane = client.view.focused.expect("focused pane");
     let content = client.view.layout.panes[0].content;
 
-    client.paste(Some(pane), "echo select_me_123; echo sel_done\n");
+    client.type_text("echo select_me_123; echo sel_done\n");
     client.wait_screen_row(pane, "sel_done");
-    // Wait until the selection flag cache sees the final viewport without a selection.
-    client.wait_screen(
-        pane,
-        FRAME_TIMEOUT,
-        "initial has_selection false",
-        |screen| !screen.has_selection,
+    client.drain(Duration::from_millis(100));
+
+    // Locate both tokens and remember their normal (unselected) colors.
+    let (row1, col1) =
+        find_text_cell(&client.screens[&pane], "select_me_123").expect("first token");
+    let baseline1 = client.screens[&pane]
+        .cell_colors(col1, row1)
+        .expect("cell colors");
+    let (row2, col2) = find_text_cell(&client.screens[&pane], "sel_done").expect("second token");
+    let baseline2 = client.screens[&pane]
+        .cell_colors(col2, row2)
+        .expect("cell colors");
+    assert_ne!(
+        baseline1.0, baseline1.1,
+        "default colors are distinguishable"
     );
 
-    // Drag over "select_me_123".
-    let (row, col) = find_text_cell(&client.screens[&pane], "select_me_123").expect("token");
-    let start_col = content.x + col;
-    let start_row = content.y + row;
+    // Drag over "select_me_123": its cells swap fg/bg (selection highlight is visual only).
+    let start_col = content.x + col1;
+    let start_row = content.y + row1;
     let end_col = start_col + u16::try_from("select_me_123".len() - 1).expect("len");
     client.mouse(
         MouseKindDto::Down,
@@ -3208,52 +3225,54 @@ fn m4_selection_auto_copy_replaces_and_clears_on_typing() {
         end_col,
         start_row,
     );
-    let copied = client.wait_clipboard(FRAME_TIMEOUT, "auto-copied selection", |text| {
-        text.contains("select_me_123")
-    });
-    assert_eq!(copied, "select_me_123");
-    client.wait_screen(pane, FRAME_TIMEOUT, "has_selection true", |screen| {
-        screen.has_selection
-    });
-    // The selected cells are highlighted by swapped colors (cell colors are verified in
-    // unit tests; the flag above confirms the server-side selection).
+    let swapped1 = (baseline1.1, baseline1.0);
+    client.wait_screen(
+        pane,
+        FRAME_TIMEOUT,
+        "selection highlight on first token",
+        |screen| screen.cell_colors(col1, row1) == Some(swapped1),
+    );
+    assert_eq!(
+        client.screens[&pane].cell_colors(col2, row2),
+        Some(baseline2),
+        "cells outside the selection stay untouched"
+    );
+    assert!(client.toasts.is_empty(), "toasts: {:?}", client.toasts);
 
     // A second drag replaces the selection; dragging right-to-left selects in reading order.
-    let (row2, col2) = find_text_cell(&client.screens[&pane], "sel_done").expect("second token");
     let first_col = content.x + col2;
     let last_col = first_col + u16::try_from("sel_done".len() - 1).expect("len");
-    let row2 = content.y + row2;
+    let row2_abs = content.y + row2;
     client.mouse(
         MouseKindDto::Down,
         Some(MouseButtonDto::Left),
         last_col,
-        row2,
+        row2_abs,
     );
     client.mouse(
         MouseKindDto::Drag,
         Some(MouseButtonDto::Left),
         first_col,
-        row2,
+        row2_abs,
     );
     client.mouse(
         MouseKindDto::Up,
         Some(MouseButtonDto::Left),
         first_col,
-        row2,
+        row2_abs,
     );
-    client.wait_clipboard_count(FRAME_TIMEOUT, 2, "second auto copy");
-    assert_eq!(client.clipboards[1], "sel_done");
-    client.wait_screen(pane, FRAME_TIMEOUT, "selection still active", |screen| {
-        screen.has_selection
-    });
+    let swapped2 = (baseline2.1, baseline2.0);
+    client.wait_screen(
+        pane,
+        FRAME_TIMEOUT,
+        "selection replaced with second token",
+        |screen| {
+            screen.cell_colors(col2, row2) == Some(swapped2)
+                && screen.cell_colors(col1, row1) == Some(baseline1)
+        },
+    );
 
-    // CopySelection copies the active selection again.
-    client.command(Command::CopySelection { pane });
-    client.wait_clipboard_count(FRAME_TIMEOUT, 3, "CopySelection copy");
-    assert_eq!(client.clipboards[2], "sel_done");
-    assert!(client.toasts.is_empty(), "toasts: {:?}", client.toasts);
-
-    // A plain click (press and release without dragging) clears the selection but copies nothing.
+    // A plain click (press and release without dragging) clears the selection.
     client.mouse(
         MouseKindDto::Down,
         Some(MouseButtonDto::Left),
@@ -3267,32 +3286,40 @@ fn m4_selection_auto_copy_replaces_and_clears_on_typing() {
         content.y + 10,
     );
     client.wait_screen(pane, FRAME_TIMEOUT, "click clears selection", |screen| {
-        !screen.has_selection
+        screen.cell_colors(col2, row2) == Some(baseline2)
     });
-    client.drain(Duration::from_millis(150));
-    assert_eq!(
-        client.clipboards.len(),
-        3,
-        "a plain click must not copy anything"
-    );
 
-    // Typing works and keeps the selection cleared.
+    // Selecting again and then typing clears the highlight.
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        start_col,
+        start_row,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        end_col,
+        start_row,
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        end_col,
+        start_row,
+    );
+    client.wait_screen(
+        pane,
+        FRAME_TIMEOUT,
+        "selection active before typing",
+        |screen| screen.cell_colors(col1, row1) == Some(swapped1),
+    );
     type_keys(&client, "echo typed_ok\n");
     client.wait_screen_row(pane, "typed_ok");
     client.wait_screen(pane, FRAME_TIMEOUT, "typing clears selection", |screen| {
-        !screen.has_selection
+        screen.cell_colors(col1, row1) == Some(baseline1)
     });
-    // CopySelection without a selection answers with a localized warning toast.
-    client.command(Command::CopySelection { pane });
-    client.wait_toast(FRAME_TIMEOUT, "nothing selected toast", |toast| {
-        toast.level == ToastLevel::Warn
-            && toast.message == i18n::t(Lang::En, "toast.nothing_selected")
-    });
-    assert_eq!(
-        client.clipboards.len(),
-        3,
-        "no clipboard update without selection"
-    );
+    assert!(client.toasts.is_empty(), "toasts: {:?}", client.toasts);
 }
 
 #[test]
@@ -3303,11 +3330,11 @@ fn m4_mouse_reporting_passthrough_and_alt_override() {
     let pane = client.view.focused.expect("focused pane");
     let content = client.view.layout.panes[0].content;
 
-    client.paste(Some(pane), "echo alt_sel_token\n");
+    client.type_text("echo alt_sel_token\n");
     client.wait_screen_row(pane, "alt_sel_token");
 
     // Enable mouse reporting (1000 + SGR 1006) and echo every input byte with `cat -v`.
-    client.paste(Some(pane), "printf '\\033[?1000h\\033[?1006h'; cat -v\n");
+    client.type_text("printf '\\033[?1000h\\033[?1006h'; cat -v\n");
     client.wait_screen(pane, FRAME_TIMEOUT, "mouse reporting enabled", |screen| {
         screen.modes.mouse_reporting == MouseReporting::Click && screen.modes.mouse_sgr
     });
@@ -3352,10 +3379,14 @@ fn m4_mouse_reporting_passthrough_and_alt_override() {
     client.wait_screen_text(pane, "^[[<64;2;2M");
     client.wait_screen_text(pane, "^[[<65;2;2M");
 
-    // Alt override: Alt + left drag selects in fram and never reaches the application.
+    // Alt override: Alt + left drag highlights a selection in fram and never reaches the
+    // application.
     client.drain(Duration::from_millis(150));
     let screen_before_alt = client.screens[&pane].text();
     let (row, col) = find_text_cell(&client.screens[&pane], "alt_sel_token").expect("token");
+    let baseline = client.screens[&pane]
+        .cell_colors(col, row)
+        .expect("cell colors");
     let start_col = content.x + col;
     let start_row = content.y + row;
     let end_col = start_col + u16::try_from("alt_sel_token".len() - 1).expect("len");
@@ -3384,12 +3415,9 @@ fn m4_mouse_reporting_passthrough_and_alt_override() {
         start_row,
         alt_mods,
     );
-    let copied = client.wait_clipboard(FRAME_TIMEOUT, "alt selection copy", |text| {
-        text == "alt_sel_token"
-    });
-    assert_eq!(copied, "alt_sel_token");
-    client.wait_screen(pane, FRAME_TIMEOUT, "alt selection active", |screen| {
-        screen.has_selection
+    let swapped = (baseline.1, baseline.0);
+    client.wait_screen(pane, FRAME_TIMEOUT, "alt selection highlighted", |screen| {
+        screen.cell_colors(col, row) == Some(swapped)
     });
     client.drain(Duration::from_millis(150));
     let screen_after_alt = client.screens[&pane].text();
@@ -3402,8 +3430,7 @@ fn m4_mouse_reporting_passthrough_and_alt_override() {
         "no drag/motion or Alt-modified mouse sequence should reach the application"
     );
 
-    // Alt-held right click is also local: it opens no server change and sends nothing.
-    let clipboard_before = client.clipboards.len();
+    // Alt-held right click is also local: it must not reach the application.
     client.mouse_mods(
         MouseKindDto::Down,
         Some(MouseButtonDto::Right),
@@ -3419,7 +3446,6 @@ fn m4_mouse_reporting_passthrough_and_alt_override() {
         alt_mods,
     );
     client.drain(Duration::from_millis(150));
-    assert_eq!(client.clipboards.len(), clipboard_before);
     assert_eq!(
         client.screens[&pane].text(),
         screen_before_alt,
@@ -3435,7 +3461,7 @@ fn m4_alt_screen_wheel_sends_arrow_keys_and_returns_to_primary() {
     let pane = client.view.focused.expect("focused pane");
     let (col, row) = content_center(&client, pane);
 
-    client.paste(Some(pane), "printf '\\033[?1049h\\033[?1007h'; cat -v\n");
+    client.type_text("printf '\\033[?1049h\\033[?1007h'; cat -v\n");
     client.wait_screen(
         pane,
         FRAME_TIMEOUT,
@@ -3457,7 +3483,7 @@ fn m4_alt_screen_wheel_sends_arrow_keys_and_returns_to_primary() {
     // Leave the alternate screen and continue on the primary screen.
     ctrl_c(&client);
     client.drain(Duration::from_millis(100));
-    client.paste(Some(pane), "printf '\\033[?1049l'; echo back_primary\n");
+    client.type_text("printf '\\033[?1049l'; echo back_primary\n");
     client.wait_screen_row(pane, "back_primary");
     client.wait_screen(pane, FRAME_TIMEOUT, "alt screen left", |screen| {
         !screen.modes.alt_screen
@@ -3465,138 +3491,34 @@ fn m4_alt_screen_wheel_sends_arrow_keys_and_returns_to_primary() {
 }
 
 #[test]
-fn m4_bracketed_paste_wraps_and_unwraps() {
+fn m4_bracketed_paste_mode_is_still_reported() {
     let server = TestServer::start();
     let paths = server.paths.clone();
     let mut client = TestClient::attach(&paths, 80, 24);
     let pane = client.view.focused.expect("focused pane");
 
-    // Paste a command that enables bracketed paste (2004) in the emulator, switches the tty to
-    // raw-ish input without echo so a fixed number of bytes can be captured verbatim, prints them
-    // with `cat -v`, restores the tty and disables 2004 again.
-    let bracketed_text = "bracket_test\n";
-    let bracketed_bytes = 6 + bracketed_text.len() + 6;
-    client.paste(
-        Some(pane),
-        &format!(
-            "printf '\\033[?2004h'; stty -icanon min 1 time 0 -echo; head -c {bracketed_bytes} | cat -v; stty icanon echo; printf '\\033[?2004l'; echo first_done\n"
-        ),
-    );
+    client.type_text("printf '\\033[?2004h'; echo bp_on\n");
     client.wait_screen(pane, FRAME_TIMEOUT, "bracketed paste enabled", |screen| {
         screen.modes.bracketed_paste
     });
-    client.drain(Duration::from_millis(200));
+    client.wait_screen_row(pane, "bp_on");
 
-    // The server wraps the paste in ESC[200~ ... ESC[201~ when 2004 is active.
-    client.paste(Some(pane), "bracket_test\n");
-    client.wait_screen_text(pane, "^[[200~bracket_test");
-    client.wait_screen_text(pane, "^[[201~");
-    client.wait_screen_text(pane, "first_done");
+    client.type_text("printf '\\033[?2004l'; echo bp_off\n");
     client.wait_screen(pane, FRAME_TIMEOUT, "bracketed paste disabled", |screen| {
         !screen.modes.bracketed_paste
     });
-
-    // With 2004 off the same capture receives the plain text without any wrappers.
-    let plain_text = "plain_paste_ok\n";
-    let plain_bytes = plain_text.len();
-    let markers_before = client.screens[&pane].text().matches("200~").count();
-    client.paste(
-        Some(pane),
-        &format!(
-            "stty -icanon min 1 time 0 -echo; head -c {plain_bytes} | cat -v; stty icanon echo; echo second_done\n"
-        ),
-    );
-    client.drain(Duration::from_millis(200));
-    client.paste(Some(pane), plain_text);
-    client.wait_screen_row(pane, "second_done");
-    let screen_after = client.screens[&pane].text();
-    assert_eq!(
-        screen_after.matches("200~").count(),
-        markers_before,
-        "plain paste must not add bracketed-paste markers"
-    );
-    assert!(
-        screen_after.contains("plain_paste_ok"),
-        "plain paste text was not delivered: {screen_after}"
-    );
+    client.wait_screen_row(pane, "bp_off");
 }
 
 #[test]
-fn m4_osc52_clipboard_store_reaches_the_client_even_from_an_unfocused_pane() {
+fn m4_osc52_store_is_ignored() {
     let server = TestServer::start();
     let paths = server.paths.clone();
     let mut client = TestClient::attach(&paths, 80, 24);
     let pane = client.view.focused.expect("focused pane");
 
-    client.paste(
-        Some(pane),
-        "printf '\\033]52;c;b3NjNTJfb2s=\\a'; echo osc52_sent\n",
-    );
-    let copied = client.wait_clipboard(FRAME_TIMEOUT, "OSC 52 clipboard store", |text| {
-        text == "osc52_ok"
-    });
-    assert_eq!(copied, "osc52_ok");
-    client.wait_screen_row(pane, "osc52_sent");
-    assert!(client.toasts.is_empty(), "toasts: {:?}", client.toasts);
-
-    // Split the pane so the original pane is no longer focused; OSC 52 from it still arrives.
-    client.command(Command::SplitPane {
-        pane: Some(pane),
-        axis: Axis::Horizontal,
-        cwd: None,
-    });
-    client.wait_view(
-        FRAME_TIMEOUT,
-        "split creates a focused second pane",
-        |view| view.focused.is_some_and(|focused| focused != pane) && view.layout.panes.len() == 2,
-    );
-    paste_osc52_to_unfocused(&mut client, pane);
-    let copied = client.wait_clipboard(FRAME_TIMEOUT, "OSC 52 from unfocused pane", |text| {
-        text == "osc52_again"
-    });
-    assert_eq!(copied, "osc52_again");
-}
-
-fn paste_osc52_to_unfocused(client: &mut TestClient, pane: PaneId) {
-    // Wait until the unfocused pane has a runtime and processes pasted input at its prompt.
-    client.paste(
-        Some(pane),
-        "printf '\\033]52;c;b3NjNTJfYWdhaW4=\\a'; echo osc52_again_sent\n",
-    );
-    client.wait_screen_text(pane, "osc52_again_sent");
-}
-
-#[test]
-fn m4_paste_targets_floating_and_focused_panes() {
-    let server = TestServer::start();
-    let paths = server.paths.clone();
-    let mut client = TestClient::attach(&paths, 80, 24);
-    let tiled = client.view.focused.expect("focused pane");
-
-    client.command(Command::NewFloating {
-        workspace: None,
-        at: None,
-        cwd: None,
-    });
-    client.wait_view(FRAME_TIMEOUT, "floating pane created", |view| {
-        view.focused.is_some_and(|focused| focused != tiled)
-            && view.layout.panes.iter().any(|pane| pane.floating)
-    });
-    let floating = client.view.focused.expect("floating pane focused");
-    client.wait_screen(floating, FRAME_TIMEOUT, "floating pane screen", |screen| {
-        screen.cols > 0 && screen.rows > 0
-    });
-
-    // Focus the tiled pane; an explicit paste for the floating pane still reaches it.
-    client.command(Command::FocusPane { pane: Some(tiled) });
-    client.wait_view(FRAME_TIMEOUT, "tiled pane focused", |view| {
-        view.focused == Some(tiled)
-    });
-    client.paste(Some(floating), "echo floating_paste_ok\n");
-    client.wait_screen_row(floating, "floating_paste_ok");
-
-    // A paste without an explicit pane follows the focus (the tiled pane).
-    client.paste(None, "echo tiled_paste_ok\n");
-    client.wait_screen_row(tiled, "tiled_paste_ok");
+    client.type_text("printf '\\033]52;c;b3NjNTJfb2s=\\a'; echo osc52_ignored\n");
+    client.wait_screen_row(pane, "osc52_ignored");
+    client.drain(Duration::from_millis(150));
     assert!(client.toasts.is_empty(), "toasts: {:?}", client.toasts);
 }

@@ -19,7 +19,7 @@ use crate::input::{Route, encode_key, encode_mouse, route_mouse, wheel_arrow_byt
 use crate::layout::floating::{cascade_rect_ws, click_rect, edge_drop_zone, resize_rect};
 use crate::layout::{
     EdgeMask, FloatingButton, Hit, LayoutSnapshot, Rect, compute_layout, find_neighbor, hit_test,
-    ratio_from_pointer,
+    hit_test_ignoring_dividers, ratio_from_pointer,
 };
 use crate::model::ops;
 use crate::model::persist as state_persist;
@@ -1384,30 +1384,6 @@ fn handle_input(state: &mut ServerState, event: InputEvent) {
                 rt.write_input(&bytes);
             }
         }
-        InputEvent::Paste { pane, text } => {
-            let in_active_tab = |id: PaneId| {
-                state
-                    .state
-                    .active_tab()
-                    .is_some_and(|tab| tab.panes.contains_key(&id) || tab.pane_ids().contains(&id))
-            };
-            let target = pane
-                .filter(|id| in_active_tab(*id) && state.runtime.contains_key(id))
-                .or_else(|| active_pane(state).filter(|id| state.runtime.contains_key(id)));
-            let Some(rt) = state.runtime.get(&target.unwrap_or_default()) else {
-                return;
-            };
-            let payload = if rt.bracketed_paste() {
-                let mut out = Vec::with_capacity(text.len() + 12);
-                out.extend_from_slice(b"\x1b[200~");
-                out.extend_from_slice(text.as_bytes());
-                out.extend_from_slice(b"\x1b[201~");
-                out
-            } else {
-                text.replace('\n', "\r").into_bytes()
-            };
-            rt.write_input(&payload);
-        }
         InputEvent::Focus { focused } => {
             let Some(pane) = active_pane(state) else {
                 return;
@@ -1471,6 +1447,14 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
                 mark_state_dirty(state);
             }
             focus_pane(state, pane);
+        } else if let Hit::Divider { .. } = hit {
+            // A divider band covers the adjacent pane borders; focus the pane under the pointer
+            // (for a vertical split, clicking the lower pane's title row focuses that pane) while
+            // still starting the divider drag below.
+            let underlying = hit_test_ignoring_dividers(&state.layout, m.col, m.row);
+            if let Some(pane) = hit_pane(&underlying) {
+                focus_pane(state, pane);
+            }
         } else if let Some(pane) = hit_pane(&hit) {
             focus_pane(state, pane);
         }
@@ -1626,8 +1610,8 @@ fn handle_terminal_local_mouse(
             start_selection(state, pane, col, row);
         }
         // Drags and releases of a selection are handled before routing through the active anchor.
-        // Right clicks are ignored here: the client opens the content menu. Other buttons, moves
-        // and horizontal wheels have no local action.
+        // Right clicks are ignored here: when local they open no fram menu and are not forwarded.
+        // Other buttons, moves and horizontal wheels have no local action.
         MouseKindDto::Down
         | MouseKindDto::Up
         | MouseKindDto::Drag
@@ -1713,7 +1697,7 @@ fn update_selection(state: &mut ServerState, anchor: SelectionAnchor, col: u16, 
     state.force_full.insert(anchor.pane);
 }
 
-/// Finalizes the selection on button release and auto-copies non-empty text to the client.
+/// Finalizes the selection on button release. The selection is visual only; nothing is copied.
 ///
 /// A plain click without a drag only clears any previous selection (done on press) and does not
 /// create a new one.
@@ -1723,42 +1707,15 @@ fn finish_selection(state: &mut ServerState, anchor: SelectionAnchor, col: u16, 
     if !anchor.dragged && end == (anchor.col, anchor.row) {
         return;
     }
-    let text = {
-        let Some(rt) = state.runtime.get_mut(&anchor.pane) else {
-            return;
-        };
-        rt.set_selection((anchor.col, anchor.row), end);
-        let text = rt.selection_text();
-
-        if text.is_none() {
-            rt.clear_selection();
-        }
-        text
-    };
-    state.dirty_panes.insert(anchor.pane);
-    state.force_full.insert(anchor.pane);
-    if let Some(text) = text {
-        tracing::debug!(
-            pane = anchor.pane,
-            len = text.len(),
-            "selection auto-copied"
-        );
-        send_clipboard(state, &text, anchor.pane);
-    }
-}
-
-/// Queues clipboard text for the attached client. Logs when there is no client or the outbox is
-/// closed/full.
-fn send_clipboard(state: &ServerState, text: &str, pane: PaneId) {
-    let Some(tx) = state.attached.as_ref().map(|client| client.tx.clone()) else {
-        tracing::debug!(pane, "clipboard text dropped: no client attached");
+    let Some(rt) = state.runtime.get_mut(&anchor.pane) else {
         return;
     };
-    if let Err(error) = tx.try_send(ServerMsg::ClipboardSet {
-        text: text.to_string(),
-    }) {
-        tracing::warn!(pane, error = %error, "failed to queue clipboard text");
+    rt.set_selection((anchor.col, anchor.row), end);
+    if extract::selection_range(&rt.term).is_none() {
+        rt.clear_selection();
     }
+    state.dirty_panes.insert(anchor.pane);
+    state.force_full.insert(anchor.pane);
 }
 
 fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
@@ -2086,7 +2043,6 @@ fn handle_command(state: &mut ServerState, cmd: Command) {
         Command::NewFloating { workspace, at, cwd } => cmd_new_floating(state, workspace, at, cwd),
         Command::MakeFloating { pane, at } => cmd_make_floating(state, pane, at),
         Command::TileBack { pane, zone } => cmd_tile_back(state, pane, zone),
-        Command::CopySelection { pane } => cmd_copy_selection(state, pane),
         Command::Quit => {
             // Handled asynchronously in `handle_event`.
         }
@@ -2644,23 +2600,6 @@ fn cmd_tile_back(state: &mut ServerState, pane: PaneId, zone: Option<Edge>) {
     mark_state_dirty(state);
 }
 
-fn cmd_copy_selection(state: &mut ServerState, pane: PaneId) {
-    let text = state
-        .runtime
-        .get(&pane)
-        .and_then(PaneRuntime::selection_text);
-    match text {
-        Some(text) => {
-            tracing::debug!(pane, len = text.len(), "copying pane selection");
-            send_clipboard(state, &text, pane);
-        }
-        None => {
-            tracing::debug!(pane, "copy requested without a selection");
-            toast_key(state, ToastLevel::Warn, "toast.nothing_selected");
-        }
-    }
-}
-
 fn cmd_rename_pane(state: &mut ServerState, pane: PaneId, title: Option<String>) {
     let Some((ws_id, tab_id)) = pane_owner(&state.state, pane) else {
         toast_key(state, ToastLevel::Error, "error.pane_not_found");
@@ -2790,27 +2729,6 @@ fn handle_pane_event(state: &mut ServerState, event: PaneEvent) {
                 return;
             }
             rt.write_input(&bytes);
-        }
-        PaneEvent::ClipboardStore {
-            pane,
-            generation,
-            text,
-        } => {
-            if !generation_matches(state, pane, generation) {
-                return;
-            }
-            tracing::debug!(
-                pane,
-                len = text.len(),
-                "forwarding OSC 52 clipboard text to the attached client"
-            );
-            let Some(tx) = state.attached.as_ref().map(|client| client.tx.clone()) else {
-                tracing::debug!(pane, "OSC 52 clipboard text dropped: no client attached");
-                return;
-            };
-            if let Err(error) = tx.try_send(ServerMsg::ClipboardSet { text }) {
-                tracing::debug!(pane, error = %error, "clipboard data dropped");
-            }
         }
     }
 }

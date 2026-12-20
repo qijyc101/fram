@@ -264,14 +264,6 @@ pub fn selection_range<T: EventListener>(term: &Term<T>) -> Option<SelectionRang
         .and_then(|selection| selection.to_range(term))
 }
 
-/// Returns `true` when `term` has a non-empty text selection.
-pub fn has_selection<T: EventListener>(term: &Term<T>) -> bool {
-    term.selection.is_some()
-        && term
-            .selection_to_string()
-            .is_some_and(|text| !text.is_empty())
-}
-
 /// Extracts one viewport row. `row` is relative to the displayed viewport.
 ///
 /// The result always has exactly `cols` cells; lines or columns that fall outside the grid are
@@ -335,7 +327,7 @@ pub struct DeltaCaches {
     pub last_cursor: CursorView,
     pub last_modes: PaneModes,
     pub last_offset: u32,
-    pub last_has_selection: bool,
+    pub last_selection: bool,
 }
 
 /// Builds a full delta and updates the caches; resets terminal damage.
@@ -349,13 +341,13 @@ pub fn full_delta_for<T: EventListener>(
     let display_offset = term.grid().display_offset() as u32;
     let (cursor, modes) = cursor_and_modes(term, cols, rows, display_offset);
     let lines = full_lines(term, cols, rows, display_offset);
-    let has_selection = has_selection(term);
+    let selection_active = selection_range(term).is_some();
 
     caches.sent_rev += 1;
     caches.last_cursor = cursor.clone();
     caches.last_modes = modes.clone();
     caches.last_offset = display_offset;
-    caches.last_has_selection = has_selection;
+    caches.last_selection = selection_active;
     term.reset_damage();
 
     PaneDelta {
@@ -367,7 +359,6 @@ pub fn full_delta_for<T: EventListener>(
         cursor,
         modes,
         display_offset,
-        has_selection,
     }
 }
 
@@ -391,7 +382,7 @@ pub fn pending_delta_for<T: EventListener>(
     let (cols, rows) = size;
     let display_offset = term.grid().display_offset() as u32;
     let (cursor, modes) = cursor_and_modes(term, cols, rows, display_offset);
-    let has_selection = has_selection(term);
+    let selection_active = selection_range(term).is_some();
 
     let mut damaged_rows: Vec<u16> = Vec::new();
     let mut full_damage = false;
@@ -414,7 +405,7 @@ pub fn pending_delta_for<T: EventListener>(
         }
     }
 
-    let selection_changed = has_selection != caches.last_has_selection;
+    let selection_changed = selection_active != caches.last_selection;
     if full_damage || display_offset != caches.last_offset || selection_changed {
         return Some(full_delta_for(term, pane, size, caches));
     }
@@ -443,7 +434,7 @@ pub fn pending_delta_for<T: EventListener>(
     caches.last_cursor = cursor.clone();
     caches.last_modes = modes.clone();
     caches.last_offset = display_offset;
-    caches.last_has_selection = has_selection;
+    caches.last_selection = selection_active;
     term.reset_damage();
 
     Some(PaneDelta {
@@ -455,7 +446,6 @@ pub fn pending_delta_for<T: EventListener>(
         cursor,
         modes,
         display_offset,
-        has_selection,
     })
 }
 
@@ -466,14 +456,14 @@ pub fn full_delta(rt: &mut PaneRuntime) -> PaneDelta {
         last_cursor: rt.last_cursor.clone(),
         last_modes: rt.last_modes.clone(),
         last_offset: rt.last_offset,
-        last_has_selection: rt.last_has_selection,
+        last_selection: rt.last_selection,
     };
     let delta = full_delta_for(&mut rt.term, rt.pane, rt.size, &mut caches);
     rt.sent_rev = caches.sent_rev;
     rt.last_cursor = caches.last_cursor;
     rt.last_modes = caches.last_modes;
     rt.last_offset = caches.last_offset;
-    rt.last_has_selection = caches.last_has_selection;
+    rt.last_selection = caches.last_selection;
     rt.force_full = false;
     delta
 }
@@ -485,14 +475,14 @@ pub fn pending_delta(rt: &mut PaneRuntime, force_full: bool) -> Option<PaneDelta
         last_cursor: rt.last_cursor.clone(),
         last_modes: rt.last_modes.clone(),
         last_offset: rt.last_offset,
-        last_has_selection: rt.last_has_selection,
+        last_selection: rt.last_selection,
     };
     let delta = pending_delta_for(&mut rt.term, rt.pane, rt.size, &mut caches, force_full)?;
     rt.sent_rev = caches.sent_rev;
     rt.last_cursor = caches.last_cursor;
     rt.last_modes = caches.last_modes;
     rt.last_offset = caches.last_offset;
-    rt.last_has_selection = caches.last_has_selection;
+    rt.last_selection = caches.last_selection;
     if force_full {
         rt.force_full = false;
     }
@@ -1064,7 +1054,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_swaps_colors_and_sets_has_selection() {
+    fn selection_swaps_colors_and_forces_full_delta() {
         let (mut term, mut parser) = test_term();
         let mut caches = DeltaCaches::default();
         let _ = pending_delta_for(&mut term, 1, (TEST_COLS, TEST_ROWS), &mut caches, false)
@@ -1072,7 +1062,7 @@ mod tests {
         // TEST_COLS is 10: "hello world" wraps as "hello worl" / "d".
         feed(&mut term, &mut parser, b"hello world");
         let _ = pending_delta_for(&mut term, 1, (TEST_COLS, TEST_ROWS), &mut caches, false);
-        assert!(!caches.last_has_selection);
+        assert!(!caches.last_selection);
 
         select_cells(&mut term, (0, 0), (0, 4));
         assert_eq!(term.selection_to_string().as_deref(), Some("hello"));
@@ -1082,7 +1072,6 @@ mod tests {
             matches!(delta.body, DeltaBody::Full { .. }),
             "selection change forces a full delta"
         );
-        assert!(delta.has_selection);
         let DeltaBody::Full { lines } = &delta.body else {
             unreachable!();
         };
@@ -1097,9 +1086,9 @@ mod tests {
             (lines[1].cells[0].1, lines[1].cells[0].2),
             (DEFAULT_FG, DEFAULT_BG)
         );
-        assert!(has_selection(&term));
+        assert!(selection_range(&term).is_some());
 
-        // Clearing the selection emits a full delta with normal colors and has_selection false.
+        // Clearing the selection emits a full delta with normal colors.
         term.selection = None;
         let delta = pending_delta_for(&mut term, 1, (TEST_COLS, TEST_ROWS), &mut caches, false)
             .expect("delta after clearing selection");
@@ -1107,7 +1096,6 @@ mod tests {
             matches!(delta.body, DeltaBody::Full { .. }),
             "clearing selection forces a full delta"
         );
-        assert!(!delta.has_selection);
         let DeltaBody::Full { lines } = &delta.body else {
             unreachable!();
         };
@@ -1115,12 +1103,11 @@ mod tests {
             (lines[0].cells[0].1, lines[0].cells[0].2),
             (DEFAULT_FG, DEFAULT_BG)
         );
-        assert!(!has_selection(&term));
         assert!(selection_range(&term).is_none());
     }
 
     #[test]
-    fn empty_selection_is_not_reported_as_has_selection() {
+    fn empty_selection_is_not_treated_as_active() {
         let (mut term, mut parser) = test_term();
         let mut caches = DeltaCaches::default();
         let _ = pending_delta_for(&mut term, 1, (TEST_COLS, TEST_ROWS), &mut caches, false)
@@ -1136,12 +1123,11 @@ mod tests {
         ));
         assert!(term.selection.is_some());
         assert_eq!(term.selection_to_string(), None);
-        assert!(!has_selection(&term));
         assert!(selection_range(&term).is_none());
         let delta = pending_delta_for(&mut term, 1, (TEST_COLS, TEST_ROWS), &mut caches, false);
         assert!(
-            delta.is_none_or(|delta| !delta.has_selection),
-            "an empty selection must not be flagged"
+            delta.is_none_or(|delta| !matches!(delta.body, DeltaBody::Full { .. })),
+            "an empty selection must not force a full delta"
         );
 
         // Extending it turns it into a real selection.
@@ -1149,7 +1135,7 @@ mod tests {
             selection.update(Point::new(Line(0), Column(0)), Side::Right);
         }
         assert_eq!(term.selection_to_string().as_deref(), Some("h"));
-        assert!(has_selection(&term));
+        assert!(selection_range(&term).is_some());
     }
 
     #[test]

@@ -19,17 +19,18 @@ on every OS.
   tile-back / close buttons, and "drop on edge" tiling.
 * **Full terminal emulation** — `alacritty_terminal` 0.26 grid per pane: alternate screen,
   10,000 lines of scrollback, wide characters, cursor shapes, OSC title and OSC 7 cwd tracking,
-  OSC 52 clipboard store, synchronized updates (DEC 2026), bracketed paste, focus events.
+  synchronized updates (DEC 2026), focus events.
 * **Mouse-first terminal handling** — generated mouse events are forwarded to applications that
   enable mouse reporting (`DECSET 1000`/`1002`/`1003`, with SGR `1006`, UTF-8 `1005` or
   legacy X10 encoding), with an **Alt override** that always keeps mouse input local; wheel
   scrollback in the primary screen and alternate-scroll arrow keys in the alternate screen;
-  drag selection with highlight, auto-copy and paste.
-* **Clipboard** — selection auto-copies on release; Copy via the content menu or `prefix y`; Paste
-  via the terminal's own paste (bracketed when the application enabled it) and via the content
-  menu; OSC 52 from applications copies to the OS clipboard.
-* **Context menus everywhere** — panes, floating panes, tabs, sidebar, empty workspace, and
-  terminal content; application menus are placed so they never cover pane content.
+  drag selection with a visual highlight (nothing is copied).
+* **No clipboard by design** — fram intentionally has no copy/paste or OS clipboard integration:
+  no clipboard dependency, no paste events, no OSC 52 forwarding. Text selection is visual only.
+* **Context menus everywhere** — panes, floating panes, tabs, sidebar and empty workspace. Every
+  menu has a localized title in its top border, semantic separators between item groups, a
+  **Settings** item (`F2`), and right-aligned shortcut hints for existing bindings; menus open at
+  the click point, flip/clamp at screen edges, and may overlap pane content.
 * **Settings screen + TOML config** — language (English / Русский), default shell, prefix key,
   minimum pane size, sidebar width, path visibility, active/inactive border colors and close
   behavior; saving from the UI writes `config.toml` preserving comments and applies immediately.
@@ -53,7 +54,7 @@ All milestones **M0–M4** are implemented:
 | **M1** | Split tree with frames, focus/highlight, mouse resize, tabs, workspace sidebar, input routing (frame → app, content → terminal), context menus, base prefix bindings, layout engine. |
 | **M2** | Persistence (`state.json`, OSC 7 cwd, crash recovery, corrupt/old state → `.bak` + clean start), settings screen, `config.toml` comment-preserving saves, en/ru localization with live switching. |
 | **M3** | Floating panes: three creation paths, make-floating / tile-back preserving the shell and content, drag, resize, z-order, title buttons, context menus, persisted geometry/z-order. |
-| **M4** | Mouse reporting passthrough (1000/1002/1003; SGR 1006 / UTF-8 1005 / X10 fallback), Alt override, scrollback and alternate-screen wheel handling, text selection with highlight + auto-copy, Copy/Paste via content menu and `prefix y`, OSC 52 → OS clipboard, bracketed paste, focus in/out, error toasts and this README. |
+| **M4** | Mouse reporting passthrough (1000/1002/1003; SGR 1006 / UTF-8 1005 / X10 fallback), Alt override, scrollback and alternate-screen wheel handling, text selection with visual highlight only, focus in/out, error toasts, redesigned titled context menus with click-point placement and this README. |
 
 ## Requirements
 
@@ -62,7 +63,7 @@ All milestones **M0–M4** are implemented:
   `$SHELL`.
 * **Windows 10 1809+** with ConPTY — Windows Terminal is strongly recommended. Legacy `conhost`
   may degrade (see [Platform differences and limitations](#platform-differences-and-limitations)).
-* A modern terminal emulator with SGR mouse reporting, bracketed paste and focus events
+* A modern terminal emulator with SGR mouse reporting and focus events
   (macOS Terminal/iTerm2/Ghostty/Kitty/WezTerm, Windows Terminal).
 
 ## Build and run
@@ -111,7 +112,6 @@ sidebar or a tab clears focus.
 | `Ctrl+b` `←` `→` `↑` `↓` | focus the pane in that direction |
 | `Ctrl+b` `[` / `]` | previous / next tab (wraps around) |
 | `Ctrl+b` `1`…`9` | select a tab of the active workspace by index |
-| `Ctrl+b` `y` | copy the focused pane's current text selection (server answers with a "Nothing selected" toast when there is none) |
 | `Ctrl+b` `d` | detach (server and shells keep running when `on_close = "detach"`) |
 | `Ctrl+b` `Ctrl+b` | send the prefix chord literally to the pane |
 | `F2` or `Ctrl+,` | open the settings screen |
@@ -120,32 +120,40 @@ Second keys after the prefix do not accept Ctrl/Alt/Super; Shift is ignored for 
 (so `%`, `"` and uppercase letters work on any layout). Unknown prefix keys show a localized
 info toast.
 
-The terminal paste shortcut of your terminal emulator arrives as a paste event: fram sends it to
-the focused pane, wrapping it in `ESC[200~ … ESC[201~` when the application enabled bracketed
-paste (DECSET 2004), otherwise converting newlines to carriage returns. Inside open dialogs,
-paste goes to the active text field.
+fram does not handle paste events: bracketed paste is not enabled and the terminal emulator's
+paste shortcut does nothing in fram (there is no clipboard integration; see below).
 
 ### Mouse
 
 | Action | Effect |
 | --- | --- |
 | left click pane border, floating header, floating content or button | focus the pane; floating panes are raised to the top of the z-order |
+| left click / drag split divider | focus the pane under the pointer (for a vertical split, clicking the lower pane's title row focuses that pane) and resize the two adjacent panes (per-mille ratio, minimum pane sizes enforced) |
 | left click floating `[⇱]` button | tile the pane back into the split tree |
 | left click floating `[×]` button | close the pane (closing the last pane of a tab replaces the tab) |
 | left drag floating title bar | move the pane (clamped to the workspace); release inside an edge band to tile it at that edge |
 | left drag floating border / corner | resize within `min_pane_width` / `min_pane_height` and workspace bounds |
 | left click tab / sidebar workspace | select it and clear pane focus |
 | left click empty workspace, tab bar or sidebar | clear pane focus |
-| left drag split divider | resize the two adjacent panes (per-mille ratio, minimum pane sizes enforced) |
 | left drag a tab | reorder tabs in the active workspace |
 | middle click tab | close that tab |
 | left click `+` on the tab bar | menu: new tab, new floating pane |
-| right click tiled pane border | pane menu: split right, split down, make floating, rename…, close pane |
-| right click floating header or border | floating pane menu: tile back, rename…, close pane |
-| right click tab, sidebar workspace/empty area, empty workspace | context menu for that region; the empty-workspace menu creates a split pane or a floating pane at the click point; menus never cover pane content |
-| right click pane content | **content menu** (Copy / Paste) when the event is terminal-local (mouse reporting off or Alt held); otherwise forwarded to the application inside the pane |
+| right click tiled pane border (including the title row of a lower pane in a vertical split) | pane menu: split right, split down / make floating / rename…, close pane / settings |
+| right click floating header or border | floating pane menu: tile back / rename…, close pane / settings |
+| right click tab, sidebar workspace/empty area, empty workspace | context menu for that region; the empty-workspace menu creates a split pane or a floating pane at the click point |
+| right click pane content | forwarded to the application inside the pane when mouse reporting is enabled and Alt is not held; otherwise nothing happens (no fram menu, not forwarded) |
 | click a toast | dismiss it |
 | left click a settings row / dialog button | focus/toggle the row; activate the button |
+
+Context menus open with their **top-left corner at the click point**; near the right or bottom
+screen edge the menu flips left/up and is always clamped fully inside the screen. Menus may
+overlap pane content. Every menu has a localized **title** embedded in its top border
+(`┌─ Pane ─────────┐`), **semantic separators** between groups (`├───────┤`), a **Settings** item
+with hint `F2` that opens the settings screen, and **shortcut hints** right-aligned on item rows
+(`Ctrl+b %`, `Ctrl+b "`, `Ctrl+b f`, `Ctrl+b x`, `Ctrl+b c`, `Ctrl+b w`, `F2`) reflecting the
+configured prefix. Keyboard navigation (`↑`/`↓`, `Enter`/`Space`, `Esc`) and mouse hover skip
+separators and disabled rows; clicking a separator, border or padding keeps the menu open, while
+clicking outside or right-clicking closes it.
 
 #### Mouse routing inside pane content
 
@@ -183,35 +191,33 @@ to fram. Everything inside a pane's content rectangle belongs to the terminal ap
     `ESC O B` while application cursor keys `DECCKM` are active); otherwise the wheel is ignored;
   * alternate screen with mouse reporting on (and no Alt): the wheel is forwarded as mouse
     buttons 64/65/66/67 like any other reporting event.
-* **Selection** (local): press starts an anchor and clears the pane's previous selection; drag
-  extends a simple linear selection between the anchor and the pointer (clamped to the pane
-  content, also across scrollback while scrolled back); release finalizes it. Selected cells are
-  drawn with foreground and background swapped (after `INVERSE` handling). A **plain click
-  without dragging only clears the selection**. Selecting while scrolled back keeps the
-  selection attached to the history lines. Typing into the pane clears its selection.
-  * **Auto-copy**: on release, a non-empty selection is sent to the client and written to the OS
-    clipboard (`arboard`, text only).
-  * **Copy** is also available from the **content menu** (enabled only while the pane has a
-    selection) and with `prefix y`.
-  * **Paste** is available from the **content menu** (reads the OS clipboard and sends it to that
-    pane with the same bracketed-paste/CR rules as terminal paste). An empty clipboard shows an
-    "Clipboard is empty" info toast; clipboard failures show a localized error toast.
-  * The content menu opens on **right click in pane content only when the event is local**
-    (mouse reporting off or Alt held). Right click while reporting is on belongs to the inner
-    application and is forwarded. Horizontal wheel and pointer motion outside `1003` are not
-    sent to applications.
-* **Clipboard from applications**: `OSC 52` clipboard *store* requests are decoded by the
-  emulator and forwarded to the attached client, which sets the OS clipboard (a failure shows an
-  error toast). `OSC 52` *load* (reading the clipboard) is not answered.
+* **Selection** (local, visual only): press starts an anchor and clears the pane's previous
+  selection; drag extends a simple linear selection between the anchor and the pointer (clamped
+  to the pane content, also across scrollback while scrolled back); release finalizes it.
+  Selected cells are drawn with foreground and background swapped (after `INVERSE` handling),
+  and selection changes force a full repaint. A **plain click without dragging only clears the
+  selection**. Selecting while scrolled back keeps the selection attached to the history lines.
+  Typing into the pane clears its selection. Nothing is copied: fram has no clipboard
+  integration, no content menu and no copy/paste shortcuts.
+* **Right click in pane content**: when mouse reporting is enabled and Alt is **not** held, the
+  click (and release) is encoded and forwarded to the inner application. In every other case
+  (reporting off, or Alt held) right click does nothing — it neither opens a fram menu nor
+  reaches the application. Horizontal wheel and pointer motion outside `1003` are not sent to
+  applications.
+* **No clipboard / OSC 52**: `alacritty_terminal`'s OSC 52 handling is set to disabled, so OSC 52
+  *store* and *load* requests from applications are ignored; there is no OS clipboard access
+  (`arboard` is not a dependency), no paste injection and no bracketed-paste wrapping.
 * **Focus events**: when the application enabled `DECSET 1004`, client focus gained/lost sends
   `ESC [ I` / `ESC [ O` to the focused pane (focus changes are not reported while a dialog is
-  open).
+  open). Bracketed-paste mode (`DECSET 2004`) is still reported by the emulator in pane modes,
+  but fram does not paste.
 
 ### Dialogs and settings screen
 
 Workspace, tab and pane rename dialogs and the new-workspace dialog have text fields with typing,
-paste, cursor movement, `Tab` to switch fields, `Enter` to submit and `Esc` to cancel; invalid
-input shows a localized message next to the field and keeps the dialog open.
+cursor movement, `Tab` to switch fields, `Enter` to submit and `Esc` to cancel; invalid input
+shows a localized message next to the field and keeps the dialog open. Clipboard paste is not
+available in dialogs either.
 
 The settings screen (`F2` / `Ctrl+,`) edits:
 
@@ -230,7 +236,7 @@ The settings screen (`F2` / `Ctrl+,`) edits:
 
 Settings keys: `↑`/`↓` or `Tab`/`Shift+Tab` move between fields (wrapping), `←`/`→` change
 toggles or move the text cursor, `Space` toggles (or inserts a space in text fields), text fields
-support typing, paste, `Backspace`/`Delete`, `Home`/`End` and `Ctrl+U`; `Enter` or **Save**
+support typing, `Backspace`/`Delete`, `Home`/`End` and `Ctrl+U`; `Enter` or **Save**
 validates and sends the configuration, `Esc` or **Cancel** closes without changes. After the
 server confirms the save, the dialog closes and language, colors, minimum sizes, sidebar width
 and prefix switch live. A server-side save failure shows an error toast and keeps the dialog
@@ -326,7 +332,7 @@ No `~/Library/Application Support`, no `%APPDATA%`.
 | Path | Purpose |
 | --- | --- |
 | `~/.config/fram/config.toml` | configuration (optional; atomic, comment-preserving saves from the settings screen) |
-| `~/.config/fram/state.json` | persisted layout, panes, floating geometry/z-order and active selection (atomic, debounced writes) |
+| `~/.config/fram/state.json` | persisted layout, panes, floating geometry/z-order and active workspace/tab/pane (atomic, debounced writes) |
 | `~/.config/fram/state.json.bak` | previous `state.json` moved aside when it was corrupt, unreadable or had an unsupported schema version |
 | `~/.config/fram/logs/fram-server.log` | server log (`tracing`) |
 | `~/.config/fram/logs/fram-client.log` | client log (`tracing`) |
@@ -416,7 +422,7 @@ value reported by a program running inside it).
 ## Platform implementations
 
 All logic (model, layout, rendering, input, protocol, state, settings, localization, terminal
-extraction, mouse encoding, clipboard glue) is shared code without OS `cfg`s. Only thin adapters
+extraction, mouse encoding) is shared code without OS `cfg`s. Only thin adapters
 in `src/platform/` differ:
 
 | Concern | macOS (`platform::unix`) | Windows (`platform::windows`) |
@@ -431,9 +437,9 @@ in `src/platform/` differ:
 
 ## Platform differences and limitations
 
-* **Legacy Windows console (`conhost`)**: full ANSI/VT, SGR mouse reporting and bracketed paste
-  need virtual terminal processing, which is reliable in **Windows Terminal** and modern
-  consoles. In legacy `conhost` rendering or mouse input may degrade; use Windows Terminal.
+* **Legacy Windows console (`conhost`)**: full ANSI/VT and SGR mouse reporting need virtual
+  terminal processing, which is reliable in **Windows Terminal** and modern consoles. In legacy
+  `conhost` rendering or mouse input may degrade; use Windows Terminal.
 * **Windows verification**: in this development environment the Windows target is verified by
   cross-compilation (`cargo check` and `cargo clippy` for `x86_64-pc-windows-msvc`); the Windows
   binary has not been executed on a Windows machine here. macOS is exercised natively, including
@@ -445,9 +451,9 @@ in `src/platform/` differ:
 * **Kitty keyboard protocol** is not tracked or emitted; keys use classic xterm encodings.
 * **Single client per server**: a second `fram attach` while a client is attached is rejected
   with a localized `Another client is already attached` error; detach first or run `fram ls`.
-* **OSC 52 is copy-only** for applications: clipboard *store* reaches the OS clipboard, clipboard
-  *load* (query) is ignored. The client uses the `arboard` crate with text-only, default features
-  disabled (no image support).
+* **Clipboard and paste are intentionally not part of fram**: there is no OS clipboard access,
+  no copy/paste commands or menus, no content menu, no `prefix y`, no clipboard dependency and no
+  OSC 52 handling (both store and load are ignored).
 * **OSC 7 shell integration is opt-in** (snippets above); without it cwd tracking only follows
   what programs report.
 * **macOS Option key**: Alt-click/drag is the mouse override; some terminal emulators use Option
@@ -455,7 +461,7 @@ in `src/platform/` differ:
   which case the override may be unavailable in that terminal.
 * **Selection** is a simple linear character selection (no word/line/block modes); selected cells
   are highlighted by swapping colors, and a drag that stays within one cell selects that single
-  character. Copy/Paste is plain text (no HTML/RTF/image clipboard formats).
+  character. The highlight is visual only; nothing is copied or exported.
 * **Scrollback** is limited to 10,000 lines per pane; synchronized output (DEC 2026) is buffered
   until the application's end marker or a short timeout.
 * **Linux is not a supported target.** No status bar, themes, plugins, WASM, web client,
@@ -478,7 +484,7 @@ Module map (roughly):
 | `src/input/` | key chords, xterm key encoding, prefix state machine, mouse conversion + mouse-report encoding, routing |
 | `src/terminal/` | PTY runtime, `alacritty_terminal` extraction (cells, cursor, modes, selection highlight, deltas), OSC 7 sniffer |
 | `src/server/` | core actor: connections, commands, input routing, mouse/selection handling, persistence scheduler, status |
-| `src/client/` | TUI: app state, rendering, terminal view, dialogs, settings, menus, overlays, clipboard adapter |
+| `src/client/` | TUI: app state, rendering, terminal view, dialogs, settings, menus, overlays |
 | `src/platform/` | thin Unix/Windows adapters (see above) |
 | `src/config.rs`, `src/i18n.rs`, `src/theme.rs`, `src/paths.rs`, `src/cli.rs` | configuration, en/ru dictionaries, color parsing, paths, CLI |
 
@@ -500,22 +506,24 @@ logged with `tracing` and surfaced as localized toasts where a client is attache
 
 Tests:
 
-* **Unit tests** cover the layout engine and hit-testing, menu placement, model ops and state
+* **Unit tests** cover the layout engine and hit-testing (including divider-ignoring hit
+  resolution), menu placement at the click point, model ops and state
   persistence/migration/repair, config parsing/sanitizing/comment-preserving saves, OSC 7 parsing,
-  keyboard/paste/focus encoding, prefix machine, mouse encoding matrix (SGR/UTF-8/X10, buttons,
+  keyboard/focus encoding, prefix machine and prefix display formatting, mouse encoding matrix
+  (SGR/UTF-8/X10, buttons,
   modifiers, coordinates, reporting-mode filtering, alternate-scroll arrows), input routing
   (including Alt override), terminal extraction (cursor, modes, scrollback, wide chars,
-  synchronized updates, selection highlight and `has_selection`), protocol framing/serde
-  compatibility, i18n dictionary parity/sorting, client menu/dialog/settings/clipboard/right-click
-  routing/rendering.
+  synchronized updates, selection highlight), protocol framing/serde compatibility, i18n
+  dictionary parity/sorting, client menu model/placement/rendering, dialog/settings/right-click
+  routing.
 * **Integration smoke tests** (`tests/server_smoke.rs`, Unix only) spawn the real `fram __server`
   binary with an isolated config directory, a real PTY and a real socket, and drive the protocol
   directly: attach/I/O/resize/detach/reattach/status/kill, layout/tabs/workspaces/mouse, state
   persistence with OSC 7 restore after `SIGKILL`, settings/config saves, `on_close`, corrupt/old
   state recovery, floating panes (creation, drag, resize, z-order, edge tiling, persistence),
-  scrollback wheel, selection auto-copy/replace/clear, mouse reporting passthrough + Alt override,
-  alternate-screen wheel arrows, bracketed paste on/off, paste targeting floating panes, and
-  OSC 52 clipboard store from focused and unfocused panes.
+  scrollback wheel, selection highlight/replace/clear on typing, mouse reporting passthrough +
+  Alt override, alternate-screen wheel arrows, bracketed-paste mode reporting, and ignored
+  OSC 52 stores. Clipboard/paste features are intentionally absent.
 
 ## License
 

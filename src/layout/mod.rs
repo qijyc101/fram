@@ -19,8 +19,8 @@ use crate::model::state::Axis;
 use crate::model::{FloatingPane, PaneId, PersistedState, SplitNode, Tab, TabId, WorkspaceId};
 
 pub use crate::model::{RATIO_EVEN, RATIO_MAX, RATIO_MIN, SplitPath};
-pub use hit::{EdgeMask, FloatingButton, Hit, hit_test};
-pub use menu::place_menu;
+pub use hit::{EdgeMask, FloatingButton, Hit, hit_test, hit_test_ignoring_dividers};
+pub use menu::place_menu_at;
 pub use panels::{display_width, truncate_to_width};
 pub use rect::Rect;
 pub use split::{find_neighbor, ratio_from_pointer, split_tree_insert_at_edge};

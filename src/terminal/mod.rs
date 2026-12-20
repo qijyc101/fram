@@ -2,7 +2,7 @@
 //!
 //! [`spawn_pane`] starts a shell inside a portable PTY, wires up reader/writer/waiter threads and
 //! creates a [`Term`](alacritty_terminal::term::Term) that consumes the PTY output. All
-//! asynchronous notifications (output, exit, title changes, terminal replies, clipboard) are
+//! asynchronous notifications (output, exit, title changes, terminal replies) are
 //! delivered through one unbounded [`PaneEvent`] channel. Screen extraction lives in
 //! [`extract`].
 
@@ -19,7 +19,7 @@ use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
+use alacritty_terminal::term::{Config as TermConfig, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, Rgb};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::mpsc::UnboundedSender;
@@ -108,12 +108,6 @@ pub enum PaneEvent {
         generation: u64,
         bytes: Vec<u8>,
     },
-    /// OSC 52 clipboard store request.
-    ClipboardStore {
-        pane: PaneId,
-        generation: u64,
-        text: String,
-    },
 }
 
 /// alacritty event listener that forwards terminal events into the pane event channel.
@@ -164,13 +158,6 @@ impl EventListener for TermListener {
                     bytes: text.into_bytes(),
                 });
             }
-            TermEvent::ClipboardStore(_, text) => {
-                self.emit(PaneEvent::ClipboardStore {
-                    pane: self.pane,
-                    generation: self.generation,
-                    text,
-                });
-            }
             TermEvent::ColorRequest(index, formatter) => {
                 let rgb = default_rgb_for_request(index);
                 let reply = formatter(rgb);
@@ -194,7 +181,8 @@ impl EventListener for TermListener {
                     bytes: reply.into_bytes(),
                 });
             }
-            // Bell, Wakeup, cursor blinking, mouse cursor, clipboard load, exit: nothing to do.
+            // Bell, Wakeup, cursor blinking, mouse cursor, clipboard (disabled), exit: nothing
+            // to do.
             _ => {}
         }
     }
@@ -259,7 +247,7 @@ pub struct PaneRuntime {
     pub last_cursor: CursorView,
     pub last_modes: PaneModes,
     pub last_offset: u32,
-    pub last_has_selection: bool,
+    pub last_selection: bool,
     pub osc_title: Option<String>,
     pub cwd: PathBuf,
     /// Portable OSC 7 working-directory sniffer fed with every PTY output chunk.
@@ -351,11 +339,6 @@ impl PaneRuntime {
         self.term.mode().contains(TermMode::APP_CURSOR)
     }
 
-    /// Whether the application enabled bracketed paste mode (DECSET 2004).
-    pub fn bracketed_paste(&self) -> bool {
-        self.term.mode().contains(TermMode::BRACKETED_PASTE)
-    }
-
     /// Whether the application asked for focus in/out events (DECSET 1004).
     pub fn focus_events(&self) -> bool {
         self.term.mode().contains(TermMode::FOCUS_IN_OUT)
@@ -408,22 +391,6 @@ impl PaneRuntime {
     /// Clears any active text selection. Returns `true` when one was present.
     pub fn clear_selection(&mut self) -> bool {
         self.term.selection.take().is_some()
-    }
-
-    /// Text of the active selection, or `None` when the selection is missing or empty.
-    pub fn selection_text(&self) -> Option<String> {
-        self.term
-            .selection_to_string()
-            .filter(|text| !text.is_empty())
-    }
-
-    /// Whether a non-empty text selection is active.
-    pub fn has_selection(&self) -> bool {
-        self.term.selection.is_some()
-            && self
-                .term
-                .selection_to_string()
-                .is_some_and(|text| !text.is_empty())
     }
 }
 
@@ -568,6 +535,7 @@ pub fn spawn_pane(
     };
     let term_config = TermConfig {
         scrolling_history: SCROLLBACK_LINES,
+        osc52: Osc52::Disabled,
         ..TermConfig::default()
     };
     let term = Term::new(
@@ -594,7 +562,7 @@ pub fn spawn_pane(
         last_cursor: CursorView::default(),
         last_modes: PaneModes::default(),
         last_offset: 0,
-        last_has_selection: false,
+        last_selection: false,
         osc_title: None,
         cwd: spec.cwd,
         osc7: osc7::Osc7Sniffer::new(),

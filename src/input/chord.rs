@@ -103,6 +103,38 @@ fn parse_function_key(lower: &str) -> Option<KeyCodeDto> {
     }
 }
 
+/// Formats a configured prefix chord for display in menus (for example `C-b` → `Ctrl+b`,
+/// `A-Space` → `Alt+Space`). Unrecognized or empty input falls back to the trimmed raw string.
+pub fn prefix_display(prefix: &str) -> String {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut tokens: Vec<&str> = trimmed.split('-').collect();
+    let Some(key) = tokens.pop() else {
+        return trimmed.to_string();
+    };
+    if key.is_empty() {
+        return trimmed.to_string();
+    }
+
+    let mut parts: Vec<String> = Vec::with_capacity(tokens.len() + 1);
+    for token in tokens {
+        let mapped = if token.eq_ignore_ascii_case("c") || token.eq_ignore_ascii_case("ctrl") {
+            "Ctrl"
+        } else if token.eq_ignore_ascii_case("a") || token.eq_ignore_ascii_case("alt") {
+            "Alt"
+        } else if token.eq_ignore_ascii_case("s") || token.eq_ignore_ascii_case("shift") {
+            "Shift"
+        } else {
+            return trimmed.to_string();
+        };
+        parts.push(mapped.to_string());
+    }
+    parts.push(key.to_string());
+    parts.join("+")
+}
+
 /// Returns `true` if a pressed chord satisfies a binding.
 ///
 /// The key code and Ctrl/Alt/Super must match. Shift is ignored when either side carries Ctrl or
@@ -380,5 +412,25 @@ mod tests {
         assert!(matches_chord(&parse("C-Space"), &parse("C-Space")));
         assert!(!matches_chord(&parse("Space"), &parse("C-Space")));
         assert!(!matches_chord(&parse("C-@"), &parse("C-Space")));
+    }
+
+    #[test]
+    fn prefix_display_formats_modifiers_nicely() {
+        assert_eq!(prefix_display("C-b"), "Ctrl+b");
+        assert_eq!(prefix_display("C-S-a"), "Ctrl+Shift+a");
+        assert_eq!(prefix_display("A-Space"), "Alt+Space");
+        assert_eq!(prefix_display("Ctrl-b"), "Ctrl+b");
+        assert_eq!(prefix_display("  c-x  "), "Ctrl+x");
+        assert_eq!(prefix_display("F2"), "F2");
+        assert_eq!(prefix_display("C-,"), "Ctrl+,");
+    }
+
+    #[test]
+    fn prefix_display_falls_back_to_raw_for_unrecognized_input() {
+        assert_eq!(prefix_display(""), "");
+        assert_eq!(prefix_display("   "), "");
+        assert_eq!(prefix_display("bogus-"), "bogus-");
+        assert_eq!(prefix_display("Z-x"), "Z-x");
+        assert_eq!(prefix_display("C-"), "C-");
     }
 }

@@ -88,8 +88,20 @@ pub enum Hit {
     },
 }
 
-/// Resolves the cell `(col, row)` against a computed layout.
+/// Resolves the cell `(col, row)` against a computed layout, treating divider bands as
+/// dividers (used for resize drags).
 pub fn hit_test(layout: &LayoutSnapshot, col: u16, row: u16) -> Hit {
+    hit_test_impl(layout, col, row, false)
+}
+
+/// Like [`hit_test`], but skips the divider band step so cells on a divider resolve to the pane
+/// border underneath (used by context menus and divider-click focus). Floating panes still take
+/// priority over tiled panes and dividers.
+pub fn hit_test_ignoring_dividers(layout: &LayoutSnapshot, col: u16, row: u16) -> Hit {
+    hit_test_impl(layout, col, row, true)
+}
+
+fn hit_test_impl(layout: &LayoutSnapshot, col: u16, row: u16, ignore_dividers: bool) -> Hit {
     if col >= layout.cols || row >= layout.rows {
         return Hit::Outside;
     }
@@ -172,12 +184,14 @@ pub fn hit_test(layout: &LayoutSnapshot, col: u16, row: u16) -> Hit {
             };
         }
 
-        for divider in &layout.dividers {
-            if divider.band.contains(col, row) {
-                return Hit::Divider {
-                    path: divider.path.clone(),
-                    axis: divider.axis,
-                };
+        if !ignore_dividers {
+            for divider in &layout.dividers {
+                if divider.band.contains(col, row) {
+                    return Hit::Divider {
+                        path: divider.path.clone(),
+                        axis: divider.axis,
+                    };
+                }
             }
         }
 
@@ -847,7 +861,7 @@ mod tests {
         }
     }
 
-    fn test_state_with_split() -> (crate::model::PersistedState, ()) {
+    fn split_state(axis: Axis) -> crate::model::PersistedState {
         let mut state = test_state();
         let pane_id = crate::model::ops::alloc_id(&mut state);
         let tab = state.active_tab_mut().expect("active tab");
@@ -868,10 +882,134 @@ mod tests {
         assert!(crate::model::ops::split_leaf(
             &mut tab.root,
             3,
-            Axis::Horizontal,
+            axis,
             pane_id,
             500
         ));
-        (state, ())
+        state
+    }
+
+    fn test_state_with_split() -> (crate::model::PersistedState, ()) {
+        (split_state(Axis::Horizontal), ())
+    }
+
+    #[test]
+    fn hit_test_ignoring_dividers_resolves_adjacent_pane_borders() {
+        // Horizontal split: the 2-column divider band covers the right border of the left
+        // pane and the left border of the right pane.
+        let state = split_state(Axis::Horizontal);
+        let config = test_config();
+        let layout = super::super::compute_layout(&state, &config, 80, 24);
+        let divider = layout.dividers.first().expect("divider");
+        let (left, right) = (&layout.panes[0], &layout.panes[1]);
+        let row = divider.band.y + 3;
+        assert_eq!(
+            hit_test(&layout, divider.band.x, row),
+            Hit::Divider {
+                path: SplitPath(vec![]),
+                axis: Axis::Horizontal
+            }
+        );
+        match hit_test_ignoring_dividers(&layout, divider.band.x, row) {
+            Hit::PaneBorder {
+                pane,
+                floating: false,
+                edges,
+            } => {
+                assert_eq!(pane, left.pane);
+                assert!(edges.contains(Edge::Right));
+            }
+            other => panic!("expected left pane right border, got {other:?}"),
+        }
+        match hit_test_ignoring_dividers(&layout, divider.band.x + 1, row) {
+            Hit::PaneBorder {
+                pane,
+                floating: false,
+                edges,
+            } => {
+                assert_eq!(pane, right.pane);
+                assert!(edges.contains(Edge::Left));
+            }
+            other => panic!("expected right pane left border, got {other:?}"),
+        }
+
+        // Vertical split: the top band row resolves to the upper pane's bottom border and the
+        // lower band row (where the lower pane's title is drawn) resolves to the lower pane's
+        // top border.
+        let state = split_state(Axis::Vertical);
+        let layout = super::super::compute_layout(&state, &config, 80, 24);
+        let divider = layout.dividers.first().expect("divider");
+        let (top, bottom) = (&layout.panes[0], &layout.panes[1]);
+        assert_eq!(divider.axis, Axis::Vertical);
+        let col = divider.band.x + 5;
+        let top_row = divider.band.y;
+        let bottom_row = divider.band.y + 1;
+        assert!(matches!(
+            hit_test(&layout, col, top_row),
+            Hit::Divider {
+                axis: Axis::Vertical,
+                ..
+            }
+        ));
+        assert!(matches!(
+            hit_test(&layout, col, bottom_row),
+            Hit::Divider {
+                axis: Axis::Vertical,
+                ..
+            }
+        ));
+        match hit_test_ignoring_dividers(&layout, col, top_row) {
+            Hit::PaneBorder {
+                pane,
+                floating: false,
+                edges,
+            } => {
+                assert_eq!(pane, top.pane);
+                assert!(edges.contains(Edge::Bottom));
+                assert!(!edges.contains(Edge::Top));
+            }
+            other => panic!("expected upper pane bottom border, got {other:?}"),
+        }
+        match hit_test_ignoring_dividers(&layout, col, bottom_row) {
+            Hit::PaneBorder {
+                pane,
+                floating: false,
+                edges,
+            } => {
+                assert_eq!(pane, bottom.pane);
+                assert!(edges.contains(Edge::Top));
+                assert!(!edges.contains(Edge::Bottom));
+            }
+            other => panic!("expected lower pane top border, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hit_test_ignoring_dividers_keeps_floating_priority_and_other_regions() {
+        // Floating pane over the divider still wins; cells outside it resolve to the tiled
+        // border under the divider instead of Divider.
+        let layout = floating_layout(vec![floating_pane(4, Rect::new(18, 6, 10, 4), 1, None)]);
+        assert_eq!(
+            hit_test_ignoring_dividers(&layout, 20, 7),
+            Hit::PaneContent {
+                pane: 4,
+                col: 1,
+                row: 0
+            }
+        );
+        match hit_test_ignoring_dividers(&layout, 19, 1) {
+            Hit::PaneBorder {
+                pane,
+                floating: false,
+                edges,
+            } => {
+                assert_eq!(pane, 1);
+                assert!(edges.contains(Edge::Top));
+            }
+            other => panic!("expected tiled top border under divider, got {other:?}"),
+        }
+        // Regions outside the workspace resolve exactly like hit_test.
+        assert_eq!(hit_test_ignoring_dividers(&layout, 0, 0), Hit::TabBarEmpty);
+        assert_eq!(hit_test_ignoring_dividers(&layout, 50, 2), Hit::Outside);
     }
 }

@@ -145,7 +145,6 @@ mod tests {
             modes: PaneModes::default(),
             display_offset: 0,
             rev: 1,
-            has_selection: false,
         }
     }
 
@@ -368,7 +367,6 @@ mod tests {
             cursor: CursorView::default(),
             modes: PaneModes::default(),
             display_offset: 0,
-            has_selection: false,
         })
         .expect("full delta");
         let applied = vp.apply(&PaneDelta {
@@ -392,7 +390,6 @@ mod tests {
             cursor: CursorView::default(),
             modes: PaneModes::default(),
             display_offset: 0,
-            has_selection: false,
         });
         assert!(applied);
 

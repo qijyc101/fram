@@ -3,8 +3,7 @@
 use std::io;
 
 use crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EnableMouseCapture,
+    DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
 };
 use crossterm::execute;
 use ratatui::DefaultTerminal;
@@ -12,7 +11,7 @@ use ratatui::DefaultTerminal;
 /// Owns the raw-mode terminal and restores it on drop (and explicitly via [`finish`]).
 ///
 /// Entering enables raw mode, the alternate screen, a panic hook that restores the terminal
-/// (installed by `ratatui::try_init`), mouse capture, bracketed paste and focus events.
+/// (installed by `ratatui::try_init`), mouse capture and focus events.
 ///
 /// [`finish`]: TerminalGuard::finish
 pub struct TerminalGuard {
@@ -61,19 +60,9 @@ impl Drop for TerminalGuard {
 }
 
 fn enable_capture_modes() -> io::Result<()> {
-    execute!(
-        io::stdout(),
-        EnableMouseCapture,
-        EnableBracketedPaste,
-        EnableFocusChange
-    )
+    execute!(io::stdout(), EnableMouseCapture, EnableFocusChange)
 }
 
 fn disable_capture_modes() -> io::Result<()> {
-    execute!(
-        io::stdout(),
-        DisableFocusChange,
-        DisableBracketedPaste,
-        DisableMouseCapture
-    )
+    execute!(io::stdout(), DisableFocusChange, DisableMouseCapture)
 }

@@ -8,6 +8,11 @@ use crate::layout::display_width;
 use crate::model::{Axis, PaneId, Pos, TabId, WorkspaceId};
 use crate::protocol::Command;
 
+/// Hint shown on the settings item of every context menu.
+pub const SETTINGS_HINT: &str = "F2";
+/// Minimum horizontal gap between a label and its right-aligned shortcut hint.
+pub const LABEL_HINT_GAP: usize = 2;
+
 /// Dialog opened from a menu item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogKind {
@@ -22,70 +27,112 @@ pub enum DialogKind {
 pub enum MenuAction {
     Command(Command),
     OpenDialog(DialogKind),
-    /// Reads the OS clipboard and pastes into `pane`.
-    Paste {
-        pane: PaneId,
-    },
+    OpenSettings,
     Detach,
 }
 
 /// Context a menu was opened for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
-    PaneBorder {
-        pane: PaneId,
-    },
-    /// Context menu of the terminal content inside a pane (opened when the event is local:
-    /// mouse reporting is off or Alt is held).
-    PaneContent {
-        pane: PaneId,
-    },
-    FloatingPane {
-        pane: PaneId,
-    },
-    Tab {
-        tab: TabId,
-    },
+    PaneBorder { pane: PaneId },
+    FloatingPane { pane: PaneId },
+    Tab { tab: TabId },
     TabsAdd,
     TabBarEmpty,
-    WorkspaceEmpty {
-        at: Pos,
-    },
+    WorkspaceEmpty { at: Pos },
     SidebarEmpty,
-    SidebarWorkspace {
-        workspace: WorkspaceId,
-    },
+    SidebarWorkspace { workspace: WorkspaceId },
 }
 
-/// One row of a context menu.
+/// One actionable row of a context menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuItem {
     pub label: String,
+    pub hint: Option<String>,
     pub action: MenuAction,
     pub enabled: bool,
 }
 
+/// One row of a context menu: either an item or a semantic group separator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuEntry {
+    Item(MenuItem),
+    Separator,
+}
+
+impl MenuEntry {
+    /// Returns the item when this entry is not a separator.
+    pub fn as_item(&self) -> Option<&MenuItem> {
+        match self {
+            MenuEntry::Item(item) => Some(item),
+            MenuEntry::Separator => None,
+        }
+    }
+
+    fn is_enabled_item(&self) -> bool {
+        match self {
+            MenuEntry::Item(item) => item.enabled,
+            MenuEntry::Separator => false,
+        }
+    }
+}
+
 /// Extra application state needed to build menu items.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuContext {
     /// Focused pane when it is a tiled pane; used by the empty-workspace split actions.
     pub focused_tiled: Option<PaneId>,
-    /// Whether the pane of a content menu currently has a non-empty selection.
-    pub has_selection: bool,
+    /// Nicely formatted configured prefix key (for example `Ctrl+b`).
+    pub prefix_display: String,
 }
 
-/// Builds the localized items of the menu for `kind`.
-pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> Vec<MenuItem> {
-    let item = |key: &'static str, action: MenuAction| MenuItem {
-        label: i18n::t(lang, key).to_string(),
-        action,
-        enabled: true,
-    };
+impl Default for MenuContext {
+    fn default() -> Self {
+        MenuContext {
+            focused_tiled: None,
+            prefix_display: crate::input::prefix_display(super::app::DEFAULT_PREFIX),
+        }
+    }
+}
 
-    match kind {
+/// Builds the localized title and entries of the menu for `kind`.
+pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Vec<MenuEntry>) {
+    let prefix = &ctx.prefix_display;
+    let binding = |key: &str| Some(format!("{prefix} {key}"));
+    let item = |key: &'static str, hint: Option<String>, action: MenuAction| {
+        MenuEntry::Item(MenuItem {
+            label: i18n::t(lang, key).to_string(),
+            hint,
+            action,
+            enabled: true,
+        })
+    };
+    let settings = || {
+        MenuEntry::Item(MenuItem {
+            label: i18n::t(lang, "menu.settings").to_string(),
+            hint: Some(SETTINGS_HINT.to_string()),
+            action: MenuAction::OpenSettings,
+            enabled: true,
+        })
+    };
+    let separator = || MenuEntry::Separator;
+
+    let title_key = match kind {
+        MenuKind::PaneBorder { .. } => "menu.title.pane",
+        MenuKind::FloatingPane { .. } => "menu.title.floating",
+        MenuKind::Tab { .. } => "menu.title.tab",
+        MenuKind::TabsAdd | MenuKind::TabBarEmpty => "menu.title.tabs",
+        MenuKind::WorkspaceEmpty { .. } => "menu.title.workspace",
+        MenuKind::SidebarEmpty => "menu.title.workspaces",
+        MenuKind::SidebarWorkspace { .. } => "menu.title.workspace_item",
+    };
+    let title = i18n::t(lang, title_key).to_string();
+
+    let entries = match kind {
         MenuKind::PaneBorder { pane } => vec![
             item(
                 "menu.pane.split_right",
+                binding("%"),
                 MenuAction::Command(Command::SplitPane {
                     pane: Some(*pane),
                     axis: Axis::Horizontal,
@@ -94,66 +141,77 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> Vec<MenuIte
             ),
             item(
                 "menu.pane.split_down",
+                binding("\""),
                 MenuAction::Command(Command::SplitPane {
                     pane: Some(*pane),
                     axis: Axis::Vertical,
                     cwd: None,
                 }),
             ),
+            separator(),
             item(
                 "menu.pane.make_floating",
+                binding("f"),
                 MenuAction::Command(Command::MakeFloating {
                     pane: *pane,
                     at: None,
                 }),
             ),
+            separator(),
             item(
                 "menu.pane.rename",
+                None,
                 MenuAction::OpenDialog(DialogKind::RenamePane(*pane)),
             ),
             item(
                 "menu.pane.close",
+                binding("x"),
                 MenuAction::Command(Command::ClosePane { pane: *pane }),
             ),
-        ],
-        MenuKind::PaneContent { pane } => vec![
-            MenuItem {
-                label: i18n::t(lang, "menu.content.copy").to_string(),
-                action: MenuAction::Command(Command::CopySelection { pane: *pane }),
-                enabled: ctx.has_selection,
-            },
-            item("menu.content.paste", MenuAction::Paste { pane: *pane }),
+            separator(),
+            settings(),
         ],
         MenuKind::FloatingPane { pane } => vec![
             item(
                 "menu.pane.tile_back",
+                binding("f"),
                 MenuAction::Command(Command::TileBack {
                     pane: *pane,
                     zone: None,
                 }),
             ),
+            separator(),
             item(
                 "menu.pane.rename",
+                None,
                 MenuAction::OpenDialog(DialogKind::RenamePane(*pane)),
             ),
             item(
                 "menu.pane.close",
+                binding("x"),
                 MenuAction::Command(Command::ClosePane { pane: *pane }),
             ),
+            separator(),
+            settings(),
         ],
         MenuKind::Tab { tab } => vec![
             item(
                 "menu.tab.rename",
+                None,
                 MenuAction::OpenDialog(DialogKind::RenameTab(*tab)),
             ),
             item(
                 "menu.tab.close",
+                None,
                 MenuAction::Command(Command::CloseTab { tab: *tab }),
             ),
+            separator(),
+            settings(),
         ],
         MenuKind::TabsAdd | MenuKind::TabBarEmpty => vec![
             item(
                 "menu.tabs.new_tab",
+                binding("c"),
                 MenuAction::Command(Command::NewTab {
                     workspace: None,
                     cwd: None,
@@ -161,16 +219,20 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> Vec<MenuIte
             ),
             item(
                 "menu.tabs.new_floating",
+                binding("f"),
                 MenuAction::Command(Command::NewFloating {
                     workspace: None,
                     at: None,
                     cwd: None,
                 }),
             ),
+            separator(),
+            settings(),
         ],
         MenuKind::WorkspaceEmpty { at } => vec![
             item(
                 "menu.empty.new_split_right",
+                binding("%"),
                 MenuAction::Command(Command::SplitPane {
                     pane: ctx.focused_tiled,
                     axis: Axis::Horizontal,
@@ -179,51 +241,77 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> Vec<MenuIte
             ),
             item(
                 "menu.empty.new_split_down",
+                binding("\""),
                 MenuAction::Command(Command::SplitPane {
                     pane: ctx.focused_tiled,
                     axis: Axis::Vertical,
                     cwd: None,
                 }),
             ),
+            separator(),
             item(
                 "menu.empty.new_floating",
+                binding("f"),
                 MenuAction::Command(Command::NewFloating {
                     workspace: None,
                     at: Some(*at),
                     cwd: None,
                 }),
             ),
+            separator(),
+            settings(),
         ],
-        MenuKind::SidebarEmpty => vec![item(
-            "menu.sidebar.add",
-            MenuAction::OpenDialog(DialogKind::NewWorkspace),
-        )],
+        MenuKind::SidebarEmpty => vec![
+            item(
+                "menu.sidebar.add",
+                binding("w"),
+                MenuAction::OpenDialog(DialogKind::NewWorkspace),
+            ),
+            separator(),
+            settings(),
+        ],
         MenuKind::SidebarWorkspace { workspace } => vec![
             item(
                 "menu.sidebar.rename",
+                None,
                 MenuAction::OpenDialog(DialogKind::RenameWorkspace(*workspace)),
             ),
             item(
                 "menu.sidebar.remove",
+                None,
                 MenuAction::Command(Command::RemoveWorkspace {
                     workspace: *workspace,
                 }),
             ),
+            separator(),
+            settings(),
         ],
-    }
+    };
+
+    (title, entries)
 }
 
-/// Size of the menu box: widest label plus border and padding, item count plus border.
-pub fn menu_size(items: &[MenuItem]) -> (u16, u16) {
-    let max_label = items
-        .iter()
-        .map(|item| display_width(&item.label))
-        .max()
-        .unwrap_or(0);
-    let width = u16::try_from(max_label.saturating_add(4))
-        .unwrap_or(u16::MAX)
-        .max(4);
-    let height = items.len().saturating_add(2).try_into().unwrap_or(u16::MAX);
+/// Size of the menu box: widest title or item (with padding, gap and hint) plus borders,
+/// entry count (including separators) plus top and bottom borders.
+pub fn menu_size(title: &str, entries: &[MenuEntry]) -> (u16, u16) {
+    let mut content_width = display_width(title).saturating_add(4);
+    for entry in entries {
+        if let MenuEntry::Item(item) = entry {
+            let mut width = 2usize.saturating_add(display_width(&item.label));
+            if let Some(hint) = &item.hint {
+                width = width
+                    .saturating_add(LABEL_HINT_GAP)
+                    .saturating_add(display_width(hint));
+            }
+            content_width = content_width.max(width);
+        }
+    }
+    let width = u16::try_from(content_width.saturating_add(2)).unwrap_or(u16::MAX);
+    let height = entries
+        .len()
+        .saturating_add(2)
+        .try_into()
+        .unwrap_or(u16::MAX);
     (width, height)
 }
 
@@ -231,40 +319,61 @@ pub fn menu_size(items: &[MenuItem]) -> (u16, u16) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuState {
     pub kind: MenuKind,
-    pub items: Vec<MenuItem>,
+    pub title: String,
+    pub entries: Vec<MenuEntry>,
     pub rect: Rect,
+    /// Entry index of the keyboard-selected row.
     pub selected: usize,
+    /// Entry index under the mouse pointer, if any.
     pub hover: Option<usize>,
 }
 
 impl MenuState {
-    pub fn new(kind: MenuKind, items: Vec<MenuItem>, rect: Rect) -> MenuState {
-        let selected = items.iter().position(|item| item.enabled).unwrap_or(0);
+    pub fn new(kind: MenuKind, title: String, entries: Vec<MenuEntry>, rect: Rect) -> MenuState {
+        let selected = entries
+            .iter()
+            .position(MenuEntry::is_enabled_item)
+            .unwrap_or(0);
         MenuState {
             kind,
-            items,
+            title,
+            entries,
             rect,
             selected,
             hover: None,
         }
     }
 
-    /// Index of the highlighted item (hover wins over keyboard selection).
-    pub fn highlighted(&self) -> usize {
+    /// Entry index of the highlighted row (hover wins over keyboard selection).
+    pub fn highlighted_entry(&self) -> usize {
         self.hover.unwrap_or(self.selected)
     }
 
-    /// Interior rectangle of item `index` (clickable width, one row high).
-    pub fn item_rect(&self, index: usize) -> Rect {
+    /// Interior rectangle of entry `entry_index` (one row high, inside the borders).
+    pub fn item_rect(&self, entry_index: usize) -> Rect {
         Rect::new(
             self.rect.x.saturating_add(1),
-            self.rect.y.saturating_add(1).saturating_add(index as u16),
+            self.rect
+                .y
+                .saturating_add(1)
+                .saturating_add(entry_index as u16),
             self.rect.width.saturating_sub(2),
             1,
         )
     }
 
-    /// Returns the item index under `(col, row)` if the cell is inside the menu's interior.
+    /// Returns `true` when `(col, row)` lies anywhere inside the menu box (borders included).
+    pub fn is_inside(&self, col: u16, row: u16) -> bool {
+        self.rect.width > 0
+            && self.rect.height > 0
+            && col >= self.rect.x
+            && col < self.rect.x.saturating_add(self.rect.width)
+            && row >= self.rect.y
+            && row < self.rect.y.saturating_add(self.rect.height)
+    }
+
+    /// Returns the entry index under `(col, row)` when it is an item row inside the interior.
+    /// Separator rows, borders and padding return `None`.
     pub fn item_at(&self, col: u16, row: u16) -> Option<usize> {
         if self.rect.width < 3 || self.rect.height < 3 {
             return None;
@@ -285,16 +394,24 @@ impl MenuState {
             return None;
         }
         let index = usize::from(row - top);
-        if index < self.items.len() {
-            Some(index)
-        } else {
-            None
+        match self.entries.get(index) {
+            Some(MenuEntry::Item(_)) => Some(index),
+            _ => None,
         }
     }
 
-    /// Moves the keyboard selection by `delta` rows, skipping disabled items without wrapping.
+    /// Action of the enabled item at `entry_index`, if any.
+    pub fn entry_action(&self, entry_index: usize) -> Option<MenuAction> {
+        match self.entries.get(entry_index) {
+            Some(MenuEntry::Item(item)) if item.enabled => Some(item.action.clone()),
+            _ => None,
+        }
+    }
+
+    /// Moves the keyboard selection by `delta` rows, skipping separators and disabled items
+    /// without wrapping.
     pub fn move_selection(&mut self, delta: isize) {
-        let len = self.items.len();
+        let len = self.entries.len();
         if len == 0 {
             return;
         }
@@ -305,7 +422,7 @@ impl MenuState {
                 break;
             }
             index = next;
-            if self.items[index as usize].enabled {
+            if self.entries[index as usize].is_enabled_item() {
                 self.selected = index as usize;
                 self.hover = None;
                 break;
@@ -315,11 +432,7 @@ impl MenuState {
 
     /// Activates the hovered/selected item if it is enabled.
     pub fn activate_selected(&self) -> Option<MenuAction> {
-        let index = self.highlighted();
-        self.items
-            .get(index)
-            .filter(|item| item.enabled)
-            .map(|item| item.action.clone())
+        self.entry_action(self.highlighted_entry())
     }
 }
 
@@ -327,36 +440,240 @@ impl MenuState {
 mod tests {
     use super::*;
 
-    fn sample_menu() -> MenuState {
-        let items = build_menu(
-            &MenuKind::PaneBorder { pane: 3 },
-            Lang::En,
-            &MenuContext::default(),
-        );
-        MenuState::new(
-            MenuKind::PaneBorder { pane: 3 },
-            items,
-            Rect::new(10, 5, 20, 7),
-        )
+    fn ctx() -> MenuContext {
+        MenuContext {
+            focused_tiled: Some(5),
+            prefix_display: "Ctrl+b".to_string(),
+        }
+    }
+
+    fn item_keys(entries: &[MenuEntry]) -> Vec<Option<&str>> {
+        entries
+            .iter()
+            .map(|entry| match entry {
+                MenuEntry::Item(item) => Some(item.label.as_str()),
+                MenuEntry::Separator => None,
+            })
+            .collect()
+    }
+
+    fn hints(entries: &[MenuEntry]) -> Vec<Option<&str>> {
+        entries
+            .iter()
+            .map(|entry| match entry {
+                MenuEntry::Item(item) => item.hint.as_deref(),
+                MenuEntry::Separator => None,
+            })
+            .collect()
+    }
+
+    fn has_leading_settings(entries: &[MenuEntry]) -> bool {
+        entries.last().is_some_and(|entry| {
+            matches!(
+                entry,
+                MenuEntry::Item(item) if item.action == MenuAction::OpenSettings
+                    && item.label == i18n::t(Lang::En, "menu.settings")
+                    && item.hint.as_deref() == Some("F2")
+                    && item.enabled
+            )
+        })
     }
 
     #[test]
-    fn pane_menu_has_the_split_floating_rename_and_close_actions() {
-        let items = build_menu(
-            &MenuKind::PaneBorder { pane: 7 },
-            Lang::En,
-            &MenuContext::default(),
+    fn pane_menu_has_grouped_items_shortcuts_and_settings() {
+        let (title, entries) = build_menu(&MenuKind::PaneBorder { pane: 7 }, Lang::En, &ctx());
+        assert_eq!(title, "Pane");
+        assert_eq!(
+            item_keys(&entries),
+            vec![
+                Some("Split right"),
+                Some("Split down"),
+                None,
+                Some("Make floating"),
+                None,
+                Some("Rename…"),
+                Some("Close pane"),
+                None,
+                Some("Settings"),
+            ]
         );
-        assert_eq!(items.len(), 5);
-        assert_eq!(items[0].label, "Split right");
-        assert_eq!(items[1].label, "Split down");
-        assert_eq!(items[2].label, "Make floating");
-        assert_eq!(items[3].label, "Rename…");
-        assert_eq!(items[4].label, "Close pane");
+        assert_eq!(
+            hints(&entries),
+            vec![
+                Some("Ctrl+b %"),
+                Some("Ctrl+b \""),
+                None,
+                Some("Ctrl+b f"),
+                None,
+                None,
+                Some("Ctrl+b x"),
+                None,
+                Some("F2"),
+            ]
+        );
+        assert!(has_leading_settings(&entries));
+        let actions: Vec<&MenuAction> = entries
+            .iter()
+            .filter_map(MenuEntry::as_item)
+            .map(|item| &item.action)
+            .collect();
+        assert_eq!(
+            actions[0],
+            &MenuAction::Command(Command::SplitPane {
+                pane: Some(7),
+                axis: Axis::Horizontal,
+                cwd: None
+            })
+        );
+        assert_eq!(
+            actions[1],
+            &MenuAction::Command(Command::SplitPane {
+                pane: Some(7),
+                axis: Axis::Vertical,
+                cwd: None
+            })
+        );
+        assert_eq!(
+            actions[2],
+            &MenuAction::Command(Command::MakeFloating { pane: 7, at: None })
+        );
+        assert_eq!(
+            actions[3],
+            &MenuAction::OpenDialog(DialogKind::RenamePane(7))
+        );
+        assert_eq!(
+            actions[4],
+            &MenuAction::Command(Command::ClosePane { pane: 7 })
+        );
+        assert_eq!(actions[5], &MenuAction::OpenSettings);
+    }
+
+    #[test]
+    fn floating_pane_menu_is_grouped_and_localized() {
+        let (title, entries) = build_menu(&MenuKind::FloatingPane { pane: 4 }, Lang::En, &ctx());
+        assert_eq!(title, "Floating pane");
+        assert_eq!(
+            item_keys(&entries),
+            vec![
+                Some("Tile back"),
+                None,
+                Some("Rename…"),
+                Some("Close pane"),
+                None,
+                Some("Settings"),
+            ]
+        );
+        assert_eq!(
+            hints(&entries),
+            vec![
+                Some("Ctrl+b f"),
+                None,
+                None,
+                Some("Ctrl+b x"),
+                None,
+                Some("F2"),
+            ]
+        );
+        assert!(has_leading_settings(&entries));
+
+        let (ru_title, ru) = build_menu(&MenuKind::FloatingPane { pane: 4 }, Lang::Ru, &ctx());
+        assert_eq!(ru_title, "Плавающая панель");
+        let en_items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
+        let ru_items: Vec<&MenuItem> = ru.iter().filter_map(MenuEntry::as_item).collect();
+        assert_eq!(en_items.len(), ru_items.len());
+        for (en_item, ru_item) in en_items.iter().zip(ru_items.iter()) {
+            assert_ne!(en_item.label, ru_item.label);
+            assert_eq!(en_item.action, ru_item.action);
+            assert_eq!(en_item.hint, ru_item.hint);
+        }
+        assert_eq!(ru_items[0].label, "Вернуть в тайлинг");
+        assert_eq!(ru_items[2].label, "Закрыть панель");
+    }
+
+    #[test]
+    fn tab_and_tabs_menus_have_titles_separators_and_settings() {
+        let (title, entries) = build_menu(&MenuKind::Tab { tab: 9 }, Lang::En, &ctx());
+        assert_eq!(title, "Tab");
+        assert_eq!(
+            item_keys(&entries),
+            vec![
+                Some("Rename tab…"),
+                Some("Close tab"),
+                None,
+                Some("Settings")
+            ]
+        );
+        assert_eq!(hints(&entries), vec![None, None, None, Some("F2")]);
+        assert!(has_leading_settings(&entries));
+        let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
+        assert_eq!(
+            items[0].action,
+            MenuAction::OpenDialog(DialogKind::RenameTab(9))
+        );
+        assert_eq!(
+            items[1].action,
+            MenuAction::Command(Command::CloseTab { tab: 9 })
+        );
+
+        for kind in [MenuKind::TabsAdd, MenuKind::TabBarEmpty] {
+            let (title, entries) = build_menu(&kind, Lang::En, &ctx());
+            assert_eq!(title, "Tabs");
+            assert_eq!(
+                item_keys(&entries),
+                vec![
+                    Some("New tab"),
+                    Some("New floating pane"),
+                    None,
+                    Some("Settings")
+                ]
+            );
+            assert_eq!(
+                hints(&entries),
+                vec![Some("Ctrl+b c"), Some("Ctrl+b f"), None, Some("F2")]
+            );
+            assert!(has_leading_settings(&entries));
+        }
+        let (ru_title, ru) = build_menu(&MenuKind::Tab { tab: 1 }, Lang::Ru, &ctx());
+        assert_eq!(ru_title, "Вкладка");
+        assert_eq!(i18n::t(Lang::Ru, "menu.tabs.new_tab"), "Новая вкладка");
+        assert_eq!(item_keys(&ru)[3], Some("Настройки"));
+    }
+
+    #[test]
+    fn workspace_empty_menu_targets_focused_tiled_pane() {
+        let kind = MenuKind::WorkspaceEmpty {
+            at: Pos { x: 1, y: 2 },
+        };
+        let (title, entries) = build_menu(&kind, Lang::En, &ctx());
+        assert_eq!(title, "Workspace");
+        assert_eq!(
+            item_keys(&entries),
+            vec![
+                Some("New pane: split right"),
+                Some("New pane: split down"),
+                None,
+                Some("New floating pane"),
+                None,
+                Some("Settings"),
+            ]
+        );
+        assert_eq!(
+            hints(&entries),
+            vec![
+                Some("Ctrl+b %"),
+                Some("Ctrl+b \""),
+                None,
+                Some("Ctrl+b f"),
+                None,
+                Some("F2"),
+            ]
+        );
+        assert!(has_leading_settings(&entries));
+        let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(
             items[0].action,
             MenuAction::Command(Command::SplitPane {
-                pane: Some(7),
+                pane: Some(5),
                 axis: Axis::Horizontal,
                 cwd: None
             })
@@ -364,362 +681,294 @@ mod tests {
         assert_eq!(
             items[1].action,
             MenuAction::Command(Command::SplitPane {
-                pane: Some(7),
+                pane: Some(5),
                 axis: Axis::Vertical,
                 cwd: None
             })
         );
         assert_eq!(
             items[2].action,
-            MenuAction::Command(Command::MakeFloating { pane: 7, at: None })
-        );
-        assert_eq!(
-            items[3].action,
-            MenuAction::OpenDialog(DialogKind::RenamePane(7))
-        );
-        assert_eq!(
-            items[4].action,
-            MenuAction::Command(Command::ClosePane { pane: 7 })
-        );
-        assert!(items.iter().all(|item| item.enabled));
-    }
-
-    #[test]
-    fn floating_pane_menu_offers_tile_back_rename_and_close() {
-        let items = build_menu(
-            &MenuKind::FloatingPane { pane: 4 },
-            Lang::En,
-            &MenuContext::default(),
-        );
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0].label, "Tile back");
-        assert_eq!(items[1].label, "Rename…");
-        assert_eq!(items[2].label, "Close pane");
-        assert_eq!(
-            items[0].action,
-            MenuAction::Command(Command::TileBack {
-                pane: 4,
-                zone: None
-            })
-        );
-        assert_eq!(
-            items[1].action,
-            MenuAction::OpenDialog(DialogKind::RenamePane(4))
-        );
-        assert_eq!(
-            items[2].action,
-            MenuAction::Command(Command::ClosePane { pane: 4 })
-        );
-        assert!(items.iter().all(|item| item.enabled));
-        // Russian labels are all translated.
-        let ru = build_menu(
-            &MenuKind::FloatingPane { pane: 4 },
-            Lang::Ru,
-            &MenuContext::default(),
-        );
-        assert_eq!(ru.len(), 3);
-        for (en_item, ru_item) in items.iter().zip(ru.iter()) {
-            assert_ne!(en_item.label, ru_item.label);
-            assert_eq!(en_item.action, ru_item.action);
-        }
-        assert_eq!(ru[0].label, "Вернуть в тайлинг");
-    }
-
-    #[test]
-    fn menus_are_localized() {
-        let en = build_menu(
-            &MenuKind::PaneBorder { pane: 3 },
-            Lang::En,
-            &MenuContext::default(),
-        );
-        let ru = build_menu(
-            &MenuKind::PaneBorder { pane: 3 },
-            Lang::Ru,
-            &MenuContext::default(),
-        );
-        for (en_item, ru_item) in en.iter().zip(ru.iter()) {
-            assert_ne!(en_item.label, ru_item.label);
-            assert_eq!(en_item.action, ru_item.action);
-        }
-        let add_en = build_menu(&MenuKind::TabsAdd, Lang::En, &MenuContext::default());
-        assert_eq!(add_en.len(), 2);
-        assert_eq!(add_en[0].label, "New tab");
-        assert_eq!(add_en[1].label, "New floating pane");
-        assert_eq!(
-            add_en[1].action,
-            MenuAction::Command(Command::NewFloating {
-                workspace: None,
-                at: None,
-                cwd: None
-            })
-        );
-        let empty = build_menu(
-            &MenuKind::WorkspaceEmpty {
-                at: Pos { x: 1, y: 2 },
-            },
-            Lang::En,
-            &MenuContext::default(),
-        );
-        assert_eq!(empty.len(), 3);
-        assert_eq!(empty[2].label, "New floating pane");
-        assert_eq!(
-            empty[2].action,
             MenuAction::Command(Command::NewFloating {
                 workspace: None,
                 at: Some(Pos { x: 1, y: 2 }),
                 cwd: None
             })
         );
-        let tabs_empty = build_menu(&MenuKind::TabBarEmpty, Lang::En, &MenuContext::default());
-        assert_eq!(tabs_empty.len(), 2);
-        assert_eq!(tabs_empty[1].action, add_en[1].action);
-        // Every new menu label is localized too.
-        let ru_floating = build_menu(
-            &MenuKind::PaneBorder { pane: 3 },
-            Lang::Ru,
-            &MenuContext::default(),
-        );
-        assert_eq!(ru_floating[2].label, "Сделать плавающей");
-        let ru_tabs = build_menu(&MenuKind::TabsAdd, Lang::Ru, &MenuContext::default());
-        assert_eq!(ru_tabs[1].label, "Новая плавающая панель");
-        let ru_empty = build_menu(
-            &MenuKind::WorkspaceEmpty {
-                at: Pos { x: 0, y: 0 },
-            },
-            Lang::Ru,
-            &MenuContext::default(),
-        );
-        assert_eq!(ru_empty[2].label, "Новая плавающая панель");
-        let sidebar = build_menu(
-            &MenuKind::SidebarWorkspace { workspace: 4 },
-            Lang::En,
-            &MenuContext::default(),
-        );
-        assert_eq!(
-            sidebar[0].action,
-            MenuAction::OpenDialog(DialogKind::RenameWorkspace(4))
-        );
-        assert_eq!(
-            sidebar[1].action,
-            MenuAction::Command(Command::RemoveWorkspace { workspace: 4 })
-        );
-        let sidebar_empty = build_menu(&MenuKind::SidebarEmpty, Lang::En, &MenuContext::default());
-        assert_eq!(
-            sidebar_empty[0].action,
-            MenuAction::OpenDialog(DialogKind::NewWorkspace)
-        );
-        let tab = build_menu(&MenuKind::Tab { tab: 9 }, Lang::En, &MenuContext::default());
-        assert_eq!(tab.len(), 2);
-        assert_eq!(
-            tab[0].action,
-            MenuAction::OpenDialog(DialogKind::RenameTab(9))
-        );
-        assert_eq!(
-            tab[1].action,
-            MenuAction::Command(Command::CloseTab { tab: 9 })
-        );
-    }
 
-    #[test]
-    fn workspace_empty_menu_targets_focused_tiled_pane() {
-        let ctx = MenuContext {
-            focused_tiled: Some(5),
-            ..MenuContext::default()
-        };
-        let items = build_menu(
-            &MenuKind::WorkspaceEmpty {
-                at: Pos { x: 0, y: 0 },
-            },
-            Lang::En,
-            &ctx,
-        );
+        let unfocused = build_menu(&kind, Lang::En, &MenuContext::default());
+        let items: Vec<&MenuItem> = unfocused.1.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(
             items[0].action,
-            MenuAction::Command(Command::SplitPane {
-                pane: Some(5),
-                axis: Axis::Horizontal,
-                cwd: None
-            })
-        );
-        assert_eq!(
-            items[1].action,
-            MenuAction::Command(Command::SplitPane {
-                pane: Some(5),
-                axis: Axis::Vertical,
-                cwd: None
-            })
-        );
-        let unfocused = build_menu(
-            &MenuKind::WorkspaceEmpty {
-                at: Pos { x: 0, y: 0 },
-            },
-            Lang::En,
-            &MenuContext::default(),
-        );
-        assert_eq!(
-            unfocused[0].action,
             MenuAction::Command(Command::SplitPane {
                 pane: None,
                 axis: Axis::Horizontal,
                 cwd: None
             })
         );
+
+        let (ru_title, _ru) = build_menu(&kind, Lang::Ru, &ctx());
+        assert_eq!(ru_title, "Рабочая область");
+        assert_eq!(
+            i18n::t(Lang::Ru, "menu.empty.new_floating"),
+            "Новая плавающая панель"
+        );
     }
 
     #[test]
-    fn content_menu_copy_depends_on_selection_and_navigation_skips_disabled_items() {
-        let none = MenuContext {
-            has_selection: false,
-            ..MenuContext::default()
-        };
-        let items = build_menu(&MenuKind::PaneContent { pane: 8 }, Lang::En, &none);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].label, "Copy");
-        assert_eq!(items[1].label, "Paste");
-        assert!(!items[0].enabled, "Copy is disabled without a selection");
-        assert!(items[1].enabled);
+    fn sidebar_menus_have_titles_hints_separators_and_settings() {
+        let (title, entries) = build_menu(&MenuKind::SidebarEmpty, Lang::En, &ctx());
+        assert_eq!(title, "Workspaces");
+        assert_eq!(
+            item_keys(&entries),
+            vec![Some("Add workspace…"), None, Some("Settings")]
+        );
+        assert_eq!(hints(&entries), vec![Some("Ctrl+b w"), None, Some("F2")]);
+        assert!(has_leading_settings(&entries));
+        let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(
             items[0].action,
-            MenuAction::Command(Command::CopySelection { pane: 8 })
-        );
-        assert_eq!(items[1].action, MenuAction::Paste { pane: 8 });
-
-        let ru = build_menu(&MenuKind::PaneContent { pane: 8 }, Lang::Ru, &none);
-        assert_eq!(ru[0].label, "Копировать");
-        assert_eq!(ru[1].label, "Вставить");
-        assert_eq!(ru[0].action, items[0].action);
-        assert_eq!(ru[1].action, items[1].action);
-
-        let some = MenuContext {
-            has_selection: true,
-            ..MenuContext::default()
-        };
-        let enabled = build_menu(&MenuKind::PaneContent { pane: 8 }, Lang::En, &some);
-        assert!(enabled.iter().all(|item| item.enabled));
-        let mut menu = MenuState::new(
-            MenuKind::PaneContent { pane: 8 },
-            enabled,
-            Rect::new(0, 0, 12, 4),
-        );
-        assert_eq!(menu.selected, 0);
-        assert_eq!(
-            menu.activate_selected(),
-            Some(MenuAction::Command(Command::CopySelection { pane: 8 }))
-        );
-        menu.move_selection(1);
-        assert_eq!(menu.selected, 1);
-        assert_eq!(
-            menu.activate_selected(),
-            Some(MenuAction::Paste { pane: 8 })
+            MenuAction::OpenDialog(DialogKind::NewWorkspace)
         );
 
-        // Without a selection the first enabled item (Paste) is selected and Copy is skipped.
-        let disabled = build_menu(&MenuKind::PaneContent { pane: 8 }, Lang::En, &none);
-        let mut menu = MenuState::new(
-            MenuKind::PaneContent { pane: 8 },
-            disabled,
-            Rect::new(0, 0, 12, 4),
+        let (title, entries) = build_menu(
+            &MenuKind::SidebarWorkspace { workspace: 4 },
+            Lang::En,
+            &ctx(),
         );
-        assert_eq!(menu.selected, 1);
-        menu.move_selection(-1);
-        assert_eq!(menu.selected, 1, "disabled Copy is skipped");
+        assert_eq!(title, "Workspace");
         assert_eq!(
-            menu.activate_selected(),
-            Some(MenuAction::Paste { pane: 8 })
+            item_keys(&entries),
+            vec![
+                Some("Rename workspace…"),
+                Some("Remove workspace"),
+                None,
+                Some("Settings"),
+            ]
+        );
+        assert_eq!(hints(&entries), vec![None, None, None, Some("F2")]);
+        assert!(has_leading_settings(&entries));
+        let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
+        assert_eq!(
+            items[0].action,
+            MenuAction::OpenDialog(DialogKind::RenameWorkspace(4))
+        );
+        assert_eq!(
+            items[1].action,
+            MenuAction::Command(Command::RemoveWorkspace { workspace: 4 })
         );
     }
 
     #[test]
-    fn menu_size_accounts_for_labels_and_borders() {
-        let items = build_menu(
-            &MenuKind::PaneBorder { pane: 3 },
-            Lang::En,
-            &MenuContext::default(),
+    fn menus_are_localized_and_hints_use_the_configured_prefix() {
+        let custom = MenuContext {
+            focused_tiled: None,
+            prefix_display: "Alt+Space".to_string(),
+        };
+        let (_, entries) = build_menu(&MenuKind::PaneBorder { pane: 3 }, Lang::En, &custom);
+        assert_eq!(hints(&entries)[0], Some("Alt+Space %"));
+        assert_eq!(hints(&entries)[3], Some("Alt+Space f"));
+
+        let en = build_menu(&MenuKind::PaneBorder { pane: 3 }, Lang::En, &ctx());
+        let ru = build_menu(&MenuKind::PaneBorder { pane: 3 }, Lang::Ru, &ctx());
+        assert_eq!(en.0, "Pane");
+        assert_eq!(ru.0, "Панель");
+        let en_items: Vec<&MenuItem> = en.1.iter().filter_map(MenuEntry::as_item).collect();
+        let ru_items: Vec<&MenuItem> = ru.1.iter().filter_map(MenuEntry::as_item).collect();
+        for (en_item, ru_item) in en_items.iter().zip(ru_items.iter()) {
+            assert_ne!(en_item.label, ru_item.label);
+            assert_eq!(en_item.action, ru_item.action);
+            assert_eq!(en_item.hint, ru_item.hint);
+        }
+        assert_eq!(ru_items[2].label, "Сделать плавающей");
+        assert_eq!(
+            ru.1.last()
+                .and_then(MenuEntry::as_item)
+                .map(|i| i.label.as_str()),
+            Some("Настройки")
         );
-        let (w, h) = menu_size(&items);
-        let widest = items
+
+        // Titles for every kind in Russian.
+        assert_eq!(
+            build_menu(&MenuKind::TabsAdd, Lang::Ru, &ctx()).0,
+            "Вкладки"
+        );
+        assert_eq!(
+            build_menu(&MenuKind::SidebarEmpty, Lang::Ru, &ctx()).0,
+            "Воркспейсы"
+        );
+        assert_eq!(
+            build_menu(
+                &MenuKind::SidebarWorkspace { workspace: 1 },
+                Lang::Ru,
+                &ctx()
+            )
+            .0,
+            "Воркспейс"
+        );
+    }
+
+    #[test]
+    fn menu_size_accounts_for_title_hints_gap_and_borders() {
+        // Pane border menu at prefix Ctrl+b: "Split right" (11) + " " gap 2 + "Ctrl+b %" (8)
+        // + 2 padding + 2 borders = 25 wide; 8 entries (5 items + 3 separators) + 2 = 10 high.
+        let (title, entries) = build_menu(&MenuKind::PaneBorder { pane: 3 }, Lang::En, &ctx());
+        let (w, h) = menu_size(&title, &entries);
+        let widest = entries
             .iter()
-            .map(|item| display_width(&item.label))
+            .filter_map(MenuEntry::as_item)
+            .map(|item| {
+                2 + display_width(&item.label)
+                    + item.hint.as_ref().map_or(0, |hint| 2 + display_width(hint))
+            })
             .max()
             .unwrap_or(0);
-        assert_eq!(widest, display_width("Make floating"));
-        assert_eq!(w, widest as u16 + 4);
-        assert_eq!(h, 5 + 2);
-        let empty: Vec<MenuItem> = Vec::new();
-        assert_eq!(menu_size(&empty), (4, 2));
-        let wide = vec![MenuItem {
+        assert_eq!(
+            widest,
+            2 + display_width("Make floating") + 2 + display_width("Ctrl+b f")
+        );
+        assert_eq!(w, u16::try_from(widest + 2).expect("width"));
+        assert_eq!(h, entries.len() as u16 + 2);
+
+        // A long title widens the menu: title + 4 content cells + 2 borders.
+        let long_title = "An extremely long menu title";
+        let (w, _) = menu_size(long_title, &entries);
+        assert_eq!(
+            w,
+            u16::try_from(display_width(long_title) + 4 + 2).expect("width")
+        );
+
+        // Wide characters count by display width.
+        let wide = vec![MenuEntry::Item(MenuItem {
             label: "日本語".to_string(),
+            hint: None,
             action: MenuAction::Detach,
             enabled: true,
-        }];
-        assert_eq!(menu_size(&wide), (6 + 4, 3));
+        })];
+        let (w, h) = menu_size("T", &wide);
+        assert_eq!(w, 6 + 2 + 2);
+        assert_eq!(h, 3);
+
+        // Empty menu still accounts for its title and borders.
+        let (w, h) = menu_size("", &[]);
+        assert_eq!((w, h), (6, 2));
     }
 
     #[test]
-    fn item_hit_testing_covers_interior_only() {
-        let menu = sample_menu();
-        // rect = x 10..30, y 5..12; interior x 11..29, y 6..12 (5 items on rows 6..=10).
-        assert_eq!(menu.item_at(11, 6), Some(0));
-        assert_eq!(menu.item_at(28, 6), Some(0));
-        assert_eq!(menu.item_at(11, 9), Some(3));
-        assert_eq!(menu.item_at(11, 10), Some(4));
-        // Border cells are not items.
-        assert_eq!(menu.item_at(10, 6), None);
-        assert_eq!(menu.item_at(29, 6), None);
-        assert_eq!(menu.item_at(11, 5), None);
-        assert_eq!(menu.item_at(11, 11), None);
-        // Inside the box but beyond the last item row.
-        let tall = MenuState::new(
-            MenuKind::TabsAdd,
-            build_menu(&MenuKind::TabsAdd, Lang::En, &MenuContext::default()),
-            Rect::new(0, 0, 12, 6),
+    fn item_hit_testing_ignores_separators_borders_and_padding() {
+        let (title, entries) = build_menu(&MenuKind::PaneBorder { pane: 3 }, Lang::En, &ctx());
+        let menu = MenuState::new(
+            MenuKind::PaneBorder { pane: 3 },
+            title,
+            entries,
+            Rect::new(10, 5, 25, 11),
         );
-        assert_eq!(tall.item_at(1, 1), Some(0));
-        assert_eq!(tall.item_at(1, 2), Some(1));
-        assert_eq!(tall.item_at(1, 3), None);
-        assert_eq!(tall.item_rect(0), Rect::new(1, 1, 10, 1));
+        // Border: x 10..35, y 5..16; interior x 11..34, y 6..15.
+        assert_eq!(menu.item_at(11, 6), Some(0));
+        assert_eq!(menu.item_at(33, 6), Some(0));
+        assert_eq!(menu.item_at(11, 7), Some(1));
+        // Row 8 is the first semantic separator; row 10 and row 13 are the others.
+        assert_eq!(menu.item_at(11, 8), None);
+        assert_eq!(menu.item_at(11, 9), Some(3));
+        assert_eq!(menu.item_at(11, 10), None);
+        assert_eq!(menu.item_at(11, 11), Some(5));
+        assert_eq!(menu.item_at(11, 12), Some(6));
+        assert_eq!(menu.item_at(11, 13), None);
+        assert_eq!(menu.item_at(11, 14), Some(8));
+        // Border cells and beyond the last entry are not items.
+        assert_eq!(menu.item_at(10, 6), None);
+        assert_eq!(menu.item_at(34, 6), None);
+        assert_eq!(menu.item_at(11, 5), None);
+        assert_eq!(menu.item_at(11, 15), None);
+        assert!(!menu.is_inside(9, 6));
+        assert!(!menu.is_inside(35, 6));
+        assert!(!menu.is_inside(10, 4));
+        assert!(!menu.is_inside(10, 16));
+        assert!(menu.is_inside(10, 5));
+        assert!(menu.is_inside(34, 15));
+        assert_eq!(menu.item_rect(0), Rect::new(11, 6, 23, 1));
+        assert_eq!(menu.item_rect(8), Rect::new(11, 14, 23, 1));
     }
 
     #[test]
-    fn selection_moves_and_skips_disabled_items() {
-        let items = vec![
-            MenuItem {
+    fn navigation_and_activation_skip_separators_and_disabled_items() {
+        let entries = vec![
+            MenuEntry::Item(MenuItem {
                 label: "one".to_string(),
+                hint: None,
                 action: MenuAction::Detach,
                 enabled: true,
-            },
-            MenuItem {
+            }),
+            MenuEntry::Separator,
+            MenuEntry::Item(MenuItem {
                 label: "two".to_string(),
-                action: MenuAction::Detach,
+                hint: None,
+                action: MenuAction::OpenSettings,
                 enabled: false,
-            },
-            MenuItem {
+            }),
+            MenuEntry::Item(MenuItem {
                 label: "three".to_string(),
-                action: MenuAction::Detach,
+                hint: None,
+                action: MenuAction::OpenSettings,
                 enabled: true,
-            },
+            }),
         ];
-        let mut menu = MenuState::new(MenuKind::TabsAdd, items, Rect::new(0, 0, 10, 5));
+        let mut menu = MenuState::new(
+            MenuKind::TabsAdd,
+            "T".to_string(),
+            entries,
+            Rect::new(0, 0, 10, 6),
+        );
         assert_eq!(menu.selected, 0);
-        assert_eq!(menu.highlighted(), 0);
+        assert_eq!(menu.highlighted_entry(), 0);
+        assert_eq!(menu.activate_selected(), Some(MenuAction::Detach));
 
         menu.move_selection(1);
-        assert_eq!(menu.selected, 2, "disabled item is skipped");
+        assert_eq!(menu.selected, 3, "separator and disabled item are skipped");
         // At the end: no wrap.
         menu.move_selection(1);
-        assert_eq!(menu.selected, 2);
+        assert_eq!(menu.selected, 3);
         menu.move_selection(-1);
         assert_eq!(menu.selected, 0);
         menu.move_selection(-1);
         assert_eq!(menu.selected, 0);
 
+        // Hover wins over the keyboard selection; disabled entries never activate.
+        menu.hover = Some(3);
+        assert_eq!(menu.highlighted_entry(), 3);
+        assert_eq!(menu.activate_selected(), Some(MenuAction::OpenSettings));
         menu.hover = Some(2);
-        assert_eq!(menu.highlighted(), 2);
-        assert!(menu.activate_selected().is_some());
+        assert!(menu.activate_selected().is_none());
         menu.hover = Some(1);
-        assert!(
-            menu.activate_selected().is_none(),
-            "disabled items do not activate"
+        assert!(menu.activate_selected().is_none());
+        assert!(menu.entry_action(1).is_none());
+        assert!(menu.entry_action(2).is_none());
+    }
+
+    #[test]
+    fn initial_selection_is_the_first_enabled_item() {
+        let entries = vec![
+            MenuEntry::Separator,
+            MenuEntry::Item(MenuItem {
+                label: "disabled".to_string(),
+                hint: None,
+                action: MenuAction::Detach,
+                enabled: false,
+            }),
+            MenuEntry::Separator,
+            MenuEntry::Item(MenuItem {
+                label: "enabled".to_string(),
+                hint: None,
+                action: MenuAction::OpenSettings,
+                enabled: true,
+            }),
+        ];
+        let menu = MenuState::new(
+            MenuKind::Tab { tab: 1 },
+            "T".to_string(),
+            entries,
+            Rect::new(0, 0, 10, 6),
         );
+        assert_eq!(menu.selected, 3);
+        assert_eq!(menu.activate_selected(), Some(MenuAction::OpenSettings));
     }
 }

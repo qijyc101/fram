@@ -25,7 +25,6 @@ use crate::terminal::extract::{DEFAULT_BG, DEFAULT_FG};
 use crate::terminal::{MIN_COLS, MIN_ROWS};
 use crate::theme;
 
-use super::clipboard::ClipboardOps;
 use super::connect::Conn;
 use super::dialogs::{
     DialogState, NewWorkspaceDialog, RenameDialog, RenameTarget, TextInput, dialog_layout,
@@ -125,7 +124,6 @@ pub struct ViewportState {
     pub modes: PaneModes,
     pub display_offset: u32,
     pub rev: u64,
-    pub has_selection: bool,
 }
 
 impl ViewportState {
@@ -142,7 +140,6 @@ impl ViewportState {
             modes: delta.modes.clone(),
             display_offset: delta.display_offset,
             rev: delta.rev,
-            has_selection: delta.has_selection,
         })
     }
 
@@ -182,7 +179,6 @@ impl ViewportState {
         self.modes = delta.modes.clone();
         self.display_offset = delta.display_offset;
         self.rev = delta.rev;
-        self.has_selection = delta.has_selection;
     }
 
     /// Concatenated text of one viewport row (spacers contribute nothing).
@@ -270,8 +266,6 @@ pub struct ClientApp {
     pub theme: Theme,
     /// Configuration sent with the last save while waiting for the server's matching View.
     pub pending_config: Option<Config>,
-    /// System clipboard operations (replaced with fakes in tests).
-    pub clipboard: ClipboardOps,
     transport: Box<dyn ClientTransport>,
 }
 
@@ -311,7 +305,6 @@ impl ClientApp {
             dialog: None,
             theme,
             pending_config: None,
-            clipboard: ClipboardOps::default(),
             transport,
         }
     }
@@ -355,22 +348,6 @@ impl ClientApp {
                 }
                 self.push_toast(toast);
             }
-            ServerMsg::ClipboardSet { text } => match (self.clipboard.copy)(&text) {
-                Ok(()) => {
-                    tracing::debug!(
-                        len = text.len(),
-                        "clipboard text copied to the OS clipboard"
-                    );
-                }
-                Err(error) => {
-                    tracing::error!(error = %error, "failed to copy clipboard text");
-                    let message = i18n::t(self.lang(), "error.clipboard_copy_failed").to_string();
-                    self.push_toast(Toast {
-                        level: ToastLevel::Error,
-                        message,
-                    });
-                }
-            },
             ServerMsg::Detached { reason } => {
                 tracing::info!(?reason, "server detached the client");
                 self.should_quit = Some(ExitReason::Detached);
@@ -506,7 +483,7 @@ impl ClientApp {
     // Terminal events
     // -----------------------------------------------------------------------------------------
 
-    /// Applies a terminal event (key, paste, resize, focus, mouse).
+    /// Applies a terminal event (key, resize, focus, mouse).
     pub fn handle_term(&mut self, event: Event) {
         match event {
             Event::Key(key) => {
@@ -540,15 +517,8 @@ impl ClientApp {
                     self.handle_mouse(input);
                 }
             }
-            Event::Paste(text) => {
-                if self.dialog.is_some() {
-                    self.handle_dialog_paste(&text);
-                } else if self.menu.is_some() {
-                    // Menus ignore pastes.
-                } else if !text.is_empty() && self.view.focused.is_some() {
-                    self.send(ClientMsg::Input(InputEvent::Paste { pane: None, text }));
-                }
-            }
+            // fram has no clipboard/paste support; bracketed paste is not enabled either.
+            Event::Paste(_) => {}
             Event::Resize(cols, rows) => {
                 let cols = cols.max(MIN_COLS);
                 let rows = rows.max(MIN_ROWS);
@@ -662,11 +632,6 @@ impl ClientApp {
                     self.send(ClientMsg::Command(Command::SelectTab { tab }));
                 }
             }
-            PrefixAction::CopySelection => {
-                if let Some(pane) = self.view.focused {
-                    self.send(ClientMsg::Command(Command::CopySelection { pane }));
-                }
-            }
             PrefixAction::Detach => {
                 self.send(ClientMsg::Detach);
                 self.should_quit = Some(ExitReason::Detached);
@@ -744,13 +709,22 @@ impl ClientApp {
                 self.send(ClientMsg::Input(InputEvent::Mouse(m)));
             }
             _ => {
+                // Local right-button events inside pane content are ignored entirely (no fram
+                // menu and no forwarding to the server/inner application).
+                if m.button == Some(MouseButtonDto::Right)
+                    && let Hit::PaneContent { pane, .. } =
+                        layout::hit_test(&self.view.layout, m.col, m.row)
+                    && self.content_mouse_is_local(pane, m.mods.alt)
+                {
+                    return;
+                }
                 self.send(ClientMsg::Input(InputEvent::Mouse(m)));
             }
         }
     }
 
-    /// Whether mouse events inside `pane` belong to the local terminal (selection, scrollback,
-    /// content menu): mouse reporting is off or Alt is held.
+    /// Whether mouse events inside `pane` belong to the local terminal (selection, scrollback):
+    /// mouse reporting is off or Alt is held.
     fn content_mouse_is_local(&self, pane: PaneId, alt: bool) -> bool {
         let reporting = self
             .viewports
@@ -774,14 +748,13 @@ impl ClientApp {
         }
     }
 
-    /// Right click inside pane content opens the content menu only when the event is local;
-    /// otherwise it belongs to the application inside the pane and is forwarded.
+    /// Right click inside pane content belongs to the application inside the pane when mouse
+    /// reporting is enabled and Alt is not held; otherwise it does nothing (fram opens no menu
+    /// over pane content and does not forward local right clicks).
     fn handle_right_click(&mut self, m: &MouseInput) {
         let hit = layout::hit_test(&self.view.layout, m.col, m.row);
         if let Hit::PaneContent { pane, .. } = hit {
-            if self.content_mouse_is_local(pane, m.mods.alt) {
-                self.open_menu(MenuKind::PaneContent { pane }, Pos { x: m.col, y: m.row });
-            } else {
+            if !self.content_mouse_is_local(pane, m.mods.alt) {
                 self.send(ClientMsg::Input(InputEvent::Mouse(m.clone())));
             }
             return;
@@ -790,7 +763,9 @@ impl ClientApp {
     }
 
     fn open_context_menu(&mut self, m: &MouseInput) {
-        let hit = layout::hit_test(&self.view.layout, m.col, m.row);
+        // Divider bands cover the adjacent pane borders (including the title row of a lower
+        // pane in a vertical split), so context menus resolve the pane underneath.
+        let hit = layout::hit_test_ignoring_dividers(&self.view.layout, m.col, m.row);
         let kind = match hit {
             Hit::PaneBorder {
                 pane,
@@ -822,7 +797,7 @@ impl ClientApp {
         }
     }
 
-    /// Opens a context menu anchored at `anchor`, placed so it never covers pane content.
+    /// Opens a context menu with its top-left corner at `anchor`, placed inside the screen.
     pub fn open_menu(&mut self, kind: MenuKind, anchor: Pos) {
         self.prefix.cancel();
         let focused_tiled = self.view.focused.filter(|pane| {
@@ -832,34 +807,19 @@ impl ClientApp {
                 .iter()
                 .any(|layout| layout.pane == *pane && !layout.floating)
         });
-        let has_selection = match kind {
-            MenuKind::PaneContent { pane } => self
-                .viewports
-                .get(&pane)
-                .is_some_and(|viewport| viewport.has_selection),
-            _ => false,
-        };
         let ctx = MenuContext {
             focused_tiled,
-            has_selection,
+            prefix_display: crate::input::prefix_display(&self.view.config.prefix),
         };
-        let items = build_menu(&kind, self.lang(), &ctx);
-        if items.is_empty() {
+        let (title, entries) = build_menu(&kind, self.lang(), &ctx);
+        if entries.is_empty() {
             return;
         }
-        let size = menu_size(&items);
+        let size = menu_size(&title, &entries);
         let screen = layout::Rect::new(0, 0, self.size.0, self.size.1);
-        let forbidden: Vec<layout::Rect> = self
-            .view
-            .layout
-            .panes
-            .iter()
-            .map(|pane| pane.content)
-            .filter(|rect| !rect.is_empty())
-            .collect();
-        let placed = layout::place_menu(anchor, size, screen, &forbidden);
+        let placed = layout::place_menu_at(anchor, size, screen);
         let rect = Rect::new(placed.x, placed.y, placed.w, placed.h);
-        self.menu = Some(MenuState::new(kind, items, rect));
+        self.menu = Some(MenuState::new(kind, title, entries, rect));
         self.dialog = None;
         self.dirty = true;
     }
@@ -877,37 +837,10 @@ impl ClientApp {
         match action {
             MenuAction::Command(command) => self.send(ClientMsg::Command(command)),
             MenuAction::OpenDialog(kind) => self.open_dialog(kind),
-            MenuAction::Paste { pane } => self.paste_from_clipboard(pane),
+            MenuAction::OpenSettings => self.open_settings(),
             MenuAction::Detach => {
                 self.send(ClientMsg::Detach);
                 self.should_quit = Some(ExitReason::Detached);
-            }
-        }
-    }
-
-    /// Content-menu Paste: reads the OS clipboard and sends it to `pane`.
-    fn paste_from_clipboard(&mut self, pane: PaneId) {
-        match (self.clipboard.paste)() {
-            Ok(Some(text)) if !text.is_empty() => {
-                self.send(ClientMsg::Input(InputEvent::Paste {
-                    pane: Some(pane),
-                    text,
-                }));
-            }
-            Ok(_) => {
-                let message = i18n::t(self.lang(), "toast.clipboard_empty").to_string();
-                self.push_toast(Toast {
-                    level: ToastLevel::Info,
-                    message,
-                });
-            }
-            Err(error) => {
-                tracing::error!(error = %error, "failed to read the OS clipboard");
-                let message = i18n::t(self.lang(), "error.clipboard_paste_failed").to_string();
-                self.push_toast(Toast {
-                    level: ToastLevel::Error,
-                    message,
-                });
             }
         }
     }
@@ -956,28 +889,24 @@ impl ClientApp {
                 self.dirty = true;
             }
             (MouseKindDto::Down, Some(MouseButtonDto::Left)) => {
-                let index = self
-                    .menu
-                    .as_ref()
-                    .and_then(|menu| menu.item_at(m.col, m.row));
-                match index {
-                    Some(index) => {
-                        let action = self
-                            .menu
-                            .as_ref()
-                            .and_then(|menu| menu.items.get(index))
-                            .filter(|item| item.enabled)
-                            .map(|item| item.action.clone());
-                        if let Some(action) = action {
-                            self.menu = None;
-                            self.perform_menu_action(action);
-                        }
-                    }
-                    None => {
+                let Some(menu) = self.menu.as_ref() else {
+                    return;
+                };
+                if let Some(index) = menu.item_at(m.col, m.row) {
+                    let action = menu.entry_action(index);
+                    if let Some(action) = action {
                         self.menu = None;
-                        self.dirty = true;
+                        self.perform_menu_action(action);
                     }
+                    // Disabled item rows keep the menu open.
+                    return;
                 }
+                if menu.is_inside(m.col, m.row) {
+                    // Borders, padding and separator rows ignore left clicks.
+                    return;
+                }
+                self.menu = None;
+                self.dirty = true;
             }
             (MouseKindDto::Down, Some(MouseButtonDto::Right)) => {
                 self.menu = None;
@@ -1297,20 +1226,6 @@ impl ClientApp {
         }
     }
 
-    fn handle_dialog_paste(&mut self, text: &str) {
-        let mut changed = false;
-        if let Some(dialog) = self.dialog.as_mut()
-            && let Some(input) = dialog.active_input_mut()
-        {
-            input.insert_str(text);
-            dialog.clear_error();
-            changed = true;
-        }
-        if changed {
-            self.dirty = true;
-        }
-    }
-
     fn handle_dialog_mouse(&mut self, m: MouseInput) {
         if m.kind != MouseKindDto::Down || m.button != Some(MouseButtonDto::Left) {
             return;
@@ -1463,6 +1378,7 @@ fn dialog_target_exists(dialog: &DialogState, view: &SessionView) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::menu::MenuEntry;
     use crate::config::Config;
     use crate::layout::{PaneLayout, compute_layout};
     use crate::model::ops;
@@ -1544,7 +1460,6 @@ mod tests {
             },
             modes: PaneModes::default(),
             display_offset: 0,
-            has_selection: false,
         }
     }
 
@@ -1579,7 +1494,6 @@ mod tests {
                 ..PaneModes::default()
             },
             display_offset: 0,
-            has_selection: false,
         }
     }
 
@@ -2101,7 +2015,7 @@ mod tests {
             })
         );
 
-        // Paste is dropped without focus.
+        // Paste events are ignored (fram has no clipboard/paste support).
         app.handle_term(Event::Paste("echo hi\n".to_string()));
         assert_eq!(transport.sent.borrow().len(), 2);
     }
@@ -2582,7 +2496,7 @@ mod tests {
     }
 
     #[test]
-    fn paste_resize_and_focus_are_forwarded() {
+    fn resize_focus_are_forwarded_and_paste_is_ignored() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
 
@@ -2598,17 +2512,14 @@ mod tests {
         }));
 
         let sent = transport.sent.borrow();
-        assert_eq!(sent.len(), 4, "move events are ignored in M1");
-        assert!(
-            matches!(&sent[0], ClientMsg::Input(InputEvent::Paste { pane: None, text }) if text == "echo hi\n")
-        );
-        assert_eq!(sent[1], ClientMsg::Resize { cols: 60, rows: 20 });
+        assert_eq!(sent.len(), 3, "paste and move events are ignored");
+        assert_eq!(sent[0], ClientMsg::Resize { cols: 60, rows: 20 });
         assert_eq!(
-            sent[2],
+            sent[1],
             ClientMsg::Input(InputEvent::Focus { focused: true })
         );
         assert_eq!(
-            sent[3],
+            sent[2],
             ClientMsg::Input(InputEvent::Focus { focused: false })
         );
         assert_eq!(app.size, (60, 20));
@@ -2671,7 +2582,7 @@ mod tests {
     // ---- M1 mouse / menu / dialog tests -----------------------------------------------------
 
     #[test]
-    fn right_click_on_pane_border_opens_menu_that_never_covers_content() {
+    fn right_click_on_pane_border_opens_menu_at_the_click_point() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
         let outer = app.view.layout.panes[0].outer;
@@ -2688,17 +2599,39 @@ mod tests {
 
         let menu = app.menu.expect("menu open");
         assert_eq!(menu.kind, MenuKind::PaneBorder { pane: 3 });
+        assert_eq!(menu.title, "Pane");
+        assert_eq!((menu.rect.x, menu.rect.y), (outer.x, outer.y));
         assert!(menu.rect.x + menu.rect.width <= TEST_SIZE.0);
         assert!(menu.rect.y + menu.rect.height <= TEST_SIZE.1);
-        let content = app.view.layout.panes[0].content;
-        let content_ui = Rect::new(content.x, content.y, content.w, content.h);
-        assert!(
-            !ui_intersects(menu.rect, content_ui),
-            "menu {:?} must not cover content {:?}",
-            menu.rect,
-            content_ui
+        assert_eq!(
+            menu.entries.last(),
+            Some(&MenuEntry::Item(crate::client::menu::MenuItem {
+                label: "Settings".to_string(),
+                hint: Some("F2".to_string()),
+                action: MenuAction::OpenSettings,
+                enabled: true,
+            }))
         );
         assert!(transport.sent.borrow().is_empty(), "menu is client-side");
+    }
+
+    #[test]
+    fn menu_flips_toward_left_and_up_near_screen_edges() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        // Near the bottom-right corner: the menu flips left and up and stays on screen.
+        let anchor = Pos {
+            x: TEST_SIZE.0 - 1,
+            y: TEST_SIZE.1 - 1,
+        };
+        app.open_menu(MenuKind::PaneBorder { pane: 3 }, anchor);
+        let menu = app.menu.as_ref().expect("menu");
+        assert!(menu.rect.x < anchor.x, "flipped left: {:?}", menu.rect);
+        assert!(menu.rect.y < anchor.y, "flipped up: {:?}", menu.rect);
+        assert_eq!(menu.rect.x + menu.rect.width, anchor.x + 1);
+        assert_eq!(menu.rect.y + menu.rect.height, anchor.y + 1);
+        assert!(menu.rect.x + menu.rect.width <= TEST_SIZE.0);
+        assert!(menu.rect.y + menu.rect.height <= TEST_SIZE.1);
     }
 
     fn set_mouse_reporting(app: &mut ClientApp, pane: PaneId, reporting: MouseReporting) {
@@ -2721,11 +2654,16 @@ mod tests {
     }
 
     #[test]
-    fn right_click_on_pane_content_opens_menu_only_when_local() {
-        // Mouse reporting off: right click is local and opens the content menu client-side.
+    fn right_click_on_pane_content_forwards_only_when_reporting_and_not_alt() {
+        let content = {
+            let transport = RecordingTransport::default();
+            let app = app_with(&transport);
+            app.view.layout.panes[0].content
+        };
+
+        // Mouse reporting off: nothing happens (no fram menu, nothing forwarded).
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
-        let content = app.view.layout.panes[0].content;
         send_mouse(
             &mut app,
             mouse(
@@ -2735,21 +2673,28 @@ mod tests {
                 content.y + 1,
             ),
         );
-        let menu = app.menu.clone().expect("content menu open");
-        assert_eq!(menu.kind, MenuKind::PaneContent { pane: 3 });
-        let labels: Vec<&str> = menu.items.iter().map(|item| item.label.as_str()).collect();
-        assert_eq!(labels, vec!["Copy", "Paste"]);
+        assert!(app.menu.is_none(), "no menu over pane content");
         assert!(
-            !menu.items[0].enabled,
-            "Copy is disabled without a selection"
+            transport.sent.borrow().is_empty(),
+            "not forwarded when local"
         );
-        assert!(menu.items[1].enabled, "Paste is always enabled");
-        assert_eq!(
-            menu.items[0].action,
-            MenuAction::Command(Command::CopySelection { pane: 3 })
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Up,
+                Some(MouseButtonDto::Right),
+                content.x + 1,
+                content.y + 1,
+            ),
         );
-        assert_eq!(menu.items[1].action, MenuAction::Paste { pane: 3 });
-        assert!(transport.sent.borrow().is_empty(), "menu is client-side");
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "right release is not forwarded when local"
+        );
+        // Alt without reporting is also local and ignored.
+        send_mouse(&mut app, right_click_with_alt(content.x + 1, content.y + 1));
+        assert!(app.menu.is_none());
+        assert!(transport.sent.borrow().is_empty());
 
         // All reporting modes forward right click (and its release) to the inner application.
         for reporting in [
@@ -2792,81 +2737,30 @@ mod tests {
                     if m.kind == MouseKindDto::Up && m.button == Some(MouseButtonDto::Right)
             ));
 
-            // Alt override: right click stays local and opens the content menu.
+            // Alt override: right click stays local and does nothing (no menu, not forwarded).
             let transport = RecordingTransport::default();
             let mut app = app_with(&transport);
             set_mouse_reporting(&mut app, 3, reporting);
             send_mouse(&mut app, right_click_with_alt(content.x + 1, content.y + 1));
-            let menu = app.menu.as_ref().expect("content menu open with Alt");
-            assert_eq!(menu.kind, MenuKind::PaneContent { pane: 3 });
-            assert!(transport.sent.borrow().is_empty(), "{reporting:?}");
+            send_mouse(
+                &mut app,
+                MouseInput {
+                    kind: MouseKindDto::Up,
+                    button: Some(MouseButtonDto::Right),
+                    col: content.x + 1,
+                    row: content.y + 1,
+                    mods: Mods {
+                        alt: true,
+                        ..Mods::default()
+                    },
+                },
+            );
+            assert!(app.menu.is_none(), "no menu with Alt {reporting:?}");
+            assert!(
+                transport.sent.borrow().is_empty(),
+                "Alt right click is not forwarded {reporting:?}"
+            );
         }
-    }
-
-    #[test]
-    fn content_menu_copy_enables_with_selection_and_prefix_y_copies() {
-        let transport = RecordingTransport::default();
-        let mut app = app_with(&transport);
-        let content = app.view.layout.panes[0].content;
-        // A full delta with has_selection = true enables Copy and selects it first.
-        let mut delta = full_delta(3, 2, content.w, content.h, &["h", "i"]);
-        delta.has_selection = true;
-        app.handle_server(ServerMsg::Pane(Box::new(delta)));
-        assert!(app.viewports[&3].has_selection);
-        send_mouse(
-            &mut app,
-            mouse(
-                MouseKindDto::Down,
-                Some(MouseButtonDto::Right),
-                content.x + 1,
-                content.y + 1,
-            ),
-        );
-        let menu = app.menu.clone().expect("content menu open");
-        assert!(menu.items[0].enabled);
-        assert_eq!(menu.selected, 0);
-        app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
-        assert!(app.menu.is_none());
-        assert_eq!(
-            transport.sent.borrow().last(),
-            Some(&ClientMsg::Command(Command::CopySelection { pane: 3 }))
-        );
-
-        // A partial delta with has_selection = false disables Copy again.
-        let mut clear = partial_delta(3, 3, content.w, content.h, &[]);
-        clear.has_selection = false;
-        app.handle_server(ServerMsg::Pane(Box::new(clear)));
-        assert!(!app.viewports[&3].has_selection);
-        send_mouse(
-            &mut app,
-            mouse(
-                MouseKindDto::Down,
-                Some(MouseButtonDto::Right),
-                content.x + 1,
-                content.y + 1,
-            ),
-        );
-        let menu = app.menu.clone().expect("content menu open");
-        assert!(!menu.items[0].enabled);
-        assert_eq!(
-            menu.selected, 1,
-            "the first enabled item (Paste) is preselected"
-        );
-        app.handle_term(Event::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)));
-
-        // Prefix y copies from the focused pane and does nothing without focus.
-        let before = transport.sent.borrow().len();
-        press_prefix(&mut app);
-        press_char(&mut app, 'y');
-        assert_eq!(
-            transport.sent.borrow().last(),
-            Some(&ClientMsg::Command(Command::CopySelection { pane: 3 }))
-        );
-        assert_eq!(transport.sent.borrow().len(), before + 1);
-        app.view.focused = None;
-        press_prefix(&mut app);
-        press_char(&mut app, 'y');
-        assert_eq!(transport.sent.borrow().len(), before + 1);
     }
 
     #[test]
@@ -2895,145 +2789,6 @@ mod tests {
             ClientMsg::Input(InputEvent::Mouse(m))
                 if m.kind == MouseKindDto::Move && m.col == at.0 && m.row == at.1
         ));
-    }
-
-    #[derive(Default)]
-    struct FakeClipboard {
-        copy_result: Option<Result<(), String>>,
-        copy_calls: Vec<String>,
-        paste_result: Option<Result<Option<String>, String>>,
-        paste_calls: usize,
-    }
-
-    thread_local! {
-        static FAKE_CLIPBOARD: RefCell<FakeClipboard> = RefCell::new(FakeClipboard::default());
-    }
-
-    fn fake_copy(text: &str) -> Result<(), String> {
-        FAKE_CLIPBOARD.with(|cell| {
-            let mut fake = cell.borrow_mut();
-            fake.copy_calls.push(text.to_string());
-            fake.copy_result.clone().unwrap_or(Ok(()))
-        })
-    }
-
-    fn fake_paste() -> Result<Option<String>, String> {
-        FAKE_CLIPBOARD.with(|cell| {
-            let mut fake = cell.borrow_mut();
-            fake.paste_calls += 1;
-            fake.paste_result.clone().unwrap_or(Ok(None))
-        })
-    }
-
-    fn install_fake_clipboard(app: &mut ClientApp) {
-        FAKE_CLIPBOARD.with(|cell| *cell.borrow_mut() = FakeClipboard::default());
-        app.clipboard = crate::client::clipboard::ClipboardOps {
-            copy: fake_copy,
-            paste: fake_paste,
-        };
-    }
-
-    #[test]
-    fn clipboard_set_copies_to_os_clipboard_and_reports_failures() {
-        let transport = RecordingTransport::default();
-        let mut app = app_with(&transport);
-        install_fake_clipboard(&mut app);
-        app.handle_server(ServerMsg::ClipboardSet {
-            text: "copied text".to_string(),
-        });
-        FAKE_CLIPBOARD.with(|cell| {
-            let fake = cell.borrow();
-            assert_eq!(fake.copy_calls, vec!["copied text".to_string()]);
-        });
-        assert!(app.toasts.is_empty(), "successful copy is silent");
-
-        FAKE_CLIPBOARD.with(|cell| {
-            cell.borrow_mut().copy_result = Some(Err("denied".to_string()));
-        });
-        app.handle_server(ServerMsg::ClipboardSet {
-            text: "again".to_string(),
-        });
-        FAKE_CLIPBOARD.with(|cell| {
-            assert_eq!(cell.borrow().copy_calls.len(), 2);
-        });
-        assert_eq!(app.toasts.len(), 1);
-        assert_eq!(app.toasts[0].toast.level, ToastLevel::Error);
-        assert_eq!(
-            app.toasts[0].toast.message,
-            i18n::t(Lang::En, "error.clipboard_copy_failed")
-        );
-    }
-
-    #[test]
-    fn content_menu_paste_reads_clipboard_and_handles_empty_and_errors() {
-        let transport = RecordingTransport::default();
-        let mut app = app_with(&transport);
-        install_fake_clipboard(&mut app);
-        let content = app.view.layout.panes[0].content;
-        let open_content_menu = |app: &mut ClientApp| {
-            send_mouse(
-                app,
-                mouse(
-                    MouseKindDto::Down,
-                    Some(MouseButtonDto::Right),
-                    content.x + 1,
-                    content.y + 1,
-                ),
-            );
-            assert!(matches!(
-                app.menu.as_ref().map(|menu| menu.kind),
-                Some(MenuKind::PaneContent { pane: 3 })
-            ));
-        };
-
-        // Non-empty clipboard text -> Paste input targeting the menu's pane.
-        FAKE_CLIPBOARD.with(|cell| {
-            cell.borrow_mut().paste_result = Some(Ok(Some("hello\nworld".to_string())));
-        });
-        open_content_menu(&mut app);
-        // Copy is disabled, so the first enabled item is Paste.
-        app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
-        assert!(app.menu.is_none());
-        assert_eq!(
-            transport.sent.borrow().last(),
-            Some(&ClientMsg::Input(InputEvent::Paste {
-                pane: Some(3),
-                text: "hello\nworld".to_string(),
-            }))
-        );
-        assert!(app.toasts.is_empty());
-
-        // Empty clipboard (None and empty string) -> localized info toast, nothing sent.
-        let sent_before = transport.sent.borrow().len();
-        for result in [Ok(None), Ok(Some(String::new()))] {
-            FAKE_CLIPBOARD.with(|cell| {
-                cell.borrow_mut().paste_result = Some(result.clone());
-            });
-            open_content_menu(&mut app);
-            app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
-            let last = app.toasts.last().expect("toast");
-            assert_eq!(last.toast.level, ToastLevel::Info);
-            assert_eq!(
-                last.toast.message,
-                i18n::t(Lang::En, "toast.clipboard_empty")
-            );
-        }
-        assert_eq!(transport.sent.borrow().len(), sent_before);
-
-        // Clipboard read error -> localized error toast.
-        FAKE_CLIPBOARD.with(|cell| {
-            cell.borrow_mut().paste_result = Some(Err("no clipboard".to_string()));
-        });
-        open_content_menu(&mut app);
-        app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
-        let last = app.toasts.last().expect("toast");
-        assert_eq!(last.toast.level, ToastLevel::Error);
-        assert_eq!(
-            last.toast.message,
-            i18n::t(Lang::En, "error.clipboard_paste_failed")
-        );
-        assert_eq!(transport.sent.borrow().len(), sent_before);
-        FAKE_CLIPBOARD.with(|cell| assert_eq!(cell.borrow().paste_calls, 4));
     }
 
     #[test]
@@ -3256,10 +3011,9 @@ mod tests {
         );
         let menu = app.menu.as_ref().expect("menu open");
         assert!(matches!(menu.kind, MenuKind::WorkspaceEmpty { .. }));
-        // Menu must stay off the pane content rect.
-        let content = &app.view.layout.panes[0].content;
-        let content_rect = Rect::new(content.x, content.y, content.w, content.h);
-        assert!(!ui_intersects(menu.rect, content_rect));
+        // The menu stays on screen (flipping up near the bottom edge if needed).
+        assert!(menu.rect.x + menu.rect.width <= TEST_SIZE.0);
+        assert!(menu.rect.y + menu.rect.height <= TEST_SIZE.1);
         app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
         assert_eq!(
             transport.sent.borrow()[0],
@@ -3269,10 +3023,6 @@ mod tests {
                 cwd: None
             })
         );
-    }
-
-    fn ui_intersects(a: Rect, b: Rect) -> bool {
-        a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
     }
 
     #[test]
@@ -3291,7 +3041,7 @@ mod tests {
         }
 
         // Append to the path, switch to the name field, type a name and submit.
-        app.handle_term(Event::Paste("/sub".to_string()));
+        type_text(&mut app, "/sub");
         app.handle_term(Event::Key(key_event(KeyCode::Tab, KeyModifiers::NONE)));
         press_char(&mut app, 'p');
         press_char(&mut app, 'r');
@@ -3505,6 +3255,40 @@ mod tests {
         ClientApp::new(view, deltas, Box::new(transport.clone()), TEST_SIZE)
     }
 
+    fn app_with_vertical_split(transport: &RecordingTransport) -> ClientApp {
+        let mut view = session_view("C-b", TEST_SIZE);
+        let new_pane = ops::alloc_id(&mut view.state);
+        let tab = view.state.active_tab_mut().expect("tab");
+        tab.panes.insert(
+            new_pane,
+            crate::model::Pane {
+                id: new_pane,
+                cwd: std::path::PathBuf::from("/tmp/ws"),
+                argv: Vec::new(),
+                title: None,
+            },
+        );
+        assert!(ops::split_leaf(
+            &mut tab.root,
+            3,
+            Axis::Vertical,
+            new_pane,
+            500
+        ));
+        view.layout = compute_layout(&view.state, &view.config, TEST_SIZE.0, TEST_SIZE.1);
+        let mut deltas = Vec::new();
+        for layout_pane in &view.layout.panes {
+            deltas.push(full_delta(
+                layout_pane.pane,
+                1,
+                layout_pane.content.w,
+                layout_pane.content.h,
+                &["x"],
+            ));
+        }
+        ClientApp::new(view, deltas, Box::new(transport.clone()), TEST_SIZE)
+    }
+
     #[test]
     fn prefix_f_makes_tiles_or_creates_floating_panes() {
         // Focused tiled pane -> MakeFloating.
@@ -3563,8 +3347,12 @@ mod tests {
         );
         let menu = app.menu.as_ref().expect("menu");
         assert_eq!(menu.kind, MenuKind::TabsAdd);
-        assert_eq!(menu.items.len(), 2);
-        assert_eq!(menu.items[1].label, "New floating pane");
+        assert_eq!(menu.title, "Tabs");
+        assert_eq!(menu.entries.len(), 4);
+        assert_eq!(
+            menu.entries[1].as_item().map(|item| item.label.as_str()),
+            Some("New floating pane")
+        );
         // Move to the second item and activate it.
         app.handle_term(Event::Key(key_event(KeyCode::Down, KeyModifiers::NONE)));
         app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
@@ -3580,7 +3368,7 @@ mod tests {
     }
 
     #[test]
-    fn right_click_on_floating_header_and_border_opens_floating_menu_off_content() {
+    fn right_click_on_floating_header_and_border_opens_floating_menu() {
         let transport = RecordingTransport::default();
         let mut app = app_with_floating(&transport);
         let floating_layout = app.view.layout.panes[1].clone();
@@ -3598,23 +3386,20 @@ mod tests {
         );
         let menu = app.menu.clone().expect("menu open");
         assert_eq!(menu.kind, MenuKind::FloatingPane { pane: floating });
-        let labels: Vec<&str> = menu.items.iter().map(|item| item.label.as_str()).collect();
-        assert_eq!(labels, vec!["Tile back", "Rename…", "Close pane"]);
+        assert_eq!(menu.title, "Floating pane");
+        let labels: Vec<&str> = menu
+            .entries
+            .iter()
+            .filter_map(MenuEntry::as_item)
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["Tile back", "Rename…", "Close pane", "Settings"]
+        );
+        assert_eq!((menu.rect.x, menu.rect.y), (header.0, header.1));
         assert!(menu.rect.x + menu.rect.width <= TEST_SIZE.0);
         assert!(menu.rect.y + menu.rect.height <= TEST_SIZE.1);
-        for pane in &app.view.layout.panes {
-            let content = Rect::new(
-                pane.content.x,
-                pane.content.y,
-                pane.content.w,
-                pane.content.h,
-            );
-            assert!(
-                !ui_intersects(menu.rect, content),
-                "menu {:?} overlaps content {content:?}",
-                menu.rect
-            );
-        }
         // Enter activates "Tile back".
         app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
         assert_eq!(
@@ -3640,7 +3425,7 @@ mod tests {
         let menu = app.menu.as_ref().expect("menu open");
         assert_eq!(menu.kind, MenuKind::FloatingPane { pane: floating });
 
-        // Floating buttons open no menu; right click on floating content opens the content menu
+        // Floating buttons open no menu; right click on floating content opens no menu either
         // when mouse reporting is off (it never reaches the server).
         let transport = RecordingTransport::default();
         let mut app = app_with_floating(&transport);
@@ -3664,8 +3449,10 @@ mod tests {
                 floating_layout.content.y + 1,
             ),
         );
-        let content_menu = app.menu.as_ref().expect("floating content menu open");
-        assert_eq!(content_menu.kind, MenuKind::PaneContent { pane: floating });
+        assert!(
+            app.menu.is_none(),
+            "right click on floating content opens no menu when reporting is off"
+        );
         assert!(transport.sent.borrow().is_empty());
 
         // The tiled pane border still opens the tiled pane menu.
@@ -3708,6 +3495,123 @@ mod tests {
             transport.sent.borrow()[0],
             ClientMsg::Command(Command::MakeFloating { pane: 3, at: None })
         );
+    }
+
+    #[test]
+    fn right_click_on_lower_pane_title_in_vertical_split_opens_its_menu() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with_vertical_split(&transport);
+        let top = app.view.layout.panes[0].clone();
+        let bottom = app.view.layout.panes[1].clone();
+        assert_eq!(app.view.layout.panes.len(), 2);
+        let col = bottom.outer.x + 4;
+        let row = bottom.outer.y;
+        // The divider band covers this title row, so a plain hit test sees a divider.
+        assert!(matches!(
+            layout::hit_test(&app.view.layout, col, row),
+            Hit::Divider {
+                axis: Axis::Vertical,
+                ..
+            }
+        ));
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Down, Some(MouseButtonDto::Right), col, row),
+        );
+        let menu = app.menu.as_ref().expect("menu open");
+        assert_eq!(menu.kind, MenuKind::PaneBorder { pane: bottom.pane });
+        assert_eq!(menu.title, "Pane");
+        // The upper pane's bottom border row still resolves to the upper pane.
+        app.menu = None;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                col,
+                top.outer.bottom().saturating_sub(1),
+            ),
+        );
+        assert_eq!(
+            app.menu.as_ref().expect("menu open").kind,
+            MenuKind::PaneBorder { pane: top.pane }
+        );
+        assert!(transport.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn menu_settings_item_opens_the_settings_dialog() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let outer = app.view.layout.panes[0].outer;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                outer.x,
+                outer.y,
+            ),
+        );
+        let menu = app.menu.as_ref().expect("menu");
+        let last = menu.entries.len() - 1;
+        assert!(matches!(
+            menu.entries.get(last),
+            Some(MenuEntry::Item(item)) if item.action == MenuAction::OpenSettings
+        ));
+        let row = menu.item_rect(last);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                row.x + 1,
+                row.y,
+            ),
+        );
+        assert!(app.menu.is_none());
+        assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
+        assert!(transport.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn menu_click_on_separator_or_border_keeps_menu_open() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let outer = app.view.layout.panes[0].outer;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                outer.x,
+                outer.y,
+            ),
+        );
+        let menu = app.menu.clone().expect("menu");
+        // Entry 2 is the first separator row; clicking it or the top border keeps the menu open.
+        let sep = menu.item_rect(2);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                sep.x + 1,
+                sep.y,
+            ),
+        );
+        assert!(app.menu.is_some());
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                menu.rect.x,
+                menu.rect.y,
+            ),
+        );
+        assert!(app.menu.is_some());
+        assert!(transport.sent.borrow().is_empty());
     }
 
     #[test]

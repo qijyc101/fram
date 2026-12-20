@@ -12,7 +12,7 @@ use super::connect::FrameReader;
 /// Events consumed by the client main loop.
 #[derive(Debug)]
 pub enum ClientEvent {
-    /// A terminal event (key, paste, resize, focus, mouse).
+    /// A terminal event (key, resize, focus, mouse).
     Term(Event),
     /// A frame received from the server.
     Server(ServerMsg),

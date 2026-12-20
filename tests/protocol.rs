@@ -84,7 +84,6 @@ fn sample_snapshot() -> Snapshot {
             focus_events: true,
         },
         display_offset: 0,
-        has_selection: true,
     };
     Snapshot {
         view,
@@ -165,10 +164,6 @@ fn sample_client_messages() -> Vec<ClientMsg> {
                 ..Mods::default()
             },
         })),
-        ClientMsg::Input(InputEvent::Paste {
-            pane: Some(3),
-            text: "echo привет\n".to_string(),
-        }),
         ClientMsg::Input(InputEvent::Focus { focused: false }),
         ClientMsg::Resize {
             cols: 132,
@@ -219,7 +214,6 @@ fn sample_client_messages() -> Vec<ClientMsg> {
             pane: 3,
             zone: Some(Edge::Left),
         }),
-        ClientMsg::Command(Command::CopySelection { pane: 3 }),
         ClientMsg::Command(Command::Quit),
         ClientMsg::SetConfig(Box::default()),
         ClientMsg::ResyncPane { pane: 3 },
@@ -258,15 +252,11 @@ fn sample_server_messages() -> Vec<ServerMsg> {
             cursor: CursorView::default(),
             modes: PaneModes::default(),
             display_offset: 0,
-            has_selection: false,
         })),
         ServerMsg::Toast(Toast {
             level: ToastLevel::Warn,
             message: "careful".to_string(),
         }),
-        ServerMsg::ClipboardSet {
-            text: "copied".to_string(),
-        },
         ServerMsg::Status(Box::new(sample_status())),
         ServerMsg::Detached {
             reason: DetachReason::ClientRequest,
@@ -499,7 +489,7 @@ fn json_keys_are_stable_for_external_tools() {
     assert_eq!(value["panes"][0]["body"]["kind"], "full");
     assert_eq!(value["panes"][0]["cursor"]["shape"], "beam");
     assert_eq!(value["panes"][0]["modes"]["mouse_reporting"], "drag");
-    assert_eq!(value["panes"][0]["has_selection"], true);
+    assert!(value["panes"][0].get("has_selection").is_none());
     assert_eq!(value["panes"][0]["body"]["lines"][0]["cells"][2][0], "中");
     // fg/bg/attrs are positional in CellWire: [symbol, fg, bg, attrs].
     assert_eq!(
@@ -520,7 +510,6 @@ fn json_keys_are_stable_for_external_tools() {
         cursor: CursorView::default(),
         modes: PaneModes::default(),
         display_offset: 0,
-        has_selection: false,
     }));
     let value = serde_json::to_value(&partial).expect("json");
     assert_eq!(value["t"], "pane");
