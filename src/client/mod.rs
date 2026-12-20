@@ -6,7 +6,9 @@
 //! * network reader thread — blocking `read_frame_sync` on the connection.
 
 pub mod app;
+pub mod borders;
 pub mod connect;
+pub mod cursor;
 pub mod dialogs;
 pub mod events;
 pub mod hints;

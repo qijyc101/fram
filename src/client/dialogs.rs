@@ -15,6 +15,8 @@ pub const DIALOG_MAX_WIDTH: u16 = 60;
 pub const SETTINGS_MAX_WIDTH: u16 = 64;
 /// Horizontal padding between the dialog border and its content on each side.
 pub const DIALOG_HPAD: u16 = 1;
+/// Vertical padding rows between the dialog border and its content (top and bottom).
+pub const DIALOG_VPAD: u16 = 1;
 /// Preferred vertical spacing between logical dialog groups and before the error row.
 pub const DIALOG_VGAP: u16 = 1;
 /// Preferred gap between dialog buttons.
@@ -23,6 +25,9 @@ pub const DIALOG_BUTTON_GAP: u16 = 2;
 pub const SETTINGS_LABEL_WIDTH: u16 = 30;
 /// Horizontal chrome of the dropdown popup: 2 borders + 2 padding + 2 marker cells.
 pub const SELECT_POPUP_CHROME: u16 = 6;
+/// Extra option width reserved for preview selects (color swatch or cursor preview cell plus a
+/// separating space).
+pub const SELECT_POPUP_SWATCH_WIDTH: u16 = 2;
 
 /// A single-line text input with a byte-index cursor kept on a character boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -203,6 +208,15 @@ impl DialogState {
         }
     }
 
+    /// Whether the dialog currently draws an editable text cursor (a text field is active; a
+    /// settings select field is not a text input).
+    pub fn has_text_cursor(&self) -> bool {
+        match self {
+            DialogState::NewWorkspace(_) | DialogState::Rename(_) => true,
+            DialogState::Settings(form) => form.active_is_text(),
+        }
+    }
+
     pub fn clear_error(&mut self) {
         match self {
             DialogState::NewWorkspace(dialog) => dialog.error = None,
@@ -252,12 +266,15 @@ pub struct DialogLayout {
 
 /// Computes where the dialog and its widgets are drawn on a `size`-cell screen.
 ///
-/// Content is padded horizontally by [`DIALOG_HPAD`] cell on both sides. Fields are grouped
-/// logically: rows inside a group are consecutive and a single blank row separates groups. A
-/// footer separator rule (`├───┤`) and a plain-text button row sit directly below the content,
-/// with no extra vertical padding; the hint line sits outside the dialog border, directly below
-/// it. The dialog + hint pair is centered vertically. On short screens the inter-group gaps
-/// collapse first, then the error gap, so the dialog never overflows the screen.
+/// Content is padded horizontally by [`DIALOG_HPAD`] cell on both sides. Vertical padding of
+/// [`DIALOG_VPAD`] blank rows belongs to the body: one blank row after the top border and one
+/// blank row after the last body row (content or error), immediately before the footer separator.
+/// Fields are grouped logically: rows inside a group are consecutive and a single blank row
+/// separates groups. The footer is exactly a separator rule (`├───┤`), a plain-text button row
+/// and the bottom border directly below the buttons (no padding row inside the footer). The hint
+/// line sits outside the dialog border, directly below it. The dialog + hint pair is centered
+/// vertically. On short screens the inter-group gaps collapse first, then the error gap, and
+/// finally the body vertical padding shrinks to zero, so the dialog never overflows the screen.
 pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> DialogLayout {
     let (cols, rows) = size;
     let has_error = dialog.error().is_some();
@@ -281,9 +298,12 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
         max_width.max(1).min(cols)
     };
 
-    // Interior rows: content, group gaps, optional error row, footer separator and buttons.
-    let interior = |group_gap: u16, error_gap: u16| -> u16 {
-        let mut total = field_rows.saturating_add(group_gap.saturating_mul(group_breaks));
+    // Interior rows: body top/bottom padding, content, group gaps, optional error row, footer
+    // separator and buttons.
+    let interior = |group_gap: u16, error_gap: u16, vpad: u16| -> u16 {
+        let mut total = field_rows
+            .saturating_add(group_gap.saturating_mul(group_breaks))
+            .saturating_add(vpad.saturating_mul(2));
         if has_error {
             total = total.saturating_add(error_gap).saturating_add(1);
         }
@@ -293,15 +313,19 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
     };
     let mut group_gap = DIALOG_VGAP;
     let mut error_gap = DIALOG_VGAP;
+    let mut vpad = DIALOG_VPAD;
     // The dialog needs its two border rows plus one hint row below it.
-    let fits = |g: u16, e: u16| interior(g, e).saturating_add(3) <= rows;
-    if !fits(group_gap, error_gap) {
+    let fits = |g: u16, e: u16, v: u16| interior(g, e, v).saturating_add(3) <= rows;
+    if !fits(group_gap, error_gap, vpad) {
         group_gap = 0;
     }
-    if !fits(group_gap, error_gap) {
+    if !fits(group_gap, error_gap, vpad) {
         error_gap = 0;
     }
-    let needed = interior(group_gap, error_gap);
+    if !fits(group_gap, error_gap, vpad) {
+        vpad = 0;
+    }
+    let needed = interior(group_gap, error_gap, vpad);
     let height = if rows == 0 {
         0
     } else {
@@ -359,8 +383,10 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
     let start = content_x.saturating_add(content_w.saturating_sub(total));
 
     let inner_rows = height.saturating_sub(2);
-    let (buttons_y, button_h, separator, max_row_y) = if inner_rows >= 3 {
-        let buttons_y = rect.y.saturating_add(height).saturating_sub(2);
+    let (buttons_y, button_h, separator, max_row_y) = if inner_rows >= 3 + 2 * vpad {
+        // Footer is separator + button row directly above the bottom border; the body's bottom
+        // padding row sits between the last body row and the separator.
+        let buttons_y = rect.bottom().saturating_sub(2);
         let sep_y = buttons_y.saturating_sub(1);
         let sep = Rect::new(
             rect.x.saturating_add(1),
@@ -372,10 +398,10 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
             buttons_y,
             u16::from(content_w > 0),
             Some(sep),
-            sep_y.saturating_sub(1),
+            sep_y.saturating_sub(1).saturating_sub(vpad),
         )
     } else if inner_rows == 2 {
-        let buttons_y = rect.y.saturating_add(height).saturating_sub(2);
+        let buttons_y = rect.bottom().saturating_sub(2);
         (
             buttons_y,
             u16::from(content_w > 0),
@@ -397,12 +423,10 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
     } else {
         0
     };
+    let first_row_y = rect.y.saturating_add(1).saturating_add(vpad);
     let row_rect_at = |offset: u16| -> Rect {
-        let y = rect
-            .y
-            .saturating_add(1)
-            .saturating_add(offset)
-            .min(max_row_y.max(rect.y.saturating_add(1)));
+        let max_y = max_row_y.min(rect.bottom().saturating_sub(1)).max(rect.y);
+        let y = first_row_y.saturating_add(offset).min(max_y);
         Rect::new(content_x, y, content_w, row_h)
     };
 
@@ -604,6 +628,11 @@ pub fn select_popup_layout(
         .max()
         .unwrap_or(0);
     let max_label = u16::try_from(max_label).unwrap_or(u16::MAX);
+    let max_label = if value.has_preview() {
+        max_label.saturating_add(SELECT_POPUP_SWATCH_WIDTH)
+    } else {
+        max_label
+    };
     let anchor_x = row.x.saturating_add(SETTINGS_LABEL_WIDTH.min(row.width));
     let anchor = Rect::new(anchor_x, row.y, 1, 1);
     Some(popup_geometry(
@@ -721,9 +750,9 @@ mod tests {
     fn new_workspace_dialog_layout_centers_pair_and_fits() {
         let dialog = new_ws_dialog(None);
         let layout = dialog_layout(&dialog, Lang::En, (80, 24));
-        // Height 9: 4 content rows + one group gap + separator + buttons + 2 borders.
-        // Dialog + 1-row hint = 10 -> centered y = 7.
-        assert_eq!(layout.rect, Rect::new(10, 7, 60, 9));
+        // Height 11: 4 content rows + one group gap + 2 body vertical padding rows + separator +
+        // buttons + 2 borders. Dialog + 1-row hint = 12 -> centered y = 6.
+        assert_eq!(layout.rect, Rect::new(10, 6, 60, 11));
         let field_path = layout.field_path.expect("path field");
         let field_name = layout.field_name.expect("name field");
         // Content is padded 1 cell from each border: x = 10 + 1 + 1, width = 60 - 2 - 2.
@@ -733,23 +762,39 @@ mod tests {
         // Label directly above each field; one blank row separates the two groups.
         assert_eq!(layout.label_path.expect("label"), Rect::new(12, 8, 56, 1));
         assert_eq!(layout.label_name.expect("label"), Rect::new(12, 11, 56, 1));
+        // One blank body padding row sits between the top border and the first content row.
+        assert_eq!(
+            layout.label_path.expect("label").y,
+            layout.rect.y + 1 + DIALOG_VPAD
+        );
         assert_eq!(
             field_name.y - field_path.y,
             3,
             "label, field, blank group gap"
         );
-        // Footer separator sits directly above the plain-text buttons.
+        // One blank body padding row sits between the last body row and the footer separator;
+        // the footer is exactly separator + buttons + bottom border.
         let separator = layout.separator.expect("footer separator");
-        assert_eq!(separator, Rect::new(11, 13, 58, 1));
-        assert_eq!(layout.save.y, 14);
-        assert_eq!(layout.cancel.y, 14);
+        assert_eq!(separator, Rect::new(11, 14, 58, 1));
+        assert_eq!(
+            separator.y - 1,
+            field_name.y + 1,
+            "body bottom padding row sits directly above the footer separator"
+        );
+        assert_eq!(layout.save.y, 15);
+        assert_eq!(layout.cancel.y, 15);
+        assert_eq!(
+            layout.save.y + 1,
+            layout.rect.bottom() - 1,
+            "buttons sit directly above the bottom border"
+        );
         assert_eq!(layout.save.width, 4, "plain \"Save\" label width");
         assert_eq!(layout.cancel.width, 6, "plain \"Cancel\" label width");
         assert!(layout.save.x > layout.rect.x + 2);
         assert!(layout.cancel.x >= layout.save.x + layout.save.width + 2);
         assert!(layout.cancel.x + layout.cancel.width < layout.rect.x + layout.rect.width);
         // Hint sits outside the dialog directly below its bottom border.
-        assert_eq!(layout.hint, Rect::new(11, 16, 58, 1));
+        assert_eq!(layout.hint, Rect::new(11, 17, 58, 1));
         assert_eq!(layout.hint.y, layout.rect.bottom());
         for rect in [
             layout.save,
@@ -784,7 +829,13 @@ mod tests {
             plain.save.y - plain.rect.y + 2
         );
         let error_rect = with_error.error.expect("error row");
-        assert_eq!(error_rect.y, with_error.save.y - 2);
+        let sep = with_error.separator.expect("separator");
+        assert_eq!(
+            error_rect.y + 1,
+            sep.y - DIALOG_VPAD,
+            "body bottom padding row sits between the error row and the separator"
+        );
+        assert_eq!(error_rect.y, with_error.save.y - 3);
         assert!(error_rect.y > with_error.rect.y);
         assert!(error_rect.y < with_error.hint.y);
     }
@@ -799,13 +850,31 @@ mod tests {
         assert_eq!(pane.title_key(), "dialog.rename_pane.title");
 
         let layout = dialog_layout(&tab, Lang::Ru, (80, 24));
-        // Height 5: one field row + separator + buttons + 2 borders; with hint -> centered y = 9.
-        assert_eq!(layout.rect, Rect::new(10, 9, 60, 5));
+        // Height 7: one field row + 2 body padding rows + separator + buttons + 2 borders;
+        // with the outside hint row the pair is 8 rows -> centered y = 8.
+        assert_eq!(layout.rect, Rect::new(10, 8, 60, 7));
         assert_eq!(layout.hint.y, layout.rect.bottom());
         assert!(layout.field_title.is_some());
+        let field = layout.field_title.expect("field");
+        assert_eq!(field.y, layout.rect.y + 1 + DIALOG_VPAD);
+        assert_eq!(
+            layout.save.y + 1,
+            layout.rect.bottom() - 1,
+            "buttons sit directly above the bottom border"
+        );
+        assert_eq!(
+            layout.separator.expect("separator").y,
+            field.y + 1 + DIALOG_VPAD,
+            "one body padding row between the field and the separator"
+        );
         assert!(layout.field_path.is_none());
         assert!(layout.label_path.is_none());
         assert!(layout.separator.is_some());
+        assert_eq!(
+            layout.separator.expect("separator").y,
+            layout.save.y - 1,
+            "separator sits directly above the buttons"
+        );
         // Save/cancel labels are localized plain text, so their widths depend on the language.
         let ru_save_w = layout.save.width;
         let en_layout = dialog_layout(&tab, Lang::En, (80, 24));
@@ -872,15 +941,25 @@ mod tests {
     fn settings_dialog_groups_fields_semantically_and_stays_compact() {
         let dialog = DialogState::Settings(SettingsForm::from_config(&Config::default()));
         let layout = dialog_layout(&dialog, Lang::En, (80, 24));
-        // Height: 12 fields + 2 group gaps + separator + button row + borders = 18;
-        // with the outside hint row the pair is 19 rows -> y = 2.
-        assert_eq!(layout.rect, Rect::new(8, 2, 64, 18));
+        // Height: 13 fields + 2 group gaps + 2 body vertical padding rows + separator + button
+        // row + 2 borders = 21; with the outside hint row the pair is 22 rows -> y = 1.
+        assert_eq!(layout.rect, Rect::new(8, 1, 64, 21));
         assert!(
-            layout.rect.height <= 18,
-            "settings dialog must stay compact"
+            layout.rect.height <= 21,
+            "settings dialog must stay compact and fit 80x24"
+        );
+        assert_eq!(
+            layout.save.y + 1,
+            layout.rect.bottom() - 1,
+            "buttons sit directly above the bottom border"
         );
         let settings = layout.settings.expect("settings layout");
         assert_eq!(settings.rows.len(), FIELD_COUNT);
+        assert_eq!(
+            settings.rows[0].y,
+            layout.rect.y + 1 + DIALOG_VPAD,
+            "top padding row sits above the first field"
+        );
         for (index, row) in settings.rows.iter().enumerate() {
             assert_eq!(row.x, layout.rect.x + 1 + DIALOG_HPAD);
             assert_eq!(row.width, layout.rect.width - 2 - 2 * DIALOG_HPAD);
@@ -907,11 +986,11 @@ mod tests {
         assert_eq!(settings.rows[9].y, settings.rows[8].y + 1);
         assert_eq!(settings.rows[10].y, settings.rows[9].y + 1);
         assert_eq!(settings.rows[11].y, settings.rows[10].y + 1);
-        // Footer separator and buttons sit directly below the last group.
+        // One body bottom padding row separates the last group from the footer separator.
         let last_row = settings.rows[FIELD_COUNT - 1];
         assert_eq!(layout.hint.y, layout.rect.bottom());
-        assert_eq!(layout.save.y, last_row.y + 2);
-        assert_eq!(layout.separator.expect("separator").y, last_row.y + 1);
+        assert_eq!(layout.separator.expect("separator").y, last_row.y + 2);
+        assert_eq!(layout.save.y, last_row.y + 3);
         assert_eq!(settings.save_button, layout.save);
         assert_eq!(settings.cancel_button, layout.cancel);
         assert!(layout.error.is_none());
@@ -920,7 +999,7 @@ mod tests {
         // Tall screens keep the semantic grouping and compact height.
         let tall = dialog_layout(&dialog, Lang::En, (120, 40));
         assert_eq!(tall.rect.width, SETTINGS_MAX_WIDTH);
-        assert_eq!(tall.rect.height, 18);
+        assert_eq!(tall.rect.height, 21);
         let tall_settings = tall.settings.expect("settings layout");
         assert_eq!(tall_settings.rows[4].y, tall_settings.rows[3].y + 2);
         assert_eq!(tall_settings.rows[8].y, tall_settings.rows[7].y + 2);
@@ -950,21 +1029,51 @@ mod tests {
             settings.error.expect("error row").y,
             settings.rows[FIELD_COUNT - 1].y + 2
         );
-        assert_eq!(with_error.save.y, settings.error.expect("error").y + 2);
+        assert_eq!(with_error.save.y, settings.error.expect("error").y + 3);
+        assert_eq!(
+            with_error.separator.expect("separator").y,
+            settings.error.expect("error").y + 2,
+            "body bottom padding row separates the error from the footer"
+        );
         assert_eq!(with_error.hint.y, with_error.rect.bottom());
 
-        // On a short screen the inter-group blank rows collapse before padding.
+        // On a short screen the inter-group blank rows collapse first, then the body vertical
+        // padding shrinks to zero so the dialog still fits with all rows visible.
         let short = dialog_layout(
+            &DialogState::Settings(SettingsForm::from_config(&Config::default())),
+            Lang::En,
+            (80, 17),
+        );
+        assert!(short.rect.y + short.rect.height <= 17);
+        assert_eq!(short.rect.height, 17);
+        let short_settings = short.settings.expect("settings layout");
+        assert_eq!(
+            short_settings.rows[0].y,
+            short.rect.y + 1,
+            "body vertical padding collapsed to 0 on a 17-row screen"
+        );
+        for pair in short_settings.rows.windows(2) {
+            assert_eq!(pair[1].y, pair[0].y + 1, "groups collapse on short screen");
+        }
+        assert_eq!(
+            short.separator.expect("separator").y,
+            short_settings.rows[FIELD_COUNT - 1].y + 1,
+            "zero body padding puts the separator directly below the last row"
+        );
+        assert!(short.hint.y <= 17, "hint row stays within/below the screen");
+
+        // Below the minimum the box clips to the screen without overflowing.
+        let clipped = dialog_layout(
             &DialogState::Settings(SettingsForm::from_config(&Config::default())),
             Lang::En,
             (80, 16),
         );
-        assert!(short.rect.y + short.rect.height <= 16);
-        let short_settings = short.settings.expect("settings layout");
-        for pair in short_settings.rows.windows(2) {
-            assert_eq!(pair[1].y, pair[0].y + 1, "groups collapse on short screen");
+        assert_eq!(clipped.rect.height, 16);
+        if let Some(settings) = &clipped.settings {
+            for row in &settings.rows {
+                assert!(row.y >= clipped.rect.y && row.y < clipped.rect.bottom());
+            }
         }
-        assert!(short.hint.y <= 16, "hint row stays within/below the screen");
 
         // Small and tiny screens keep the box inside the screen.
         let tiny = dialog_layout(
@@ -985,6 +1094,97 @@ mod tests {
             (1, 1),
         );
         assert_eq!(single.rect, Rect::new(0, 0, 1, 1));
+    }
+
+    #[test]
+    fn all_dialogs_share_body_padding_and_compact_footer_on_short_screens() {
+        let screen = (80, 24);
+        let dialogs = [
+            DialogState::Settings(SettingsForm::from_config(&Config::default())),
+            new_ws_dialog(None),
+            rename_dialog(RenameTarget::Pane(3), None),
+        ];
+        for dialog in &dialogs {
+            let layout = dialog_layout(dialog, Lang::En, screen);
+            let rect = layout.rect;
+            let sep = layout.separator.expect("footer separator");
+            // Footer is exactly separator + buttons + bottom border.
+            assert_eq!(sep.y, layout.rect.bottom() - 3);
+            assert_eq!(layout.save.y, layout.rect.bottom() - 2);
+            assert_eq!(layout.save.y + 1, layout.rect.bottom() - 1);
+            // Body top/bottom padding rows surround all body content, including the error row.
+            let mut body_ys = Vec::new();
+            for candidate in [
+                layout.label_path,
+                layout.field_path,
+                layout.label_name,
+                layout.field_name,
+                layout.field_title,
+                layout.error,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                body_ys.push(candidate.y);
+            }
+            if let Some(settings) = &layout.settings {
+                body_ys.extend(settings.rows.iter().map(|row| row.y));
+            }
+            let first_body = *body_ys.iter().min().expect("body rows");
+            let last_body = *body_ys.iter().max().expect("body rows");
+            assert_eq!(
+                first_body,
+                rect.y + 1 + DIALOG_VPAD,
+                "one body padding row after the top border"
+            );
+            assert_eq!(
+                last_body + 1 + DIALOG_VPAD,
+                sep.y,
+                "one body padding row between the last body row and the footer"
+            );
+        }
+
+        // Rename on a short screen collapses the body padding first while keeping the footer
+        // order: top border, field, separator, buttons, bottom border.
+        let short = dialog_layout(
+            &rename_dialog(RenameTarget::Tab(1), None),
+            Lang::En,
+            (40, 7),
+        );
+        assert!(short.rect.y + short.rect.height <= 7);
+        let field = short.field_title.expect("field");
+        assert_eq!(field.y, short.rect.y + 1, "body padding collapsed");
+        let sep = short.separator.expect("separator");
+        assert_eq!(sep.y, field.y + 1);
+        assert_eq!(short.save.y, sep.y + 1);
+        assert_eq!(short.rect.bottom() - 1, short.save.y + 1);
+
+        // All dialogs stay within short/narrow screens and keep rows inside the frame.
+        for dialog in &dialogs {
+            for size in [(40, 12), (40, 8), (20, 5), (12, 3), (1, 1)] {
+                let layout = dialog_layout(dialog, Lang::En, size);
+                assert!(layout.rect.x + layout.rect.width <= size.0);
+                assert!(layout.rect.y + layout.rect.height <= size.1);
+                for candidate in [
+                    layout.label_path,
+                    layout.field_path,
+                    layout.label_name,
+                    layout.field_name,
+                    layout.field_title,
+                    layout.error,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    assert!(candidate.y >= layout.rect.y && candidate.y < layout.rect.bottom());
+                }
+                if let Some(settings) = &layout.settings {
+                    for row in &settings.rows {
+                        assert!(row.y >= layout.rect.y && row.y < layout.rect.bottom());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1057,15 +1257,23 @@ mod tests {
         let DialogState::Settings(form) = &dialog else {
             panic!("settings");
         };
-        let popup = select_popup_layout(form, &layout, Lang::En, (80, 24)).expect("popup");
         let row = layout.settings.as_ref().expect("settings").rows[FIELD_CURSOR_STYLE];
+        // On a tall screen the popup anchors directly below the cursor-style row.
+        let popup = select_popup_layout(form, &layout, Lang::En, (80, 30)).expect("popup");
         assert_eq!(popup.rect.y, row.y + 1, "popup anchored below cursor style");
         assert_eq!(popup.rect.x, row.x + SETTINGS_LABEL_WIDTH);
-        assert_eq!(popup.option_count, 3);
+        assert_eq!(popup.option_count, 6);
         assert_eq!(popup.highlighted, 0);
         assert_eq!(popup.first_visible, 0);
-        assert!(popup.rect.right() <= 80);
-        assert!(popup.rect.bottom() <= 24);
+        // Width = longest label ("Underline (blinking)", 20) + preview 2 + chrome 6.
+        assert_eq!(popup.rect.width, 28);
+        // On 24 rows there is no room below the row, so the popup flips above it.
+        let flipped = select_popup_layout(form, &layout, Lang::En, (80, 24)).expect("popup");
+        assert_eq!(flipped.rect.bottom(), row.y);
+        assert_eq!(flipped.rect.x, row.x + SETTINGS_LABEL_WIDTH);
+        assert_eq!(flipped.option_count, 6);
+        assert!(flipped.rect.bottom() <= 24);
+        assert!(flipped.rect.right() <= 80);
 
         // 16 palette colors plus the custom value on a short screen stay inside the screen.
         let mut form = SettingsForm::from_config(&Config {

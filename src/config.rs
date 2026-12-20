@@ -42,14 +42,88 @@ impl Lang {
     }
 }
 
-/// Terminal cursor shape chosen in the settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum CursorStyle {
-    #[default]
+/// Shape component of the cursor style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CursorShape {
     Block,
     Underline,
     Beam,
+}
+
+/// Cursor style (shape plus static/blinking behavior) chosen in the settings.
+///
+/// Serialized names are `block`, `block_blink`, `underline`, `underline_blink`, `beam` and
+/// `beam_blink`; the old static names (`block`, `underline`, `beam`) stay valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorStyle {
+    #[default]
+    Block,
+    BlockBlink,
+    Underline,
+    UnderlineBlink,
+    Beam,
+    BeamBlink,
+}
+
+impl CursorStyle {
+    /// All styles in settings display order: static then blinking for each shape.
+    pub const ALL: [CursorStyle; 6] = [
+        CursorStyle::Block,
+        CursorStyle::BlockBlink,
+        CursorStyle::Underline,
+        CursorStyle::UnderlineBlink,
+        CursorStyle::Beam,
+        CursorStyle::BeamBlink,
+    ];
+
+    /// Shape drawn for this style.
+    pub const fn shape(self) -> CursorShape {
+        match self {
+            CursorStyle::Block | CursorStyle::BlockBlink => CursorShape::Block,
+            CursorStyle::Underline | CursorStyle::UnderlineBlink => CursorShape::Underline,
+            CursorStyle::Beam | CursorStyle::BeamBlink => CursorShape::Beam,
+        }
+    }
+
+    /// Whether the style blinks between visible and hidden phases.
+    pub const fn blinks(self) -> bool {
+        matches!(
+            self,
+            CursorStyle::BlockBlink | CursorStyle::UnderlineBlink | CursorStyle::BeamBlink
+        )
+    }
+
+    /// Canonical serialized name used in `config.toml`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CursorStyle::Block => "block",
+            CursorStyle::BlockBlink => "block_blink",
+            CursorStyle::Underline => "underline",
+            CursorStyle::UnderlineBlink => "underline_blink",
+            CursorStyle::Beam => "beam",
+            CursorStyle::BeamBlink => "beam_blink",
+        }
+    }
+}
+
+/// Shape of box/frame corners across the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BorderStyle {
+    #[default]
+    Rounded,
+    Square,
+}
+
+impl BorderStyle {
+    /// Canonical serialized name used in `config.toml`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BorderStyle::Rounded => "rounded",
+            BorderStyle::Square => "square",
+        }
+    }
 }
 
 /// What happens to the server when the client closes or detaches.
@@ -80,8 +154,8 @@ pub struct Config {
     pub border_color: String,
     pub accent_color: String,
     pub on_close: OnClose,
-    #[serde(default)]
     pub cursor_style: CursorStyle,
+    pub border_style: BorderStyle,
 }
 
 impl Default for Config {
@@ -99,6 +173,7 @@ impl Default for Config {
             accent_color: DEFAULT_ACCENT_COLOR.to_string(),
             on_close: OnClose::Detach,
             cursor_style: CursorStyle::Block,
+            border_style: BorderStyle::Rounded,
         }
     }
 }
@@ -341,15 +416,16 @@ impl Config {
             toml_edit::Value::from(on_close),
             &mut deferred_prefix,
         );
-        let cursor_style = match self.cursor_style {
-            CursorStyle::Block => "block",
-            CursorStyle::Underline => "underline",
-            CursorStyle::Beam => "beam",
-        };
         set_document_value(
             &mut document,
             "cursor_style",
-            toml_edit::Value::from(cursor_style),
+            toml_edit::Value::from(self.cursor_style.as_str()),
+            &mut deferred_prefix,
+        );
+        set_document_value(
+            &mut document,
+            "border_style",
+            toml_edit::Value::from(self.border_style.as_str()),
             &mut deferred_prefix,
         );
 
@@ -513,8 +589,8 @@ pub const CONFIG_TEMPLATE: &str = r##"# fram configuration
 # show_paths = true
 
 # Base UI colors (color name or "#RRGGBB"). Every other token is derived from these three:
-# text (labels, hints), border (menus, dialogs, inactive tabs) and accent (focused pane,
-# active tab, key shortcuts, selection, errors).
+# text (text, hint labels and shortcut key chords), border (menus, dialogs, inactive tabs
+# and inactive pane borders) and accent (focused pane, active tab, selection, errors).
 # text_color = "white"
 # border_color = "gray"
 # accent_color = "cyan"
@@ -522,8 +598,11 @@ pub const CONFIG_TEMPLATE: &str = r##"# fram configuration
 # What happens when the client closes: "detach" keeps the server running, "quit" stops it.
 # on_close = "detach"
 
-# Terminal cursor shape: "block", "underline" or "beam".
+# Cursor style: "block", "block_blink", "underline", "underline_blink", "beam" or "beam_blink".
 # cursor_style = "block"
+
+# Border corners: "rounded" or "square".
+# border_style = "rounded"
 "##;
 
 #[cfg(test)]
@@ -546,6 +625,7 @@ mod tests {
         assert_eq!(config.accent_color, "cyan");
         assert_eq!(config.on_close, OnClose::Detach);
         assert_eq!(config.cursor_style, CursorStyle::Block);
+        assert_eq!(config.border_style, BorderStyle::Rounded);
         assert_eq!(Lang::En.as_str(), "en");
         assert_eq!(Lang::Ru.as_str(), "ru");
     }
@@ -728,6 +808,7 @@ mod tests {
             "accent_color",
             "on_close",
             "cursor_style",
+            "border_style",
         ];
 
         for key in keys {
@@ -757,7 +838,8 @@ mod tests {
             border_color: "blue".to_string(),
             accent_color: "magenta".to_string(),
             on_close: OnClose::Quit,
-            cursor_style: CursorStyle::Beam,
+            cursor_style: CursorStyle::BeamBlink,
+            border_style: BorderStyle::Square,
         }
     }
 
@@ -774,7 +856,8 @@ mod tests {
         assert_eq!(document["border_color"].as_str(), Some("blue"));
         assert_eq!(document["accent_color"].as_str(), Some("magenta"));
         assert_eq!(document["on_close"].as_str(), Some("quit"));
-        assert_eq!(document["cursor_style"].as_str(), Some("beam"));
+        assert_eq!(document["cursor_style"].as_str(), Some("beam_blink"));
+        assert_eq!(document["border_style"].as_str(), Some("square"));
         assert_eq!(Config::from_toml_str(text).expect("parses"), *config);
     }
 
@@ -906,6 +989,47 @@ language = \"en\" # language note
     }
 
     #[test]
+    fn cursor_style_accepts_static_legacy_and_blinking_names() {
+        let parse = |value: &str| {
+            Config::from_toml_str(&format!("cursor_style = {value:?}\n"))
+                .expect("valid cursor style")
+                .cursor_style
+        };
+        assert_eq!(parse("block"), CursorStyle::Block);
+        assert_eq!(parse("block_blink"), CursorStyle::BlockBlink);
+        assert_eq!(parse("underline"), CursorStyle::Underline);
+        assert_eq!(parse("underline_blink"), CursorStyle::UnderlineBlink);
+        assert_eq!(parse("beam"), CursorStyle::Beam);
+        assert_eq!(parse("beam_blink"), CursorStyle::BeamBlink);
+        assert!(!CursorStyle::Block.blinks());
+        assert!(!CursorStyle::Underline.blinks());
+        assert!(!CursorStyle::Beam.blinks());
+        assert!(CursorStyle::BlockBlink.blinks());
+        assert!(CursorStyle::UnderlineBlink.blinks());
+        assert!(CursorStyle::BeamBlink.blinks());
+        assert_eq!(CursorStyle::BlockBlink.shape(), CursorShape::Block);
+        assert_eq!(CursorStyle::UnderlineBlink.shape(), CursorShape::Underline);
+        assert_eq!(CursorStyle::BeamBlink.shape(), CursorShape::Beam);
+        for style in CursorStyle::ALL {
+            assert_eq!(parse(style.as_str()), style);
+        }
+    }
+
+    #[test]
+    fn border_style_defaults_to_rounded_and_roundtrips() {
+        let missing = Config::from_toml_str("").expect("empty config");
+        assert_eq!(missing.border_style, BorderStyle::Rounded);
+        assert_eq!(
+            Config::from_toml_str("border_style = \"square\"")
+                .expect("square")
+                .border_style,
+            BorderStyle::Square
+        );
+        assert_eq!(BorderStyle::Rounded.as_str(), "rounded");
+        assert_eq!(BorderStyle::Square.as_str(), "square");
+    }
+
+    #[test]
     fn config_serde_roundtrip() {
         let config = Config {
             language: Lang::Ru,
@@ -919,7 +1043,8 @@ language = \"en\" # language note
             border_color: "darkgray".to_string(),
             accent_color: "lightcyan".to_string(),
             on_close: OnClose::Quit,
-            cursor_style: CursorStyle::Underline,
+            cursor_style: CursorStyle::UnderlineBlink,
+            border_style: BorderStyle::Square,
         };
         let json = serde_json::to_string(&config).expect("serialize");
         let parsed: Config = serde_json::from_str(&json).expect("deserialize");

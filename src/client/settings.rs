@@ -4,20 +4,20 @@
 //! and mouse hit-testing:
 //! - General: 0 language, 1 default shell, 2 prefix, 3 on close
 //! - Layout: 4 min pane width, 5 min pane height, 6 sidebar width, 7 show paths
-//! - Appearance: 8 text color, 9 border color, 10 accent color, 11 cursor style
+//! - Appearance: 8 text color, 9 border color, 10 accent color, 11 cursor style, 12 border style
 
 use crate::config::{
-    Config, CursorStyle, Lang, MIN_PANE_HEIGHT_RANGE, MIN_PANE_WIDTH_RANGE, OnClose,
+    BorderStyle, Config, CursorStyle, Lang, MIN_PANE_HEIGHT_RANGE, MIN_PANE_WIDTH_RANGE, OnClose,
     SIDEBAR_WIDTH_RANGE, is_valid_color,
 };
 use crate::i18n;
 use crate::input::parse_chord;
-use crate::theme::{COLOR_PALETTE, canonical_color_name};
+use crate::theme::{COLOR_PALETTE, canonical_color_name, parse_color, rgb_color};
 
 use super::dialogs::TextInput;
 
 /// Number of fields on the settings screen.
-pub const FIELD_COUNT: usize = 12;
+pub const FIELD_COUNT: usize = 13;
 /// Field index of the interface language select.
 pub const FIELD_LANGUAGE: usize = 0;
 /// Field index of the default shell text input.
@@ -42,6 +42,8 @@ pub const FIELD_BORDER_COLOR: usize = 9;
 pub const FIELD_ACCENT_COLOR: usize = 10;
 /// Field index of the cursor-style select.
 pub const FIELD_CURSOR_STYLE: usize = 11;
+/// Field index of the border-style select.
+pub const FIELD_BORDER_STYLE: usize = 12;
 
 /// Field indices that start a new logical group (and get a blank separator row above them).
 pub const FIELD_GROUP_STARTS: &[usize] = &[FIELD_MIN_PANE_WIDTH, FIELD_TEXT_COLOR];
@@ -60,6 +62,7 @@ pub const FIELD_LABEL_KEYS: [&str; FIELD_COUNT] = [
     "settings.border_color",
     "settings.accent_color",
     "settings.cursor_style",
+    "settings.border_style",
 ];
 
 /// Label key of `field` or a safe fallback for out-of-range indices.
@@ -106,6 +109,29 @@ pub fn color_display_label(raw: &str, lang: Lang) -> String {
     }
 }
 
+/// Localization key of a cursor-style option label.
+pub fn cursor_label_key(style: CursorStyle) -> &'static str {
+    match style {
+        CursorStyle::Block => "settings.value_cursor_block",
+        CursorStyle::BlockBlink => "settings.value_cursor_block_blink",
+        CursorStyle::Underline => "settings.value_cursor_underline",
+        CursorStyle::UnderlineBlink => "settings.value_cursor_underline_blink",
+        CursorStyle::Beam => "settings.value_cursor_beam",
+        CursorStyle::BeamBlink => "settings.value_cursor_beam_blink",
+    }
+}
+
+/// Localization key of a border-style option label.
+pub fn border_style_label_key(style: BorderStyle) -> &'static str {
+    match style {
+        BorderStyle::Rounded => "settings.value_border_rounded",
+        BorderStyle::Square => "settings.value_border_square",
+    }
+}
+
+/// Ordered border-style dropdown options.
+const BORDER_STYLE_OPTIONS: [BorderStyle; 2] = [BorderStyle::Rounded, BorderStyle::Square];
+
 /// Numeric range of a field when it is one of the numeric settings.
 pub fn field_range(field: usize) -> Option<(u16, u16)> {
     match field {
@@ -127,6 +153,7 @@ pub enum SettingsValue {
     /// Theme base color: either a canonical palette name or a custom raw value (for example
     /// hex).
     Color(String),
+    BorderStyle(BorderStyle),
 }
 
 impl SettingsValue {
@@ -161,14 +188,12 @@ impl SettingsValue {
                 Some(i18n::t(lang, key).to_string())
             }
             SettingsValue::Cursor(value) => {
-                let key = match value {
-                    CursorStyle::Block => "settings.value_cursor_block",
-                    CursorStyle::Underline => "settings.value_cursor_underline",
-                    CursorStyle::Beam => "settings.value_cursor_beam",
-                };
-                Some(i18n::t(lang, key).to_string())
+                Some(i18n::t(lang, cursor_label_key(*value)).to_string())
             }
             SettingsValue::Color(raw) => Some(color_display_label(raw, lang)),
+            SettingsValue::BorderStyle(value) => {
+                Some(i18n::t(lang, border_style_label_key(*value)).to_string())
+            }
             SettingsValue::Text(_) => None,
         }
     }
@@ -182,9 +207,14 @@ impl SettingsValue {
             SettingsValue::Bool(false) => 1,
             SettingsValue::OnClose(OnClose::Detach) => 0,
             SettingsValue::OnClose(OnClose::Quit) => 1,
-            SettingsValue::Cursor(CursorStyle::Block) => 0,
-            SettingsValue::Cursor(CursorStyle::Underline) => 1,
-            SettingsValue::Cursor(CursorStyle::Beam) => 2,
+            SettingsValue::Cursor(style) => CursorStyle::ALL
+                .iter()
+                .position(|candidate| candidate == style)
+                .unwrap_or(0),
+            SettingsValue::BorderStyle(style) => BORDER_STYLE_OPTIONS
+                .iter()
+                .position(|candidate| candidate == style)
+                .unwrap_or(0),
             SettingsValue::Color(raw) => match canonical_color_name(raw) {
                 Some(name) => COLOR_PALETTE
                     .iter()
@@ -211,11 +241,14 @@ impl SettingsValue {
                 i18n::t(lang, "settings.value_detach").to_string(),
                 i18n::t(lang, "settings.value_quit").to_string(),
             ],
-            SettingsValue::Cursor(_) => vec![
-                i18n::t(lang, "settings.value_cursor_block").to_string(),
-                i18n::t(lang, "settings.value_cursor_underline").to_string(),
-                i18n::t(lang, "settings.value_cursor_beam").to_string(),
-            ],
+            SettingsValue::Cursor(_) => CursorStyle::ALL
+                .iter()
+                .map(|style| i18n::t(lang, cursor_label_key(*style)).to_string())
+                .collect(),
+            SettingsValue::BorderStyle(_) => BORDER_STYLE_OPTIONS
+                .iter()
+                .map(|style| i18n::t(lang, border_style_label_key(*style)).to_string())
+                .collect(),
             SettingsValue::Color(raw) => {
                 let mut labels: Vec<String> = COLOR_PALETTE
                     .iter()
@@ -228,6 +261,69 @@ impl SettingsValue {
             }
             SettingsValue::Text(_) => Vec::new(),
         }
+    }
+
+    /// Whether this select shows color swatches (true only for the three base-color fields).
+    pub fn has_color_swatches(&self) -> bool {
+        matches!(self, SettingsValue::Color(_))
+    }
+
+    /// Whether this select shows cursor shape previews (true only for the cursor-style field).
+    pub fn has_cursor_preview(&self) -> bool {
+        matches!(self, SettingsValue::Cursor(_))
+    }
+
+    /// Whether this select reserves a preview cell before its label (color swatch or cursor).
+    pub fn has_preview(&self) -> bool {
+        self.has_color_swatches() || self.has_cursor_preview()
+    }
+
+    /// Cursor style of the cursor-style field, used for the closed select preview.
+    pub fn cursor_style(&self) -> Option<CursorStyle> {
+        match self {
+            SettingsValue::Cursor(style) => Some(*style),
+            _ => None,
+        }
+    }
+
+    /// Cursor style of dropdown option `index` for the cursor-style field (preview per option).
+    pub fn option_cursor_style(&self, index: usize) -> Option<CursorStyle> {
+        match self {
+            SettingsValue::Cursor(_) => CursorStyle::ALL.get(index).copied(),
+            _ => None,
+        }
+    }
+
+    /// Display swatch color of the current value, parsed from its palette name or hex value.
+    pub fn swatch(&self) -> Option<ratatui::style::Color> {
+        match self {
+            SettingsValue::Color(raw) => parse_color(raw).map(rgb_color),
+            _ => None,
+        }
+    }
+
+    /// Raw color string of dropdown option `index` for color fields: a canonical palette name,
+    /// or the custom raw value when it is the extra last option.
+    pub fn option_raw_color(&self, index: usize) -> Option<&str> {
+        match self {
+            SettingsValue::Color(raw) => {
+                if let Some(name) = COLOR_PALETTE.get(index) {
+                    Some(*name)
+                } else if index == COLOR_PALETTE.len() && canonical_color_name(raw).is_none() {
+                    Some(raw.as_str())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Display swatch color of dropdown option `index`, or `None` for non-color selects.
+    pub fn option_swatch(&self, index: usize) -> Option<ratatui::style::Color> {
+        self.option_raw_color(index)
+            .and_then(parse_color)
+            .map(rgb_color)
     }
 
     /// Selects the dropdown option at `index`; returns `false` for invalid indices or text fields.
@@ -266,20 +362,19 @@ impl SettingsValue {
                 }
                 _ => false,
             },
-            SettingsValue::Cursor(style) => match index {
-                0 => {
-                    *style = CursorStyle::Block;
+            SettingsValue::Cursor(style) => match CursorStyle::ALL.get(index) {
+                Some(selected) => {
+                    *style = *selected;
                     true
                 }
-                1 => {
-                    *style = CursorStyle::Underline;
+                None => false,
+            },
+            SettingsValue::BorderStyle(style) => match BORDER_STYLE_OPTIONS.get(index) {
+                Some(selected) => {
+                    *style = *selected;
                     true
                 }
-                2 => {
-                    *style = CursorStyle::Beam;
-                    true
-                }
-                _ => false,
+                None => false,
             },
             SettingsValue::Color(raw) => {
                 if let Some(name) = COLOR_PALETTE.get(index) {
@@ -342,6 +437,7 @@ impl SettingsForm {
             SettingsValue::Color(config.border_color.clone()),
             SettingsValue::Color(config.accent_color.clone()),
             SettingsValue::Cursor(config.cursor_style),
+            SettingsValue::BorderStyle(config.border_style),
         ];
         SettingsForm {
             fields,
@@ -397,6 +493,14 @@ impl SettingsForm {
         self.fields
             .get(self.active_field)
             .is_some_and(SettingsValue::is_select)
+    }
+
+    /// Whether the active field is an editable text input (and therefore draws a text cursor).
+    pub fn active_is_text(&self) -> bool {
+        matches!(
+            self.fields.get(self.active_field),
+            Some(SettingsValue::Text(_))
+        )
     }
 
     /// Opens the dropdown of the active select field, highlighting its current option.
@@ -548,6 +652,10 @@ impl SettingsForm {
             Some(SettingsValue::Cursor(value)) => *value,
             _ => CursorStyle::Block,
         };
+        let border_style = match self.fields.get(FIELD_BORDER_STYLE) {
+            Some(SettingsValue::BorderStyle(value)) => *value,
+            _ => BorderStyle::Rounded,
+        };
 
         Ok(Config {
             language,
@@ -562,6 +670,7 @@ impl SettingsForm {
             accent_color,
             on_close,
             cursor_style,
+            border_style,
         })
     }
 }
@@ -605,6 +714,7 @@ mod tests {
             accent_color: "magenta".to_string(),
             on_close: OnClose::Quit,
             cursor_style: CursorStyle::Beam,
+            border_style: BorderStyle::Square,
         };
         let form = SettingsForm::from_config(&config);
         assert_eq!(form.to_config(), Ok(config.clone()));
@@ -818,28 +928,36 @@ mod tests {
             SettingsValue::OnClose(OnClose::Quit)
         );
 
+        // Cursor style selects every one of the six static/blinking options in order.
         form.active_field = FIELD_CURSOR_STYLE;
         assert!(form.open_active_select());
         assert_eq!(form.highlighted_option, 0);
-        form.move_highlight(1, 3);
+        for expected in CursorStyle::ALL.into_iter().cycle().skip(1).take(6) {
+            form.move_highlight(1, 6);
+            assert!(form.commit_highlight());
+            assert_eq!(
+                form.fields[FIELD_CURSOR_STYLE],
+                SettingsValue::Cursor(expected)
+            );
+            assert!(form.open_active_select());
+        }
+
+        // Border style switches between rounded and square.
+        form.active_field = FIELD_BORDER_STYLE;
+        assert!(form.open_active_select());
+        assert_eq!(form.highlighted_option, 0);
+        form.move_highlight(1, 2);
         assert!(form.commit_highlight());
         assert_eq!(
-            form.fields[FIELD_CURSOR_STYLE],
-            SettingsValue::Cursor(CursorStyle::Underline)
+            form.fields[FIELD_BORDER_STYLE],
+            SettingsValue::BorderStyle(BorderStyle::Square)
         );
         assert!(form.open_active_select());
-        form.move_highlight(1, 3);
+        form.move_highlight(1, 2);
         assert!(form.commit_highlight());
         assert_eq!(
-            form.fields[FIELD_CURSOR_STYLE],
-            SettingsValue::Cursor(CursorStyle::Beam)
-        );
-        assert!(form.open_active_select());
-        form.move_highlight(1, 3);
-        assert!(form.commit_highlight());
-        assert_eq!(
-            form.fields[FIELD_CURSOR_STYLE],
-            SettingsValue::Cursor(CursorStyle::Block)
+            form.fields[FIELD_BORDER_STYLE],
+            SettingsValue::BorderStyle(BorderStyle::Rounded)
         );
 
         // Text fields never open a dropdown.
@@ -850,10 +968,90 @@ mod tests {
     }
 
     #[test]
+    fn cursor_style_field_exposes_six_options_and_preview_metadata() {
+        let mut cursor = SettingsValue::Cursor(CursorStyle::BlockBlink);
+        assert!(cursor.has_cursor_preview());
+        assert!(cursor.has_preview());
+        assert!(!cursor.has_color_swatches());
+        assert_eq!(cursor.cursor_style(), Some(CursorStyle::BlockBlink));
+        assert_eq!(cursor.option_index(), 1);
+        assert_eq!(
+            cursor.display_label(Lang::En).as_deref(),
+            Some("Block (blinking)")
+        );
+        let en = cursor.option_labels(Lang::En);
+        let ru = cursor.option_labels(Lang::Ru);
+        assert_eq!(en.len(), 6);
+        assert_eq!(en.len(), ru.len());
+        assert_eq!(
+            en,
+            vec![
+                "Block",
+                "Block (blinking)",
+                "Underline",
+                "Underline (blinking)",
+                "Beam",
+                "Beam (blinking)",
+            ]
+        );
+        for (index, style) in CursorStyle::ALL.iter().enumerate() {
+            let mut value = SettingsValue::Cursor(CursorStyle::Block);
+            assert!(value.select_option(index));
+            assert_eq!(value.cursor_style(), Some(*style));
+            assert_eq!(value.option_index(), index);
+        }
+        assert!(!cursor.clone().select_option(6));
+        assert!(!cursor.select_option(usize::MAX));
+
+        let color = SettingsValue::Color("cyan".to_string());
+        assert!(color.has_preview());
+        assert!(color.has_color_swatches());
+        assert!(!color.has_cursor_preview());
+        assert_eq!(color.cursor_style(), None);
+        let language = SettingsValue::Language(Lang::En);
+        assert!(!language.has_preview());
+    }
+
+    #[test]
+    fn color_swatches_resolve_palette_and_custom_values() {
+        let white = SettingsValue::Color("white".to_string());
+        assert!(white.has_color_swatches());
+        assert_eq!(
+            white.swatch(),
+            Some(crate::theme::rgb_color(
+                crate::theme::parse_color("white").expect("white")
+            ))
+        );
+        assert_eq!(
+            white.option_swatch(15),
+            Some(ratatui::style::Color::Rgb(255, 255, 255))
+        );
+        let custom = SettingsValue::Color("#ff8800".to_string());
+        assert_eq!(
+            custom.swatch(),
+            Some(ratatui::style::Color::Rgb(0xff, 0x88, 0x00))
+        );
+        assert_eq!(
+            custom.option_raw_color(COLOR_PALETTE.len()),
+            Some("#ff8800")
+        );
+        assert_eq!(
+            custom.option_swatch(COLOR_PALETTE.len()),
+            Some(ratatui::style::Color::Rgb(0xff, 0x88, 0x00))
+        );
+        assert_eq!(custom.option_swatch(COLOR_PALETTE.len() + 1), None);
+        // Non-color selects never draw swatches.
+        let language = SettingsValue::Language(Lang::En);
+        assert!(!language.has_color_swatches());
+        assert_eq!(language.swatch(), None);
+        assert_eq!(language.option_swatch(0), None);
+    }
+
+    #[test]
     fn move_field_wraps_and_closes_open_dropdown() {
         let mut form = SettingsForm::from_config(&Config::default());
         form.move_field(-1);
-        assert_eq!(form.active_field, FIELD_CURSOR_STYLE);
+        assert_eq!(form.active_field, FIELD_BORDER_STYLE);
         form.move_field(1);
         assert_eq!(form.active_field, FIELD_LANGUAGE);
         for _ in 0..FIELD_COUNT {
@@ -923,6 +1121,26 @@ mod tests {
         assert_eq!(
             label(SettingsValue::Cursor(CursorStyle::Beam), Lang::En).as_deref(),
             Some("Beam")
+        );
+        assert_eq!(
+            label(SettingsValue::Cursor(CursorStyle::BlockBlink), Lang::En).as_deref(),
+            Some("Block (blinking)")
+        );
+        assert_eq!(
+            label(SettingsValue::Cursor(CursorStyle::UnderlineBlink), Lang::Ru).as_deref(),
+            Some("Мигающее подчёркивание")
+        );
+        assert_eq!(
+            label(SettingsValue::Cursor(CursorStyle::BeamBlink), Lang::Ru).as_deref(),
+            Some("Мигающая линия")
+        );
+        assert_eq!(
+            label(SettingsValue::BorderStyle(BorderStyle::Rounded), Lang::En).as_deref(),
+            Some("Rounded")
+        );
+        assert_eq!(
+            label(SettingsValue::BorderStyle(BorderStyle::Square), Lang::Ru).as_deref(),
+            Some("Прямые")
         );
         assert_eq!(
             label(SettingsValue::Color("cyan".to_string()), Lang::En).as_deref(),

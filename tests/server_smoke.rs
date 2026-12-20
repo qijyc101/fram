@@ -909,10 +909,10 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
     assert!(layout.sidebar_items[0].show_path);
     assert_eq!(layout.sidebar_toggle, None);
     assert_eq!(layout.tab_items.len(), 1);
-    assert_eq!(layout.tab_items[0].rect, Rect::new(20, 0, 16, 2));
-    assert_eq!(layout.tab_items[0].close, Rect::new(31, 0, 3, 1));
+    assert_eq!(layout.tab_items[0].rect, Rect::new(20, 0, 13, 2));
+    assert_eq!(layout.tab_items[0].close, Rect::new(28, 0, 3, 1));
     // The "+" button follows the tab immediately.
-    assert_eq!(layout.add_tab_button, Some(Rect::new(36, 0, 3, 2)));
+    assert_eq!(layout.add_tab_button, Some(Rect::new(33, 0, 3, 2)));
     assert_eq!(layout.panes.len(), 1);
     assert_eq!(layout.panes[0].outer, Rect::new(20, 2, 80, 27));
     assert_eq!(layout.panes[0].content, Rect::new(21, 3, 78, 25));
@@ -1073,11 +1073,11 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
             .active_tab()
             .is_some_and(|tab| tab.title.as_deref() == Some("logs"))
             && view.layout.tab_items.len() == 2
-            && view.layout.tab_items[1].rect == Rect::new(36, 0, 16, 2)
+            && view.layout.tab_items[1].rect == Rect::new(33, 0, 14, 2)
     });
     assert_eq!(
         client.view.layout.tab_items[1].close,
-        Rect::new(47, 0, 3, 1)
+        Rect::new(42, 0, 3, 1)
     );
     // Clearing the title with whitespace restores the untitled width.
     client.command(Command::RenameTab {
@@ -1088,7 +1088,7 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
         view.state
             .active_tab()
             .is_some_and(|tab| tab.title.is_none())
-            && view.layout.tab_items[1].rect == Rect::new(36, 0, 16, 2)
+            && view.layout.tab_items[1].rect == Rect::new(33, 0, 13, 2)
     });
 
     // Clicking the active tab clears the focus from its pane.
@@ -2940,6 +2940,7 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         accent_color: "magenta".to_string(),
         on_close: fram::config::OnClose::Detach,
         cursor_style: fram::config::CursorStyle::Beam,
+        border_style: fram::config::BorderStyle::Rounded,
     };
     client.send(ClientMsg::SetConfig(Box::new(new_config.clone())));
 
@@ -3009,6 +3010,7 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         accent_color: "bogus".to_string(),
         on_close: fram::config::OnClose::Detach,
         cursor_style: Default::default(),
+        border_style: Default::default(),
     };
     client.send(ClientMsg::SetConfig(Box::new(bad_config)));
     client.wait_view(FRAME_TIMEOUT, "sanitized config view", |view| {

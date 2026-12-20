@@ -6,22 +6,25 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
-use crate::config::Lang;
+use crate::config::{BorderStyle, Lang};
 use crate::i18n;
 use crate::layout::{self, Hit};
 use crate::model::view::{pane_title_custom, tab_custom_title};
 use crate::model::{Edge, PaneId};
 use crate::model::{Tab, Workspace};
 use crate::protocol::SessionView;
+use crate::theme::dim_color;
 
 use super::app::ClientApp;
+use super::borders::glyphs as border_glyphs;
+use super::cursor::CursorRender;
 use super::hints::hints_for;
 use super::menu::MenuKind;
 use super::overlays::{
     clamp_rect_to, draw_box, draw_dialog, draw_hint_line, draw_menu, draw_text, draw_toasts,
     fill_rect, put_cell,
 };
-use super::terminal_view::{CursorRender, render_viewport};
+use super::terminal_view::render_viewport;
 
 /// Transparent base style used for the whole screen and all chrome surfaces.
 pub fn base_style() -> Style {
@@ -51,7 +54,17 @@ pub fn draw(frame: &mut Frame, app: &ClientApp) {
     if let Some(menu) = &app.menu {
         draw_menu(buf, menu, &app.theme);
     }
+    if app.dialog.is_some() {
+        // Dim the entire frame behind the modal dialog uniformly; the dialog, its hint line and
+        // any open dropdown popup repaint their cells with full theme colors afterwards.
+        dim_backdrop(buf, area);
+    }
     if let Some(dialog) = &app.dialog {
+        let cursor = CursorRender {
+            style: app.view.config.cursor_style,
+            color: app.theme.cursor,
+            blink_on: app.blink_visible,
+        };
         draw_dialog(
             buf,
             dialog,
@@ -59,9 +72,32 @@ pub fn draw(frame: &mut Frame, app: &ClientApp) {
             (area.width, area.height),
             &app.theme,
             app.pointer,
+            cursor,
         );
     }
     draw_toasts(buf, area, &app.toasts, &app.theme);
+}
+
+/// Uniformly dims every cell in `area` behind a modal dialog.
+///
+/// Explicit RGB, ANSI-named and indexed colors are scaled toward black by the theme's
+/// [`crate::theme::MODAL_DIM_NUM`]/[`crate::theme::MODAL_DIM_DEN`] factor, preserving hue;
+/// `Color::Reset` stays transparent so the user's terminal background shows through. Every
+/// dimmed cell also gets [`Modifier::DIM`] as a uniform fallback for terminal-default colors.
+/// Glyphs and other modifiers are untouched.
+pub fn dim_backdrop(buf: &mut Buffer, area: Rect) {
+    let Some(clipped) = clamp_rect_to(area, buf.area) else {
+        return;
+    };
+    for y in clipped.y..clipped.bottom() {
+        for x in clipped.x..clipped.right() {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.fg = dim_color(cell.fg);
+                cell.bg = dim_color(cell.bg);
+                cell.modifier.insert(Modifier::DIM);
+            }
+        }
+    }
 }
 
 fn to_ui(rect: layout::Rect) -> Rect {
@@ -130,6 +166,16 @@ fn pointer_in(pointer: Option<(u16, u16)>, rect: layout::Rect) -> bool {
     })
 }
 
+fn pointer_on_border_ring(pointer: Option<(u16, u16)>, rect: layout::Rect) -> bool {
+    pointer.is_some_and(|(col, row)| {
+        rect.contains(col, row)
+            && (col == rect.x
+                || col.saturating_add(1) == rect.right()
+                || row == rect.y
+                || row.saturating_add(1) == rect.bottom())
+    })
+}
+
 fn draw_tab_bar(buf: &mut Buffer, area: Rect, app: &ClientApp, pointer: Option<(u16, u16)>) {
     let tab_bar = to_ui(app.view.layout.tab_bar);
     let Some(tab_bar) = clamp_rect_to(tab_bar, area) else {
@@ -185,7 +231,16 @@ fn draw_tab_bar(buf: &mut Buffer, area: Rect, app: &ClientApp, pointer: Option<(
                 app.theme.tab_close_fg
             };
             let title = tab_display_title(&app.view, tab, lang);
-            draw_tab_widget(buf, rect, &title, fg, border_fg, close_fg, active);
+            draw_tab_widget(
+                buf,
+                rect,
+                &title,
+                fg,
+                border_fg,
+                close_fg,
+                active,
+                app.theme.border_style,
+            );
         }
     }
 
@@ -212,6 +267,7 @@ fn draw_tab_bar(buf: &mut Buffer, area: Rect, app: &ClientApp, pointer: Option<(
 
 /// Draws one bordered 2-row tab widget: rounded outline, title embedded in the top border and a
 /// close `×` near the right end of that same border. All cells keep a transparent background.
+#[allow(clippy::too_many_arguments)]
 fn draw_tab_widget(
     buf: &mut Buffer,
     rect: Rect,
@@ -220,12 +276,14 @@ fn draw_tab_widget(
     border_fg: ratatui::style::Color,
     close_fg: ratatui::style::Color,
     active: bool,
+    border_style: BorderStyle,
 ) {
     if rect.width == 0 || rect.height == 0 {
         return;
     }
     fill_rect(buf, rect, base_style());
-    let border_style = base_style().fg(border_fg);
+    let glyphs = border_glyphs(border_style);
+    let border = base_style().fg(border_fg);
     let mut title_style = base_style().fg(fg);
     if active {
         title_style = title_style.add_modifier(Modifier::BOLD);
@@ -237,27 +295,31 @@ fn draw_tab_widget(
     if rect.height >= 2 {
         for x in rect.x..=right {
             let (top, low) = if x == rect.x {
-                ("╭", "╰")
+                (glyphs.top_left, glyphs.bottom_left)
             } else if x == right {
-                ("╮", "╯")
+                (glyphs.top_right, glyphs.bottom_right)
             } else {
-                ("─", "─")
+                (glyphs.horizontal, glyphs.horizontal)
             };
-            put_cell(buf, x, rect.y, top, border_style);
-            put_cell(buf, x, bottom, low, border_style);
+            put_cell(buf, x, rect.y, top, border);
+            put_cell(buf, x, bottom, low, border);
         }
     } else {
         for x in rect.x..=right {
-            put_cell(buf, x, rect.y, "─", border_style);
+            put_cell(buf, x, rect.y, glyphs.horizontal, border);
         }
     }
 
     if rect.width > layout::TAB_OVERHEAD {
-        put_cell(buf, rect.x.saturating_add(2), rect.y, " ", border_style);
+        // Prefix: corner + horizontal border + one space before the title.
+        put_cell(buf, rect.x.saturating_add(2), rect.y, " ", border);
         let title_x = rect.x.saturating_add(3);
         let title_width = rect.width.saturating_sub(layout::TAB_OVERHEAD);
         if title_x < right && title_width > 0 {
             let clipped = layout::truncate_to_width(title, usize::from(title_width));
+            let clipped_width = u16::try_from(layout::display_width(&clipped))
+                .unwrap_or(title_width)
+                .min(title_width);
             draw_text(
                 buf,
                 title_x,
@@ -266,15 +328,27 @@ fn draw_tab_widget(
                 usize::from(title_width),
                 title_style,
             );
-        }
-        let space_after_x = rect.x.saturating_add(rect.width.saturating_sub(3));
-        let close_x = rect.x.saturating_add(rect.width.saturating_sub(4));
-        if rect.width >= 5 {
-            put_cell(buf, close_x.saturating_sub(1), rect.y, " ", border_style);
-            put_cell(buf, space_after_x, rect.y, " ", border_style);
-        }
-        if rect.width >= 4 {
-            put_cell(buf, close_x, rect.y, layout::TAB_CLOSE_GLYPH, close_style);
+            // Mandatory layout after the (possibly clipped) title text: a space, at least one
+            // border dash, a space before the close glyph, the close glyph, a space and a
+            // trailing border dash up to the top-right corner.
+            let close_x = rect.x.saturating_add(rect.width.saturating_sub(4));
+            if close_x > rect.x.saturating_add(2) && close_x.saturating_add(3) == right {
+                let title_end = title_x.saturating_add(clipped_width).min(close_x - 2);
+                put_cell(buf, title_end, rect.y, " ", border);
+                for x in title_end.saturating_add(1)..=close_x.saturating_sub(2) {
+                    put_cell(buf, x, rect.y, glyphs.horizontal, border);
+                }
+                put_cell(buf, close_x.saturating_sub(1), rect.y, " ", border);
+                put_cell(buf, close_x, rect.y, layout::TAB_CLOSE_GLYPH, close_style);
+                put_cell(buf, close_x.saturating_add(1), rect.y, " ", border);
+                put_cell(
+                    buf,
+                    close_x.saturating_add(2),
+                    rect.y,
+                    glyphs.horizontal,
+                    border,
+                );
+            }
         }
     }
 }
@@ -321,16 +395,27 @@ fn draw_pane(
         return;
     };
     let is_focused = focused == Some(pane.pane);
-    let hovered = !is_focused && pointer_in(pointer, pane.outer);
+    // Focused panes highlight only while the pointer is on their border ring; inactive panes
+    // highlight when the pointer hovers the pane (content or border) and lighten their own base
+    // border color, never switching to the accent.
+    let hovered = if is_focused {
+        pointer_on_border_ring(pointer, pane.outer)
+    } else {
+        pointer_in(pointer, pane.outer)
+    };
     let border_color = if is_focused {
-        app.theme.border_focused
+        if hovered {
+            app.theme.border_focused_hover
+        } else {
+            app.theme.border_focused
+        }
     } else if hovered {
         app.theme.border_hover
     } else {
         app.theme.border_unfocused
     };
-    let border_style = base_style().fg(border_color);
-    draw_box(buf, outer, border_style);
+    let border = base_style().fg(border_color);
+    draw_box(buf, outer, border, app.theme.border_style);
 
     // Title on the top border: " title " or " title (exited) ".
     let title = pane_display_title_for(&app.view, active_tab, pane.pane, lang);
@@ -387,7 +472,7 @@ fn draw_pane(
                 buf,
                 content,
                 viewport,
-                is_focused,
+                is_focused && app.dialog.is_none(),
                 CursorRender {
                     style: app.view.config.cursor_style,
                     color: app.theme.cursor,
@@ -470,8 +555,29 @@ fn highlight_edges(
     }
 }
 
-/// Recolors draggable borders/edges under the pointer (and the floating close button) so the
-/// user can see what a drag will grab.
+/// Hover color of pane `pane`'s border: the focused pane lightens the accent, an inactive pane
+/// lightens its configured base border color (never the accent).
+fn pane_hover_color(app: &ClientApp, pane: PaneId) -> ratatui::style::Color {
+    if app.view.focused == Some(pane) {
+        app.theme.border_focused_hover
+    } else {
+        app.theme.border_hover
+    }
+}
+
+/// Returns `true` when `divider` borders the focused tiled pane.
+fn divider_borders_focused(app: &ClientApp, divider: &layout::DividerLayout) -> bool {
+    let Some(focused) = app.view.focused else {
+        return false;
+    };
+    app.view
+        .layout
+        .panes
+        .iter()
+        .any(|pane| pane.pane == focused && !pane.floating && pane.outer.intersects(&divider.band))
+}
+
+/// Recolors borders/edges under the pointer so the user can see what is hovered or dragged.
 fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u16, u16)>) {
     let Some((col, row)) = pointer else {
         return;
@@ -480,7 +586,7 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
     if col >= snapshot.cols || row >= snapshot.rows {
         return;
     }
-    let color = app.theme.border_drag_hover;
+    let accent_drag = app.theme.border_drag_hover;
     let hit = layout::hit_test(snapshot, col, row);
     match hit {
         Hit::Divider { path, axis } => {
@@ -490,6 +596,11 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
                 .find(|divider| divider.path == path && divider.axis == axis)
             {
                 let rect = divider.split_rect;
+                let color = if divider_borders_focused(app, divider) {
+                    app.theme.border_focused_hover
+                } else {
+                    app.theme.border_hover
+                };
                 match axis {
                     crate::model::Axis::Horizontal => {
                         recolor_cells(
@@ -519,6 +630,7 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
                 && row == layout_pane.outer.y
             {
                 let outer = layout_pane.outer;
+                let color = pane_hover_color(app, pane);
                 let lang = app.lang();
                 let active_tab = app.view.state.active_tab();
                 let label = pane_display_title_for(&app.view, active_tab, pane, lang);
@@ -537,17 +649,15 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
                         color,
                     );
                 } else {
-                    // Non-title border behaves like a normal subtle border hover; only the
-                    // title text cells keep the drag-to-float accent.
-                    let hover = app.theme.border_hover;
+                    // Non-title border cells use the same focus-aware hover color as the title.
                     let y1 = outer.y.saturating_add(1);
                     match title_span {
                         Some(span) => {
-                            recolor_cells(buf, outer.x, span.x, outer.y, y1, hover);
-                            recolor_cells(buf, span.right(), outer.right(), outer.y, y1, hover);
+                            recolor_cells(buf, outer.x, span.x, outer.y, y1, color);
+                            recolor_cells(buf, span.right(), outer.right(), outer.y, y1, color);
                         }
                         None => {
-                            recolor_cells(buf, outer.x, outer.right(), outer.y, y1, hover);
+                            recolor_cells(buf, outer.x, outer.right(), outer.y, y1, color);
                         }
                     }
                 }
@@ -563,6 +673,7 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
                 .iter()
                 .find(|layout_pane| layout_pane.pane == pane && layout_pane.floating)
             {
+                let color = pane_hover_color(app, pane);
                 highlight_edges(buf, layout_pane.outer, edges, color);
             }
         }
@@ -578,6 +689,7 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
                     Some(buttons) => buttons.close.x,
                     None => outer.right().saturating_sub(1),
                 };
+                let color = pane_hover_color(app, pane);
                 recolor_cells(buf, x0, x1, outer.y, outer.y.saturating_add(1), color);
             }
         }
@@ -603,7 +715,7 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
             let sidebar = snapshot.sidebar;
             if !sidebar.is_empty() {
                 let x = sidebar.right().saturating_sub(1);
-                recolored_sidebar(buf, x, sidebar, color);
+                recolored_sidebar(buf, x, sidebar, accent_drag);
             }
         }
         _ => {}
@@ -1057,17 +1169,17 @@ mod tests {
         let layout = view.layout.clone();
         assert_eq!(layout.tab_items.len(), 1);
         let tab = layout.tab_items[0].rect;
-        // "Tab" (3 cells) is clamped to the minimum title slot of 8 -> width 8 + 8 = 16.
-        assert_eq!(tab, layout::Rect::new(24, 0, 16, 2));
-        assert_eq!(layout.tab_items[0].close, layout::Rect::new(35, 0, 3, 1));
-        assert_eq!(layout.add_tab_button, Some(layout::Rect::new(40, 0, 3, 2)));
+        // "Tab" (3 cells) sizes to content: title slot 3 + overhead 10 = width 13.
+        assert_eq!(tab, layout::Rect::new(24, 0, 13, 2));
+        assert_eq!(layout.tab_items[0].close, layout::Rect::new(32, 0, 3, 1));
+        assert_eq!(layout.add_tab_button, Some(layout::Rect::new(37, 0, 3, 2)));
         let app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
         let buf = render(&app, size);
 
-        let title: String = (3..11)
-            .map(|dx| buf[(tab.x + dx, tab.y)].symbol().to_string())
+        let top_row: String = (tab.x..tab.x + tab.w)
+            .map(|x| buf[(x, tab.y)].symbol().to_string())
             .collect();
-        assert_eq!(title.trim_end_matches('─').trim_end(), "Tab");
+        assert_eq!(top_row, "╭─ Tab ─ ✕ ─╮", "tab top row: {top_row:?}");
         let active_title = &buf[(tab.x + 3, tab.y)];
         assert_eq!(active_title.bg, Color::Reset);
         assert_eq!(active_title.fg, app.theme.tab_active_fg);
@@ -1096,6 +1208,71 @@ mod tests {
         assert_eq!(
             buf[(layout.panes[0].content.x, layout.panes[0].content.y)].bg,
             Color::Reset
+        );
+    }
+
+    #[test]
+    fn single_char_tab_sizes_to_content_with_one_dash_before_close() {
+        let size = (80, 24);
+        let (mut state, _) = PersistedState::single_pane(
+            "ws",
+            std::path::Path::new("/tmp/ws"),
+            std::path::Path::new("/tmp/ws"),
+        );
+        for title in ["4", "abcd"] {
+            let pane = ops::alloc_id(&mut state);
+            let tab_id = ops::alloc_id(&mut state);
+            let ws = state.active_workspace_mut().expect("ws");
+            ops::new_tab(ws, tab_id, Some(title.to_string()), pane);
+        }
+        let config = Config::default();
+        let layout = compute_layout(&state, &config, size.0, size.1);
+        let view = SessionView {
+            config: config.clone(),
+            config_warning: None,
+            state,
+            runtime: Vec::new(),
+            focused: None,
+            layout: layout.clone(),
+        };
+        let app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+
+        assert_eq!(layout.tab_items.len(), 3);
+        let single = layout.tab_items[1].clone();
+        // One-character title: width is content (1) + fixed overhead, no stretched minimum slot.
+        assert_eq!(single.rect, layout::Rect::new(37, 0, 11, 2));
+        assert_eq!(single.rect.w, 1 + layout::TAB_OVERHEAD);
+        assert_eq!(single.close, layout::Rect::new(43, 0, 3, 1));
+        let x = single.rect.x;
+        let y = single.rect.y;
+        let top: String = (x..x + single.rect.w)
+            .map(|cx| buf[(cx, y)].symbol().to_string())
+            .collect();
+        assert_eq!(top, "╭─ 4 ─ ✕ ─╮");
+        assert_eq!(buf[(x, y)].symbol(), "╭");
+        assert_eq!(buf[(x + 1, y)].symbol(), "─");
+        assert_eq!(buf[(x + 2, y)].symbol(), " ");
+        assert_eq!(buf[(x + 3, y)].symbol(), "4");
+        assert_eq!(buf[(x + 4, y)].symbol(), " ");
+        assert_eq!(buf[(x + 5, y)].symbol(), "─");
+        assert_eq!(buf[(x + 6, y)].symbol(), " ");
+        assert_eq!(buf[(x + 7, y)].symbol(), layout::TAB_CLOSE_GLYPH);
+        assert_eq!(buf[(x + 8, y)].symbol(), " ");
+        assert_eq!(buf[(x + 9, y)].symbol(), "─");
+        assert_eq!(buf[(x + 10, y)].symbol(), "╮");
+
+        // Longer titles follow the exact same pattern: title, space, one dash, close, corner.
+        let long = layout.tab_items[2].clone();
+        assert_eq!(long.rect.w, 4 + layout::TAB_OVERHEAD);
+        let long_top: String = (long.rect.x..long.rect.x + long.rect.w)
+            .map(|cx| buf[(cx, long.rect.y)].symbol().to_string())
+            .collect();
+        assert_eq!(long_top, "╭─ abcd ─ ✕ ─╮");
+        let add = layout.add_tab_button.expect("add button");
+        assert_eq!(
+            add.x,
+            layout.tab_items.last().expect("last tab").rect.right()
         );
     }
 
@@ -1352,7 +1529,7 @@ mod tests {
         let title_row = row_string(&buf, layout.rect.y, size.0);
         assert!(title_row.contains("Settings"), "title: {title_row:?}");
         let settings = layout.settings.as_ref().expect("settings layout");
-        assert_eq!(settings.rows.len(), 12);
+        assert_eq!(settings.rows.len(), 13);
         let en_values = [
             Some("English"),
             None,
@@ -1366,6 +1543,7 @@ mod tests {
             Some("Gray"),
             Some("Cyan"),
             Some("Block"),
+            Some("Rounded"),
         ];
         for (index, expected) in en_values.iter().enumerate() {
             let row = row_string(&buf, settings.rows[index].y, size.0);
@@ -1431,6 +1609,7 @@ mod tests {
             Some("Серый"),
             Some("Голубой"),
             Some("Блок"),
+            Some("Скруглённые"),
         ];
         for (index, expected) in ru_values.iter().enumerate() {
             let row = row_string(&buf, settings.rows[index].y, size.0);
@@ -1464,6 +1643,96 @@ mod tests {
             error_row.contains(i18n::t(Lang::Ru, "settings.error_prefix")),
             "error row: {error_row:?}"
         );
+    }
+
+    #[test]
+    fn settings_cursor_previews_blink_with_the_app_phase() {
+        use crate::client::cursor::BEAM_CURSOR_GLYPH;
+        use crate::client::dialogs::{
+            DialogState, SETTINGS_LABEL_WIDTH, dialog_layout, select_popup_layout,
+        };
+        use crate::client::settings::{FIELD_CURSOR_STYLE, SettingsValue};
+        use crate::config::CursorStyle;
+
+        let size = (90, 24);
+        let (view, panes) = sample_view(size);
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        app.view.config.cursor_style = CursorStyle::BeamBlink;
+        app.open_settings();
+        let dialog = app.dialog.as_ref().expect("settings dialog").clone();
+        let layout = dialog_layout(&dialog, Lang::En, size);
+        let row = layout.settings.as_ref().expect("settings").rows[FIELD_CURSOR_STYLE];
+        let preview_x = row.x + SETTINGS_LABEL_WIDTH + 3;
+        assert_eq!(app.theme.cursor, app.theme.text);
+
+        // Closed cursor-style field holding a blinking style toggles with the app blink phase.
+        app.blink_visible = true;
+        let on = render(&app, size);
+        assert_eq!(on[(preview_x, row.y)].symbol(), BEAM_CURSOR_GLYPH);
+        assert_eq!(on[(preview_x, row.y)].fg, app.theme.text);
+        app.blink_visible = false;
+        let off = render(&app, size);
+        let hidden = &off[(preview_x, row.y)];
+        assert_eq!(hidden.symbol(), " ");
+        assert_eq!(hidden.fg, app.theme.text);
+        assert_ne!(hidden.fg, app.theme.text_accent);
+        assert!(!hidden.modifier.contains(Modifier::REVERSED));
+        assert!(!hidden.modifier.contains(Modifier::UNDERLINED));
+
+        // Static selected value with the cursor dropdown open: blinking option previews follow
+        // the phase while static options stay visible.
+        if let Some(DialogState::Settings(form)) = app.dialog.as_mut() {
+            if let Some(SettingsValue::Cursor(style)) = form.fields.get_mut(FIELD_CURSOR_STYLE) {
+                *style = CursorStyle::Block;
+            }
+            form.active_field = FIELD_CURSOR_STYLE;
+            assert!(form.open_active_select());
+        }
+        app.view.config.cursor_style = CursorStyle::Block;
+        let dialog = app.dialog.as_ref().expect("settings dialog").clone();
+        let layout = dialog_layout(&dialog, Lang::En, size);
+        let DialogState::Settings(form) = &dialog else {
+            panic!("expected settings");
+        };
+        let popup = select_popup_layout(form, &layout, Lang::En, size).expect("cursor popup");
+        let cell_at = |index: usize| {
+            let option_row = popup.option_rect(index);
+            (option_row.x + 3, option_row.y)
+        };
+
+        app.blink_visible = true;
+        let on = render(&app, size);
+        for index in 0..popup.visible {
+            let (x, y) = cell_at(index);
+            assert_eq!(on[(x, y)].fg, app.theme.text, "option {index} text color");
+        }
+        let (x1, y1) = cell_at(1);
+        assert!(on[(x1, y1)].modifier.contains(Modifier::REVERSED));
+        app.blink_visible = false;
+        let off = render(&app, size);
+        for (index, style) in CursorStyle::ALL.iter().enumerate().take(popup.visible) {
+            let (x, y) = cell_at(index);
+            let cell = &off[(x, y)];
+            assert_eq!(cell.fg, app.theme.text, "option {index} text color");
+            assert_ne!(cell.fg, app.theme.text_accent);
+            if style.blinks() {
+                assert_eq!(cell.symbol(), " ", "blinking option {index} hidden");
+                assert!(!cell.modifier.contains(Modifier::REVERSED));
+                assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+            } else {
+                match style.shape() {
+                    crate::config::CursorShape::Block => {
+                        assert!(cell.modifier.contains(Modifier::REVERSED));
+                    }
+                    crate::config::CursorShape::Underline => {
+                        assert!(cell.modifier.contains(Modifier::UNDERLINED));
+                    }
+                    crate::config::CursorShape::Beam => {
+                        assert_eq!(cell.symbol(), BEAM_CURSOR_GLYPH);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1626,7 +1895,7 @@ mod tests {
             .iter()
             .find(|pane| pane.floating)
             .expect("floating");
-        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
         let buf = render(&app, size);
         assert_eq!(
             buf[(floating.outer.x, floating.outer.y)].fg,
@@ -1648,6 +1917,19 @@ mod tests {
             buf[(focused_outer.x, focused_outer.y)].fg,
             app.theme.border_focused
         );
+
+        // Hovering the inactive floating pane header/edge lightens its own base border color,
+        // never the accent or the focused-border hover.
+        let header_at = (floating.outer.x + 1, floating.outer.y);
+        app.pointer = Some(header_at);
+        let buf = render(&app, size);
+        assert_eq!(buf[header_at].fg, app.theme.border_hover);
+        assert_ne!(buf[header_at].fg, app.theme.border_focused_hover);
+        assert_ne!(buf[header_at].fg, app.theme.accent);
+        let edge_at = (floating.outer.x, floating.outer.y + 3);
+        app.pointer = Some(edge_at);
+        let buf = render(&app, size);
+        assert_eq!(buf[edge_at].fg, app.theme.border_hover);
     }
     #[test]
     fn hint_bar_is_contextual_styled_and_localized() {
@@ -1795,12 +2077,14 @@ mod tests {
         let buf = render(&app, size);
         assert_eq!(buf[border_at].fg, app.theme.border_hover);
 
-        // Hover a split divider: the full drag line is highlighted.
+        // Hover a split divider adjacent to the focused pane: the full drag line uses the
+        // focused border hover (lighter accent), not the inactive border hover.
         let divider = layout.dividers.first().expect("divider").clone();
         let divider_at = (divider.band.x, divider.band.y + 2);
         app.pointer = Some(divider_at);
         let buf = render(&app, size);
-        assert_eq!(buf[divider_at].fg, app.theme.border_drag_hover);
+        assert_eq!(buf[divider_at].fg, app.theme.border_focused_hover);
+        assert_ne!(buf[divider_at].fg, app.theme.border_drag_hover);
 
         // Hover the sidebar resize edge.
         let resize_at = (layout.sidebar.right() - 1, 5);
@@ -1837,30 +2121,47 @@ mod tests {
         let span = layout::tiled_title_span(focused.outer, label).expect("title span");
         let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
 
-        // Hovering the title text recolors only the title span with the drag highlight.
+        // Hovering the focused pane's title text lightens the accent border.
         app.pointer = Some((span.x, span.y));
         let buf = render(&app, size);
         for x in span.x..span.right() {
             assert_eq!(
                 buf[(x, span.y)].fg,
-                app.theme.border_drag_hover,
+                app.theme.border_focused_hover,
                 "title glyph at {x}"
             );
         }
         assert_eq!(
             buf[(focused.outer.x, focused.outer.y)].fg,
+            app.theme.border_focused_hover
+        );
+        assert_ne!(
+            buf[(focused.outer.x, focused.outer.y)].fg,
             app.theme.border_focused
         );
 
-        // Hovering a non-title border cell uses the subtle border hover and leaves the title
-        // text without the drag highlight.
+        // Hovering a non-title border cell of the focused pane also uses the lighter accent.
         app.pointer = Some((focused.outer.x + 1, focused.outer.y));
         let buf = render(&app, size);
         assert_eq!(
             buf[(focused.outer.x + 1, focused.outer.y)].fg,
-            app.theme.border_hover
+            app.theme.border_focused_hover
         );
-        assert_ne!(buf[(span.x, span.y)].fg, app.theme.border_drag_hover);
+        assert_eq!(buf[(span.x, span.y)].fg, app.theme.border_focused_hover);
+        assert_ne!(buf[(span.x, span.y)].fg, app.theme.border_hover);
+
+        // Hovering content inside the focused pane never recolors its border.
+        let content_at = (focused.content.x + 1, focused.content.y + 1);
+        app.pointer = Some(content_at);
+        let buf = render(&app, size);
+        assert_eq!(
+            buf[(focused.outer.x, focused.outer.y)].fg,
+            app.theme.border_focused
+        );
+        assert_eq!(
+            buf[(focused.outer.x + 1, focused.outer.y)].fg,
+            app.theme.border_focused
+        );
     }
 
     #[test]
@@ -1887,12 +2188,12 @@ mod tests {
         let header_at = (floating.outer.x + 1, floating.outer.y);
         app.pointer = Some(header_at);
         let buf = render(&app, size);
-        assert_eq!(buf[header_at].fg, app.theme.border_drag_hover);
+        assert_eq!(buf[header_at].fg, app.theme.border_focused_hover);
 
         let edge_at = (floating.outer.x, floating.outer.y + 3);
         app.pointer = Some(edge_at);
         let buf = render(&app, size);
-        assert_eq!(buf[edge_at].fg, app.theme.border_drag_hover);
+        assert_eq!(buf[edge_at].fg, app.theme.border_focused_hover);
     }
 
     #[test]
@@ -1947,5 +2248,559 @@ mod tests {
         let buf = render(&app, size);
         assert_eq!(buf[(row.x, row.y)].fg, app.theme.menu_selected_fg);
         assert_eq!(buf[(row.x, row.y)].bg, app.theme.menu_selected_bg);
+    }
+
+    #[test]
+    fn pane_border_hover_lightens_each_panes_own_color() {
+        let size = (90, 24);
+        let (view, panes) = sample_view(size);
+        let layout = view.layout.clone();
+        let focused_index = layout
+            .panes
+            .iter()
+            .position(|pane| pane.pane == view.focused.expect("focused"))
+            .expect("focused layout pane");
+        let focused = layout.panes[focused_index].clone();
+        let inactive = layout.panes[1 - focused_index].clone();
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+
+        // Normal state: focused accent border and configured base border for the inactive pane.
+        app.pointer = None;
+        let buf = render(&app, size);
+        assert_eq!(
+            buf[(focused.outer.x, focused.outer.y)].fg,
+            app.theme.border_focused
+        );
+        assert_eq!(
+            buf[(inactive.outer.x, inactive.outer.y)].fg,
+            app.theme.border_unfocused
+        );
+
+        // Hovering the focused pane border ring lightens the accent itself.
+        app.pointer = Some((focused.outer.x, focused.outer.y));
+        let buf = render(&app, size);
+        assert_eq!(
+            buf[(focused.outer.x, focused.outer.y)].fg,
+            app.theme.border_focused_hover
+        );
+        assert_ne!(
+            buf[(focused.outer.x, focused.outer.y)].fg,
+            app.theme.border_focused
+        );
+
+        // Hovering content inside the focused pane never recolors its border.
+        app.pointer = Some((focused.content.x + 1, focused.content.y + 1));
+        let buf = render(&app, size);
+        assert_eq!(
+            buf[(focused.outer.x, focused.outer.y)].fg,
+            app.theme.border_focused
+        );
+
+        // Hovering the inactive pane lightens its own base border, never the accent.
+        app.pointer = Some((inactive.outer.x, inactive.outer.y + 2));
+        let buf = render(&app, size);
+        assert_eq!(
+            buf[(inactive.outer.x, inactive.outer.y + 2)].fg,
+            app.theme.border_hover
+        );
+        assert_ne!(
+            buf[(inactive.outer.x, inactive.outer.y + 2)].fg,
+            app.theme.accent
+        );
+        assert_ne!(
+            buf[(inactive.outer.x, inactive.outer.y + 2)].fg,
+            app.theme.border_focused_hover
+        );
+        assert_ne!(app.theme.border_hover, app.theme.border_focused_hover);
+
+        // Changing the accent leaves the inactive base/hover tokens untouched.
+        let (mut view, panes) = sample_view(size);
+        view.config.accent_color = "#ff0000".to_string();
+        let changed_layout = view.layout.clone();
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let inactive = changed_layout.panes[1 - focused_index].clone();
+        app.pointer = Some((inactive.outer.x, inactive.outer.y + 2));
+        let buf = render(&app, size);
+        assert_eq!(
+            buf[(inactive.outer.x, inactive.outer.y + 2)].fg,
+            app.theme.border_hover
+        );
+        assert_eq!(
+            app.theme.border_hover,
+            crate::theme::DEFAULT_THEME.border_hover
+        );
+        assert_eq!(
+            app.theme.border_unfocused,
+            crate::theme::DEFAULT_THEME.border_unfocused
+        );
+        assert_ne!(app.theme.accent, crate::theme::DEFAULT_THEME.accent);
+
+        // Changing the border base changes both the inactive border and its hover step while
+        // leaving the focused border/hover token untouched.
+        let (mut view, panes) = sample_view(size);
+        view.config.border_color = "blue".to_string();
+        let changed_layout = view.layout.clone();
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let focused = changed_layout.panes[focused_index].clone();
+        let inactive = changed_layout.panes[1 - focused_index].clone();
+        app.pointer = Some((focused.outer.x + 1, focused.outer.y));
+        let buf = render(&app, size);
+        assert_eq!(
+            buf[(focused.outer.x + 1, focused.outer.y)].fg,
+            app.theme.border_focused_hover
+        );
+        assert_eq!(
+            app.theme.border_focused_hover,
+            crate::theme::DEFAULT_THEME.border_focused_hover
+        );
+        app.pointer = Some((inactive.outer.x, inactive.outer.y + 2));
+        let buf = render(&app, size);
+        assert_eq!(
+            buf[(inactive.outer.x, inactive.outer.y + 2)].fg,
+            app.theme.border_hover
+        );
+        assert_ne!(
+            app.theme.border_hover,
+            crate::theme::DEFAULT_THEME.border_hover
+        );
+    }
+
+    #[test]
+    fn divider_hover_uses_border_hover_when_it_does_not_border_the_focused_pane() {
+        let size = (90, 24);
+        let (mut view, _) = sample_view(size);
+        let mut state = view.state.clone();
+        let new_pane = ops::alloc_id(&mut state);
+        // Split the left tiled pane again so a divider exists away from the focused right pane.
+        let left_pane = view.layout.panes[0].pane;
+        let tab = &mut state.workspaces[0].tabs[0];
+        assert!(ops::split_leaf(
+            &mut tab.root,
+            left_pane,
+            crate::model::Axis::Horizontal,
+            new_pane,
+            500
+        ));
+        tab.panes.insert(
+            new_pane,
+            crate::model::Pane {
+                id: new_pane,
+                cwd: PathBuf::from("/work/proj"),
+                argv: Vec::new(),
+                title: None,
+            },
+        );
+        view.state = state;
+        view.layout = compute_layout(&view.state, &view.config, size.0, size.1);
+        let layout = view.layout.clone();
+        let focused = layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == view.focused.expect("focused"))
+            .expect("focused pane")
+            .clone();
+        let inactive_divider = layout
+            .dividers
+            .iter()
+            .find(|divider| !divider.band.intersects(&focused.outer))
+            .expect("divider away from focused pane")
+            .clone();
+        let mut app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        let at = (inactive_divider.band.x, inactive_divider.band.y + 2);
+        app.pointer = Some(at);
+        let buf = render(&app, size);
+        assert_eq!(buf[at].fg, app.theme.border_hover);
+        assert_ne!(buf[at].fg, app.theme.border_focused_hover);
+        assert_ne!(buf[at].fg, app.theme.accent);
+
+        // The shared divider bordering the focused pane uses the focused accent hover.
+        let focused_divider = layout
+            .dividers
+            .iter()
+            .find(|divider| divider.band.intersects(&focused.outer))
+            .expect("focused divider")
+            .clone();
+        let at = (focused_divider.band.x, focused_divider.band.y + 2);
+        app.pointer = Some(at);
+        let buf = render(&app, size);
+        assert_eq!(buf[at].fg, app.theme.border_focused_hover);
+    }
+
+    #[test]
+    fn tab_top_border_always_has_space_dash_and_close_after_title() {
+        let size = (150, 24);
+        let (mut state, _) = PersistedState::single_pane(
+            "ws",
+            std::path::Path::new("/tmp/ws"),
+            std::path::Path::new("/tmp/ws"),
+        );
+        let titles: [Option<&str>; 3] = [
+            Some("ru"),
+            Some("Вкладка"),
+            Some("a very long tab title that is clipped"),
+        ];
+        for title in titles {
+            let pane = ops::alloc_id(&mut state);
+            let tab_id = ops::alloc_id(&mut state);
+            let ws = state.active_workspace_mut().expect("ws");
+            ops::new_tab(ws, tab_id, title.map(str::to_string), pane);
+        }
+        let config = Config::default();
+        let layout = compute_layout(&state, &config, size.0, size.1);
+        let view = SessionView {
+            config: config.clone(),
+            config_warning: None,
+            state,
+            runtime: Vec::new(),
+            focused: None,
+            layout: layout.clone(),
+        };
+        let app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+
+        let full_titles = [
+            "Tab",
+            "ru",
+            "Вкладка",
+            "a very long tab title that is clipped",
+        ];
+        assert_eq!(layout.tab_items.len(), full_titles.len());
+        for (index, item) in layout.tab_items.iter().enumerate() {
+            let rect = item.rect;
+            let title_cell = &buf[(rect.x, rect.y)];
+            assert_eq!(title_cell.symbol(), "╭");
+            assert_eq!(buf[(rect.x + rect.w - 1, rect.y)].symbol(), "╮");
+            assert_eq!(buf[(rect.x, rect.y + 1)].symbol(), "╰");
+            let close_glyph_x = item.close.x + 1;
+            assert_eq!(
+                buf[(close_glyph_x, rect.y)].symbol(),
+                layout::TAB_CLOSE_GLYPH
+            );
+            // Space immediately before and after the close glyph, and a border dash before
+            // that space (mandatory ` ` + `─` between title and close).
+            assert_eq!(buf[(close_glyph_x - 1, rect.y)].symbol(), " ");
+            assert_eq!(buf[(close_glyph_x - 2, rect.y)].symbol(), "─");
+            assert_eq!(buf[(close_glyph_x + 1, rect.y)].symbol(), " ");
+            assert_eq!(buf[(close_glyph_x + 2, rect.y)].symbol(), "─");
+            // The title starts at x+3 and is clipped to its slot; the very next cell is always
+            // a space followed by a border dash, even for a max-length clipped title.
+            let title_slot = rect.w - layout::TAB_OVERHEAD;
+            assert!(title_slot >= layout::TAB_MIN_TITLE_COLS);
+            let clipped = layout::truncate_to_width(full_titles[index], usize::from(title_slot));
+            let title_text: String = (rect.x + 3
+                ..rect.x + 3 + layout::display_width(&clipped) as u16)
+                .map(|x| buf[(x, rect.y)].symbol().to_string())
+                .collect();
+            assert_eq!(title_text, clipped, "rendered tab title {index}");
+            assert!(!clipped.is_empty());
+            let title_end = rect.x + 3 + layout::display_width(&clipped) as u16;
+            assert!(title_end + 2 < close_glyph_x);
+            assert_eq!(
+                buf[(title_end, rect.y)].symbol(),
+                " ",
+                "cell after title must be a space: {title_text:?}"
+            );
+            assert_eq!(
+                buf[(title_end + 1, rect.y)].symbol(),
+                "─",
+                "a border dash must follow the space after the title: {title_text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn add_tab_button_is_neutral_until_hovered() {
+        let size = (90, 24);
+        let (view, panes) = sample_view(size);
+        let layout = view.layout.clone();
+        let add = layout.add_tab_button.expect("add button");
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+        let normal = &buf[(add.x + 1, add.y)];
+        assert_eq!(normal.symbol(), "+");
+        assert_eq!(normal.fg, app.theme.tab_add_fg);
+        assert_eq!(normal.fg, app.theme.tab_close_fg);
+        assert_ne!(normal.fg, app.theme.accent);
+
+        app.pointer = Some((add.x + 1, add.y));
+        let buf = render(&app, size);
+        assert_eq!(buf[(add.x + 1, add.y)].fg, app.theme.tab_add_hover_fg);
+        assert_eq!(buf[(add.x + 1, add.y)].fg, app.theme.accent);
+    }
+
+    #[test]
+    fn square_border_style_switches_all_frame_corners() {
+        let size = (90, 24);
+        let (mut view, panes) = floating_sample(size);
+        view.config.border_style = crate::config::BorderStyle::Square;
+        view.layout = compute_layout(&view.state, &view.config, size.0, size.1);
+        let layout = view.layout.clone();
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+
+        // Tiled pane frame and floating pane frame use square corners.
+        for pane in &layout.panes {
+            assert_eq!(buf[(pane.outer.x, pane.outer.y)].symbol(), "┌");
+            assert_eq!(
+                buf[(pane.outer.x + pane.outer.w - 1, pane.outer.y)].symbol(),
+                "┐"
+            );
+            assert_eq!(
+                buf[(pane.outer.x, pane.outer.y + pane.outer.h - 1)].symbol(),
+                "└"
+            );
+            assert_eq!(
+                buf[(
+                    pane.outer.x + pane.outer.w - 1,
+                    pane.outer.y + pane.outer.h - 1
+                )]
+                    .symbol(),
+                "┘"
+            );
+        }
+        // Tab widget corners are square too.
+        let tab = layout.tab_items[0].rect;
+        assert_eq!(buf[(tab.x, tab.y)].symbol(), "┌");
+        assert_eq!(buf[(tab.x + tab.w - 1, tab.y)].symbol(), "┐");
+        assert_eq!(buf[(tab.x, tab.y + 1)].symbol(), "└");
+        assert_eq!(buf[(tab.x + tab.w - 1, tab.y + 1)].symbol(), "┘");
+
+        // Settings dialog and its select dropdown popup use square corners.
+        app.open_settings();
+        if let Some(crate::client::dialogs::DialogState::Settings(form)) = app.dialog.as_mut() {
+            assert!(form.open_active_select());
+        }
+        let dialog = app.dialog.as_ref().expect("settings dialog").clone();
+        let dialog_layout = crate::client::dialogs::dialog_layout(&dialog, Lang::En, size);
+        let buf = render(&app, size);
+        let r = dialog_layout.rect;
+        assert_eq!(buf[(r.x, r.y)].symbol(), "┌");
+        assert_eq!(buf[(r.x + r.width - 1, r.y)].symbol(), "┐");
+        assert_eq!(buf[(r.x, r.y + r.height - 1)].symbol(), "└");
+        assert_eq!(buf[(r.x + r.width - 1, r.y + r.height - 1)].symbol(), "┘");
+        if let crate::client::dialogs::DialogState::Settings(form) = &dialog
+            && let Some(popup) =
+                crate::client::dialogs::select_popup_layout(form, &dialog_layout, Lang::En, size)
+        {
+            assert_eq!(buf[(popup.rect.x, popup.rect.y)].symbol(), "┌");
+            assert_eq!(
+                buf[(popup.rect.x + popup.rect.width - 1, popup.rect.y)].symbol(),
+                "┐"
+            );
+        }
+    }
+
+    #[test]
+    fn square_border_style_renders_menu_dialog_and_toast_with_square_corners() {
+        let size = (90, 24);
+        let (mut view, panes) = sample_view(size);
+        view.config.border_style = crate::config::BorderStyle::Square;
+        view.layout = compute_layout(&view.state, &view.config, size.0, size.1);
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        app.open_menu(
+            MenuKind::PaneBorder { pane: 3 },
+            crate::model::Pos { x: 10, y: 5 },
+        );
+        app.toasts.push(ToastEntry {
+            toast: Toast {
+                level: ToastLevel::Info,
+                message: "ok".to_string(),
+            },
+            expires_at: Instant::now() + Duration::from_secs(60),
+        });
+        let buf = render(&app, size);
+        let menu = app.menu.as_ref().expect("menu");
+        let menu_rect = menu.rect;
+        assert_eq!(buf[(menu_rect.x, menu_rect.y)].symbol(), "┌");
+        assert_eq!(
+            buf[(menu_rect.x + menu_rect.width - 1, menu_rect.y)].symbol(),
+            "┐"
+        );
+        assert_eq!(
+            buf[(menu_rect.x, menu_rect.y + menu_rect.height - 1)].symbol(),
+            "└"
+        );
+        let toast_area = Rect::new(0, 0, size.0, size.1);
+        let hits = crate::client::overlays::toast_layout(toast_area, &app.toasts);
+        let toast = hits[0].rect;
+        assert_eq!(buf[(toast.x, toast.y)].symbol(), "┌");
+        assert_eq!(buf[(toast.x + toast.width - 1, toast.y)].symbol(), "┐");
+        assert_eq!(buf[(toast.x, toast.y + toast.height - 1)].symbol(), "└");
+
+        app.toasts.clear();
+        app.menu = None;
+        app.open_dialog(crate::client::menu::DialogKind::NewWorkspace);
+        let dialog = app.dialog.as_ref().expect("dialog").clone();
+        let layout = crate::client::dialogs::dialog_layout(&dialog, Lang::En, size);
+        let buf = render(&app, size);
+        let r = layout.rect;
+        assert_eq!(buf[(r.x, r.y)].symbol(), "┌");
+        assert_eq!(buf[(r.x + r.width - 1, r.y)].symbol(), "┐");
+        assert_eq!(buf[(r.x, r.y + r.height - 1)].symbol(), "└");
+        assert_eq!(buf[(r.x + r.width - 1, r.y + r.height - 1)].symbol(), "┘");
+    }
+
+    fn color_sum(color: Color) -> u32 {
+        match color {
+            Color::Rgb(r, g, b) => u32::from(r) + u32::from(g) + u32::from(b),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn modal_backdrop_dims_background_and_keeps_dialog_popup_hint_and_toast_bright() {
+        let size = (90, 24);
+        let (view, panes) = sample_view(size);
+        let layout = view.layout.clone();
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let plain = render(&app, size);
+
+        // Background cells: sidebar active workspace (row 0, outside every dialog) and the
+        // focused right pane's top-right border (outside the settings dialog on the right).
+        let sidebar_at = (
+            layout.sidebar_items[0].rect.x + 1,
+            layout.sidebar_items[0].rect.y,
+        );
+        let right_pane = &layout.panes[1];
+        let pane_border_at = (
+            right_pane.outer.x + right_pane.outer.w - 1,
+            right_pane.outer.y + 3,
+        );
+        let blank_at = (layout.sidebar.x + 1, layout.sidebar.y + 6);
+        let plain_sidebar_fg = plain[sidebar_at].fg;
+        let plain_border_fg = plain[pane_border_at].fg;
+        assert_eq!(plain_sidebar_fg, app.theme.sidebar_active_fg);
+        assert_eq!(plain_border_fg, app.theme.border_focused);
+        assert_eq!(plain[sidebar_at].bg, Color::Reset);
+        assert_eq!(plain[blank_at].bg, Color::Reset);
+        assert_eq!(plain[blank_at].symbol(), " ");
+
+        // Settings dialog plus a toast: dialog, hint line and dropdown stay full brightness,
+        // toasts stay undimmed, background cells are scaled and marked DIM.
+        app.open_settings();
+        app.toasts.push(ToastEntry {
+            toast: Toast {
+                level: ToastLevel::Info,
+                message: "ok".to_string(),
+            },
+            expires_at: Instant::now() + Duration::from_secs(60),
+        });
+        let dialog = app.dialog.as_ref().expect("settings dialog").clone();
+        let dialog_layout = crate::client::dialogs::dialog_layout(&dialog, Lang::En, size);
+        let buf = render(&app, size);
+
+        let sidebar_cell = &buf[sidebar_at];
+        assert_eq!(sidebar_cell.bg, Color::Reset);
+        assert!(sidebar_cell.modifier.contains(Modifier::DIM));
+        assert_eq!(sidebar_cell.fg, dim_color(plain_sidebar_fg));
+        assert!(color_sum(sidebar_cell.fg) < color_sum(plain_sidebar_fg));
+        let border_cell = &buf[pane_border_at];
+        assert_eq!(border_cell.bg, Color::Reset);
+        assert!(border_cell.modifier.contains(Modifier::DIM));
+        assert_eq!(border_cell.fg, dim_color(plain_border_fg));
+        assert!(color_sum(border_cell.fg) < color_sum(plain_border_fg));
+        // Blank cells keep a transparent background and still get the DIM fallback.
+        assert_eq!(buf[blank_at].bg, Color::Reset);
+        assert!(buf[blank_at].modifier.contains(Modifier::DIM));
+
+        // Dialog border, title, padding row, buttons and hint line use full theme colors.
+        let rect = dialog_layout.rect;
+        let border = &buf[(rect.x, rect.y)];
+        assert_eq!(border.symbol(), "╭");
+        assert_eq!(border.fg, app.theme.dialog_border);
+        assert_eq!(border.bg, Color::Reset);
+        assert!(!border.modifier.contains(Modifier::DIM));
+        let title = &buf[(rect.x + 3, rect.y)];
+        assert_eq!(title.fg, app.theme.dialog_title);
+        assert!(!title.modifier.contains(Modifier::DIM));
+        let top_pad_y = rect.y + 1;
+        let pad_cell = &buf[(rect.x + 1, top_pad_y)];
+        assert_eq!(pad_cell.symbol(), " ");
+        assert_eq!(pad_cell.fg, app.theme.dialog_fg);
+        assert!(!pad_cell.modifier.contains(Modifier::DIM));
+        let save = &buf[(dialog_layout.save.x, dialog_layout.save.y)];
+        assert_eq!(save.symbol(), "S");
+        assert_eq!(save.fg, app.theme.dialog_button_primary_fg);
+        assert!(!save.modifier.contains(Modifier::DIM));
+        let hint_cell = &buf[(dialog_layout.hint.x, dialog_layout.hint.y)];
+        assert_eq!(hint_cell.fg, app.theme.hint_bar_key_fg);
+        assert_eq!(hint_cell.fg, app.theme.text);
+        assert!(!hint_cell.modifier.contains(Modifier::DIM));
+
+        // Toast right border stays full accent, undimmed above the dialog backdrop.
+        let toast_corner = (size.0 - 1, 0);
+        assert_eq!(buf[toast_corner].fg, app.theme.accent);
+        assert_eq!(buf[toast_corner].bg, Color::Reset);
+        assert!(!buf[toast_corner].modifier.contains(Modifier::DIM));
+
+        // Open dropdown popup paints full colors over the dimmed backdrop.
+        if let Some(crate::client::dialogs::DialogState::Settings(form)) = app.dialog.as_mut() {
+            assert!(form.open_active_select());
+        }
+        let dialog = app.dialog.as_ref().expect("settings dialog").clone();
+        let dialog_layout = crate::client::dialogs::dialog_layout(&dialog, Lang::En, size);
+        let crate::client::dialogs::DialogState::Settings(form) = &dialog else {
+            panic!("expected settings");
+        };
+        let popup =
+            crate::client::dialogs::select_popup_layout(form, &dialog_layout, Lang::En, size)
+                .expect("language popup");
+        let buf = render(&app, size);
+        let popup_border = &buf[(popup.rect.x, popup.rect.y)];
+        assert_eq!(popup_border.symbol(), "╭");
+        assert_eq!(popup_border.fg, app.theme.select_border);
+        assert_eq!(popup_border.bg, Color::Reset);
+        assert!(!popup_border.modifier.contains(Modifier::DIM));
+        let option_row = popup.option_rect(0);
+        let option_label = &buf[(option_row.x + 3, option_row.y)];
+        assert_eq!(option_label.symbol(), "E");
+        assert_eq!(option_label.fg, app.theme.select_hover_fg);
+        assert!(!option_label.modifier.contains(Modifier::DIM));
+        assert!(buf[sidebar_at].modifier.contains(Modifier::DIM));
+
+        // New workspace and rename dialogs dim the backdrop the same way.
+        app.toasts.clear();
+        app.dialog = None;
+        app.open_dialog(crate::client::menu::DialogKind::NewWorkspace);
+        let dialog = app.dialog.as_ref().expect("new workspace").clone();
+        let dialog_layout = crate::client::dialogs::dialog_layout(&dialog, Lang::En, size);
+        let buf = render(&app, size);
+        assert!(buf[sidebar_at].modifier.contains(Modifier::DIM));
+        assert_eq!(buf[sidebar_at].fg, dim_color(plain_sidebar_fg));
+        assert!(
+            !buf[(dialog_layout.rect.x, dialog_layout.rect.y)]
+                .modifier
+                .contains(Modifier::DIM)
+        );
+        assert_eq!(
+            buf[(dialog_layout.rect.x, dialog_layout.rect.y)].fg,
+            app.theme.dialog_border
+        );
+        assert_eq!(
+            buf[(dialog_layout.hint.x, dialog_layout.hint.y)].fg,
+            app.theme.hint_bar_key_fg
+        );
+        assert!(
+            !buf[(dialog_layout.hint.x, dialog_layout.hint.y)]
+                .modifier
+                .contains(Modifier::DIM)
+        );
+
+        app.dialog = None;
+        let pane_id = layout.panes[0].pane;
+        app.open_dialog(crate::client::menu::DialogKind::RenamePane(pane_id));
+        let dialog = app.dialog.as_ref().expect("rename pane").clone();
+        let dialog_layout = crate::client::dialogs::dialog_layout(&dialog, Lang::En, size);
+        let buf = render(&app, size);
+        assert!(buf[sidebar_at].modifier.contains(Modifier::DIM));
+        assert_eq!(buf[sidebar_at].fg, dim_color(plain_sidebar_fg));
+        assert!(
+            !buf[(dialog_layout.rect.x, dialog_layout.rect.y)]
+                .modifier
+                .contains(Modifier::DIM)
+        );
+        let field = dialog_layout.field_title.expect("rename field");
+        assert_eq!(buf[(field.x + 1, field.y)].bg, Color::Reset);
+        assert!(!buf[(field.x + 1, field.y)].modifier.contains(Modifier::DIM));
     }
 }

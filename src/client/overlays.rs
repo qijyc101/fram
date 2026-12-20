@@ -6,13 +6,15 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use unicode_width::UnicodeWidthChar;
 
-use crate::config::Lang;
+use crate::config::{BorderStyle, CursorStyle, Lang};
 use crate::i18n;
 use crate::layout::{display_width, truncate_to_width};
 use crate::protocol::ToastLevel;
 use crate::theme::Theme;
 
 use super::app::{MAX_TOASTS, ToastEntry};
+use super::borders::glyphs;
+use super::cursor::{CursorRender, paint_cursor, paint_cursor_preview};
 use super::dialogs::{
     DialogLayout, DialogState, SETTINGS_LABEL_WIDTH, SelectPopupLayout, TextInput, dialog_layout,
     select_popup_layout,
@@ -90,42 +92,43 @@ pub fn draw_text(buf: &mut Buffer, x: u16, y: u16, text: &str, max_width: usize,
     buf.set_stringn(x, y, text, available, style);
 }
 
-/// Draws a single-line rounded box border inside `rect` (`╭─╮ │ ╰─╯`).
-pub fn draw_box(buf: &mut Buffer, rect: Rect, style: Style) {
+/// Draws a single-line box border inside `rect` using the corner/edge glyphs of `border_style`
+/// (`╭─╮ │ ╰─╯` for rounded, `┌─┐ │ └─┘` for square).
+pub fn draw_box(buf: &mut Buffer, rect: Rect, style: Style, border_style: BorderStyle) {
     if rect.width == 0 || rect.height == 0 {
         return;
     }
-    let (tl, tr, bl, br, h, v) = ("╭", "╮", "╰", "╯", "─", "│");
+    let g = glyphs(border_style);
     let right = rect.x.saturating_add(rect.width - 1);
     let bottom = rect.y.saturating_add(rect.height - 1);
 
     if rect.height == 1 {
         for x in rect.x..=right {
-            put_cell(buf, x, rect.y, h, style);
+            put_cell(buf, x, rect.y, g.horizontal, style);
         }
         return;
     }
     if rect.width == 1 {
         for y in rect.y..=bottom {
-            put_cell(buf, rect.x, y, v, style);
+            put_cell(buf, rect.x, y, g.vertical, style);
         }
         return;
     }
 
     for x in rect.x..=right {
         let (top, bottom_sym) = if x == rect.x {
-            (tl, bl)
+            (g.top_left, g.bottom_left)
         } else if x == right {
-            (tr, br)
+            (g.top_right, g.bottom_right)
         } else {
-            (h, h)
+            (g.horizontal, g.horizontal)
         };
         put_cell(buf, x, rect.y, top, style);
         put_cell(buf, x, bottom, bottom_sym, style);
     }
     for y in rect.y.saturating_add(1)..bottom {
-        put_cell(buf, rect.x, y, v, style);
-        put_cell(buf, right, y, v, style);
+        put_cell(buf, rect.x, y, g.vertical, style);
+        put_cell(buf, right, y, g.vertical, style);
     }
 }
 
@@ -262,7 +265,7 @@ pub fn draw_toasts(buf: &mut Buffer, area: Rect, toasts: &[ToastEntry], theme: &
         let base = Style::default().fg(theme.text).bg(theme.background);
         let border = Style::default().fg(theme.border).bg(theme.background);
         fill_rect(buf, rect, base);
-        draw_box(buf, rect, border);
+        draw_box(buf, rect, border, theme.border_style);
         if rect.width == 0 || rect.height == 0 {
             continue;
         }
@@ -306,28 +309,40 @@ pub fn draw_menu(buf: &mut Buffer, menu: &MenuState, theme: &Theme) {
     let border = Style::default().fg(theme.menu_border).bg(theme.background);
     let rect = menu.rect;
     fill_rect(buf, rect, base);
-    draw_box(buf, rect, border);
+    draw_box(buf, rect, border, theme.border_style);
     if rect.width == 0 || rect.height == 0 {
         return;
     }
 
-    // Title embedded in the top border: `╭─ Title ────╮`.
-    let title_width = usize::from(rect.width.saturating_sub(2));
-    if title_width > 0 && !menu.title.is_empty() {
-        let title = format!("─ {} ", menu.title);
-        let clipped = truncate_to_width(&title, title_width);
-        let title_style = Style::default()
-            .fg(theme.menu_title)
-            .bg(theme.background)
-            .add_modifier(Modifier::BOLD);
-        draw_text(
-            buf,
-            rect.x.saturating_add(1),
-            rect.y,
-            &clipped,
-            title_width,
-            title_style,
-        );
+    // Title embedded in the top border: `╭─ Title ────╮` (corners follow border_style). The
+    // leading dash at rect.x + 1 stays border-styled; only the title text uses the accent token.
+    let title_room = usize::from(rect.width.saturating_sub(3));
+    if title_room > 0 && !menu.title.is_empty() {
+        let title_x = rect.x.saturating_add(2);
+        put_cell(buf, title_x, rect.y, " ", border);
+        let title_width = title_room.saturating_sub(1);
+        if title_width > 0 {
+            let title_style = Style::default()
+                .fg(theme.menu_title)
+                .bg(theme.background)
+                .add_modifier(Modifier::BOLD);
+            let clipped = truncate_to_width(&menu.title, title_width);
+            let drawn = display_width(&clipped);
+            draw_text(
+                buf,
+                title_x.saturating_add(1),
+                rect.y,
+                &clipped,
+                title_width,
+                title_style,
+            );
+            if let Ok(drawn) = u16::try_from(drawn) {
+                let trail_x = title_x.saturating_add(1).saturating_add(drawn);
+                if trail_x < rect.right().saturating_sub(1) {
+                    put_cell(buf, trail_x, rect.y, " ", border);
+                }
+            }
+        }
     }
 
     let highlighted = menu.highlighted_entry();
@@ -349,6 +364,7 @@ pub fn draw_menu(buf: &mut Buffer, menu: &MenuState, theme: &Theme) {
                 put_cell(buf, right_border_x, row.y, "┤", separator_style);
             }
             MenuEntry::Item(item) => {
+                let hint_base = Style::default().fg(theme.menu_hint).bg(theme.background);
                 let (style, hint_style) = if !item.enabled {
                     let disabled = Style::default()
                         .fg(theme.menu_disabled)
@@ -359,10 +375,9 @@ pub fn draw_menu(buf: &mut Buffer, menu: &MenuState, theme: &Theme) {
                         .fg(theme.menu_selected_fg)
                         .bg(theme.menu_selected_bg)
                         .add_modifier(Modifier::BOLD);
-                    (selected, selected)
+                    (selected, hint_base.add_modifier(Modifier::BOLD))
                 } else {
-                    let hint = Style::default().fg(theme.menu_hint).bg(theme.background);
-                    (base, hint)
+                    (base, hint_base)
                 };
                 fill_rect(buf, row, style);
 
@@ -409,6 +424,7 @@ pub fn draw_menu(buf: &mut Buffer, menu: &MenuState, theme: &Theme) {
 /// The hint line is rendered outside the dialog, directly below its bottom border. When a
 /// settings dropdown is open its popup is painted last so it covers the dialog border, buttons
 /// and hint line underneath.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_dialog(
     buf: &mut Buffer,
     dialog: &DialogState,
@@ -416,6 +432,7 @@ pub fn draw_dialog(
     screen: (u16, u16),
     theme: &Theme,
     pointer: Option<(u16, u16)>,
+    cursor: CursorRender,
 ) {
     let layout = dialog_layout(dialog, lang, screen);
     let rect = layout.rect;
@@ -425,7 +442,7 @@ pub fn draw_dialog(
         .bg(theme.background);
 
     fill_rect(buf, rect, base);
-    draw_box(buf, rect, border_style);
+    draw_box(buf, rect, border_style, theme.border_style);
 
     // Title on the top border.
     let title = format!(" {} ", i18n::t(lang, dialog.title_key()));
@@ -463,7 +480,15 @@ pub fn draw_dialog(
                 dim,
             );
             if let Some(field) = layout.field_path {
-                draw_input(buf, field, &ws.path, ws.active_field == 0, theme, "");
+                draw_input(
+                    buf,
+                    field,
+                    &ws.path,
+                    ws.active_field == 0,
+                    theme,
+                    "",
+                    cursor,
+                );
             }
             draw_label(
                 buf,
@@ -474,16 +499,32 @@ pub fn draw_dialog(
                 dim,
             );
             if let Some(field) = layout.field_name {
-                draw_input(buf, field, &ws.name, ws.active_field == 1, theme, "");
+                draw_input(
+                    buf,
+                    field,
+                    &ws.name,
+                    ws.active_field == 1,
+                    theme,
+                    "",
+                    cursor,
+                );
             }
         }
         DialogState::Rename(rename) => {
             if let Some(field) = layout.field_title {
-                draw_input(buf, field, &rename.input, true, theme, &rename.placeholder);
+                draw_input(
+                    buf,
+                    field,
+                    &rename.input,
+                    true,
+                    theme,
+                    &rename.placeholder,
+                    cursor,
+                );
             }
         }
         DialogState::Settings(form) => {
-            draw_settings(buf, &layout, form, lang, theme, active_label, dim);
+            draw_settings(buf, &layout, form, lang, theme, active_label, dim, cursor);
         }
     }
 
@@ -552,7 +593,7 @@ pub fn draw_dialog(
     if let DialogState::Settings(form) = dialog
         && let Some(popup) = select_popup_layout(form, &layout, lang, screen)
     {
-        draw_select_popup(buf, form, &popup, lang, theme);
+        draw_select_popup(buf, form, &popup, lang, theme, cursor.blink_on);
     }
 }
 
@@ -605,6 +646,7 @@ fn draw_settings(
     theme: &Theme,
     active_label: Style,
     dim: Style,
+    cursor: CursorRender,
 ) {
     let Some(settings) = &layout.settings else {
         return;
@@ -645,7 +687,9 @@ fn draw_settings(
         }
         let value_rect = Rect::new(value_x, row.y, value_width, 1);
         match value {
-            SettingsValue::Text(input) => draw_input(buf, value_rect, input, active, theme, ""),
+            SettingsValue::Text(input) => {
+                draw_input(buf, value_rect, input, active, theme, "", cursor)
+            }
             _ => draw_select_closed(
                 buf,
                 value_rect,
@@ -654,12 +698,19 @@ fn draw_settings(
                 active,
                 form.open_select == Some(index),
                 theme,
+                cursor.blink_on,
             ),
         }
     }
 }
 
+/// Glyph drawn as the color swatch in settings color selects and their dropdown options.
+pub const COLOR_SWATCH_GLYPH: &str = "■";
+/// Cells reserved in a dropdown option row for the swatch and the space after it.
+pub const POPUP_SWATCH_WIDTH: u16 = 2;
+
 /// Draws a closed select value (`[ Visible value ▾ ]`) in a transparent field-like box.
+#[allow(clippy::too_many_arguments)]
 fn draw_select_closed(
     buf: &mut Buffer,
     rect: Rect,
@@ -668,6 +719,7 @@ fn draw_select_closed(
     active: bool,
     open: bool,
     theme: &Theme,
+    blink_on: bool,
 ) {
     if rect.width == 0 || rect.height == 0 {
         return;
@@ -685,11 +737,6 @@ fn draw_select_closed(
     }
     let label = value.display_label(lang).unwrap_or_default();
     let indicator = if open { "▴" } else { "▾" };
-    // Reserve space for the brackets, the space before the indicator and the indicator itself.
-    let chrome = 5u16; // "[ " + " " + indicator + " ]"
-    let label_width = usize::from(inner_width.saturating_sub(chrome));
-    let clipped_label = truncate_to_width(&label, label_width);
-    let text = format!("[ {clipped_label} {indicator} ]");
     let style = if active {
         Style::default()
             .fg(theme.text_accent)
@@ -698,24 +745,75 @@ fn draw_select_closed(
     } else {
         base
     };
-    draw_text(
-        buf,
-        rect.x.saturating_add(1),
-        rect.y,
-        &truncate_to_width(&text, usize::from(inner_width)),
-        usize::from(inner_width),
-        style,
-    );
+    let content_x = rect.x.saturating_add(1);
+    let end_x = content_x.saturating_add(inner_width);
+    let mut x = content_x;
+    draw_hint_segment(buf, &mut x, end_x, rect.y, "[ ", style);
+    if value.has_color_swatches() {
+        let swatch_style = Style::default()
+            .fg(value.swatch().unwrap_or(theme.dialog_field_fg))
+            .bg(field_bg);
+        draw_hint_segment(buf, &mut x, end_x, rect.y, COLOR_SWATCH_GLYPH, swatch_style);
+        draw_hint_segment(buf, &mut x, end_x, rect.y, " ", style);
+    } else if let Some(cursor_style) = value.cursor_style() {
+        draw_cursor_preview_cell(
+            buf,
+            &mut x,
+            end_x,
+            rect.y,
+            cursor_style,
+            theme,
+            style,
+            blink_on,
+        );
+    }
+    let suffix = format!(" {indicator} ]");
+    let suffix_width = u16::try_from(display_width(&suffix)).unwrap_or(u16::MAX);
+    let label_width = usize::from(end_x.saturating_sub(x).saturating_sub(suffix_width));
+    let clipped_label = truncate_to_width(&label, label_width);
+    draw_hint_segment(buf, &mut x, end_x, rect.y, &clipped_label, style);
+    draw_hint_segment(buf, &mut x, end_x, rect.y, &suffix, style);
+}
+
+/// Draws a one-cell cursor-style preview followed by a separating space at `*x`, advancing `*x`
+/// and staying inside `end_x`. The preview sample always uses the base text color on a
+/// transparent background, never the active/selected field accent, and honors `blink_on` for
+/// blinking styles.
+#[allow(clippy::too_many_arguments)]
+fn draw_cursor_preview_cell(
+    buf: &mut Buffer,
+    x: &mut u16,
+    end_x: u16,
+    y: u16,
+    style: CursorStyle,
+    theme: &Theme,
+    base_style: Style,
+    blink_on: bool,
+) {
+    if *x >= end_x {
+        return;
+    }
+    let preview_x = *x;
+    let preview_style = Style::default().fg(theme.text).bg(theme.background);
+    put_cell(buf, preview_x, y, " ", preview_style);
+    paint_cursor_preview(buf, preview_x, y, style, theme.text, blink_on);
+    *x = x.saturating_add(1);
+    if *x < end_x {
+        put_cell(buf, *x, y, " ", base_style);
+        *x = x.saturating_add(1);
+    }
 }
 
 /// Draws the open dropdown popup: cleared transparent background, rounded border, one option per
-/// row with 1-cell padding, a `✓` marker on the current value and a distinct highlight.
+/// row with 1-cell padding, a `✓` marker on the current value, color swatches for color selects
+/// and a distinct highlight.
 fn draw_select_popup(
     buf: &mut Buffer,
     form: &SettingsForm,
     popup: &SelectPopupLayout,
     lang: Lang,
     theme: &Theme,
+    blink_on: bool,
 ) {
     let rect = popup.rect;
     if rect.width == 0 || rect.height == 0 {
@@ -724,7 +822,7 @@ fn draw_select_popup(
     let base = Style::default().fg(theme.select_fg).bg(theme.select_bg);
     let border = Style::default().fg(theme.select_border).bg(theme.select_bg);
     fill_rect(buf, rect, base);
-    draw_box(buf, rect, border);
+    draw_box(buf, rect, border, theme.border_style);
 
     let Some(field) = form.open_select else {
         return;
@@ -734,6 +832,7 @@ fn draw_select_popup(
     };
     let labels = value.option_labels(lang);
     let current = value.option_index();
+    let swatches = value.has_color_swatches();
     for visible_index in 0..popup.visible {
         let option = popup.first_visible.saturating_add(visible_index);
         let Some(label) = labels.get(option) else {
@@ -766,8 +865,27 @@ fn draw_select_popup(
             style
         };
         put_cell(buf, row.x.saturating_add(1), row.y, marker, marker_style);
-        let label_x = row.x.saturating_add(3);
-        let label_width = usize::from(row.width.saturating_sub(4));
+        let mut label_offset = 3u16;
+        if swatches {
+            let swatch_style = Style::default()
+                .fg(value.option_swatch(option).unwrap_or(theme.select_fg))
+                .bg(theme.select_bg);
+            let swatch_x = row.x.saturating_add(label_offset);
+            put_cell(buf, swatch_x, row.y, COLOR_SWATCH_GLYPH, swatch_style);
+            if let Some(cell) = buf.cell_mut((swatch_x, row.y)) {
+                // Keep the swatch at its exact true color even on a bold highlighted row.
+                cell.modifier = Modifier::empty();
+            }
+            label_offset = label_offset.saturating_add(POPUP_SWATCH_WIDTH);
+        } else if let Some(cursor_style) = value.option_cursor_style(option) {
+            let preview_x = row.x.saturating_add(label_offset);
+            let preview_style = Style::default().fg(theme.text).bg(theme.background);
+            put_cell(buf, preview_x, row.y, " ", preview_style);
+            paint_cursor_preview(buf, preview_x, row.y, cursor_style, theme.text, blink_on);
+            label_offset = label_offset.saturating_add(POPUP_SWATCH_WIDTH);
+        }
+        let label_x = row.x.saturating_add(label_offset);
+        let label_width = usize::from(row.width.saturating_sub(label_offset.saturating_add(1)));
         if label_width > 0 {
             let clipped = truncate_to_width(label, label_width);
             draw_text(buf, label_x, row.y, &clipped, label_width, style);
@@ -827,8 +945,11 @@ fn draw_button(
 
 /// Draws a single-line text input field with its cursor when focused.
 ///
-/// When the input is empty, `placeholder` is drawn inline with the dim text token; the cursor
-/// stays visible over the first placeholder cell.
+/// When the input is empty, `placeholder` is drawn inline with the dim text token; the configured
+/// cursor shape is painted over the first placeholder cell (block reverse, underline or beam)
+/// and follows the blink phase. Cursor positions are painted over the cell at the insertion point
+/// using the shared cursor helper, and at the end of the text on the next cell inside the field.
+#[allow(clippy::too_many_arguments)]
 fn draw_input(
     buf: &mut Buffer,
     rect: Rect,
@@ -836,6 +957,7 @@ fn draw_input(
     active: bool,
     theme: &Theme,
     placeholder: &str,
+    cursor_render: CursorRender,
 ) {
     if rect.width == 0 || rect.height == 0 {
         return;
@@ -909,21 +1031,10 @@ fn draw_input(
     }
 
     let end_x = pad_x.saturating_add(pad_w);
-    let cursor_style = Style::default()
-        .fg(theme.dialog_field_active_fg)
-        .bg(field_bg)
-        .add_modifier(Modifier::REVERSED);
     let mut x = pad_x;
-    for (index, (symbol, width, _)) in glyphs.iter().enumerate().skip(start) {
+    for (symbol, width, _) in glyphs.iter().skip(start) {
         if x >= end_x {
             break;
-        }
-        if active && index == cursor_cell {
-            put_cell(buf, x, rect.y, " ", cursor_style);
-            x = x.saturating_add(1);
-            if x >= end_x {
-                break;
-            }
         }
         let Ok(width) = u16::try_from(*width) else {
             continue;
@@ -936,14 +1047,17 @@ fn draw_input(
         draw_text(buf, x, rect.y, symbol, usize::from(width), base);
         x = x.saturating_add(width);
     }
-    if active && cursor_cell >= glyphs.len() && x < end_x {
-        if placeholder_shown {
-            // Keep the placeholder glyph readable and mark the cursor cell as reversed.
-            if let Some(cell) = buf.cell_mut((x, rect.y)) {
-                cell.modifier.insert(Modifier::REVERSED);
+
+    if active {
+        let cursor_offset: usize = glyphs[start..cursor_cell.min(glyphs.len())]
+            .iter()
+            .map(|(_, width, _)| *width)
+            .sum();
+        if let Ok(offset) = u16::try_from(cursor_offset) {
+            let cursor_x = pad_x.saturating_add(offset);
+            if cursor_x < end_x {
+                paint_cursor(buf, cursor_x, rect.y, cursor_render);
             }
-        } else {
-            put_cell(buf, x, rect.y, " ", cursor_style);
         }
     }
 }
@@ -951,17 +1065,33 @@ fn draw_input(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::dialogs::{NewWorkspaceDialog, RenameDialog, RenameTarget};
+    use crate::client::cursor::BEAM_CURSOR_GLYPH;
+    use crate::client::dialogs::{DIALOG_VPAD, NewWorkspaceDialog, RenameDialog, RenameTarget};
     use crate::client::menu::{MenuContext, MenuEntry, MenuKind, MenuState, build_menu, menu_size};
-    use crate::client::settings::{FIELD_CURSOR_STYLE, FIELD_TEXT_COLOR};
+    use crate::client::settings::{
+        FIELD_ACCENT_COLOR, FIELD_BORDER_COLOR, FIELD_BORDER_STYLE, FIELD_CURSOR_STYLE,
+        FIELD_LANGUAGE, FIELD_TEXT_COLOR,
+    };
     use crate::config::Config;
     use crate::protocol::Toast;
-    use crate::theme::DEFAULT_THEME;
+    use crate::theme::{DEFAULT_THEME, parse_color, rgb_color};
     use ratatui::style::Color;
     use std::time::{Duration, Instant};
 
     fn theme() -> Theme {
         DEFAULT_THEME
+    }
+
+    fn cursor_render(style: crate::config::CursorStyle, blink_on: bool) -> CursorRender {
+        CursorRender {
+            style,
+            color: theme().cursor,
+            blink_on,
+        }
+    }
+
+    fn block_cursor() -> CursorRender {
+        cursor_render(crate::config::CursorStyle::Block, true)
     }
 
     fn row_text(buf: &Buffer, y: u16, width: u16) -> String {
@@ -989,23 +1119,43 @@ mod tests {
     #[test]
     fn draw_box_handles_tiny_rects() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 6, 3));
-        draw_box(&mut buf, Rect::new(0, 0, 4, 3), Style::default());
+        draw_box(
+            &mut buf,
+            Rect::new(0, 0, 4, 3),
+            Style::default(),
+            BorderStyle::Rounded,
+        );
         assert_eq!(&row_text(&buf, 0, 4), "╭──╮");
         assert_eq!(&row_text(&buf, 1, 4), "│  │");
         assert_eq!(&row_text(&buf, 2, 4), "╰──╯");
 
         let mut buf = Buffer::empty(Rect::new(0, 0, 4, 1));
-        draw_box(&mut buf, Rect::new(0, 0, 4, 1), Style::default());
+        draw_box(
+            &mut buf,
+            Rect::new(0, 0, 4, 1),
+            Style::default(),
+            BorderStyle::Rounded,
+        );
         assert_eq!(row_text(&buf, 0, 4), "────");
 
         let mut buf = Buffer::empty(Rect::new(0, 0, 1, 3));
-        draw_box(&mut buf, Rect::new(0, 0, 1, 3), Style::default());
+        draw_box(
+            &mut buf,
+            Rect::new(0, 0, 1, 3),
+            Style::default(),
+            BorderStyle::Rounded,
+        );
         assert_eq!(row_text(&buf, 0, 1), "│");
         assert_eq!(row_text(&buf, 2, 1), "│");
 
         // Drawing outside the buffer does not panic.
         let mut buf = Buffer::empty(Rect::new(0, 0, 2, 2));
-        draw_box(&mut buf, Rect::new(10, 10, 5, 5), Style::default());
+        draw_box(
+            &mut buf,
+            Rect::new(10, 10, 5, 5),
+            Style::default(),
+            BorderStyle::Rounded,
+        );
     }
 
     #[test]
@@ -1117,6 +1267,21 @@ mod tests {
             top_row.starts_with("╭─ Pane "),
             "title not embedded in top border: {top_row:?}"
         );
+        // The leading border dash stays border-colored; only the title letters use the accent.
+        assert_eq!(buf[(rect.x + 1, rect.y)].symbol(), "─");
+        assert_eq!(buf[(rect.x + 1, rect.y)].fg, theme.menu_border);
+        assert_ne!(buf[(rect.x + 1, rect.y)].fg, theme.menu_title);
+        assert_eq!(buf[(rect.x + 3, rect.y)].symbol(), "P");
+        assert_eq!(buf[(rect.x + 3, rect.y)].fg, theme.menu_title);
+        for x in rect.x..right {
+            let cell = &buf[(x, rect.y)];
+            if cell.symbol() == "─" {
+                assert_eq!(
+                    cell.fg, theme.menu_border,
+                    "border dash at x={x} must use the border color"
+                );
+            }
+        }
         // The menu background is transparent (Reset).
         assert_eq!(buf[(rect.x, rect.y)].bg, Color::Reset);
 
@@ -1169,6 +1334,10 @@ mod tests {
             .map(|x| buf[(x, rect.y + 2)].symbol().to_string())
             .collect();
         assert_eq!(rendered, hint);
+        // Shortcut key chords use the base text color, even on a highlighted row.
+        assert_eq!(buf[(hint_x, rect.y + 2)].fg, theme.menu_hint);
+        assert_eq!(theme.menu_hint, theme.text);
+        assert_eq!(theme.hint_bar_key_fg, theme.text);
         assert_eq!(buf[(rect.x + rect.width - 2, rect.y + 2)].symbol(), " ");
         // Label starts at rect.x + 2.
         assert_eq!(buf[(rect.x + 2, rect.y + 2)].symbol(), "S");
@@ -1268,7 +1437,15 @@ mod tests {
         let layout = dialog_layout(&dialog, Lang::En, screen);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         let theme = theme();
-        draw_dialog(&mut buf, &dialog, Lang::En, screen, &theme, None);
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
 
         let r = layout.rect;
         let title_row = row_text(&buf, r.y, r.x + r.width);
@@ -1347,7 +1524,15 @@ mod tests {
         let layout = dialog_layout(&dialog, Lang::Ru, screen);
         let mut buf = Buffer::empty(Rect::new(0, 0, 60, 20));
         let theme = theme();
-        draw_dialog(&mut buf, &dialog, Lang::Ru, screen, &theme, None);
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::Ru,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
         let title = row_text(&buf, layout.rect.y, 60);
         assert!(title.contains("Переименовать панель"), "title: {title:?}");
         let field = layout.field_title.expect("field");
@@ -1377,7 +1562,15 @@ mod tests {
             let layout = dialog_layout(&dialog, lang, screen);
             let mut buf = Buffer::empty(Rect::new(0, 0, 60, 20));
             let theme = theme();
-            draw_dialog(&mut buf, &dialog, lang, screen, &theme, None);
+            draw_dialog(
+                &mut buf,
+                &dialog,
+                lang,
+                screen,
+                &theme,
+                None,
+                block_cursor(),
+            );
             let field = layout.field_title.expect("field");
             let row = row_text(&buf, field.y, 60);
             assert!(row.contains("logs"), "placeholder row ({lang:?}): {row:?}");
@@ -1413,7 +1606,15 @@ mod tests {
         let field = layout.field_title.expect("field");
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         let theme = theme();
-        draw_dialog(&mut buf, &dialog, Lang::En, screen, &theme, None);
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
         let row = row_text(&buf, field.y, 80);
         // Cursor after '0' -> the beginning of the string is visible.
         assert!(row.contains("0"), "row: {row:?}");
@@ -1434,7 +1635,15 @@ mod tests {
         let layout = dialog_layout(&dialog, Lang::En, screen);
         let field = layout.field_title.expect("field");
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
-        draw_dialog(&mut buf, &dialog, Lang::En, screen, &theme, None);
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
         let row = row_text(&buf, field.y, 80);
         assert!(row.contains("xxxx"), "long input row: {row:?}");
     }
@@ -1447,7 +1656,15 @@ mod tests {
         let settings = layout.settings.clone().expect("settings layout");
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         let theme = theme();
-        draw_dialog(&mut buf, &dialog, Lang::En, screen, &theme, None);
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
 
         // Active language field renders as a closed select box with a downward indicator.
         let row0 = settings.rows[0];
@@ -1512,7 +1729,15 @@ mod tests {
         assert_eq!(popup.rect, Rect::new(40, 4, 13, 4));
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         let theme = theme();
-        draw_dialog(&mut buf, &dialog, Lang::En, screen, &theme, None);
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
 
         // The active select box switches to the upward indicator while its list is open.
         let row0 = layout.settings.as_ref().expect("settings").rows[0];
@@ -1573,14 +1798,23 @@ mod tests {
             panic!("expected settings dialog");
         };
         let popup = select_popup_layout(form, &layout, Lang::En, screen).expect("open color popup");
-        assert_eq!(popup.rect, Rect::new(40, 0, 19, 13));
+        // Width includes the 2 extra cells reserved for each option's color swatch + space.
+        assert_eq!(popup.rect, Rect::new(40, 0, 21, 13));
         assert_eq!(popup.first_visible, 5);
         assert_eq!(popup.visible, 11);
         assert_eq!(popup.option_count, 16);
         assert_eq!(popup.highlighted, 15);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         let theme = theme();
-        draw_dialog(&mut buf, &dialog, Lang::En, screen, &theme, None);
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
 
         // The popup covers the dialog top border and scrolls to keep option 15 visible.
         assert_eq!(buf[(popup.rect.x, 0)].symbol(), "╭");
@@ -1607,11 +1841,11 @@ mod tests {
             "highlight: {highlighted_row:?}"
         );
         assert_eq!(
-            buf[(highlighted.x + 3, highlighted.y)].fg,
+            buf[(highlighted.x + 5, highlighted.y)].fg,
             theme.select_hover_fg
         );
         assert!(
-            buf[(highlighted.x + 3, highlighted.y)]
+            buf[(highlighted.x + 5, highlighted.y)]
                 .modifier
                 .contains(Modifier::BOLD)
         );
@@ -1619,6 +1853,69 @@ mod tests {
 
     #[test]
     fn settings_dropdown_paints_over_buttons_border_and_hint_row() {
+        // Border style is the last settings row, so its short popup opens below and covers the
+        // footer padding, separator, buttons and bottom border while the hint row stays visible.
+        let mut form = SettingsForm::from_config(&Config::default());
+        form.active_field = FIELD_BORDER_STYLE;
+        assert!(form.open_active_select());
+        form.move_highlight(1, form.open_select_option_count().expect("count"));
+        let dialog = DialogState::Settings(form);
+        let screen = (80, 24);
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let DialogState::Settings(form) = &dialog else {
+            panic!("expected settings dialog");
+        };
+        let popup =
+            select_popup_layout(form, &layout, Lang::En, screen).expect("open border popup");
+        assert_eq!(popup.rect, Rect::new(40, 18, 13, 4));
+        assert_eq!(
+            popup.rect.y,
+            layout.settings.as_ref().expect("settings").rows[FIELD_BORDER_STYLE].y + 1
+        );
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        let theme = theme();
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+
+        // Popup spans the dialog footer and bottoms out on the dialog's bottom border row.
+        let bottom = popup.rect.y + popup.rect.height - 1;
+        assert_eq!(bottom, layout.rect.bottom() - 1);
+        assert!(layout.save.y >= popup.rect.y && layout.save.y <= bottom);
+        assert_eq!(buf[(popup.rect.x, bottom)].symbol(), "╰");
+        assert_eq!(buf[(popup.rect.x, bottom)].fg, theme.select_border);
+        assert_eq!(buf[(popup.rect.x, bottom)].bg, theme.select_bg);
+        assert_eq!(buf[(popup.rect.x + 1, bottom)].symbol(), "─");
+        // Hint text left of the popup and the hint row below stay visible with hint styling.
+        let left_hint = &buf[(layout.hint.x, layout.hint.y)];
+        assert_eq!(left_hint.symbol(), "↑");
+        assert_eq!(left_hint.fg, theme.hint_bar_key_fg);
+        // Buttons under the popup were overwritten with the popup background.
+        let covered = &buf[(layout.save.x.max(popup.rect.x + 1), layout.save.y)];
+        assert_eq!(covered.bg, theme.select_bg);
+
+        // Current value "Rounded" is checked; highlighted "Square" is bold hover.
+        let first = popup.option_rect(0);
+        assert_eq!(buf[(first.x + 1, first.y)].symbol(), "✓");
+        let second = popup.option_rect(1);
+        let second_row = row_text(&buf, second.y, popup.rect.x + popup.rect.width);
+        assert!(second_row.contains("Square"), "row: {second_row:?}");
+        assert_eq!(buf[(second.x + 3, second.y)].fg, theme.select_hover_fg);
+        assert!(
+            buf[(second.x + 3, second.y)]
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+    }
+
+    #[test]
+    fn cursor_style_popup_flips_above_the_last_appearance_row() {
         let mut form = SettingsForm::from_config(&Config::default());
         form.active_field = FIELD_CURSOR_STYLE;
         assert!(form.open_active_select());
@@ -1631,39 +1928,898 @@ mod tests {
         };
         let popup =
             select_popup_layout(form, &layout, Lang::En, screen).expect("open cursor popup");
-        assert_eq!(popup.rect, Rect::new(40, 17, 15, 5));
+        let row = layout.settings.as_ref().expect("settings").rows[FIELD_CURSOR_STYLE];
+        // Six options would not fit below the row on 24 rows, so the popup flips above it.
+        assert_eq!(popup.rect.bottom(), row.y);
+        assert_eq!(popup.rect.x, row.x + SETTINGS_LABEL_WIDTH);
+        assert_eq!(popup.rect.width, 28);
+        assert_eq!(popup.rect.height, 8);
+        assert_eq!(popup.option_count, 6);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         let theme = theme();
-        draw_dialog(&mut buf, &dialog, Lang::En, screen, &theme, None);
-
-        // The popup covers the footer, buttons, bottom border and the hint row.
-        assert!(layout.hint.y >= popup.rect.y);
-        let bottom = popup.rect.y + popup.rect.height - 1;
-        assert!(layout.hint.y < bottom);
-        assert_eq!(buf[(popup.rect.x, bottom)].symbol(), "╰");
-        assert_eq!(buf[(popup.rect.x, bottom)].fg, theme.select_border);
-        assert_eq!(buf[(popup.rect.x, bottom)].bg, theme.select_bg);
-        assert_eq!(buf[(popup.rect.x + 1, bottom)].symbol(), "─");
-        // Hint text left of the popup remains visible with hint styling.
-        let left_hint = &buf[(layout.hint.x, layout.hint.y)];
-        assert_eq!(left_hint.symbol(), "↑");
-        assert_eq!(left_hint.fg, theme.hint_bar_key_fg);
-        // Under the popup the hint cells were overwritten by popup option text.
-        let covered = &buf[(popup.rect.x + 5, layout.hint.y)];
-        assert_eq!(covered.bg, theme.select_bg);
-        assert_ne!(covered.fg, theme.hint_bar_key_fg);
-
-        // Current value "Block" is checked; highlighted "Underline" is bold hover.
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        // Current "Block" is checked; highlighted "Block (blinking)" is bold hover with preview.
         let first = popup.option_rect(0);
         assert_eq!(buf[(first.x + 1, first.y)].symbol(), "✓");
         let second = popup.option_rect(1);
-        let second_row = row_text(&buf, second.y, popup.rect.x + popup.rect.width);
-        assert!(second_row.contains("Underline"), "row: {second_row:?}");
-        assert_eq!(buf[(second.x + 3, second.y)].fg, theme.select_hover_fg);
+        let row_text_second = row_text(&buf, second.y, popup.rect.x + popup.rect.width);
         assert!(
-            buf[(second.x + 3, second.y)]
+            row_text_second.contains("Block (blinking)"),
+            "row: {row_text_second:?}"
+        );
+        assert_eq!(buf[(second.x + 5, second.y)].fg, theme.select_hover_fg);
+        assert!(
+            buf[(second.x + 5, second.y)]
                 .modifier
                 .contains(Modifier::BOLD)
         );
+        assert!(
+            buf[(second.x + 3, second.y)]
+                .modifier
+                .contains(Modifier::REVERSED),
+            "block preview stays reversed on the highlighted row"
+        );
+        // Popup rows cover the appearance rows above while leaving the dialog title/corners.
+        assert_eq!(buf[(popup.rect.x, popup.rect.y)].symbol(), "╭");
+        assert_eq!(buf[(popup.rect.x, popup.rect.y)].fg, theme.select_border);
+    }
+
+    #[test]
+    fn dialogs_render_vertical_padding_rows_and_footer_order() {
+        let screen = (80, 24);
+        let dialogs = [
+            DialogState::Settings(SettingsForm::from_config(&Config::default())),
+            sample_new_ws(None),
+            DialogState::Rename(RenameDialog {
+                target: RenameTarget::Pane(3),
+                input: TextInput::new("editor"),
+                placeholder: "editor".to_string(),
+                error: None,
+            }),
+        ];
+        let theme = theme();
+        for dialog in dialogs {
+            let layout = dialog_layout(&dialog, Lang::En, screen);
+            let rect = layout.rect;
+            let sep = layout.separator.expect("footer separator");
+            let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+            draw_dialog(
+                &mut buf,
+                &dialog,
+                Lang::En,
+                screen,
+                &theme,
+                None,
+                block_cursor(),
+            );
+            // Body vertical padding: one blank row after the top border and one blank row after
+            // the last body content, immediately above the footer separator.
+            let body_pad_rows = [rect.y + 1, sep.y - 1];
+            assert_eq!(body_pad_rows[1], rect.bottom() - 4);
+            for y in body_pad_rows {
+                let inside: String = (rect.x + 1..rect.right() - 1)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect();
+                assert!(
+                    inside.trim().is_empty(),
+                    "body padding row {y} must be blank: {inside:?}"
+                );
+                assert_eq!(buf[(rect.x + 1, y)].bg, Color::Reset);
+                assert!(!buf[(rect.x + 1, y)].modifier.contains(Modifier::DIM));
+            }
+            // Footer is exactly separator + buttons + bottom border: the separator sits between
+            // the body bottom padding and the buttons, and the buttons sit directly above the
+            // bottom border with no blank row in between.
+            assert_eq!(sep.y, layout.save.y - 1);
+            assert_eq!(layout.save.y, rect.bottom() - 2);
+            assert_eq!(
+                layout.save.y + 1,
+                rect.bottom() - 1,
+                "buttons are directly above the bottom border"
+            );
+            assert_eq!(buf[(rect.x, sep.y)].symbol(), "├");
+            assert_eq!(buf[(rect.right() - 1, sep.y)].symbol(), "┤");
+            assert_ne!(buf[(layout.save.x, layout.save.y)].symbol(), " ");
+            assert_eq!(buf[(rect.x, rect.bottom() - 1)].symbol(), "╰");
+            assert_eq!(DIALOG_VPAD, 1);
+        }
+    }
+
+    #[test]
+    fn dialog_text_inputs_render_each_cursor_shape_and_honor_blink_phase() {
+        let screen = (80, 24);
+        let theme = theme();
+        // Rename placeholder: static cursor stays visible even with blink off.
+        for (style, shape) in [
+            (CursorStyle::Block, "block"),
+            (CursorStyle::Underline, "underline"),
+            (CursorStyle::Beam, "beam"),
+        ] {
+            let dialog = DialogState::Rename(RenameDialog {
+                target: RenameTarget::Tab(1),
+                input: TextInput::new(""),
+                placeholder: "logs".to_string(),
+                error: None,
+            });
+            let layout = dialog_layout(&dialog, Lang::En, screen);
+            let field = layout.field_title.expect("field");
+            let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+            draw_dialog(
+                &mut buf,
+                &dialog,
+                Lang::En,
+                screen,
+                &theme,
+                None,
+                cursor_render(style, false),
+            );
+            let cell = &buf[(field.x + 1, field.y)];
+            match shape {
+                "block" => {
+                    assert_eq!(cell.symbol(), "l", "placeholder glyph stays readable");
+                    assert!(cell.modifier.contains(Modifier::REVERSED));
+                }
+                "underline" => {
+                    assert_eq!(cell.symbol(), "l");
+                    assert!(cell.modifier.contains(Modifier::UNDERLINED));
+                }
+                "beam" => {
+                    assert_eq!(cell.symbol(), BEAM_CURSOR_GLYPH);
+                    assert_eq!(cell.fg, theme.cursor);
+                    assert!(!cell.modifier.contains(Modifier::REVERSED));
+                    assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // Blinking variants hide the cursor while blink is off and draw it when on.
+        for style in [
+            CursorStyle::BlockBlink,
+            CursorStyle::UnderlineBlink,
+            CursorStyle::BeamBlink,
+        ] {
+            let dialog = DialogState::Rename(RenameDialog {
+                target: RenameTarget::Tab(1),
+                input: TextInput::new(""),
+                placeholder: "logs".to_string(),
+                error: None,
+            });
+            let layout = dialog_layout(&dialog, Lang::En, screen);
+            let field = layout.field_title.expect("field");
+            let mut hidden = Buffer::empty(Rect::new(0, 0, 80, 24));
+            draw_dialog(
+                &mut hidden,
+                &dialog,
+                Lang::En,
+                screen,
+                &theme,
+                None,
+                cursor_render(style, false),
+            );
+            let cell = &hidden[(field.x + 1, field.y)];
+            assert_eq!(
+                cell.symbol(),
+                "l",
+                "hidden blinking cursor keeps placeholder"
+            );
+            assert!(!cell.modifier.contains(Modifier::REVERSED));
+            assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+
+            let mut shown = Buffer::empty(Rect::new(0, 0, 80, 24));
+            draw_dialog(
+                &mut shown,
+                &dialog,
+                Lang::En,
+                screen,
+                &theme,
+                None,
+                cursor_render(style, true),
+            );
+            let cell = &shown[(field.x + 1, field.y)];
+            match style.shape() {
+                crate::config::CursorShape::Block => {
+                    assert!(cell.modifier.contains(Modifier::REVERSED))
+                }
+                crate::config::CursorShape::Underline => {
+                    assert!(cell.modifier.contains(Modifier::UNDERLINED))
+                }
+                crate::config::CursorShape::Beam => {
+                    assert_eq!(cell.symbol(), BEAM_CURSOR_GLYPH);
+                    assert_eq!(cell.fg, theme.cursor);
+                }
+            }
+        }
+
+        // New workspace: cursor at the end of the active field, none in the inactive field.
+        let mut dialog = sample_new_ws(None);
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let path_field = layout.field_path.expect("path");
+        let name_field = layout.field_name.expect("name");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            cursor_render(CursorStyle::Beam, false),
+        );
+        let end_x = path_field.x + 1 + "/work/proj".len() as u16;
+        assert_eq!(buf[(end_x, path_field.y)].symbol(), BEAM_CURSOR_GLYPH);
+        assert_eq!(buf[(end_x, path_field.y)].fg, theme.cursor);
+        assert_eq!(buf[(name_field.x + 1, name_field.y)].symbol(), " ");
+        assert!(
+            !buf[(name_field.x + 1, name_field.y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            !buf[(name_field.x + 1, name_field.y)]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+
+        // Switching the active field moves the cursor to the other input.
+        if let DialogState::NewWorkspace(ws) = &mut dialog {
+            ws.active_field = 1;
+            ws.name.insert_str("api");
+        }
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let path_field = layout.field_path.expect("path");
+        let name_field = layout.field_name.expect("name");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            cursor_render(CursorStyle::Underline, true),
+        );
+        let name_end = name_field.x + 1 + 3;
+        assert!(
+            buf[(name_end, name_field.y)]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        assert!(
+            !buf[(path_field.x + 1 + 10, path_field.y)]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+    }
+
+    #[test]
+    fn settings_text_field_shows_cursor_only_when_active_and_select_has_none() {
+        let screen = (80, 24);
+        let theme = theme();
+        let config = Config {
+            default_shell: "/bin/sh".to_string(),
+            ..Config::default()
+        };
+        let mut form = SettingsForm::from_config(&config);
+        form.active_field = crate::client::settings::FIELD_DEFAULT_SHELL;
+        let dialog = DialogState::Settings(form);
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let rows = layout.settings.as_ref().expect("settings").rows.clone();
+        let shell_row = rows[crate::client::settings::FIELD_DEFAULT_SHELL];
+        let shell_field_x = shell_row.x + SETTINGS_LABEL_WIDTH;
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            cursor_render(CursorStyle::BeamBlink, true),
+        );
+        let end_x = shell_field_x + 1 + "/bin/sh".len() as u16;
+        assert_eq!(buf[(end_x, shell_row.y)].symbol(), BEAM_CURSOR_GLYPH);
+        assert_eq!(buf[(end_x, shell_row.y)].fg, theme.cursor);
+        // Inactive text fields (prefix, numeric fields) never draw a cursor.
+        let prefix_row = rows[crate::client::settings::FIELD_PREFIX];
+        let prefix_x = prefix_row.x + SETTINGS_LABEL_WIDTH + 1;
+        assert_eq!(buf[(prefix_x, prefix_row.y)].symbol(), "C");
+        assert!(
+            !buf[(prefix_x, prefix_row.y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            !buf[(prefix_x, prefix_row.y)]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+
+        // Blink off hides the blinking cursor but keeps the text readable.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            cursor_render(CursorStyle::BeamBlink, false),
+        );
+        assert_eq!(buf[(shell_field_x + 1, shell_row.y)].symbol(), "/");
+
+        // Active select field (language): no text field has an active cursor.
+        let mut form = SettingsForm::from_config(&Config::default());
+        form.active_field = FIELD_LANGUAGE;
+        let dialog = DialogState::Settings(form);
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let rows = layout.settings.as_ref().expect("settings").rows.clone();
+        let shell_row = rows[crate::client::settings::FIELD_DEFAULT_SHELL];
+        let shell_x = shell_row.x + SETTINGS_LABEL_WIDTH + 1;
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            cursor_render(CursorStyle::Block, true),
+        );
+        assert_eq!(buf[(shell_x, shell_row.y)].symbol(), " ");
+        assert!(
+            !buf[(shell_x, shell_row.y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn cursor_select_shows_style_preview_closed_and_for_all_dropdown_options() {
+        let screen = (80, 24);
+        let theme = theme();
+        // Closed select preview for each of the six styles, always in the uniform text color.
+        assert_eq!(theme.cursor, theme.text);
+        for style in CursorStyle::ALL {
+            let mut form = SettingsForm::from_config(&Config {
+                cursor_style: style,
+                ..Config::default()
+            });
+            form.active_field = FIELD_CURSOR_STYLE;
+            let dialog = DialogState::Settings(form);
+            let layout = dialog_layout(&dialog, Lang::En, screen);
+            let row = layout.settings.as_ref().expect("settings").rows[FIELD_CURSOR_STYLE];
+            let value_x = row.x + SETTINGS_LABEL_WIDTH;
+            let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+            draw_dialog(
+                &mut buf,
+                &dialog,
+                Lang::En,
+                screen,
+                &theme,
+                None,
+                block_cursor(),
+            );
+            let preview = &buf[(value_x + 3, row.y)];
+            match style.shape() {
+                crate::config::CursorShape::Block => {
+                    assert_eq!(preview.symbol(), " ");
+                    assert!(preview.modifier.contains(Modifier::REVERSED));
+                }
+                crate::config::CursorShape::Underline => {
+                    assert_eq!(preview.symbol(), " ");
+                    assert!(preview.modifier.contains(Modifier::UNDERLINED));
+                }
+                crate::config::CursorShape::Beam => {
+                    assert_eq!(preview.symbol(), BEAM_CURSOR_GLYPH);
+                    assert_eq!(preview.fg, theme.text);
+                }
+            }
+            assert_eq!(
+                preview.fg, theme.text,
+                "closed preview for {style:?} uses the text color"
+            );
+            assert_ne!(preview.fg, theme.text_accent);
+            assert!(!preview.modifier.contains(Modifier::BOLD));
+            assert_eq!(preview.bg, theme.dialog_field_active_bg);
+            // The localized label starts after the preview cell and its separating space.
+            let row_text_buf = row_text(&buf, row.y, 80);
+            assert!(
+                row_text_buf.contains("Block")
+                    || row_text_buf.contains("Underline")
+                    || row_text_buf.contains("Beam")
+            );
+        }
+
+        // Open dropdown: all six options show their shape preview before the label.
+        let mut form = SettingsForm::from_config(&Config::default());
+        form.active_field = FIELD_CURSOR_STYLE;
+        form.highlighted_option = 2;
+        assert!(form.open_active_select());
+        form.highlighted_option = 2;
+        let dialog = DialogState::Settings(form);
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let row = layout.settings.as_ref().expect("settings").rows[FIELD_CURSOR_STYLE];
+        let DialogState::Settings(form) = &dialog else {
+            panic!("settings");
+        };
+        let popup = select_popup_layout(form, &layout, Lang::En, screen).expect("popup");
+        assert_eq!(popup.option_count, 6);
+        assert_eq!(popup.visible, 6, "all six options fit on screen");
+        // Width reserves marker + preview + space + longest label.
+        assert_eq!(popup.rect.width, 6 + 2 + 20);
+        assert_eq!(popup.rect.bottom(), row.y);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        let labels = form
+            .fields
+            .get(FIELD_CURSOR_STYLE)
+            .expect("cursor field")
+            .option_labels(Lang::En);
+        for (index, label) in labels.iter().enumerate().take(6) {
+            let option_row = popup.option_rect(index);
+            let style = CursorStyle::ALL[index];
+            let preview = &buf[(option_row.x + 3, option_row.y)];
+            match style.shape() {
+                crate::config::CursorShape::Block => {
+                    assert_eq!(preview.symbol(), " ", "block preview is a sample cell");
+                    assert!(
+                        preview.modifier.contains(Modifier::REVERSED),
+                        "option {index} block preview is reversed even on highlighted rows"
+                    );
+                }
+                crate::config::CursorShape::Underline => {
+                    assert_eq!(preview.symbol(), " ");
+                    assert!(preview.modifier.contains(Modifier::UNDERLINED));
+                }
+                crate::config::CursorShape::Beam => {
+                    assert_eq!(preview.symbol(), BEAM_CURSOR_GLYPH);
+                    assert_eq!(preview.fg, theme.text);
+                }
+            }
+            assert_eq!(
+                preview.fg, theme.text,
+                "option {index} preview ({style:?}) uses the text color"
+            );
+            assert_ne!(preview.fg, theme.text_accent);
+            assert_ne!(preview.fg, theme.select_hover_fg);
+            assert_eq!(preview.bg, theme.select_bg);
+            let label_start = option_row.x + 5;
+            let label_row = row_text(&buf, option_row.y, 80);
+            assert!(
+                label_row.contains(label.as_str()),
+                "option {index} label missing: {label_row:?}"
+            );
+            assert!(label_start + label.len() as u16 <= option_row.x + option_row.width);
+            if index == 0 {
+                assert_eq!(buf[(option_row.x + 1, option_row.y)].symbol(), "✓");
+            }
+        }
+        // Highlighted option 2 ("Underline") keeps its preview readable and label hover-styled.
+        let highlighted = popup.option_rect(2);
+        assert_eq!(buf[(highlighted.x + 3, highlighted.y)].symbol(), " ");
+        assert!(
+            buf[(highlighted.x + 3, highlighted.y)]
+                .modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        assert_eq!(
+            buf[(highlighted.x + 5, highlighted.y)].fg,
+            theme.select_hover_fg
+        );
+        assert!(
+            buf[(highlighted.x + 5, highlighted.y)]
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+    }
+
+    #[test]
+    fn blinking_cursor_previews_follow_the_blink_phase() {
+        let screen = (80, 24);
+        let theme = theme();
+        let sample = Style::default().fg(theme.text);
+
+        // The shared preview helper shows static styles in both phases and hides blinking styles
+        // when the phase is off.
+        for style in CursorStyle::ALL {
+            let mut on = Buffer::empty(Rect::new(0, 0, 1, 1));
+            put_cell(&mut on, 0, 0, " ", sample);
+            assert!(paint_cursor_preview(&mut on, 0, 0, style, theme.text, true));
+            assert!(preview_visible(&on[(0, 0)], style.shape()));
+
+            let mut off = Buffer::empty(Rect::new(0, 0, 1, 1));
+            put_cell(&mut off, 0, 0, " ", sample);
+            let drawn = paint_cursor_preview(&mut off, 0, 0, style, theme.text, false);
+            assert_eq!(drawn, !style.blinks(), "{style:?} visibility");
+            if style.blinks() {
+                assert_eq!(off[(0, 0)].symbol(), " ");
+                assert!(!off[(0, 0)].modifier.contains(Modifier::REVERSED));
+                assert!(!off[(0, 0)].modifier.contains(Modifier::UNDERLINED));
+                assert_eq!(off[(0, 0)].fg, theme.text);
+            } else {
+                assert!(preview_visible(&off[(0, 0)], style.shape()));
+            }
+        }
+
+        // Closed cursor-style select holding a blinking style: visible when on, plain cell when off.
+        for style in [
+            CursorStyle::BlockBlink,
+            CursorStyle::UnderlineBlink,
+            CursorStyle::BeamBlink,
+        ] {
+            let mut form = SettingsForm::from_config(&Config {
+                cursor_style: style,
+                ..Config::default()
+            });
+            form.active_field = FIELD_CURSOR_STYLE;
+            let dialog = DialogState::Settings(form);
+            let layout = dialog_layout(&dialog, Lang::En, screen);
+            let row = layout.settings.as_ref().expect("settings").rows[FIELD_CURSOR_STYLE];
+            let preview_x = row.x + SETTINGS_LABEL_WIDTH + 3;
+            let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+            draw_dialog(
+                &mut buf,
+                &dialog,
+                Lang::En,
+                screen,
+                &theme,
+                None,
+                cursor_render(CursorStyle::Block, false),
+            );
+            let hidden = &buf[(preview_x, row.y)];
+            assert_eq!(hidden.symbol(), " ", "{style:?} hidden preview symbol");
+            assert!(!hidden.modifier.contains(Modifier::REVERSED));
+            assert!(!hidden.modifier.contains(Modifier::UNDERLINED));
+            assert_eq!(hidden.fg, theme.text);
+            assert_ne!(hidden.fg, theme.text_accent);
+            // The label is unaffected by the blink phase.
+            let row_line = row_text(&buf, row.y, 80);
+            assert!(row_line.contains("blinking"), "row: {row_line:?}");
+
+            let mut shown = Buffer::empty(Rect::new(0, 0, 80, 24));
+            draw_dialog(
+                &mut shown,
+                &dialog,
+                Lang::En,
+                screen,
+                &theme,
+                None,
+                cursor_render(CursorStyle::Block, true),
+            );
+            assert!(preview_visible(&shown[(preview_x, row.y)], style.shape()));
+        }
+
+        // Open cursor dropdown with a static current value: static previews stay visible while
+        // blinking option previews hide when the blink phase is off.
+        let mut form = SettingsForm::from_config(&Config::default());
+        form.active_field = FIELD_CURSOR_STYLE;
+        assert!(form.open_active_select());
+        form.highlighted_option = 2;
+        let dialog = DialogState::Settings(form);
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let DialogState::Settings(form) = &dialog else {
+            panic!("settings");
+        };
+        let popup = select_popup_layout(form, &layout, Lang::En, screen).expect("popup");
+        let layout_before = (popup.rect, popup.option_count, popup.visible);
+        let labels = form
+            .fields
+            .get(FIELD_CURSOR_STYLE)
+            .expect("cursor field")
+            .option_labels(Lang::En);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            cursor_render(CursorStyle::Block, false),
+        );
+        assert_eq!(
+            (popup.rect, popup.option_count, popup.visible),
+            layout_before
+        );
+        for (index, label) in labels.iter().enumerate().take(6) {
+            let option_row = popup.option_rect(index);
+            let style = CursorStyle::ALL[index];
+            let preview = &buf[(option_row.x + 3, option_row.y)];
+            if style.blinks() {
+                assert_eq!(preview.symbol(), " ", "option {index} hidden symbol");
+                assert!(!preview.modifier.contains(Modifier::REVERSED));
+                assert!(!preview.modifier.contains(Modifier::UNDERLINED));
+            } else {
+                assert!(
+                    preview_visible(preview, style.shape()),
+                    "static option {index} stays visible"
+                );
+            }
+            assert_eq!(preview.fg, theme.text, "option {index} text color");
+            assert_ne!(preview.fg, theme.text_accent);
+            assert_ne!(preview.fg, theme.select_hover_fg);
+            let label_row = row_text(&buf, option_row.y, 80);
+            assert!(
+                label_row.contains(label.as_str()),
+                "option {index} label missing: {label_row:?}"
+            );
+        }
+        // Selected row 0 (static Block) preview stays reversed even with blink off.
+        let selected = popup.option_rect(0);
+        assert!(
+            buf[(selected.x + 3, selected.y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+
+        // With the phase on all six dropdown previews are visible.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            cursor_render(CursorStyle::Block, true),
+        );
+        for (index, style) in CursorStyle::ALL.iter().enumerate() {
+            let option_row = popup.option_rect(index);
+            assert!(
+                preview_visible(&buf[(option_row.x + 3, option_row.y)], style.shape()),
+                "option {index} visible with blink on"
+            );
+        }
+    }
+
+    fn preview_visible(cell: &ratatui::buffer::Cell, shape: crate::config::CursorShape) -> bool {
+        match shape {
+            crate::config::CursorShape::Block => {
+                cell.symbol() == " " && cell.modifier.contains(Modifier::REVERSED)
+            }
+            crate::config::CursorShape::Underline => {
+                cell.symbol() == " " && cell.modifier.contains(Modifier::UNDERLINED)
+            }
+            crate::config::CursorShape::Beam => cell.symbol() == BEAM_CURSOR_GLYPH,
+        }
+    }
+
+    #[test]
+    fn square_border_style_draws_square_boxes_popups_and_toasts() {
+        let square = Theme {
+            border_style: BorderStyle::Square,
+            ..DEFAULT_THEME
+        };
+        let mut buf = Buffer::empty(Rect::new(0, 0, 8, 3));
+        draw_box(
+            &mut buf,
+            Rect::new(0, 0, 5, 3),
+            Style::default(),
+            BorderStyle::Square,
+        );
+        assert_eq!(row_text(&buf, 0, 5), "┌───┐");
+        assert_eq!(row_text(&buf, 1, 5), "│   │");
+        assert_eq!(row_text(&buf, 2, 5), "└───┘");
+
+        let now = Instant::now();
+        let toasts = vec![ToastEntry {
+            toast: Toast {
+                level: ToastLevel::Info,
+                message: "ok".to_string(),
+            },
+            expires_at: now + Duration::from_secs(10),
+        }];
+        let area = Rect::new(0, 0, 30, 5);
+        let mut buf = Buffer::empty(area);
+        draw_toasts(&mut buf, area, &toasts, &square);
+        let hit = toast_layout(area, &toasts)[0].rect;
+        assert_eq!(buf[(hit.x, hit.y)].symbol(), "┌");
+        assert_eq!(buf[(hit.x + hit.width - 1, hit.y)].symbol(), "┐");
+        assert_eq!(buf[(hit.x, hit.y + hit.height - 1)].symbol(), "└");
+        assert_eq!(
+            buf[(hit.x + hit.width - 1, hit.y + hit.height - 1)].symbol(),
+            "┘"
+        );
+
+        // Menu and dialog boxes use square corners with the square theme.
+        let kind = MenuKind::PaneBorder { pane: 3 };
+        let (title, entries) = build_menu(&kind, Lang::En, &MenuContext::default());
+        let size = menu_size(&title, &entries);
+        let rect = Rect::new(1, 1, size.0, size.1);
+        let menu = MenuState::new(kind, title, entries, rect);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 50, 20));
+        draw_menu(&mut buf, &menu, &square);
+        assert_eq!(buf[(rect.x, rect.y)].symbol(), "┌");
+        assert_eq!(buf[(rect.x + rect.width - 1, rect.y)].symbol(), "┐");
+        assert_eq!(buf[(rect.x, rect.y + rect.height - 1)].symbol(), "└");
+        let top: String = (rect.x..rect.x + rect.width)
+            .map(|x| buf[(x, rect.y)].symbol().to_string())
+            .collect();
+        assert!(top.starts_with("┌─ Pane "), "square menu title: {top:?}");
+        assert_eq!(buf[(rect.x + 1, rect.y)].symbol(), "─");
+        assert_eq!(buf[(rect.x + 1, rect.y)].fg, square.menu_border);
+        assert_eq!(buf[(rect.x + 3, rect.y)].fg, square.menu_title);
+
+        let dialog = sample_new_ws(None);
+        let screen = (80, 24);
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &square,
+            None,
+            block_cursor(),
+        );
+        let r = layout.rect;
+        assert_eq!(buf[(r.x, r.y)].symbol(), "┌");
+        assert_eq!(buf[(r.x + r.width - 1, r.y)].symbol(), "┐");
+        assert_eq!(buf[(r.x, r.y + r.height - 1)].symbol(), "└");
+        assert_eq!(buf[(r.x + r.width - 1, r.y + r.height - 1)].symbol(), "┘");
+        if let Some(sep) = layout.separator {
+            assert_eq!(buf[(r.x, sep.y)].symbol(), "├");
+            assert_eq!(buf[(r.x + r.width - 1, sep.y)].symbol(), "┤");
+        }
+    }
+
+    #[test]
+    fn settings_color_selects_draw_swatches_closed_and_in_dropdown() {
+        let config = Config {
+            text_color: "#ff8800".to_string(),
+            border_color: "blue".to_string(),
+            accent_color: "cyan".to_string(),
+            ..Config::default()
+        };
+        let mut form = SettingsForm::from_config(&config);
+        form.active_field = FIELD_TEXT_COLOR;
+        let dialog = DialogState::Settings(form);
+        let screen = (80, 24);
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let rows = layout.settings.as_ref().expect("settings").rows.clone();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        let theme = theme();
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+
+        // Non-color selects keep their closed format and draw no swatch.
+        let lang_row = rows[FIELD_LANGUAGE];
+        let lang_value_x = lang_row.x + SETTINGS_LABEL_WIDTH;
+        let lang_text = row_text(&buf, lang_row.y, 80);
+        assert!(
+            lang_text.contains("[ English ▾ ]"),
+            "language select: {lang_text:?}"
+        );
+        assert_ne!(
+            buf[(lang_value_x + 3, lang_row.y)].symbol(),
+            COLOR_SWATCH_GLYPH
+        );
+
+        // Color selects draw a square swatch in the actual RGB color before the label.
+        for (field, label, raw) in [
+            (FIELD_TEXT_COLOR, "#ff8800", "#ff8800"),
+            (FIELD_BORDER_COLOR, "Blue", "blue"),
+            (FIELD_ACCENT_COLOR, "Cyan", "cyan"),
+        ] {
+            let row = rows[field];
+            let value_x = row.x + SETTINGS_LABEL_WIDTH;
+            let text = row_text(&buf, row.y, 80);
+            assert!(
+                text.contains(&format!("[ ■ {label} ▾ ]")),
+                "color select row {field}: {text:?}"
+            );
+            let swatch = &buf[(value_x + 3, row.y)];
+            assert_eq!(swatch.symbol(), COLOR_SWATCH_GLYPH);
+            assert_eq!(
+                swatch.fg,
+                rgb_color(parse_color(raw).expect("valid test color"))
+            );
+            assert_eq!(swatch.bg, theme.dialog_field_bg);
+        }
+        assert_eq!(crate::layout::display_width(COLOR_SWATCH_GLYPH), 1);
+        // The active color field keeps accent brackets/label while the swatch stays true color.
+        let active_row = rows[FIELD_TEXT_COLOR];
+        let active_value_x = active_row.x + SETTINGS_LABEL_WIDTH;
+        let bracket = &buf[(active_value_x + 1, active_row.y)];
+        assert_eq!(bracket.symbol(), "[");
+        assert_eq!(bracket.fg, theme.text_accent);
+        assert!(bracket.modifier.contains(Modifier::BOLD));
+        let active_swatch = &buf[(active_value_x + 3, active_row.y)];
+        assert_eq!(active_swatch.fg, Color::Rgb(0xff, 0x88, 0x00));
+        assert!(!active_swatch.modifier.contains(Modifier::BOLD));
+
+        // Open the text-color dropdown: each option carries its own true-color swatch and the
+        // popup is wide enough for the swatch spacing.
+        let DialogState::Settings(mut open_form) = dialog.clone() else {
+            panic!("expected settings");
+        };
+        open_form.active_field = FIELD_TEXT_COLOR;
+        assert!(open_form.open_active_select());
+        let open_dialog = DialogState::Settings(open_form);
+        let layout = dialog_layout(&open_dialog, Lang::En, screen);
+        let DialogState::Settings(form_ref) = &open_dialog else {
+            panic!("expected settings");
+        };
+        let popup =
+            select_popup_layout(form_ref, &layout, Lang::En, screen).expect("open color popup");
+        assert_eq!(popup.rect.width, 21);
+        assert_eq!(popup.first_visible, 6);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &open_dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        for visible in 0..popup.visible {
+            let row = popup.option_rect(visible);
+            let option = popup.first_visible + visible;
+            let raw = form_ref
+                .fields
+                .get(FIELD_TEXT_COLOR)
+                .and_then(|value| value.option_raw_color(option))
+                .expect("color option");
+            let swatch = &buf[(row.x + 3, row.y)];
+            assert_eq!(swatch.symbol(), COLOR_SWATCH_GLYPH);
+            assert_eq!(
+                swatch.fg,
+                rgb_color(parse_color(raw).expect("valid option color")),
+                "option {option} swatch"
+            );
+            assert_eq!(swatch.bg, theme.select_bg);
+            assert!(!swatch.modifier.contains(Modifier::BOLD));
+        }
+        // First visible option is palette cyan; its label starts after the swatch + space.
+        let first = popup.option_rect(0);
+        assert_eq!(buf[(first.x + 1, first.y)].symbol(), " ");
+        assert_eq!(buf[(first.x + 5, first.y)].symbol(), "C");
+        assert!(row_text(&buf, first.y, 80).contains("Cyan"));
+        assert_eq!(buf[(first.x + 5, first.y)].fg, theme.select_fg);
+        // The custom option is current (checkmark) and highlighted; label/marker styling still
+        // applies while the swatch shows the custom RGB color.
+        let custom_visible = 16 - popup.first_visible;
+        let custom = popup.option_rect(custom_visible);
+        assert_eq!(buf[(custom.x + 1, custom.y)].symbol(), "✓");
+        assert_eq!(buf[(custom.x + 1, custom.y)].fg, theme.select_selected_fg);
+        assert_eq!(
+            buf[(custom.x + 3, custom.y)].fg,
+            Color::Rgb(0xff, 0x88, 0x00)
+        );
+        assert_ne!(buf[(custom.x + 3, custom.y)].fg, theme.select_hover_fg);
+        assert_eq!(buf[(custom.x + 5, custom.y)].fg, theme.select_hover_fg);
+        assert!(
+            buf[(custom.x + 5, custom.y)]
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+        assert!(row_text(&buf, custom.y, 80).contains("#ff8800"));
     }
 }

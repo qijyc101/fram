@@ -290,20 +290,44 @@ impl ClientApp {
         }
     }
 
-    /// Advances the cursor blink timer. Marks the app dirty only when the phase toggles and the
-    /// focused pane has a visible cursor.
+    /// Advances the cursor blink timer.
+    ///
+    /// Marks the app dirty only when the phase toggles and a blinking cursor or cursor preview is
+    /// actually present: a blinking cursor-style setting preview in an open settings dialog, an
+    /// active text input with a blinking configured cursor style, or (with no dialog) the focused
+    /// pane's visible app cursor. Static styles and static previews never cause tick redraws.
     pub fn tick(&mut self, now: Instant) {
         if now.saturating_duration_since(self.blink_last_toggle) < CURSOR_BLINK_INTERVAL {
             return;
         }
         self.blink_visible = !self.blink_visible;
         self.blink_last_toggle = now;
-        if self.focused_has_visible_cursor() {
+        if self.has_blinking_cursor() {
             self.dirty = true;
         }
     }
 
-    fn focused_has_visible_cursor(&self) -> bool {
+    fn has_blinking_cursor(&self) -> bool {
+        if let Some(dialog) = &self.dialog {
+            let text_cursor = self.view.config.cursor_style.blinks() && dialog.has_text_cursor();
+            let preview = match dialog {
+                DialogState::Settings(form) => {
+                    let closed_preview_blinks = form
+                        .fields
+                        .get(settings::FIELD_CURSOR_STYLE)
+                        .and_then(SettingsValue::cursor_style)
+                        .is_some_and(|style| style.blinks());
+                    let open_cursor_preview =
+                        form.open_select == Some(settings::FIELD_CURSOR_STYLE);
+                    closed_preview_blinks || open_cursor_preview
+                }
+                DialogState::NewWorkspace(_) | DialogState::Rename(_) => false,
+            };
+            return text_cursor || preview;
+        }
+        if !self.view.config.cursor_style.blinks() {
+            return false;
+        }
         self.focused_viewport().is_some_and(|viewport| {
             viewport.cursor.visible
                 && viewport.cursor.shape != CursorShapeView::Hidden
@@ -2336,7 +2360,7 @@ mod tests {
         press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(
             settings_form(&app).active_field,
-            crate::client::settings::FIELD_CURSOR_STYLE
+            crate::client::settings::FIELD_BORDER_STYLE
         );
         press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(settings_form(&app).active_field, FIELD_LANGUAGE);
@@ -2590,7 +2614,7 @@ mod tests {
             .expect("settings layout")
             .rows
             .clone();
-        assert_eq!(rows.len(), 12);
+        assert_eq!(rows.len(), 13);
 
         // Click the language row: it becomes active and opens its dropdown; click the second
         // option (Русский) in the popup to commit it.
@@ -2821,6 +2845,7 @@ mod tests {
     fn cursor_blink_toggles_at_interval_and_resets_on_input() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
+        app.view.config.cursor_style = crate::config::CursorStyle::BlockBlink;
         assert!(app.blink_visible);
         app.dirty = false;
 
@@ -2871,6 +2896,7 @@ mod tests {
     fn blink_tick_does_not_redraw_without_a_visible_cursor() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
+        app.view.config.cursor_style = crate::config::CursorStyle::BlockBlink;
         app.view.focused = None;
         app.dirty = false;
         let t0 = Instant::now();
@@ -2887,6 +2913,193 @@ mod tests {
         app.tick(t0 + CURSOR_BLINK_INTERVAL * 2);
         assert!(app.blink_visible);
         assert!(!app.dirty, "hidden cursor -> no redraw");
+    }
+
+    #[test]
+    fn static_cursor_styles_never_redraw_on_tick() {
+        for style in [
+            crate::config::CursorStyle::Block,
+            crate::config::CursorStyle::Underline,
+            crate::config::CursorStyle::Beam,
+        ] {
+            let transport = RecordingTransport::default();
+            let mut app = app_with(&transport);
+            app.view.config.cursor_style = style;
+            app.dirty = false;
+            let t0 = Instant::now();
+            app.tick(t0 + CURSOR_BLINK_INTERVAL);
+            assert!(!app.dirty, "static {:?} must not redraw on tick", style);
+            app.tick(t0 + CURSOR_BLINK_INTERVAL * 2);
+            assert!(!app.dirty, "static {:?} stays constant", style);
+
+            // Static styles also never request redraws for an open text dialog.
+            app.open_dialog(DialogKind::RenamePane(3));
+            app.dirty = false;
+            app.tick(t0 + CURSOR_BLINK_INTERVAL * 3);
+            assert!(
+                !app.dirty,
+                "static {:?} dialog cursor does not blink",
+                style
+            );
+        }
+    }
+
+    #[test]
+    fn blinking_cursor_styles_toggle_and_dirty() {
+        for style in [
+            crate::config::CursorStyle::BlockBlink,
+            crate::config::CursorStyle::UnderlineBlink,
+            crate::config::CursorStyle::BeamBlink,
+        ] {
+            let transport = RecordingTransport::default();
+            let mut app = app_with(&transport);
+            app.view.config.cursor_style = style;
+            app.dirty = false;
+            assert!(app.blink_visible);
+            let t0 = Instant::now();
+            app.tick(t0 + CURSOR_BLINK_INTERVAL);
+            assert!(!app.blink_visible, "blinking {:?} toggles", style);
+            assert!(app.dirty, "blinking {:?} requests redraw", style);
+            app.dirty = false;
+            app.tick(t0 + CURSOR_BLINK_INTERVAL * 2);
+            assert!(app.blink_visible);
+            assert!(app.dirty);
+        }
+    }
+
+    #[test]
+    fn dialog_blinking_cursor_follows_text_inputs_and_blinks() {
+        use crate::client::settings::FIELD_DEFAULT_SHELL;
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.view.config.cursor_style = crate::config::CursorStyle::BlockBlink;
+
+        // Settings opens on the language select: no text cursor, but the closed cursor-style
+        // preview holds the blinking configured style, so ticking toggles and dirties.
+        app.open_settings();
+        assert_eq!(settings_form(&app).active_field, 0);
+        app.dirty = false;
+        let t0 = Instant::now();
+        app.tick(t0 + CURSOR_BLINK_INTERVAL);
+        assert!(
+            app.dirty,
+            "closed blinking cursor-style preview requests redraws"
+        );
+        assert!(!app.blink_visible);
+
+        // Moving to a text field adds a blinking cursor that toggles and marks dirty.
+        if let Some(DialogState::Settings(form)) = app.dialog.as_mut() {
+            form.active_field = FIELD_DEFAULT_SHELL;
+        }
+        let before = app.blink_visible;
+        app.dirty = false;
+        app.tick(t0 + CURSOR_BLINK_INTERVAL * 2);
+        assert!(app.dirty, "text field cursor blinks and dirties");
+        assert_ne!(app.blink_visible, before);
+        app.dirty = false;
+        app.tick(t0 + CURSOR_BLINK_INTERVAL * 3);
+        assert!(app.dirty);
+        assert_eq!(app.blink_visible, before);
+
+        // An open new-workspace dialog also has an active text cursor.
+        app.open_dialog(DialogKind::NewWorkspace);
+        let before = app.blink_visible;
+        app.dirty = false;
+        app.tick(t0 + CURSOR_BLINK_INTERVAL * 4);
+        assert!(app.dirty);
+        assert_ne!(app.blink_visible, before);
+
+        // A rename dialog has a text cursor too.
+        app.open_dialog(DialogKind::RenamePane(3));
+        app.dirty = false;
+        app.tick(t0 + CURSOR_BLINK_INTERVAL * 5);
+        assert!(app.dirty);
+
+        // With no dialog, the focused pane's visible cursor drives blinking again.
+        app.close_dialog();
+        app.dirty = false;
+        app.tick(t0 + CURSOR_BLINK_INTERVAL * 6);
+        assert!(app.dirty);
+
+        // reset_blink on input makes a blinking dialog cursor visible immediately.
+        app.open_dialog(DialogKind::RenamePane(3));
+        if app.blink_visible {
+            app.tick(t0 + CURSOR_BLINK_INTERVAL * 7);
+        }
+        assert!(!app.blink_visible);
+        app.dirty = false;
+        press_char(&mut app, 'x');
+        assert!(app.blink_visible);
+    }
+
+    #[test]
+    fn cursor_style_preview_blink_controls_tick_dirty() {
+        use crate::client::settings::FIELD_CURSOR_STYLE;
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        // Default config has a static cursor style and settings opens on the language select.
+        app.open_settings();
+        app.dirty = false;
+        let t0 = Instant::now();
+
+        // Static closed cursor-style field preview with no text cursor does not redraw.
+        app.tick(t0 + CURSOR_BLINK_INTERVAL);
+        assert!(!app.blink_visible, "phase still advances");
+        assert!(
+            !app.dirty,
+            "static closed cursor preview and select field do not dirty"
+        );
+
+        // Selecting a blinking cursor style in the form makes the closed preview blink.
+        if let Some(DialogState::Settings(form)) = app.dialog.as_mut() {
+            let field = form
+                .fields
+                .get_mut(FIELD_CURSOR_STYLE)
+                .expect("cursor style field");
+            assert!(field.select_option(1), "Block (blinking)");
+        }
+        app.dirty = false;
+        app.tick(t0 + CURSOR_BLINK_INTERVAL * 2);
+        assert!(app.blink_visible);
+        assert!(
+            app.dirty,
+            "closed blinking cursor-style preview requests redraws"
+        );
+
+        // Back to a static value, but open the cursor dropdown: blinking options still blink.
+        if let Some(DialogState::Settings(form)) = app.dialog.as_mut() {
+            let field = form
+                .fields
+                .get_mut(FIELD_CURSOR_STYLE)
+                .expect("cursor style field");
+            assert!(field.select_option(0), "Block");
+            form.active_field = FIELD_CURSOR_STYLE;
+            assert!(form.open_active_select());
+        }
+        app.dirty = false;
+        app.tick(t0 + CURSOR_BLINK_INTERVAL * 3);
+        assert!(!app.blink_visible);
+        assert!(
+            app.dirty,
+            "open cursor dropdown previews blinking options even with a static selection"
+        );
+
+        // Closing the dropdown leaves only static previews and no text cursor: no redraw.
+        if let Some(DialogState::Settings(form)) = app.dialog.as_mut() {
+            form.close_select();
+        }
+        app.dirty = false;
+        app.tick(t0 + CURSOR_BLINK_INTERVAL * 4);
+        assert!(app.blink_visible);
+        assert!(!app.dirty, "static previews never request redraws");
+
+        // A text input field with the static configured cursor style does not dirty either.
+        if let Some(DialogState::Settings(form)) = app.dialog.as_mut() {
+            form.active_field = crate::client::settings::FIELD_DEFAULT_SHELL;
+        }
+        app.dirty = false;
+        app.tick(t0 + CURSOR_BLINK_INTERVAL * 5);
+        assert!(!app.dirty, "static text cursor does not blink");
     }
 
     #[test]
@@ -4200,38 +4413,63 @@ mod tests {
 
     #[test]
     fn settings_cursor_style_selects_all_values_and_saves() {
+        use crate::config::{BorderStyle, CursorStyle};
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
         press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
         press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(
             settings_form(&app).active_field,
-            crate::client::settings::FIELD_CURSOR_STYLE
+            crate::client::settings::FIELD_BORDER_STYLE
         );
         assert_eq!(
             settings_form(&app).fields[crate::client::settings::FIELD_CURSOR_STYLE],
             SettingsValue::Cursor(Config::default().cursor_style)
         );
-        // Open the list, highlight Underline (index 1), commit.
+        // Move up to cursor style, open the list, pick Block (blinking) (index 1), commit.
+        press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(
+            settings_form(&app).active_field,
+            crate::client::settings::FIELD_CURSOR_STYLE
+        );
         press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
             settings_form(&app).fields[crate::client::settings::FIELD_CURSOR_STYLE],
-            SettingsValue::Cursor(crate::config::CursorStyle::Underline)
+            SettingsValue::Cursor(CursorStyle::BlockBlink)
         );
-        // Reopen (highlight starts on Underline), move to Beam and commit.
+        // Reopen (highlight starts on Block (blinking)), move to Underline blinking and commit.
         press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         assert_eq!(settings_form(&app).highlighted_option, 1);
         press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         assert_eq!(
             settings_form(&app).fields[crate::client::settings::FIELD_CURSOR_STYLE],
-            SettingsValue::Cursor(crate::config::CursorStyle::Beam)
+            SettingsValue::Cursor(CursorStyle::UnderlineBlink)
+        );
+        // Select Beam blinking and square borders, then save.
+        press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert_eq!(
+            settings_form(&app).fields[crate::client::settings::FIELD_CURSOR_STYLE],
+            SettingsValue::Cursor(CursorStyle::BeamBlink)
+        );
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            settings_form(&app).fields[crate::client::settings::FIELD_BORDER_STYLE],
+            SettingsValue::BorderStyle(BorderStyle::Square)
         );
         press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         let expected = Config {
-            cursor_style: crate::config::CursorStyle::Beam,
+            cursor_style: CursorStyle::BeamBlink,
+            border_style: BorderStyle::Square,
             ..Config::default()
         };
         assert_eq!(

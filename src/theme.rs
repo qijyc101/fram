@@ -6,14 +6,14 @@
 //!
 //! The interface is built from exactly three user-configurable base colors: **text**, **border**
 //! and **accent**. Every other token is derived deterministically from those bases (dimmed text,
-//! muted accent borders, slight hover steps, ...), so the UI never introduces unrelated hues.
+//! border-derived hover steps, ...), so the UI never introduces unrelated hues.
 //! All background tokens are transparent ([`Color::Reset`]) so the user's terminal background
 //! shows through; tabs and dialogs are outlined with borders instead of filled backgrounds.
 
 use ratatui::style::Color;
 
-use crate::config::Config;
-use crate::terminal::extract::ANSI16;
+use crate::config::{BorderStyle, Config};
+use crate::terminal::extract::{ANSI16, xterm_256};
 
 /// An sRGB color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -164,6 +164,86 @@ pub const fn rgb_color(color: RgbColor) -> Color {
     Color::Rgb(color.r, color.g, color.b)
 }
 
+/// Numerator of the subtle border-hover brightness lift (`23 / 20` = 1.15x).
+const HOVER_LIGHTEN_NUM: u32 = 23;
+/// Denominator of the subtle border-hover brightness lift (`23 / 20` = 1.15x).
+const HOVER_LIGHTEN_DEN: u32 = 20;
+/// White target used when a bright channel is already clamped (e.g. pure green).
+const LIGHTEN_TARGET_RGB: RgbColor = RgbColor {
+    r: 0xFF,
+    g: 0xFF,
+    b: 0xFF,
+};
+/// Fallback white blend fraction (`1 / 4`) for colors whose scaled channels already clamped.
+const HOVER_FALLBACK_MIX_NUM: i32 = 1;
+const HOVER_FALLBACK_MIX_DEN: i32 = 4;
+
+/// Lightens a color for a hover state by a small brightness step, preserving its hue.
+///
+/// If scaling would clamp every channel back to the same value (for example pure `#00ff00` or
+/// black), it blends a small fraction toward white instead so the hover state is still visibly
+/// lighter.
+const fn lighten_for_hover(color: RgbColor) -> RgbColor {
+    let scaled = color.scale(HOVER_LIGHTEN_NUM, HOVER_LIGHTEN_DEN);
+    if scaled.r == color.r && scaled.g == color.g && scaled.b == color.b {
+        color.mix(
+            LIGHTEN_TARGET_RGB,
+            HOVER_FALLBACK_MIX_NUM,
+            HOVER_FALLBACK_MIX_DEN,
+        )
+    } else {
+        scaled
+    }
+}
+
+/// Numerator of the uniform modal-backdrop dimming factor (`MODAL_DIM_NUM / MODAL_DIM_DEN`).
+pub const MODAL_DIM_NUM: u32 = 1;
+/// Denominator of the uniform modal-backdrop dimming factor (`MODAL_DIM_NUM / MODAL_DIM_DEN`).
+pub const MODAL_DIM_DEN: u32 = 2;
+
+/// Scales a color toward black by the modal-backdrop factor, preserving hue.
+pub const fn dim_rgb(color: RgbColor) -> RgbColor {
+    color.scale(MODAL_DIM_NUM, MODAL_DIM_DEN)
+}
+
+fn ansi_palette_index(color: Color) -> Option<usize> {
+    match color {
+        Color::Black => Some(0),
+        Color::Red => Some(1),
+        Color::Green => Some(2),
+        Color::Yellow => Some(3),
+        Color::Blue => Some(4),
+        Color::Magenta => Some(5),
+        Color::Cyan => Some(6),
+        Color::Gray => Some(7),
+        Color::DarkGray => Some(8),
+        Color::LightRed => Some(9),
+        Color::LightGreen => Some(10),
+        Color::LightYellow => Some(11),
+        Color::LightBlue => Some(12),
+        Color::LightMagenta => Some(13),
+        Color::LightCyan => Some(14),
+        Color::White => Some(15),
+        _ => None,
+    }
+}
+
+/// Dims a color for the modal backdrop: explicit RGB, ANSI names and indexed colors are scaled
+/// toward black (preserving hue, returning an explicit RGB value); `Color::Reset` stays
+/// transparent so the user's terminal background shows through.
+pub fn dim_color(color: Color) -> Color {
+    let rgb = match color {
+        Color::Reset => return Color::Reset,
+        Color::Rgb(r, g, b) => RgbColor { r, g, b },
+        Color::Indexed(index) => rgb_from_u32(xterm_256(index)),
+        named => match ansi_palette_index(named) {
+            Some(index) => rgb_from_u32(ANSI16[index]),
+            None => return named,
+        },
+    };
+    rgb_color(dim_rgb(rgb))
+}
+
 /// Default base colors matching the default configuration strings.
 pub const DEFAULT_TEXT_RGB: RgbColor = RgbColor {
     r: 0xFF,
@@ -209,18 +289,22 @@ pub struct Theme {
     pub background: Color,
     /// Base text color.
     pub text: Color,
-    /// Base border color (menus, dialogs, inactive tabs, floating edges).
+    /// Base border color (menus, dialogs, inactive tabs and inactive panes).
     pub border: Color,
-    /// Base accent color (focused pane, active tab, keys, selection).
+    /// Base accent color (focused pane, active tab, selection).
     pub accent: Color,
     /// Focused pane border.
     pub border_focused: Color,
-    /// Unfocused pane border (muted accent).
+    /// Hovered focused pane border (accent lightened by a small brightness step).
+    pub border_focused_hover: Color,
+    /// Unfocused pane border (the configured base border color).
     pub border_unfocused: Color,
-    /// Hovered inactive pane border.
+    /// Hovered inactive pane border (border base lightened by a small brightness step).
     pub border_hover: Color,
-    /// Highlighted draggable border / edge under the pointer.
+    /// Highlighted draggable border / edge under the pointer (sidebar/drag chrome).
     pub border_drag_hover: Color,
+    /// Corner shape used by every boxed surface (panes, dialogs, menus, popups, toasts, tabs).
+    pub border_style: BorderStyle,
     /// Default body text.
     pub text_dim: Color,
     /// Disabled / very dim text.
@@ -229,7 +313,7 @@ pub struct Theme {
     pub text_accent: Color,
     /// Error text (derived from the accent).
     pub text_error: Color,
-    /// Terminal cursor glyph color for the beam cursor.
+    /// Terminal cursor glyph color for the beam cursor (the base text color).
     pub cursor: Color,
 
     /// Sidebar normal workspace name.
@@ -332,7 +416,7 @@ pub struct Theme {
 
     /// Hint bar labels.
     pub hint_bar_fg: Color,
-    /// Hint bar key names.
+    /// Hint bar key chords (base text color, not accent).
     pub hint_bar_key_fg: Color,
     /// Hint bar separator dots.
     pub hint_bar_sep_fg: Color,
@@ -364,11 +448,12 @@ impl Theme {
         // Accent steps: one brighter tint toward text and one softer tint.
         let accent_bright = rgb_color(accent_rgb.mix(text_rgb, 1, 4));
         let accent_soft = rgb_color(accent_rgb.mix(text_rgb, 1, 2));
-        let accent_muted_rgb = accent_rgb.scale(3, 5);
-        let accent_muted = rgb_color(accent_muted_rgb);
-        // Border group: active borders are accent, inactive borders a muted accent; UI chrome
+        // Border group: active borders are accent, inactive pane borders use the configured base
+        // border color, and hovering a border lightens that same color by a small brightness step
+        // (focused: accent -> border_focused_hover, inactive: border -> border_hover). UI chrome
         // borders use the base border color slightly tinted toward the accent on hover.
-        let border_hover = rgb_color(accent_muted_rgb.mix(accent_rgb, 2, 5));
+        let border_focused_hover = rgb_color(lighten_for_hover(accent_rgb));
+        let border_hover = rgb_color(lighten_for_hover(border_rgb));
         let border_subtle = rgb_color(border_rgb.mix(accent_rgb, 1, 2));
         let transparent = Color::Reset;
         Theme {
@@ -377,14 +462,16 @@ impl Theme {
             border,
             accent,
             border_focused: accent,
-            border_unfocused: accent_muted,
+            border_focused_hover,
+            border_unfocused: border,
             border_hover,
             border_drag_hover: accent_bright,
+            border_style: BorderStyle::Rounded,
             text_dim,
             text_disabled,
             text_accent: accent,
             text_error: accent_bright,
-            cursor: accent,
+            cursor: text,
             sidebar_fg: text,
             sidebar_dim: text_dim,
             sidebar_active_fg: accent,
@@ -402,13 +489,13 @@ impl Theme {
             tab_active_hover_border: accent_bright,
             tab_close_fg: text_dim,
             tab_close_hover_fg: accent,
-            tab_add_fg: accent,
-            tab_add_hover_fg: accent_bright,
+            tab_add_fg: text_dim,
+            tab_add_hover_fg: accent,
             menu_fg: text,
             menu_title: accent,
             menu_border: border,
             menu_separator: border,
-            menu_hint: text_dim,
+            menu_hint: text,
             menu_disabled: text_disabled,
             menu_selected_fg: accent,
             menu_selected_bg: transparent,
@@ -432,7 +519,7 @@ impl Theme {
             select_bg: transparent,
             floating_close_hover_fg: accent,
             hint_bar_fg: text_dim,
-            hint_bar_key_fg: accent,
+            hint_bar_key_fg: text,
             hint_bar_sep_fg: text_disabled,
             toast_fg: text,
             toast_warn_fg: accent_soft,
@@ -448,11 +535,13 @@ impl Theme {
         let text = parse_base_color(&config.text_color, "text_color", DEFAULT_TEXT_RGB);
         let border = parse_base_color(&config.border_color, "border_color", DEFAULT_BORDER_RGB);
         let accent = parse_base_color(&config.accent_color, "accent_color", DEFAULT_ACCENT_RGB);
-        Theme::from_colors(ThemeColors {
+        let mut theme = Theme::from_colors(ThemeColors {
             text,
             border,
             accent,
-        })
+        });
+        theme.border_style = config.border_style;
+        theme
     }
 }
 
@@ -487,7 +576,7 @@ pub fn builtin_theme(name: &str) -> Option<&'static Theme> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::config::{BorderStyle, Config};
 
     fn colors(text: &str, border: &str, accent: &str) -> ThemeColors {
         ThemeColors {
@@ -617,15 +706,33 @@ mod tests {
         };
         assert!(sum(default_theme.text_dim) < sum(default_theme.text));
         assert!(sum(default_theme.text_disabled) < sum(default_theme.text_dim));
-        // Active borders and selection follow the accent; inactive is a muted accent.
+        // Active borders and selection follow the accent; inactive pane borders use the base
+        // border color and shortcut key chords use the base text color.
         assert_eq!(default_theme.border_focused, default_theme.accent);
         assert_eq!(default_theme.tab_active_border, default_theme.accent);
         assert_eq!(default_theme.menu_selected_fg, default_theme.accent);
-        assert_eq!(default_theme.hint_bar_key_fg, default_theme.accent);
+        assert_eq!(default_theme.cursor, default_theme.text);
+        assert_eq!(default_theme.hint_bar_key_fg, default_theme.text);
+        assert_eq!(default_theme.menu_hint, default_theme.text);
+        assert_eq!(default_theme.border_unfocused, default_theme.border);
         assert_ne!(default_theme.border_unfocused, default_theme.accent);
-        assert!(sum(default_theme.border_unfocused) < sum(default_theme.accent));
         assert_ne!(default_theme.border_hover, default_theme.border_unfocused);
+        assert!(sum(default_theme.border_unfocused) < sum(default_theme.border_hover));
+        assert_ne!(
+            default_theme.border_focused_hover,
+            default_theme.border_focused
+        );
+        assert!(
+            sum(default_theme.border_focused) < sum(default_theme.border_focused_hover),
+            "focused border hover lightens the accent"
+        );
+        assert_eq!(default_theme.border_style, BorderStyle::Rounded);
         assert_ne!(default_theme.tab_close_fg, default_theme.tab_close_hover_fg);
+        // The add-tab button is neutral by default (same as the close glyph) and accent on hover.
+        assert_eq!(default_theme.tab_add_fg, default_theme.tab_close_fg);
+        assert_eq!(default_theme.tab_add_fg, default_theme.text_dim);
+        assert_ne!(default_theme.tab_add_fg, default_theme.accent);
+        assert_eq!(default_theme.tab_add_hover_fg, default_theme.accent);
         // UI chrome borders (menus, dialogs, select popups) use the border base.
         assert_eq!(default_theme.menu_border, default_theme.border);
         assert_eq!(default_theme.dialog_border, default_theme.border);
@@ -634,12 +741,26 @@ mod tests {
         // Changing a base changes the derived tokens in the matching group only.
         let changed_text = Theme::from_colors(colors("#ff0000", "gray", "cyan"));
         assert_ne!(changed_text.text_dim, default_theme.text_dim);
+        assert_ne!(changed_text.cursor, default_theme.cursor);
         assert_eq!(changed_text.border_focused, default_theme.border_focused);
         assert_eq!(changed_text.menu_border, default_theme.menu_border);
 
         let changed_border = Theme::from_colors(colors("white", "#ff0000", "cyan"));
         assert_ne!(changed_border.menu_border, default_theme.menu_border);
+        assert_ne!(
+            changed_border.border_unfocused,
+            default_theme.border_unfocused
+        );
+        assert_ne!(changed_border.border_hover, default_theme.border_hover);
+        assert_eq!(
+            changed_border.border_unfocused, changed_border.border,
+            "inactive pane borders follow the configured border color"
+        );
         assert_eq!(changed_border.border_focused, default_theme.border_focused);
+        assert_eq!(
+            changed_border.border_focused_hover, default_theme.border_focused_hover,
+            "inactive border changes never touch the focused border hover"
+        );
 
         let changed_accent = Theme::from_colors(colors("white", "gray", "#00ff00"));
         assert_ne!(changed_accent.border_focused, default_theme.border_focused);
@@ -648,13 +769,59 @@ mod tests {
             default_theme.menu_selected_fg
         );
         assert_ne!(changed_accent.tab_active_fg, default_theme.tab_active_fg);
-        assert_ne!(
+        assert_eq!(
+            changed_accent.cursor, default_theme.cursor,
+            "cursor color follows the text base, not the accent"
+        );
+        assert_eq!(changed_accent.menu_border, default_theme.menu_border);
+        assert_eq!(changed_accent.text_dim, default_theme.text_dim);
+        // Key chords and inactive pane borders are not accent-derived.
+        assert_eq!(
             changed_accent.hint_bar_key_fg,
             default_theme.hint_bar_key_fg
         );
-        assert_ne!(changed_accent.cursor, default_theme.cursor);
-        assert_eq!(changed_accent.menu_border, default_theme.menu_border);
-        assert_eq!(changed_accent.text_dim, default_theme.text_dim);
+        assert_eq!(changed_accent.menu_hint, default_theme.menu_hint);
+        assert_eq!(
+            changed_accent.border_unfocused,
+            default_theme.border_unfocused
+        );
+        assert_eq!(changed_accent.border_hover, default_theme.border_hover);
+        assert_ne!(
+            changed_accent.border_focused_hover,
+            default_theme.border_focused_hover
+        );
+        assert!(
+            sum(changed_accent.border_focused) < sum(changed_accent.border_focused_hover),
+            "focused hover follows the accent"
+        );
+        assert_ne!(
+            changed_accent.border_hover, changed_accent.accent,
+            "inactive hover never follows the accent"
+        );
+    }
+
+    #[test]
+    fn dim_color_scales_explicit_and_named_colors_and_keeps_reset() {
+        assert_eq!(dim_color(Color::Reset), Color::Reset);
+        assert_eq!(dim_color(Color::Rgb(200, 100, 50)), Color::Rgb(100, 50, 25));
+        // ANSI names map through the 16-color palette, then scale.
+        assert_eq!(
+            dim_color(Color::Red),
+            Color::Rgb(103, 0, 0),
+            "0xCD scaled by 1/2 rounds to 103"
+        );
+        assert_eq!(dim_color(Color::White), Color::Rgb(128, 128, 128));
+        // Indexed colors outside the first 16 are approximated from xterm-256.
+        assert_eq!(dim_color(Color::Indexed(0)), Color::Rgb(0, 0, 0));
+        assert_eq!(
+            dim_color(Color::Indexed(196)),
+            dim_color(Color::Rgb(255, 0, 0))
+        );
+        assert_eq!(
+            MODAL_DIM_NUM * 2,
+            MODAL_DIM_DEN,
+            "the backdrop dims explicit colors to half brightness"
+        );
     }
 
     #[test]
@@ -683,8 +850,18 @@ mod tests {
         assert_eq!(theme.border, Color::Rgb(0x5C, 0x5C, 0xFF));
         assert_eq!(theme.accent, Color::Rgb(0xCD, 0x00, 0x00));
         assert_eq!(theme.border_focused, Color::Rgb(0xCD, 0x00, 0x00));
+        assert_eq!(theme.border_unfocused, Color::Rgb(0x5C, 0x5C, 0xFF));
         assert_eq!(theme.tab_active_border, Color::Rgb(0xCD, 0x00, 0x00));
         assert_eq!(theme.menu_border, Color::Rgb(0x5C, 0x5C, 0xFF));
+        assert_eq!(theme.border_focused_hover, Color::Rgb(0xEC, 0x00, 0x00));
+        assert_eq!(theme.border_hover, Color::Rgb(0x6A, 0x6A, 0xFF));
+
+        let square = Theme::from_config(&Config {
+            border_style: BorderStyle::Square,
+            ..Config::default()
+        });
+        assert_eq!(square.border_style, BorderStyle::Square);
+        assert_eq!(square.text, DEFAULT_THEME.text);
 
         let invalid = Config {
             text_color: "neon".to_string(),

@@ -14,26 +14,40 @@ on every OS.
   to the far left to collapse it completely, and click the `›` arrow at the left of the tab bar to
   expand it back to the standard width (`24` columns, saved to `config.toml`).
 * **Tabs** — per workspace, renameable, close button (`✕`, bold, 3-cell clickable area) / middle
-  click, drag to reorder, `+` menu. Tabs are wider 2-row rounded, bordered widgets
-  (`╭─ title  ✕ ─╮` / `╰───╯`: 3-cell left prefix, title slot 8–28 cells, then a space, the close
-  glyph, a space and a right border piece; 8 cells of overhead) sized from their displayed title
-  with transparent backgrounds. The active tab uses the accent border with a bold title; inactive
-  and hover states use the base border and text tokens. The `+` button follows the last tab
-  immediately and the workspace starts below the 2-row tab bar.
+  click, drag to reorder, `+` menu. Tabs are wider 2-row bordered widgets (`╭─ title ─ ✕ ─╮` /
+  `╰───╯` for rounded corners, `┌ … ┐` / `└ … ┘` for square): 3-cell left prefix, title slot 8–28
+  cells, then a mandatory space, border dash `─`, space, close glyph, space and right border
+  piece (10 cells of overhead) sized from their displayed title with transparent backgrounds.
+  The title is always clipped so a space and at least one `─` stay between the title text and
+  the close `✕` (never `title─`). The active tab uses the accent border with a bold title;
+  inactive and hover states use the base border and text tokens. The `+` button follows the last
+  tab immediately: neutral dim text color by default (like the tab close glyph) and accent on
+  hover or while its menu is open; the workspace starts below the 2-row tab bar.
 * **Appearance and theme tokens** — the whole UI is derived from three user-configurable base
   colors (`text_color`, `border_color`, `accent_color`; defaults white, gray, cyan) in
-  `src/theme.rs`; every other token (dim/disabled text, muted hover borders, error/accent text,
-  dialogs, menus, tabs, toasts, cursor, selection highlight, etc.) is computed deterministically
-  from those three bases, so no unrelated hues or hardcoded colors appear in the client. All
-  backgrounds are transparent (`Color::Reset`) so your terminal's own background shows through,
-  including the tab strip, menus, dialogs, dropdown popups and toasts. Borders are single-line
-  rounded boxes around panes, floating panes, menus, dialogs, tabs and dropdowns (the sidebar has
-  no frame), and menu separators use the exact same color token as the menu outline. Hover
+  `src/theme.rs`; every other token (dim/disabled text, subtle hover borders, error/accent
+  text, dialogs, menus, tabs, toasts, cursor, selection highlight, etc.) is computed
+  deterministically from those three bases, so no unrelated hues or hardcoded colors appear in
+  the client. Shortcut key chords (bottom hint bar, dialog hint line, dropdown hints and menu
+  shortcut hints) use the base **text** color, not accent; focused panes and active tabs use the
+  accent border, while inactive pane borders use the configured base **border** color. Hovering
+  a pane border lightens that border's own color: a focused pane uses `border_focused_hover` (a
+  slightly brighter accent) and an inactive pane uses `border_hover` (the configured border
+  color lightened, never the accent); hovering content inside the focused pane leaves its
+  border unchanged. Shared dividers, tiled title drag handles and floating headers/edges follow
+  the same focused vs inactive rule. Box corners follow the configurable `border_style`
+  (`rounded` by default or `square`). All backgrounds are transparent (`Color::Reset`) so your
+  terminal's own background shows through, including the tab strip, menus, dialogs, dropdown
+  popups and toasts. Borders are single-line boxes around panes, floating panes, menus, dialogs,
+  tabs and dropdowns (the sidebar has no frame), and menu separators use the exact same color
+  token as the menu outline. While any modal dialog is open, the entire screen behind it
+  (sidebar, tabs, panes, menus, hint bar) is uniformly dimmed by scaling explicit/ANSI colors
+  toward black and adding SGR dim, leaving `Color::Reset` transparent; the dialog, its hint line,
+  dropdown popup and toasts stay at full brightness. Hover
   feedback is local to the client and never changes server state: tabs, tab close, `+`, menu
-  items, non-title pane borders (using the subtle border hover token), draggable dividers, only
-  the rendered title text cells of a tiled pane (using the drag accent), floating headers and
-  edges, the floating close button, the sidebar resize edge, dropdown options and dialog buttons
-  highlight under the pointer.
+  items, pane borders/dividers/title drag handles (lightening the hovered pane's own border
+  color), floating headers and edges, the floating close button, the sidebar resize edge,
+  dropdown options and dialog buttons highlight under the pointer.
 * **Split tree** — panes split horizontally or vertically with draggable dividers, per-mille
   ratios and configurable minimum pane size; each pane has an application-owned 1-cell frame
   around the terminal content. Dragging a tiled pane's title text (only a left press landing on
@@ -43,9 +57,10 @@ on every OS.
   last tiled pane's title does nothing. In a vertical split the upper divider row resizes the
   split; on the lower pane's top border, pressing on the rendered title glyph cells starts a
   title drag, while pressing on any non-title border cell starts resizing the adjacent vertical
-  divider instead (it never detaches the pane). Hovering the title text highlights just that span
-  with the drag color; hovering the rest of the border behaves like a normal border/divider
-  hover.
+  divider instead (it never detaches the pane). Hovering the title text or any border cell
+  lightens that pane's border color (accent-derived when focused, border-derived when inactive);
+  shared dividers use the focused accent hover when they border the focused pane, otherwise the
+  border-derived hover.
 * **Floating panes** — per tab, created from a pane menu / prefix binding, the tab `+` menu, or
   the empty-workspace context menu; draggable title bar, edge/corner resize, z-order on click, a
   single `[×]` close button (shown when the pane is at least 6×2 cells), and "drop on edge"
@@ -54,11 +69,14 @@ on every OS.
   floating (the command shows an error toast) or detached by dragging its title (silently
   ignored), and the last remaining tab cannot be closed.
 * **Full terminal emulation** — `alacritty_terminal` 0.26 grid per pane: alternate screen,
-  10,000 lines of scrollback, wide characters, distinct terminal cursor shapes configured as
-  `block` (reversed cell), `underline` (underlined cell) or `beam` (a `▏` bar in the theme cursor
-  color), blinking with a 500 ms half-period and resetting to visible on key presses, mouse
-  presses, focus changes and terminal output; OSC title and OSC 7 cwd tracking, synchronized
-  updates (DEC 2026), focus events.
+  10,000 lines of scrollback, wide characters and six configurable cursor styles: `block`
+  (reversed cell), `underline` (underlined cell) and `beam` (a `▏` bar in the theme cursor
+  color), each either static (`block`, `underline`, `beam`) or blinking (`block_blink`,
+  `underline_blink`, `beam_blink`, 500 ms half-period, resetting visible on key presses, mouse
+  presses, focus changes and terminal output). Static styles never blink or trigger blink
+  redraws. The same configured cursor style is drawn in every dialog text input (settings text
+  fields, rename and new-workspace fields, including placeholders). OSC title and OSC 7 cwd
+  tracking, synchronized updates (DEC 2026), focus events.
 * **Mouse-first terminal handling** — generated mouse events are forwarded to applications that
   enable mouse reporting (`DECSET 1000`/`1002`/`1003`, with SGR `1006`, UTF-8 `1005` or
   legacy X10 encoding), with an **Alt override** that always keeps mouse input local; wheel
@@ -70,22 +88,29 @@ on every OS.
   no clipboard dependency, no paste events, no OSC 52 forwarding. Text selection is visual only.
 * **Context menus everywhere** — panes, floating panes, tabs, sidebar and empty workspace. Every
   menu has a localized title in its top border, semantic separators between item groups, a
-  **Settings** item (`F2`), and right-aligned shortcut hints for existing bindings; menus open at
-  the click point, flip/clamp at screen edges, and may overlap pane content.
+  **Settings** item (`F2`), and right-aligned shortcut hints in the base text color for existing
+  bindings; menus open at the click point, flip/clamp at screen edges, and may overlap pane
+  content.
 * **Settings screen + TOML config** — fields grouped into General (language, default shell,
   prefix key, close behavior), Layout (minimum pane size, sidebar width, path visibility) and
-  Appearance (text, border and accent base colors plus the terminal cursor style `block` /
-  `underline` / `beam`). Single-choice fields use a closed select box (`[ value ▾ ]`) that opens
-  a rounded dropdown list with a `✓` marker, scrolling for long color lists and localized palette
-  names (custom `#rrggbb` values stay as an extra option); saving from the UI writes `config.toml`
-  preserving comments and applies immediately. Dialogs are compact: 1-cell horizontal padding,
-  no blank top/bottom padding rows, collapsible group gaps on short screens (fitting 80×24), a
-  footer separator (`├───┤`) directly above the plain-text localized **Save** / **Cancel** buttons
-  (no bracket labels; click rects match the label width), and the contextual hint line dimmed
-  outside the dialog, directly under its bottom border. The rename dialogs have no label row,
-  start empty with the previous displayed title/name shown dimmed as a placeholder, and saving an
-  empty value is a no-op that keeps the existing title and sends nothing.
-* **Toasts** — top-right rounded bordered boxes at least 3 rows tall and 16–48 columns wide
+  Appearance (text, border and accent base colors, six cursor styles, border corner style
+  rounded/square). Single-choice fields use a closed select box (`[ value ▾ ]`, `[ ■ value ▾ ]`
+  with a true-color square swatch for the three color fields, or a one-cell cursor preview
+  `[ ▮ value ▾ ]` for the cursor style) that opens a dropdown list with a `✓` marker,
+  per-option color swatches or per-option cursor shape previews, scrolling for long color lists
+  and localized labels (custom `#rrggbb` values stay as an extra option and show their actual
+  color swatch); saving from the UI writes `config.toml` preserving comments and applies
+  immediately. Dialogs have 1-cell horizontal padding and body-only vertical padding: one blank
+  row below the top border and one blank row after the last body content/error immediately
+  before the footer separator (both collapse on short screens), collapsible group gaps on short
+  screens (fitting 80×24). The footer is exactly a separator (`├───┤`), the plain-text localized
+  **Save** / **Cancel** buttons directly below it (no bracket labels; click rects match the label
+  width) and the bottom border directly below the buttons, with no blank padding row inside the
+  footer. The contextual hint line is dimmed outside the dialog, directly under its bottom
+  border; opening any dialog dims the rest of the screen behind it. The rename dialogs have no
+  label row, start empty with the previous displayed title/name shown dimmed as a placeholder,
+  and saving an empty value is a no-op that keeps the existing title and sends nothing.
+* **Toasts** — top-right bordered boxes (corners follow `border_style`) at least 3 rows tall and 16–48 columns wide
   (newest at the top, stacked downward, bounded by the screen), with wrapped text, a transparent
   background and an accent-colored right border column including the right corners; an info,
   warning or error message is colored from the derived text/accent tokens. Clicking a toast
@@ -95,11 +120,12 @@ on every OS.
   z-order, titles, active workspace/tab/pane and pane working directories are restored with
   fresh shells.
 * **Contextual hint bar** — a one-row bar at the bottom of the screen shows localized shortcut
-  hints for the current context (focused pane, sidebar, tab bar, workspace or menu); layout
-  reserves the row, and the bar updates with the active language and configured prefix.
-  Floating toasts are drawn in the top-right corner of the screen. While a dialog is open the
-  bottom bar stays empty and the dialog's hints (including dropdown controls when a list is
-  open) are drawn under the dialog border.
+  hints for the current context (focused pane, sidebar, tab bar, workspace or menu); shortcut
+  key chords use the base text color while descriptive labels and separators use dim text
+  tokens. Layout reserves the row, and the bar updates with the active language and configured
+  prefix. Floating toasts are drawn in the top-right corner of the screen. While a dialog is
+  open the bottom bar stays empty and the dialog's hints (including dropdown controls when a
+  list is open) are drawn under the dialog border with the same text-colored key chords.
 * **Localization** — all UI strings go through one small `i18n` module with complete English and
   Russian dictionaries; switching language is live and never needs a restart.
 * Deliberately **not** included: plugins, WASM, built-in web client, user-installable theme
@@ -119,6 +145,8 @@ All milestones **M0–M4** are implemented:
 | **M4** | Mouse reporting passthrough (1000/1002/1003; SGR 1006 / UTF-8 1005 / X10 fallback), Alt override, scrollback and alternate-screen wheel handling, text selection with visual highlight only, focus in/out, error toasts, redesigned titled context menus with click-point placement and this README. |
 | **UI/UX follow-up** | Borderless sidebar with drag/collapse/standard-width toggle, focus-gated mouse routing, hover highlights, title-drag detach to floating, floating close-only button, contextual bottom hint bar, cursor-style setting, padded/adaptive dialogs; logical settings groups with dropdown selects and color palette lists, hints outside the dialog with dimmed tokens, bordered 2-row transparent tabs, last-tab/last-tiled-pane guards. |
 | **UI/UX polish** | Three-base derived theme (`text_color`/`border_color`/`accent_color`), wider bordered tabs with bold accent close glyph (`✕`) and 3-cell hit area, top-right multi-row accent-bordered wrapping toasts, compact dialogs with `├───┤` footer separator and plain-text Save/Cancel buttons, rename placeholder with empty-save no-op, title-text-only drag handle with adjacent-divider resizing on non-title borders, distinct blinking terminal cursor shapes. |
+| **UI/UX polish 2** | Shortcut key chords in the base text color everywhere (hint bar, dialog/dropdown hints, menu hints), 1-row top/bottom dialog padding (collapsible on short screens), inactive pane borders using the configured border color with a border-derived hover step, true-color `■` swatches in settings color selects and dropdown options, and uniform modal-backdrop dimming behind every dialog while dialogs, hints, dropdowns and toasts stay bright. |
+| **UI/UX polish 3** | Body-only top/bottom dialog padding (blank row after the last body row before the footer separator, footer = separator + buttons + border), focus-aware lighter pane border hover (active accent lightened, inactive configured border lightened, never accent), six static/blinking cursor styles applied to panes and every dialog text input with shape previews in the cursor select, tab title always followed by space + `─` + close, neutral add-tab button (accent on hover), cursor previews in the cursor dropdown, and configurable rounded/square border corners across every boxed surface. |
 
 ## Requirements
 
@@ -196,7 +224,7 @@ paste shortcut does nothing in fram (there is no clipboard integration; see belo
 | left click pane border, floating header, floating content or button | focus the pane; floating panes are raised to the top of the z-order. On an inactive pane this click only focuses/raises and consumes the gesture until release |
 | left drag a tiled pane's title text by at least 2 cells | detach the pane into a floating pane at the pointer, preserving pane id, runtime and content; only a left press on the rendered title glyph cells starts this drag; a shorter click only focuses; the last tiled pane of a tab is not detached |
 | left click / drag split divider | focus the pane under the pointer and resize the adjacent panes (per-mille ratio, minimum pane sizes enforced); in a vertical split the upper band row resizes the split, while the lower pane's non-title top border cells resize the adjacent vertical divider; the lower pane's title text cells start a title drag/click instead |
-| hover a tiled pane title text / border | the rendered title text span highlights with the drag highlight; non-title border cells use the subtle border hover (and divider hover on the adjacent vertical split) |
+| hover a tiled pane title text / border / divider | lightens the hovered pane's own border color (focused accent hover or inactive base-border hover); a shared divider uses the focused accent hover when it borders the focused pane, otherwise the inactive base-border hover |
 | left click floating `[×]` button | close the floating pane (the tab keeps its tiled pane); tile back from the floating menu, `Ctrl+b f` or edge drop |
 | left drag floating title bar | move the pane (clamped to the workspace); release inside an edge band to tile it at that edge |
 | left drag floating border / corner | resize within `min_pane_width` / `min_pane_height` and workspace bounds |
@@ -217,8 +245,8 @@ paste shortcut does nothing in fram (there is no clipboard integration; see belo
 
 Context menus open with their **top-left corner at the click point**; near the right or bottom
 screen edge the menu flips left/up and is always clamped fully inside the screen. Menus may
-overlap pane content. Every menu has a localized **title** embedded in its rounded top border
-(`╭─ Pane ─────────╮`), **semantic separators** between groups (`├───────┤`, drawn with the same
+overlap pane content. Every menu has a localized **title** embedded in its top border
+(`╭─ Pane ─────────╮` rounded or `┌─ Pane ─────────┐` square), **semantic separators** between groups (`├───────┤`, drawn with the same
 border color token, without dimming), a **Settings** item
 with hint `F2` that opens the settings screen, and **shortcut hints** right-aligned on item rows
 (`Ctrl+b %`, `Ctrl+b "`, `Ctrl+b f`, `Ctrl+b x`, `Ctrl+b c`, `Ctrl+b w`, `F2`) reflecting the
@@ -306,8 +334,9 @@ for the active context:
   UI area (workspace also when clicking the hint bar or empty workspace);
 * **Menu** while a context menu is open.
 
-While a dialog is open the bottom bar is empty; the dialog's own hints are drawn dimmed on the
-row directly below the dialog's bottom border. That hint line switches to dropdown controls
+While a dialog is open the bottom bar is empty (and dimmed as part of the modal backdrop); the
+dialog's own hints are drawn on the row directly below the dialog's bottom border with key
+chords in the base text color. That hint line switches to dropdown controls
 (choose / confirm / close) while a settings select list is open. Labels come from the
 English/Russian dictionaries, and the line truncates cleanly on narrow terminals.
 
@@ -315,15 +344,25 @@ English/Russian dictionaries, and the line truncates cleanly on narrow terminals
 
 Workspace, tab and pane rename dialogs and the new-workspace dialog have text fields with typing,
 cursor movement, `Tab` to switch fields, `Enter` to submit and `Esc` to cancel; invalid input
-shows a localized message next to the field and keeps the dialog open. Dialogs are centered and
-compact: 1 cell of horizontal padding inside the border, no blank padding rows at the top or
-bottom, group gaps between fields (collapsed first on short screens), and a footer separator
-(`├───┤`) directly above the plain-text localized **Save** / **Cancel** buttons (no brackets;
-click areas cover just the label text). The rename dialogs have no label row, their input starts
-empty with the previous displayed title/name rendered dimmed as a placeholder, and saving empty
-input is a no-op that keeps the existing title and sends nothing. The settings dialog fits
-80×24 and clamps cleanly on smaller screens; the dimmed hint line is drawn outside the dialog,
-directly below its bottom border (the bottom hint bar stays empty while a dialog is open).
+shows a localized message next to the field and keeps the dialog open. Every active text input
+draws the configured cursor style (block, underline or beam, static or blinking) via the same
+shared cursor renderer as terminal panes; placeholder text shows the cursor on its first cell
+(block/underline over the placeholder glyph, beam replacing it with `▏`), and a select field
+shows no text cursor. While any dialog is open the entire screen behind it is uniformly dimmed
+(explicit/ANSI colors scaled toward black plus SGR dim, transparent `Color::Reset` backgrounds
+preserved) so the full-brightness dialog, its hint line and any open dropdown clearly stand out;
+toasts remain undimmed. Dialogs are centered: 1 cell of horizontal padding inside the border and
+1 blank body padding row after the top border and after the last body content/error row
+(immediately before the footer separator; the vertical padding collapses on short screens),
+group gaps between fields (collapsed first on short screens, then the vertical padding), and a
+footer consisting of the separator (`├───┤`), the plain-text localized **Save** / **Cancel**
+buttons directly below it (no brackets; click areas cover just the label text) and the bottom
+border directly below the buttons — no blank row inside the footer. The rename dialogs have no
+label row, their input starts empty with the previous displayed title/name rendered dimmed as a
+placeholder, and saving empty input is a no-op that keeps the existing title and sends nothing.
+The settings dialog fits 80×24 (21 rows including borders, plus the 1-row hint below) and clamps
+cleanly on smaller screens; the hint line is drawn outside the dialog, directly below its bottom
+border (the bottom hint bar stays empty while a dialog is open).
 Clipboard paste is not available in dialogs either.
 
 The settings screen (`F2` / `Ctrl+,`) edits fields grouped into three sections (separated by a
@@ -342,15 +381,25 @@ blank row on tall screens):
 | Appearance | Text color | `white` | palette list or custom `#rrggbb` |
 | Appearance | Border color | `gray` | palette list or custom `#rrggbb` |
 | Appearance | Accent color | `cyan` | palette list or custom `#rrggbb` |
-| Appearance | Cursor style | `block` | Block / Underline / Beam |
+| Appearance | Cursor style | `block` | Block / Block (blinking) / Underline / Underline (blinking) / Beam / Beam (blinking) |
+| Appearance | Border style | `rounded` | Rounded / Square (corners of all panes, dialogs, menus, dropdowns, toasts and tabs) |
 
-Single-choice fields (language, on close, show paths, the three base colors, cursor style) are
-rendered as a closed select box `[ value ▾ ]`. `Space` or `Alt+Down` opens a rounded dropdown
-list anchored below the field (flipping above or clamping at screen edges and scrolling when the
-list is tall), with the current value marked by `✓` and the highlighted option shown in a
-subtle hover style. Color lists show the 16 built-in palette colors (canonical lowercase names
-stored in `config.toml`, labels localized); a custom `#rrggbb` value is preserved and appears
-as a final extra option.
+Single-choice fields (language, on close, show paths, the three base colors, cursor style,
+border style) are rendered as a closed select box `[ value ▾ ]`. The three color fields
+additionally show a true-color square swatch (`■`) before the color name — `[ ■ Cyan ▾ ]` —
+matching the actual configured color for palette names and custom `#rrggbb` values alike. The
+cursor style field shows a one-cell preview of the selected cursor shape (a reversed block cell,
+an underlined cell or the `▏` beam in the theme cursor color) — for example `[ ▮ Block ▾ ]` —
+and `Space` or `Alt+Down` opens a dropdown list anchored below the field (flipping above or
+clamping at screen edges and scrolling when the list is tall), with the current value marked by
+`✓` and the highlighted option shown in a subtle hover style. Color lists show the 16 built-in
+palette colors (canonical lowercase names stored in `config.toml`, labels localized) and draw
+each option with its own true-color `■` swatch between the marker and the label; a custom
+`#rrggbb` value is preserved and appears as a final extra option with its parsed-color swatch.
+The cursor list shows all six styles, each with its own shape preview before the localized label
+(static and blinking variants share the shape preview and are distinguished by the label).
+Non-preview select lists have no swatches or previews; popup width reserves the preview column
+for both color and cursor lists.
 
 Settings keys: `↑`/`↓` or `Tab`/`Shift+Tab` move between fields (wrapping) and close any open
 list without committing; on a closed select, `Space`/`Alt+Down` opens the list; inside an open
@@ -360,7 +409,7 @@ closes only the list; typed characters are ignored while a list is open. In text
 `Backspace`/`Delete`, `Home`/`End` and `Ctrl+U` edit the value. `Enter` or **Save** on a closed
 field validates and sends the configuration, `Esc` or **Cancel** closes the dialog without
 changes. After the server confirms the save, the dialog closes and language, colors, minimum
-sizes, sidebar width, cursor style and prefix switch live. A server-side save failure shows an
+sizes, sidebar width, cursor style, border style and prefix switch live. A server-side save failure shows an
 error toast and keeps the dialog open. With the mouse, clicking a select row opens its list,
 clicking an option commits it, hovering highlights it, and any click outside an open list closes
 the popup and is consumed. Dialog buttons, menu items and dropdown options highlight under the
@@ -422,8 +471,8 @@ is read by the server at start; changes from the settings screen are applied liv
 # show_paths = true
 
 # Three base colors for the whole UI (color name or "#RRGGBB"). Every other theme token is
-# derived from them: text (labels, hints), border (menus, dialogs, inactive tabs) and accent
-# (focused pane, active tab, key shortcuts, selection, errors).
+# derived from them: text (labels, hint labels, shortcut key chords), border (menus, dialogs,
+# inactive tabs, inactive pane borders) and accent (focused pane, active tab, selection, errors).
 # text_color = "white"
 # border_color = "gray"
 # accent_color = "cyan"
@@ -431,8 +480,11 @@ is read by the server at start; changes from the settings screen are applied liv
 # What happens when the client closes: "detach" keeps the server running, "quit" stops it.
 # on_close = "detach"
 
-# Terminal cursor shape: "block", "underline" or "beam".
+# Cursor style: "block", "block_blink", "underline", "underline_blink", "beam" or "beam_blink".
 # cursor_style = "block"
+
+# Border corners: "rounded" or "square".
+# border_style = "rounded"
 ```
 
 | Key | Values | Default | Meaning |
@@ -444,11 +496,12 @@ is read by the server at start; changes from the settings screen are applied liv
 | `min_pane_height` | integer `2..=100` (cells) | `5` | minimum height of a terminal pane |
 | `sidebar_width` | integer `8..=80` (cells) | `24` | sidebar width; updated live when dragging the sidebar's rightmost column and saved on release (the sidebar is hidden below 40 total columns or when collapsed; clicking `›` to expand resets it to `24`) |
 | `show_paths` | `true` / `false` | `true` | show workspace paths in the sidebar |
-| `text_color` | color name or `"#rrggbb"` | `"white"` | base text color (labels, hints, normal text); other text tokens (dim, disabled, hover) are derived from it |
-| `border_color` | color name or `"#rrggbb"` | `"gray"` | base border color (menus, dialogs, inactive tabs, floating edges, toast outline) |
-| `accent_color` | color name or `"#rrggbb"` | `"cyan"` | base accent color (focused pane, active tab, key shortcuts, cursor, selection, errors, toast right border) |
+| `text_color` | color name or `"#rrggbb"` | `"white"` | base text color (labels, hint labels, shortcut key chords, normal text); other text tokens (dim, disabled, hover) are derived from it |
+| `border_color` | color name or `"#rrggbb"` | `"gray"` | base border color (menus, dialogs, inactive tabs, inactive pane borders and their lighter hover step, floating edges, toast outline) |
+| `accent_color` | color name or `"#rrggbb"` | `"cyan"` | base accent color (focused pane and its lighter hover step, active tab, cursor, selection, errors, toast right border) |
 | `on_close` | `"detach"` or `"quit"` | `"detach"` | what happens to the server when the client detaches, closes or loses its connection |
-| `cursor_style` | `"block"`, `"underline"` or `"beam"` | `"block"` | terminal cursor shape drawn in focused panes (app-requested hidden cursors stay hidden); invalid values fall back to the default during sanitization |
+| `cursor_style` | `"block"`, `"block_blink"`, `"underline"`, `"underline_blink"`, `"beam"` or `"beam_blink"` | `"block"` | cursor style (shape plus static/blinking) drawn in focused panes and every dialog text input; old static names remain valid, blinking uses a 500 ms half-period, static styles never blink; invalid values fall back to the default during sanitization |
+| `border_style` | `"rounded"` or `"square"` | `"rounded"` | box corner style for panes, floating panes, menus, dialogs, select dropdowns, toasts and tab widgets |
 
 **Chord syntax**: zero or more modifiers `C`/`Ctrl`, `A`/`Alt`, `S`/`Shift` (case-insensitive)
 separated by `-`, followed by one character (`b`, `,`, `%`, …) or a key name: `Space`, `Tab`,
@@ -462,13 +515,20 @@ separated by `-`, followed by one character (`b`, `,`, `%`, …) or a key name: 
 **Theme and transparency**: the client takes every color from the token struct in
 `src/theme.rs`. The theme is built from exactly three base colors — `text_color` (default
 `white`), `border_color` (default `gray`) and `accent_color` (default `cyan`) — and every other
-token is derived deterministically from them (dim/disabled/hover text, muted accent borders,
-hover/drag highlights, error text, dialog/menu/tab/toast/cursor tokens) so the UI never
-introduces unrelated hues. The old `active_border` / `inactive_border` keys are ignored.
-Terminal default foreground/background/cursor cells are sent as a transparent sentinel and
-rendered with `Color::Reset`, so the terminal's own background is visible; UI panels, menus,
-dialogs, toasts, dropdowns, the 2-row tab strip, workspace areas and floating panes keep
-transparent backgrounds (`Color::Reset`).
+token is derived deterministically from them (dim/disabled/hover text, focus-aware border hover
+steps — focused accent lightened and inactive border lightened independently, drag highlights,
+error text, dialog/menu/tab/toast/cursor tokens) so the UI never introduces unrelated hues.
+Shortcut key chords use the text base and inactive pane borders use the border base; focused
+panes and active tabs stay accent-colored. `border_style` selects the corner glyphs for every
+boxed surface without affecting colors. The old `active_border` / `inactive_border` keys are
+ignored. Terminal default foreground/background/cursor cells are sent
+as a transparent sentinel and rendered with `Color::Reset`, so the terminal's own background is
+visible; UI panels, menus, dialogs, toasts, dropdowns, the 2-row tab strip, workspace areas and
+floating panes keep transparent backgrounds (`Color::Reset`). The modal backdrop behind an open
+dialog dims explicit RGB/ANSI/indexed foreground and background colors by half toward black
+(preserving hue) and adds the SGR dim attribute; `Color::Reset` stays transparent so the backdrop
+never paints an opaque rectangle, and the dialog, hint line, open dropdown and toasts are drawn
+afterwards at full brightness.
 
 ## Files and paths
 
@@ -667,11 +727,13 @@ Tests:
   synchronized updates, selection highlight), protocol framing/serde compatibility, i18n
   dictionary parity/sorting, client menu model/placement/rendering, dialog/settings/right-click
   routing, settings grouping, select dropdown state/geometry/rendering and color palette labels,
-  theme derivation from three bases, focus-area/hint contexts, hover rendering (title span vs.
-  border/divider), compact dialog layout with footer separator, plain buttons and rename
-  placeholders, top-right multi-row wrapped toasts, tab geometry/close hit rects, cursor shape
-  rendering and blink phase transitions, adaptive dialog layout with outside hints, and
-  title-text-only dragging vs. adjacent divider dragging.
+  true-color swatches for palette/custom colors, theme derivation from three bases, backdrop
+  dimming behind dialogs, focus-area/hint contexts, focus-aware border hover rendering, dialog
+  layout with body-only vertical padding, footer separator, plain buttons and rename
+  placeholders, top-right multi-row wrapped toasts, tab geometry/close hit rects and mandatory
+  space + dash + close titles, six cursor shapes/styles and blink phase transitions applied to
+  panes and dialog inputs, cursor previews, rounded/square border glyphs, adaptive dialog layout
+  with outside hints, and title-text-only dragging vs. adjacent divider dragging.
 * **Integration smoke tests** (`tests/server_smoke.rs`, Unix only) spawn the real `fram __server`
   binary with an isolated config directory, a real PTY and a real socket, and drive the protocol
   directly: attach/I/O/resize/detach/reattach/status/kill, layout/tabs/workspaces/mouse, state

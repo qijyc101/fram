@@ -34,6 +34,7 @@ fn sample_snapshot() -> Snapshot {
         accent_color: "#ff8800".to_string(),
         on_close: OnClose::Quit,
         cursor_style: Default::default(),
+        border_style: Default::default(),
     };
     let layout = fram::layout::compute_layout(&state, &config, 100, 30);
     let view = SessionView {
@@ -578,20 +579,20 @@ fn snapshot_carries_layout_geometry_on_the_wire() {
     );
     assert_eq!(layout["sidebar_items"][0]["show_path"], true);
     assert_eq!(layout["sidebar_toggle"], serde_json::Value::Null);
-    // Untitled tab in Russian ("Вкладка", 7 cells) -> min title slot 8 + 8 overhead = width 16.
+    // Untitled tab in Russian ("Вкладка", 7 cells) -> title slot 7 + 10 overhead = width 17.
     assert_eq!(layout["tab_items"][0]["tab"], 2);
     assert_eq!(
         layout["tab_items"][0]["rect"],
-        serde_json::json!({"x":30,"y":0,"w":16,"h":2})
+        serde_json::json!({"x":30,"y":0,"w":17,"h":2})
     );
     assert_eq!(
         layout["tab_items"][0]["close"],
-        serde_json::json!({"x":41,"y":0,"w":3,"h":1})
+        serde_json::json!({"x":42,"y":0,"w":3,"h":1})
     );
     // The "+" button (3x2) follows the last tab immediately.
     assert_eq!(
         layout["add_tab_button"],
-        serde_json::json!({"x":46,"y":0,"w":3,"h":2})
+        serde_json::json!({"x":47,"y":0,"w":3,"h":2})
     );
     assert_eq!(layout["panes"][0]["pane"], 3);
     assert_eq!(

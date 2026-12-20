@@ -42,12 +42,13 @@ pub const SIDEBAR_TOGGLE_WIDTH: u16 = 3;
 pub const BORDER: u16 = 1;
 /// Height of the bordered tab bar (tabs are 2-row outlined widgets).
 pub const TAB_BAR_HEIGHT: u16 = 2;
-/// Minimum width of a tab title slot.
-pub const TAB_MIN_TITLE_COLS: u16 = 8;
+/// Minimum width of a tab title slot: tabs size to their title content, so a non-empty title
+/// only needs one cell.
+pub const TAB_MIN_TITLE_COLS: u16 = 1;
 /// Maximum width reserved for a tab title in the tab bar.
 pub const TAB_MAX_TITLE_COLS: u16 = 28;
-/// Non-title cells of a bordered tab: `╭─ ` prefix (3) and ` ✕ ─╮` suffix (5).
-pub const TAB_OVERHEAD: u16 = 8;
+/// Non-title cells of a bordered tab: `╭─ ` prefix (3) and ` ─ ✕ ─╮` suffix (7).
+pub const TAB_OVERHEAD: u16 = 10;
 /// Bigger close glyph drawn on the tab top border (one cell wide).
 pub const TAB_CLOSE_GLYPH: &str = "✕";
 /// Width of the tab close hit area covering the glyph and one padding cell on each side.
@@ -809,10 +810,10 @@ mod tests {
         assert_eq!(collapsed.workspace, Rect::new(0, 2, 80, 21));
         let toggle = collapsed.sidebar_toggle.expect("expand arrow");
         assert_eq!(toggle, Rect::new(0, 0, SIDEBAR_TOGGLE_WIDTH, 2));
-        // Untitled bordered tab width 16 (slot 8 + overhead 8), starting after the 3-cell arrow.
-        assert_eq!(collapsed.tab_items[0].rect, Rect::new(3, 0, 16, 2));
-        assert_eq!(collapsed.tab_items[0].close, Rect::new(14, 0, 3, 1));
-        assert_eq!(collapsed.add_tab_button, Some(Rect::new(19, 0, 3, 2)));
+        // Untitled bordered tab width 13 ("Tab" slot 3 + overhead 10), after the 3-cell arrow.
+        assert_eq!(collapsed.tab_items[0].rect, Rect::new(3, 0, 13, 2));
+        assert_eq!(collapsed.tab_items[0].close, Rect::new(11, 0, 3, 1));
+        assert_eq!(collapsed.add_tab_button, Some(Rect::new(16, 0, 3, 2)));
 
         // Narrow screens have neither sidebar nor toggle even when collapsed.
         let narrow = compute_layout(&state, &test_config(), 39, 24);
@@ -830,19 +831,19 @@ mod tests {
     fn tab_items_measure_titles_and_window_around_active() {
         let state = state_with_tabs(&[None]); // one extra untitled tab: 2 total
         let layout = compute_layout(&state, &test_config(), 80, 24);
-        // Two untitled tabs show the localized "Tab": title slot 8 + 8 chrome = width 16.
+        // Two untitled tabs show the localized "Tab": title slot 3 + 10 chrome = width 13.
         assert_eq!(layout.tab_items.len(), 2);
-        assert_eq!(layout.tab_items[0].rect, Rect::new(24, 0, 16, 2));
-        assert_eq!(layout.tab_items[0].close, Rect::new(35, 0, 3, 1));
-        assert_eq!(layout.tab_items[1].rect, Rect::new(40, 0, 16, 2));
+        assert_eq!(layout.tab_items[0].rect, Rect::new(24, 0, 13, 2));
+        assert_eq!(layout.tab_items[0].close, Rect::new(32, 0, 3, 1));
+        assert_eq!(layout.tab_items[1].rect, Rect::new(37, 0, 13, 2));
         let add = layout.add_tab_button.expect("add button");
         // The "+" button follows the last visible tab immediately.
-        assert_eq!(add, Rect::new(56, 0, 3, 2));
+        assert_eq!(add, Rect::new(50, 0, 3, 2));
 
         let config = test_config();
         let state = state_with_tabs(&[Some("tabs"), Some("a very long tab title indeed")]);
-        let layout = compute_layout(&state, &config, 100, 24);
-        // Untitled width 16, "tabs" (slot 8) width 16, long title clamped to 28+8=36.
+        let layout = compute_layout(&state, &config, 101, 24);
+        // Untitled width 13, "tabs" (4 cells) width 14, long title clamped to 28+10=38.
         let ws = state.active_workspace().expect("ws");
         let widths: Vec<u16> = layout.tab_items.iter().map(|i| i.rect.w).collect();
         let expected: Vec<u16> = ws
@@ -851,15 +852,32 @@ mod tests {
             .map(|tab| tab_item_width(tab, &config))
             .collect();
         assert_eq!(widths, expected);
-        assert_eq!(expected, vec![16, 16, 36]);
+        assert_eq!(expected, vec![13, 14, 38]);
         assert_eq!(
             layout.tab_items[2].close,
-            Rect::new(layout.tab_items[2].rect.x + 36 - 5, 0, 3, 1)
+            Rect::new(layout.tab_items[2].rect.x + 38 - 5, 0, 3, 1)
         );
         assert_eq!(
             layout.add_tab_button,
-            Some(Rect::new(24 + 16 + 16 + 36, 0, 3, 2))
+            Some(Rect::new(24 + 13 + 14 + 38, 0, 3, 2))
         );
+    }
+
+    #[test]
+    fn tab_width_follows_title_content_including_single_char_titles() {
+        let state = state_with_tabs(&[Some("4"), Some("ab")]);
+        let layout = compute_layout(&state, &test_config(), 80, 24);
+        // "Tab" = 3 + 10, "4" = 1 + 10, "ab" = 2 + 10: no fixed minimum slot floor.
+        let widths: Vec<u16> = layout.tab_items.iter().map(|i| i.rect.w).collect();
+        assert_eq!(widths, vec![13, 11, 12]);
+        assert_eq!(layout.tab_items[1].rect, Rect::new(37, 0, 11, 2));
+        assert_eq!(layout.tab_items[1].close, Rect::new(37 + 11 - 5, 0, 3, 1));
+        assert_eq!(layout.tab_items[2].rect, Rect::new(48, 0, 12, 2));
+        assert_eq!(layout.add_tab_button, Some(Rect::new(60, 0, 3, 2)));
+        assert_eq!(TAB_MIN_TITLE_COLS, 1);
+        for item in &layout.tab_items {
+            assert!(item.rect.w >= TAB_MIN_TITLE_COLS + TAB_OVERHEAD);
+        }
     }
 
     #[test]
@@ -869,16 +887,17 @@ mod tests {
             let pane = ops::alloc_id(&mut state);
             let tab_id = ops::alloc_id(&mut state);
             let ws = state.active_workspace_mut().expect("ws");
-            ops::new_tab(ws, tab_id, Some("tab".to_string()), pane); // width 11 each
+            ops::new_tab(ws, tab_id, Some("tab".to_string()), pane); // width 13 each
         }
-        // 7 tabs total, each 16 wide. Screen 40 -> sidebar 20, tab_bar 20 wide, avail 17 -> 1 tab.
+        // 7 tabs total, each 13 wide. Screen 40 -> sidebar 20, tab_bar 20 wide, avail 17 -> 1
+        // active tab fits without clipping.
         let layout = compute_layout(&state, &test_config(), 40, 24);
         assert_eq!(layout.tab_items.len(), 1);
         // Active is the last tab (index 6).
         let ws = state.active_workspace().expect("ws");
         assert_eq!(layout.tab_items[0].tab, ws.tabs[6].id);
-        assert_eq!(layout.tab_items[0].rect, Rect::new(20, 0, 16, 2));
-        assert_eq!(layout.add_tab_button, Some(Rect::new(20 + 16, 0, 3, 2)));
+        assert_eq!(layout.tab_items[0].rect, Rect::new(20, 0, 13, 2));
+        assert_eq!(layout.add_tab_button, Some(Rect::new(20 + 13, 0, 3, 2)));
         assert!(
             layout
                 .tab_items
@@ -889,7 +908,7 @@ mod tests {
         // Active tab wider than the available area is the only item and is clipped.
         let state = state_with_tabs(&[Some("a very long tab title indeed")]);
         let layout = compute_layout(&state, &test_config(), 41, 24);
-        // sidebar 20 -> tab_bar 21, available 18; active width 36 > 18.
+        // sidebar 20 -> tab_bar 21, available 18; active width 38 > 18.
         assert_eq!(layout.tab_items.len(), 1);
         assert_eq!(layout.tab_items[0].rect, Rect::new(20, 0, 18, 2));
         assert_eq!(layout.tab_items[0].close, Rect::new(33, 0, 3, 1));
