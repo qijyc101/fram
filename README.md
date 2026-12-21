@@ -349,6 +349,12 @@ unambiguously: `Shift+Enter` becomes `ESC [ 13 ; 2 u`, `Alt+Enter` `ESC [ 13 ; 3
 `Ctrl+Enter` `ESC [ 13 ; 5 u`; plain `Enter` stays `CR`. Without the inner protocol request the
 classic `CR` / `ESC CR` encodings are kept.
 
+On Windows, when a pane's console application enabled virtual terminal input (for example
+lazygit/tcell), a plain `Escape` is forwarded as the kitty sequence `ESC [ 27 u` (modified Escape
+as `ESC [ 27 ; <modifier> u`). ConPTY delivers a lone raw ESC byte there as an unterminated VT
+input record that such parsers can swallow instead of treating it as the Escape key. Legacy
+console panes keep the raw ESC byte.
+
 Bracketed paste is enabled on the outer terminal. Pasted text is forwarded to the focused pane
 (wrapped in `ESC [ 200 ~` … `ESC [ 201 ~` when the inner application enabled bracketed paste,
 otherwise as raw text). On Windows, where the outer terminal consumes `Ctrl+V` for an image-only

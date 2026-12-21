@@ -15,7 +15,7 @@ use crate::VERSION;
 use crate::config::DEFAULT_SIDEBAR_WIDTH;
 use crate::config::{Config, OnClose};
 use crate::i18n;
-use crate::input::{Route, encode_key_with_kitty, encode_mouse, route_mouse, wheel_arrow_bytes};
+use crate::input::{Route, encode_key_for_pane, encode_mouse, route_mouse, wheel_arrow_bytes};
 use crate::layout::floating::{
     FloatMoveIntent, cascade_rect_ws, click_rect, configured_dimension, dock_edge,
     dock_preview_layout, resize_rect,
@@ -1596,9 +1596,13 @@ fn handle_input(state: &mut ServerState, event: InputEvent) {
                 state.dirty_panes.insert(pane);
                 state.force_full.insert(pane);
             }
-            if let Some(bytes) =
-                encode_key_with_kitty(&chord, rt.app_cursor(), rt.keyboard_disambiguate())
-            {
+            let vt_input = crate::platform::pane_uses_vt_input(rt.pid);
+            if let Some(bytes) = encode_key_for_pane(
+                &chord,
+                rt.app_cursor(),
+                rt.keyboard_disambiguate(),
+                vt_input,
+            ) {
                 rt.write_input(&bytes);
             }
         }

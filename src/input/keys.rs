@@ -123,6 +123,26 @@ pub fn encode_key(chord: &KeyChord, app_cursor: bool) -> Option<Vec<u8>> {
     encode_key_with_kitty(chord, app_cursor, false)
 }
 
+/// Encodes a key chord for the focused pane. On Windows ConPTY panes whose console has
+/// `ENABLE_VIRTUAL_TERMINAL_INPUT`, Escape is sent as a kitty `CSI-u` key sequence because a raw
+/// ESC byte reaches VT input applications as an incomplete escape sequence. Other panes keep the
+/// legacy xterm encoding.
+pub fn encode_key_for_pane(
+    chord: &KeyChord,
+    app_cursor: bool,
+    kitty_disambiguate: bool,
+    vt_input: bool,
+) -> Option<Vec<u8>> {
+    if vt_input && chord.code == KeyCodeDto::Esc {
+        let param = modifier_param(&chord.mods);
+        if param == 1 {
+            return Some(b"\x1b[27u".to_vec());
+        }
+        return Some(format!("\x1b[27;{param}u").into_bytes());
+    }
+    encode_key_with_kitty(chord, app_cursor, kitty_disambiguate)
+}
+
 /// Like [`encode_key`], but when the inner application enabled kitty keyboard protocol
 /// disambiguation, modified keys without a legacy encoding (such as `Shift+Enter`) are emitted as
 /// `CSI u` sequences (`ESC [ 13 ; 2 u` for `Shift+Enter`).
@@ -805,6 +825,44 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn vt_input_escape_uses_csi_u_while_legacy_panes_keep_raw_esc() {
+        let esc = plain(KeyCodeDto::Esc);
+        assert_eq!(
+            encode_key_for_pane(&esc, false, false, false).as_deref(),
+            Some(&b"\x1b"[..])
+        );
+        assert_eq!(
+            encode_key_for_pane(&esc, false, false, true).as_deref(),
+            Some(&b"\x1b[27u"[..])
+        );
+        assert_eq!(
+            encode_key_for_pane(
+                &chord(KeyCodeDto::Esc, false, false, true),
+                false,
+                false,
+                true
+            )
+            .as_deref(),
+            Some(&b"\x1b[27;3u"[..])
+        );
+        assert_eq!(
+            encode_key_for_pane(
+                &chord(KeyCodeDto::Esc, false, true, false),
+                false,
+                false,
+                true
+            )
+            .as_deref(),
+            Some(&b"\x1b[27;5u"[..])
+        );
+        let letter = plain(KeyCodeDto::Char('a'));
+        assert_eq!(
+            encode_key_for_pane(&letter, false, false, true).as_deref(),
+            Some(&b"a"[..])
+        );
     }
 
     #[test]

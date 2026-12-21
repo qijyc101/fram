@@ -213,6 +213,10 @@ pub fn spawn_detached_server(exe: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub fn pane_uses_vt_input(_pid: Option<u32>) -> bool {
+    false
+}
+
 pub fn terminate_pane(killer: &mut dyn ChildKiller, pid: Option<u32>) {
     if let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) {
         // The pane shell is a session leader, so its pid is also its process group id.

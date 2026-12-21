@@ -147,6 +147,13 @@ pub fn spawn_detached_server(exe: &Path) -> io::Result<()> {
     imp::spawn_detached_server(exe)
 }
 
+/// Whether the pane runs under ConPTY with `ENABLE_VIRTUAL_TERMINAL_INPUT` enabled. Windows
+/// reports a raw Escape byte to such a pane as a bare ASCII record that some VT input parsers
+/// (notably tcell) fail to flush as the Escape key, so Escape needs an explicit CSI-u encoding.
+pub fn pane_uses_vt_input(pid: Option<u32>) -> bool {
+    imp::pane_uses_vt_input(pid)
+}
+
 /// Terminates the process tree of a pane (SIGHUP to its process group on Unix, `kill` wrapper).
 pub fn terminate_pane(killer: &mut dyn ChildKiller, pid: Option<u32>) {
     imp::terminate_pane(killer, pid);

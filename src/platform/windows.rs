@@ -16,7 +16,14 @@ use interprocess::local_socket::{
 };
 use portable_pty::ChildKiller;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, SetLastError,
+    CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, SetLastError,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::Console::{
+    AttachConsole, ENABLE_VIRTUAL_TERMINAL_INPUT, FreeConsole, GetConsoleMode, GetConsoleWindow,
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
 
@@ -157,6 +164,60 @@ pub fn terminate_pane(killer: &mut dyn ChildKiller, _pid: Option<u32>) {
     if let Err(e) = killer.kill() {
         tracing::debug!(error = %e, "failed to kill pane process");
     }
+}
+
+/// Whether the pane's child console currently has `ENABLE_VIRTUAL_TERMINAL_INPUT` set by an
+/// attached application (for example tcell/lazygit).
+///
+/// The detached server temporarily attaches to the pane's console to read the shared input mode.
+/// It only does so when the server itself has no console, so a foreground server is never
+/// detached from the user's terminal. If the console cannot be opened, the caller keeps the
+/// legacy raw input encoding.
+pub fn pane_uses_vt_input(pid: Option<u32>) -> bool {
+    let Some(pid) = pid else {
+        return false;
+    };
+    // SAFETY: console handles are only opened after a successful AttachConsole below and closed
+    // before FreeConsole; no pointers leave this function.
+    unsafe {
+        if !GetConsoleWindow().is_null() {
+            return false;
+        }
+        if AttachConsole(pid) == 0 {
+            return false;
+        }
+    }
+
+    let console_name = wide("CONIN$");
+    // SAFETY: `console_name` is NUL-terminated and outlives the call.
+    let handle = unsafe {
+        CreateFileW(
+            console_name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    let vt_input = if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        false
+    } else {
+        let mut mode = 0u32;
+        // SAFETY: `handle` is a valid console handle opened just above.
+        let ok = unsafe { GetConsoleMode(handle, &mut mode) } != 0;
+        // SAFETY: `handle` was opened by CreateFileW and is closed once here.
+        unsafe {
+            CloseHandle(handle);
+        }
+        ok && mode & ENABLE_VIRTUAL_TERMINAL_INPUT != 0
+    };
+    // SAFETY: the matching AttachConsole above succeeded for this process.
+    unsafe {
+        FreeConsole();
+    }
+    vt_input
 }
 
 pub fn secure_dir(_path: &Path) -> io::Result<()> {
