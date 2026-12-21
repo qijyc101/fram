@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/qijyc101/fram/releases/download/v0.1.0/fram-v0.1.0-windows-amd64.zip",
-            "hash": "8ed7aaaa09471a6e1d9659da2199b14701335ffc5029a9ec4296fbc73f844da7",
+            "hash": "a5cbac4b35fb440964769167fbf8672e0b94087d155f1c6169a71f2a992a9d70",
             "bin": "fram.exe"
         }
     },
