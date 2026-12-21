@@ -1,18 +1,18 @@
 class Fram < Formula
   desc "Cross-platform terminal multiplexer with a background server and TUI client"
   homepage "https://github.com/qijyc101/fram"
-  version "0.2.0"
+  version "0.3.0"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/qijyc101/fram/releases/download/v0.2.0/fram-v0.2.0-macos-arm64.tar.gz"
-      sha256 "2353c63785ce10235c71e310c078269f1caae577edce0aaa3f2c92da09da1af8"
+      url "https://github.com/qijyc101/fram/releases/download/v0.3.0/fram-v0.3.0-macos-arm64.tar.gz"
+      sha256 "9dda18f18d27ea33161bba900119a763a61be5809f6690b2c44853ce4fef8d18"
     end
 
     on_intel do
-      url "https://github.com/qijyc101/fram/releases/download/v0.2.0/fram-v0.2.0-macos-x86_64.tar.gz"
-      sha256 "290153ef4aa108a9dc8dece243ec2af57328e369dad26fa5025123408c494b58"
+      url "https://github.com/qijyc101/fram/releases/download/v0.3.0/fram-v0.3.0-macos-x86_64.tar.gz"
+      sha256 "b9d2d887d54358686249ac84185c055d96f781126cde7aa839d11de5d56cf1cd"
     end
   end
 
