@@ -1811,7 +1811,7 @@ mod tests {
 
         // Hovering starts a 250 ms delay before the description appears.
         let t0 = Instant::now();
-        assert!(!form.set_hovered_field(Some(FIELD_ON_CLOSE), FIELD_COUNT, t0));
+        assert!(form.set_hovered_field(Some(FIELD_ON_CLOSE), FIELD_COUNT, t0));
         assert_eq!(form.hovered_field, Some(FIELD_ON_CLOSE));
         assert_eq!(form.tooltip_field(), None);
         assert_eq!(form.tooltip_deadline(), Some(t0 + TOOLTIP_HOVER_DELAY));
@@ -1842,7 +1842,7 @@ mod tests {
         assert_eq!(form.hovered_field, None);
         assert_eq!(form.tooltip_field(), None);
         assert_eq!(form.tooltip_deadline(), None);
-        assert!(!form.set_hovered_field(Some(FIELD_ON_CLOSE), FIELD_COUNT, t1));
+        assert!(form.set_hovered_field(Some(FIELD_ON_CLOSE), FIELD_COUNT, t1));
         form.clear_hover();
         assert!(!form.tick_tooltip(t1 + Duration::from_secs(1)));
         assert_eq!(form.tooltip_field(), None);

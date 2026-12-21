@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode};
 use ratatui::layout::Rect;
 
 use crate::config::{Config, Lang};
@@ -32,7 +32,7 @@ use super::dialogs::{
     STARTUP_COMMAND_FIELD, STARTUP_DELAY_FIELD, StartupCommandDialog, TextInput, dialog_layout,
     help_scroll_limits, help_scrollbar_track, select_popup_layout,
 };
-use super::hints::{FocusArea, HintContext, HintNav, hint_nav_at, hint_pages, hints_for};
+use super::hints::{FocusArea, Hint, HintContext, HintNav, hint_nav_at, hint_pages, hints_for};
 use super::menu::{
     DialogKind, MenuAction, MenuContext, MenuKind, MenuState, build_menu, menu_size,
 };
@@ -267,6 +267,12 @@ pub struct ClientApp {
     /// Last known terminal `(cols, rows)`.
     pub size: (u16, u16),
     pub menu: Option<MenuState>,
+    /// Anchor cell of the open context menu, reused when modifier labels resize it.
+    menu_anchor: Option<Pos>,
+    /// Whether Control is currently held (drives modifier-dependent menu labels).
+    control_held: bool,
+    /// Whether the outer terminal currently has focus (offsets Windows global Control polling).
+    window_focused: bool,
     pub dialog: Option<DialogState>,
     pub theme: Theme,
     /// Last mouse pointer cell, used for hover highlighting.
@@ -329,6 +335,9 @@ impl ClientApp {
             dirty: true,
             size,
             menu: None,
+            menu_anchor: None,
+            control_held: false,
+            window_focused: true,
             dialog: None,
             theme,
             pointer: None,
@@ -461,6 +470,24 @@ impl ClientApp {
                 FocusArea::Workspace => HintContext::Workspace,
             }
         }
+    }
+
+    /// Contextual hints for the current view state, omitting shortcuts that are no-ops here
+    /// (zoom for a floating pane or single-pane tab).
+    pub fn context_hints(&self, context: HintContext) -> Vec<Hint> {
+        let prefix = crate::input::prefix_display(&self.view.config.prefix);
+        let lang = self.lang();
+        let mut hints = hints_for(context, lang, &prefix);
+        if context == HintContext::Pane
+            && !self
+                .view
+                .focused
+                .is_some_and(|pane| pane_can_zoom(&self.view, pane))
+        {
+            let zoom_label = i18n::t(lang, "hint.pane.zoom");
+            hints.retain(|hint| hint.text != zoom_label);
+        }
+        hints
     }
 
     fn hint_page_key_for(&self, context: HintContext, width: u16) -> HintPageKey {
@@ -705,6 +732,10 @@ impl ClientApp {
     pub fn handle_term(&mut self, event: Event) {
         match event {
             Event::Key(key) => {
+                if matches!(key.code, KeyCode::Modifier(_)) {
+                    self.handle_modifier_key(&key);
+                    return;
+                }
                 if key.kind == KeyEventKind::Release {
                     #[cfg(windows)]
                     self.handle_key_release(key);
@@ -714,6 +745,7 @@ impl ClientApp {
                 if let KeyCode::Char(c) = key.code {
                     self.pressed_chars.insert(lowercase_key(c));
                 }
+                self.set_control_held(key.modifiers.contains(KeyModifiers::CONTROL));
                 self.reset_blink();
                 let key = self.translate_shortcut_key(key);
                 if self.dialog.is_some() {
@@ -726,6 +758,13 @@ impl ClientApp {
             }
             Event::Mouse(mouse) => {
                 let input = mouse_event_to_input(&mouse);
+                let input_kind = input.kind;
+                let control_changed = self.control_held != input.mods.ctrl;
+                if input_kind == MouseKindDto::Move {
+                    self.set_control_held(input.mods.ctrl);
+                } else {
+                    self.control_held = input.mods.ctrl;
+                }
                 let position = Some((input.col, input.row));
                 if input.kind == MouseKindDto::Down {
                     self.reset_blink();
@@ -744,6 +783,9 @@ impl ClientApp {
                 } else {
                     self.handle_mouse(input);
                 }
+                if control_changed && input_kind != MouseKindDto::Move && self.menu.is_some() {
+                    self.refresh_open_menu();
+                }
             }
             Event::Paste(text) => self.handle_paste(text),
             Event::Resize(cols, rows) => {
@@ -756,19 +798,50 @@ impl ClientApp {
                 self.dirty = true;
             }
             Event::FocusGained => {
+                self.window_focused = true;
                 self.reset_blink();
                 if self.dialog.is_none() {
                     self.send(ClientMsg::Input(InputEvent::Focus { focused: true }));
                 }
             }
             Event::FocusLost => {
+                self.window_focused = false;
                 #[cfg(windows)]
                 self.pressed_chars.clear();
+                self.set_control_held(false);
                 self.reset_blink();
                 if self.dialog.is_none() {
                     self.send(ClientMsg::Input(InputEvent::Focus { focused: false }));
                 }
             }
+        }
+    }
+
+    /// Tracks lone Control presses/releases delivered by the terminal keyboard protocol.
+    fn handle_modifier_key(&mut self, key: &KeyEvent) {
+        if matches!(
+            key.code,
+            KeyCode::Modifier(ModifierKeyCode::LeftControl | ModifierKeyCode::RightControl)
+        ) {
+            self.set_control_held(key.kind != KeyEventKind::Release);
+        }
+    }
+
+    /// Applies a polled platform Control state while the outer terminal is focused.
+    pub fn sync_polled_control(&mut self, held: bool) {
+        if self.window_focused {
+            self.set_control_held(held);
+        }
+    }
+
+    /// Updates the held-Control state and refreshes open-menu modifier labels if it changed.
+    fn set_control_held(&mut self, held: bool) {
+        if self.control_held == held {
+            return;
+        }
+        self.control_held = held;
+        if self.menu.is_some() {
+            self.refresh_open_menu();
         }
     }
 
@@ -916,6 +989,11 @@ impl ClientApp {
                     }));
                 }
             },
+            PrefixAction::ToggleZoom => {
+                if let Some(pane) = self.view.focused {
+                    self.send(ClientMsg::Command(Command::ZoomPane { pane }));
+                }
+            }
             PrefixAction::ClosePane => {
                 if let Some(pane) = self.view.focused {
                     self.send(ClientMsg::Command(Command::ClosePane { pane }));
@@ -1144,6 +1222,7 @@ impl ClientApp {
                 floating: false,
                 ..
             } => Some(MenuKind::PaneBorder { pane }),
+            Hit::MinimizedPane(pane) => Some(MenuKind::FloatingPane { pane }),
             Hit::Tab(tab) => Some(MenuKind::Tab { tab }),
             Hit::TabAdd => Some(MenuKind::TabsAdd),
             Hit::TabBarEmpty => Some(MenuKind::TabBarEmpty),
@@ -1157,7 +1236,6 @@ impl ClientApp {
             | Hit::TabClose(_)
             | Hit::HelpButton
             | Hit::FloatingButton { .. }
-            | Hit::MinimizedPane(_)
             | Hit::SidebarResize
             | Hit::SidebarToggle
             | Hit::HintBar
@@ -1168,10 +1246,10 @@ impl ClientApp {
         }
     }
 
-    /// Opens a context menu with its top-left corner at `anchor`, placed inside the screen.
-    pub fn open_menu(&mut self, kind: MenuKind, anchor: Pos) {
-        self.prefix.cancel();
-        let focused_tiled = self.view.focused.filter(|pane| {
+    /// Builds the context needed to render `kind` from the current view and modifier state.
+    fn menu_context(&self, kind: &MenuKind) -> MenuContext {
+        let focused_pane = self.view.focused;
+        let focused_tiled = focused_pane.filter(|pane| {
             self.view
                 .layout
                 .panes
@@ -1180,21 +1258,77 @@ impl ClientApp {
         });
         let has_startup_command = match kind {
             MenuKind::PaneBorder { pane } | MenuKind::FloatingPane { pane } => {
-                find_pane(&self.view, pane).is_some_and(|p| p.startup_command.is_some())
+                find_pane(&self.view, *pane).is_some_and(|p| p.startup_command.is_some())
             }
             MenuKind::Tab { tab } => self
                 .view
                 .state
                 .active_workspace()
-                .and_then(|ws| ws.tabs.iter().find(|t| t.id == tab))
+                .and_then(|ws| ws.tabs.iter().find(|t| t.id == *tab))
                 .is_some_and(|t| t.panes.values().any(|p| p.startup_command.is_some())),
             _ => false,
         };
-        let ctx = MenuContext {
+        let floating_minimized = match kind {
+            MenuKind::FloatingPane { pane } => self
+                .view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.is_minimized(*pane)),
+            _ => false,
+        };
+        let zoom_available = match kind {
+            MenuKind::PaneBorder { pane } => pane_can_zoom(&self.view, *pane),
+            _ => false,
+        };
+        MenuContext {
+            focused_pane,
             focused_tiled,
             has_startup_command,
+            zoomed_pane: self.view.layout.zoomed_pane,
+            zoom_available,
+            floating_minimized,
+            control_held: self.control_held,
             prefix_display: crate::input::prefix_display(&self.view.config.prefix),
+        }
+    }
+
+    /// Rebuilds the open menu with current modifier labels and re-places it at its anchor.
+    fn refresh_open_menu(&mut self) {
+        let Some(menu) = self.menu.as_ref() else {
+            return;
         };
+        let kind = menu.kind;
+        let selected = menu.selected;
+        let hover = menu.hover;
+        let anchor = self.menu_anchor.unwrap_or(Pos {
+            x: menu.rect.x,
+            y: menu.rect.y,
+        });
+        let ctx = self.menu_context(&kind);
+        let (title, entries) = build_menu(&kind, self.lang(), &ctx);
+        if entries.is_empty() {
+            self.menu = None;
+            return;
+        }
+        let size = menu_size(&title, &entries);
+        let screen = layout::Rect::new(0, 0, self.size.0, self.size.1);
+        let placed = layout::place_menu_at(anchor, size, screen);
+        let rect = Rect::new(placed.x, placed.y, placed.w, placed.h);
+        let mut refreshed = MenuState::new(kind, title, entries, rect);
+        if selected < refreshed.entries.len() {
+            refreshed.selected = selected;
+        }
+        if hover.is_some_and(|index| index < refreshed.entries.len()) {
+            refreshed.hover = hover;
+        }
+        self.menu = Some(refreshed);
+        self.dirty = true;
+    }
+
+    /// Opens a context menu with its top-left corner at `anchor`, placed inside the screen.
+    pub fn open_menu(&mut self, kind: MenuKind, anchor: Pos) {
+        self.prefix.cancel();
+        let ctx = self.menu_context(&kind);
         let (title, entries) = build_menu(&kind, self.lang(), &ctx);
         if entries.is_empty() {
             return;
@@ -1204,6 +1338,7 @@ impl ClientApp {
         let placed = layout::place_menu_at(anchor, size, screen);
         let rect = Rect::new(placed.x, placed.y, placed.w, placed.h);
         self.menu = Some(MenuState::new(kind, title, entries, rect));
+        self.menu_anchor = Some(anchor);
         self.dialog = None;
         self.scroll_drag = None;
         self.dirty = true;
@@ -1213,10 +1348,7 @@ impl ClientApp {
         let action = self.menu.as_ref().and_then(MenuState::activate_selected);
         if let Some(action) = action {
             self.menu = None;
-            self.perform_menu_action(
-                action,
-                modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT),
-            );
+            self.perform_menu_action(action, modifiers.contains(KeyModifiers::CONTROL));
         }
     }
 
@@ -1233,14 +1365,46 @@ impl ClientApp {
             }
             MenuAction::OpenDialog(kind) => self.open_dialog(kind),
             MenuAction::OpenSettings => self.open_settings(),
-            MenuAction::Detach => {
-                self.send(ClientMsg::Detach);
+            MenuAction::Exit => {
+                if modified {
+                    self.send(ClientMsg::Command(Command::Quit));
+                } else {
+                    self.send(ClientMsg::Command(Command::Detach));
+                }
                 self.should_quit = Some(ExitReason::Detached);
             }
         }
     }
 
     fn handle_menu_key(&mut self, key: &KeyEvent) {
+        // Prefix shortcuts remain available while a menu is open: they close the menu and
+        // perform their normal focused-pane action. Hints are only shown for menu items
+        // whose shortcut would perform the displayed action in the current context.
+        match self.prefix.on_key(&key_event_to_chord(key)) {
+            PrefixOutcome::PrefixPressed => {
+                self.dirty = true;
+                return;
+            }
+            PrefixOutcome::Action(action) => {
+                self.menu = None;
+                self.execute_prefix_action(action);
+                return;
+            }
+            PrefixOutcome::Cancelled => {
+                self.dirty = true;
+                return;
+            }
+            PrefixOutcome::Literal => {
+                self.menu = None;
+                if self.view.focused.is_some() {
+                    let prefix = self.prefix_chord.clone();
+                    self.send(ClientMsg::Input(InputEvent::Key(prefix)));
+                }
+                self.dirty = true;
+                return;
+            }
+            PrefixOutcome::ForwardToTerminal => {}
+        }
         match key.code {
             KeyCode::Esc => {
                 self.menu = None;
@@ -1293,8 +1457,9 @@ impl ClientApp {
                 if let Some(index) = menu.item_at(m.col, m.row) {
                     let action = menu.entry_action(index);
                     if let Some(action) = action {
+                        self.prefix.cancel();
                         self.menu = None;
-                        self.perform_menu_action(action, m.mods.ctrl || m.mods.shift);
+                        self.perform_menu_action(action, m.mods.ctrl);
                     }
                     // Disabled item rows keep the menu open.
                     return;
@@ -1303,10 +1468,12 @@ impl ClientApp {
                     // Borders, padding and separator rows ignore left clicks.
                     return;
                 }
+                self.prefix.cancel();
                 self.menu = None;
                 self.dirty = true;
             }
             (MouseKindDto::Down, Some(MouseButtonDto::Right)) => {
+                self.prefix.cancel();
                 self.menu = None;
                 self.dirty = true;
             }
@@ -1814,7 +1981,7 @@ impl ClientApp {
             return false;
         }
         let prefix = crate::input::prefix_display(&self.view.config.prefix);
-        let hints = hints_for(context, self.lang(), &prefix);
+        let hints = self.context_hints(context);
         let width = usize::from(rect.width);
         let pages = hint_pages(&hints, width);
         if pages.len() <= 1 {
@@ -2390,6 +2557,17 @@ pub fn active_tab_panes(view: &SessionView) -> BTreeSet<PaneId> {
 }
 
 /// Finds pane metadata (tiled or floating) in any workspace and tab of `view`.
+/// Whether `pane` can toggle transient zoom: it must be a tiled pane in the active tab when the
+/// active tab has more than one pane.
+fn pane_can_zoom(view: &SessionView, pane: PaneId) -> bool {
+    view.state.active_tab().is_some_and(|tab| {
+        tab.panes.contains_key(&pane)
+            && tab.pane_ids().len() > 1
+            && !tab.is_floating(pane)
+            && crate::model::ops::tiled_panes(&tab.root).contains(&pane)
+    })
+}
+
 fn find_pane(view: &SessionView, id: PaneId) -> Option<&crate::model::Pane> {
     view.state
         .workspaces
@@ -2634,6 +2812,19 @@ mod tests {
             row: input.row,
             modifiers,
         }));
+    }
+
+    fn send_mouse_with_ctrl(
+        app: &mut ClientApp,
+        kind: MouseKindDto,
+        button: Option<MouseButtonDto>,
+        col: u16,
+        row: u16,
+        ctrl: bool,
+    ) {
+        let mut input = mouse(kind, button, col, row);
+        input.mods.ctrl = ctrl;
+        send_mouse(app, input);
     }
 
     fn crossterm_button(button: MouseButtonDto) -> crossterm::event::MouseButton {
@@ -2986,8 +3177,8 @@ mod tests {
         assert!(app.prefix.pending());
         assert_eq!(transport.sent.borrow().len(), 1);
 
-        // The key following the prefix is consumed by the prefix handler; `z` is unbound.
-        press_char(&mut app, 'z');
+        // The key following the prefix is consumed by the prefix handler; `y` is unbound.
+        press_char(&mut app, 'y');
         assert!(!app.prefix.pending());
         assert_eq!(
             transport.sent.borrow().len(),
@@ -4397,11 +4588,15 @@ mod tests {
         let menu = app.menu.expect("menu open");
         assert_eq!(menu.kind, MenuKind::PaneBorder { pane: 3 });
         assert_eq!(menu.title, "Pane");
-        assert_eq!((menu.rect.x, menu.rect.y), (outer.x, outer.y));
+        // The menu is taller than the space below the click on this short test screen, so it
+        // flips upward and stays clamped on screen.
+        assert_eq!(menu.rect.x, outer.x);
+        assert_eq!(menu.rect.y, 0);
         assert!(menu.rect.x + menu.rect.width <= TEST_SIZE.0);
         assert!(menu.rect.y + menu.rect.height <= TEST_SIZE.1);
+        let count = menu.entries.len();
         assert_eq!(
-            menu.entries.last(),
+            menu.entries.get(count - 2),
             Some(&MenuEntry::Item(crate::client::menu::MenuItem {
                 label: "Settings".to_string(),
                 hint: Some("Ctrl+b s".to_string()),
@@ -4409,6 +4604,13 @@ mod tests {
                 enabled: true,
             }))
         );
+        assert!(matches!(
+            menu.entries.last(),
+            Some(MenuEntry::Item(item))
+                if item.action == MenuAction::Exit
+                    && item.label == "Exit"
+                    && item.hint.as_deref() == Some("Control + Click")
+        ));
         assert!(transport.sent.borrow().is_empty(), "menu is client-side");
     }
 
@@ -4717,7 +4919,7 @@ mod tests {
             })
         );
 
-        // Open again, move down three times (make floating, rename), activate with Space -> dialog opens.
+        // Open again, move down four times (make floating, zoom, rename), activate with Space -> dialog opens.
         send_mouse(
             &mut app,
             mouse(
@@ -4727,6 +4929,7 @@ mod tests {
                 outer.y,
             ),
         );
+        app.handle_term(Event::Key(key_event(KeyCode::Down, KeyModifiers::NONE)));
         app.handle_term(Event::Key(key_event(KeyCode::Down, KeyModifiers::NONE)));
         app.handle_term(Event::Key(key_event(KeyCode::Down, KeyModifiers::NONE)));
         app.handle_term(Event::Key(key_event(KeyCode::Down, KeyModifiers::NONE)));
@@ -5128,10 +5331,7 @@ mod tests {
         assert_eq!(startup_item.hint, None);
         let restart_item = menu.entries[restart_index].as_item().expect("restart item");
         assert_eq!(restart_item.label, "Restart shell");
-        assert_eq!(
-            restart_item.hint.as_deref(),
-            Some("Ctrl/Shift — skip command")
-        );
+        assert_eq!(restart_item.hint.as_deref(), Some("Control + Click"));
 
         // Clicking "Set startup command…" opens the dialog prefilled from the pane metadata.
         let row = menu.item_rect(startup_index);
@@ -5231,7 +5431,11 @@ mod tests {
         send_mouse(&mut app, click);
         assert!(app.menu.is_none());
         let tab = app.view.layout.tab_items[0].clone();
-        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::NONE] {
+        for (modifiers, expected_skip) in [
+            (KeyModifiers::CONTROL, true),
+            (KeyModifiers::SHIFT, false),
+            (KeyModifiers::NONE, false),
+        ] {
             send_mouse(
                 &mut app,
                 mouse(
@@ -5244,6 +5448,14 @@ mod tests {
             press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
             press_key(&mut app, KeyCode::Enter, modifiers);
             assert!(app.menu.is_none());
+            assert_eq!(
+                transport.sent.borrow().last(),
+                Some(&ClientMsg::Command(Command::RestartTab {
+                    tab: tab.tab,
+                    skip_startup: expected_skip
+                })),
+                "modifiers: {modifiers:?}"
+            );
         }
         assert_eq!(
             *transport.sent.borrow(),
@@ -5255,6 +5467,10 @@ mod tests {
                 ClientMsg::Command(Command::RestartTab {
                     tab: tab.tab,
                     skip_startup: true
+                }),
+                ClientMsg::Command(Command::RestartTab {
+                    tab: tab.tab,
+                    skip_startup: false
                 }),
                 ClientMsg::Command(Command::RestartTab {
                     tab: tab.tab,
@@ -5877,7 +6093,7 @@ mod tests {
         let menu = app.menu.as_ref().expect("menu");
         assert_eq!(menu.kind, MenuKind::TabsAdd);
         assert_eq!(menu.title, "Tabs");
-        assert_eq!(menu.entries.len(), 4);
+        assert_eq!(menu.entries.len(), 5);
         assert_eq!(
             menu.entries[1].as_item().map(|item| item.label.as_str()),
             Some("New floating pane")
@@ -5893,6 +6109,409 @@ mod tests {
                 at: None,
                 cwd: None
             })
+        );
+    }
+
+    #[test]
+    fn control_modifier_updates_menu_labels_live_and_exit_menu_actions_work() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        set_startup_command(&mut app, 3, Some("echo hello"));
+        app.open_menu(MenuKind::PaneBorder { pane: 3 }, Pos { x: 2, y: 2 });
+        let initial = app.menu.clone().expect("menu open");
+        let restart_index = initial
+            .entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry.as_item().map(|item| &item.action),
+                    Some(MenuAction::Command(Command::RestartPane { .. }))
+                )
+            })
+            .expect("restart item");
+        let exit_index = initial
+            .entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry.as_item().map(|item| &item.action),
+                    Some(MenuAction::Exit)
+                )
+            })
+            .expect("exit item");
+        let label = |app: &ClientApp, index: usize| {
+            app.menu.as_ref().expect("menu").entries[index]
+                .as_item()
+                .map(|item| item.label.clone())
+                .expect("item")
+        };
+        assert_eq!(label(&app, restart_index), "Restart shell");
+        assert_eq!(label(&app, exit_index), "Exit");
+
+        // A lone Control press delivered by the enhanced keyboard protocol updates the open
+        // menu's modifier labels and re-places the wider menu at the original anchor.
+        app.handle_term(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Modifier(ModifierKeyCode::LeftControl),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+        )));
+        assert_eq!(label(&app, restart_index), "Restart shell without command");
+        assert_eq!(label(&app, exit_index), "Exit and stop server");
+        let held = app.menu.as_ref().expect("menu");
+        assert_eq!(held.selected, initial.selected);
+        assert_eq!(held.hover, initial.hover);
+        assert_eq!((held.rect.x, held.rect.y), (initial.rect.x, initial.rect.y));
+        assert!(held.rect.x + held.rect.width <= TEST_SIZE.0);
+        assert!(held.rect.y + held.rect.height <= TEST_SIZE.1);
+
+        // Releasing Control restores the normal labels.
+        app.handle_term(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Modifier(ModifierKeyCode::LeftControl),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        )));
+        assert_eq!(label(&app, restart_index), "Restart shell");
+        assert_eq!(label(&app, exit_index), "Exit");
+
+        // Mouse moves also track the held modifier when the terminal sends no modifier keys.
+        send_mouse_with_ctrl(&mut app, MouseKindDto::Move, None, 3, 3, true);
+        assert_eq!(label(&app, restart_index), "Restart shell without command");
+        assert_eq!(label(&app, exit_index), "Exit and stop server");
+        send_mouse_with_ctrl(&mut app, MouseKindDto::Move, None, 3, 3, false);
+        assert_eq!(label(&app, exit_index), "Exit");
+
+        // Platforms that cannot deliver lone modifier events poll the Control key state.
+        app.sync_polled_control(true);
+        assert_eq!(label(&app, restart_index), "Restart shell without command");
+        assert_eq!(label(&app, exit_index), "Exit and stop server");
+        app.sync_polled_control(false);
+        assert_eq!(label(&app, restart_index), "Restart shell");
+        assert_eq!(label(&app, exit_index), "Exit");
+        app.handle_term(Event::FocusLost);
+        app.sync_polled_control(true);
+        assert_eq!(label(&app, exit_index), "Exit");
+        app.handle_term(Event::FocusGained);
+        app.sync_polled_control(false);
+
+        // Plain Exit detaches the client while keeping the server alive; Control+Click quits.
+        let row = app.menu.as_ref().expect("menu").item_rect(exit_index);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                row.x + 1,
+                row.y,
+            ),
+        );
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::Detach))
+        );
+        assert_eq!(app.should_quit, Some(ExitReason::Detached));
+        assert!(app.menu.is_none());
+
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.open_menu(MenuKind::PaneBorder { pane: 3 }, Pos { x: 2, y: 2 });
+        let exit_index = app
+            .menu
+            .as_ref()
+            .expect("menu")
+            .entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry.as_item().map(|item| &item.action),
+                    Some(MenuAction::Exit)
+                )
+            })
+            .expect("exit item");
+        let row = app.menu.as_ref().expect("menu").item_rect(exit_index);
+        send_mouse_with_ctrl(
+            &mut app,
+            MouseKindDto::Down,
+            Some(MouseButtonDto::Left),
+            row.x + 1,
+            row.y,
+            true,
+        );
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::Quit))
+        );
+        assert_eq!(app.should_quit, Some(ExitReason::Detached));
+        assert!(app.menu.is_none());
+
+        // Control+Enter on the keyboard-selected Exit row also quits the server.
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.open_menu(MenuKind::PaneBorder { pane: 3 }, Pos { x: 2, y: 2 });
+        let exit_index = app
+            .menu
+            .as_ref()
+            .expect("menu")
+            .entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry.as_item().map(|item| &item.action),
+                    Some(MenuAction::Exit)
+                )
+            })
+            .expect("exit item");
+        app.menu.as_mut().expect("menu").selected = exit_index;
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::CONTROL);
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::Quit))
+        );
+        assert_eq!(app.should_quit, Some(ExitReason::Detached));
+    }
+
+    #[test]
+    fn prefix_shortcuts_work_while_a_menu_is_open_and_close_it() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let outer = app.view.layout.panes[0].outer;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                outer.x,
+                outer.y,
+            ),
+        );
+        assert!(app.menu.is_some());
+
+        // Cancelling a pending prefix keeps the menu open.
+        press_prefix(&mut app);
+        assert!(app.prefix.pending());
+        app.handle_term(Event::Key(key_event(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(!app.prefix.pending());
+        assert!(app.menu.is_some());
+
+        // A complete prefix shortcut closes the menu and performs its focused-pane action.
+        press_prefix(&mut app);
+        press_char(&mut app, 'x');
+        assert!(app.menu.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::ClosePane { pane: 3 }))
+        );
+    }
+
+    #[test]
+    fn context_hints_omit_zoom_when_the_focused_pane_cannot_zoom() {
+        let transport = RecordingTransport::default();
+        let zoom_label = i18n::t(Lang::En, "hint.pane.zoom");
+        let has_zoom = |app: &ClientApp| {
+            app.context_hints(HintContext::Pane)
+                .iter()
+                .any(|hint| hint.text == zoom_label)
+        };
+
+        // A single-pane tab cannot zoom.
+        let app = app_with(&transport);
+        assert!(!has_zoom(&app));
+
+        // A tiled pane in a split tab can zoom.
+        let app = app_with_vertical_split(&transport);
+        assert!(has_zoom(&app));
+
+        // Floating panes cannot zoom.
+        let app = app_with_floating(&transport);
+        let floating = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .pane;
+        let mut app = app;
+        app.view.focused = Some(floating);
+        assert!(!has_zoom(&app));
+    }
+
+    #[test]
+    fn shifted_plus_is_forwarded_as_plus() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        press_char(&mut app, '+');
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Input(InputEvent::Key(KeyChord {
+                code: crate::protocol::KeyCodeDto::Char('+'),
+                mods: Mods::default(),
+            })))
+        );
+    }
+
+    #[test]
+    fn prefix_z_zooms_the_focused_pane() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        press_prefix(&mut app);
+        press_char(&mut app, 'z');
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::ZoomPane { pane: 3 }))
+        );
+        assert!(app.should_quit.is_none());
+    }
+
+    #[test]
+    fn pane_menu_zoom_and_minimized_chip_context_actions_send_commands() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with_vertical_split(&transport);
+        let outer = app.view.layout.panes[0].outer;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                outer.x,
+                outer.y,
+            ),
+        );
+        let menu = app.menu.clone().expect("pane menu");
+        let zoom_entry = menu
+            .entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    MenuEntry::Item(item)
+                        if item.action == MenuAction::Command(Command::ZoomPane { pane: 3 })
+                )
+            })
+            .expect("zoom menu item");
+        assert_eq!(
+            menu.entries[zoom_entry]
+                .as_item()
+                .map(|item| item.label.as_str()),
+            Some("Zoom pane")
+        );
+        let row = menu.item_rect(zoom_entry);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                row.x + 1,
+                row.y,
+            ),
+        );
+        assert!(app.menu.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::ZoomPane { pane: 3 }))
+        );
+
+        // While zoomed, the same menu item is labelled "Unzoom pane".
+        app.view.layout = layout::compute_layout_with(
+            &app.view.state,
+            &app.view.config,
+            TEST_SIZE.0,
+            TEST_SIZE.1,
+            Some(3),
+            None,
+        );
+        let zoomed_outer = app.view.layout.panes[0].outer;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                zoomed_outer.x,
+                zoomed_outer.y,
+            ),
+        );
+        let menu = app.menu.as_ref().expect("zoomed pane menu");
+        let zoom_item = menu
+            .entries
+            .iter()
+            .filter_map(MenuEntry::as_item)
+            .find(|item| item.action == MenuAction::Command(Command::ZoomPane { pane: 3 }))
+            .expect("unzoom item");
+        assert_eq!(zoom_item.label, "Unzoom pane");
+        app.menu = None;
+
+        // A minimized chip's right-click menu offers Restore and sends the minimize command.
+        let transport = RecordingTransport::default();
+        let mut app = app_with_floating(&transport);
+        let floating = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .pane;
+        let tab = app.view.state.active_tab_mut().expect("tab");
+        tab.floating
+            .iter_mut()
+            .find(|entry| entry.pane == floating)
+            .expect("floating entry")
+            .minimized = true;
+        app.view.layout =
+            layout::compute_layout(&app.view.state, &app.view.config, TEST_SIZE.0, TEST_SIZE.1);
+        let item = app.view.layout.minimized_panes[0].clone();
+        assert_eq!(item.pane, floating);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                item.rect.x,
+                item.rect.y,
+            ),
+        );
+        let menu = app.menu.as_ref().expect("minimized pane menu");
+        assert_eq!(menu.kind, MenuKind::FloatingPane { pane: floating });
+        let labels: Vec<&str> = menu
+            .entries
+            .iter()
+            .filter_map(MenuEntry::as_item)
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Tile back",
+                "Restore",
+                "Rename…",
+                "Set startup command…",
+                "Restart shell",
+                "Close pane",
+                "Settings",
+                "Exit",
+            ]
+        );
+        let hints: Vec<Option<&str>> = menu
+            .entries
+            .iter()
+            .filter_map(MenuEntry::as_item)
+            .map(|item| item.hint.as_deref())
+            .collect();
+        // The minimized chip was not focused by the right click, so pane shortcuts that act on
+        // the focused pane are not advertised for Tile back or Close pane.
+        assert_eq!(hints[0], None);
+        assert_eq!(hints[5], None);
+        assert_eq!(hints[6], Some("Ctrl+b s"));
+        assert_eq!(hints[7], Some("Control + Click"));
+        // First item is Tile back; Down selects Restore and Enter sends the command.
+        app.handle_term(Event::Key(key_event(KeyCode::Down, KeyModifiers::NONE)));
+        app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(app.menu.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::SetFloatingMinimized {
+                pane: floating,
+                minimized: false
+            }))
         );
     }
 
@@ -5926,11 +6545,13 @@ mod tests {
             labels,
             vec![
                 "Tile back",
+                "Minimize",
                 "Rename…",
                 "Set startup command…",
                 "Restart shell",
                 "Close pane",
                 "Settings",
+                "Exit",
             ]
         );
         let actions: Vec<&MenuAction> = menu
@@ -5940,18 +6561,25 @@ mod tests {
             .map(|item| &item.action)
             .collect();
         assert_eq!(
-            actions[2],
-            &MenuAction::OpenDialog(DialogKind::StartupCommand(floating))
+            actions[1],
+            &MenuAction::Command(Command::SetFloatingMinimized {
+                pane: floating,
+                minimized: true
+            })
         );
         assert_eq!(
             actions[3],
+            &MenuAction::OpenDialog(DialogKind::StartupCommand(floating))
+        );
+        assert_eq!(
+            actions[4],
             &MenuAction::Command(Command::RestartPane {
                 pane: floating,
                 skip_startup: false
             })
         );
         assert_eq!(
-            actions[4],
+            actions[5],
             &MenuAction::Command(Command::ClosePane { pane: floating })
         );
         assert_eq!((menu.rect.x, menu.rect.y), (header.0, header.1));
@@ -6115,12 +6743,16 @@ mod tests {
             ),
         );
         let menu = app.menu.as_ref().expect("menu");
-        let last = menu.entries.len() - 1;
+        let settings = menu.entries.len() - 2;
         assert!(matches!(
-            menu.entries.get(last),
+            menu.entries.get(settings),
             Some(MenuEntry::Item(item)) if item.action == MenuAction::OpenSettings
         ));
-        let row = menu.item_rect(last);
+        assert!(matches!(
+            menu.entries.last(),
+            Some(MenuEntry::Item(item)) if item.action == MenuAction::Exit
+        ));
+        let row = menu.item_rect(settings);
         send_mouse(
             &mut app,
             mouse(
@@ -6230,6 +6862,17 @@ mod tests {
             transport.sent.borrow().is_empty(),
             "inactive right click must not be forwarded"
         );
+        let items: Vec<&crate::client::menu::MenuItem> =
+            menu.entries.iter().filter_map(MenuEntry::as_item).collect();
+        assert_eq!(items[0].label, "Split right");
+        assert_eq!(items[0].hint, None);
+        assert_eq!(items[2].label, "Make floating");
+        assert_eq!(items[2].hint, None);
+        assert_eq!(items[3].label, "Zoom pane");
+        assert_eq!(items[3].hint, None);
+        assert_eq!(items[7].label, "Close pane");
+        assert_eq!(items[7].hint, None);
+        assert_eq!(items[8].hint.as_deref(), Some("Ctrl+b s"));
     }
 
     #[test]
@@ -6824,7 +7467,7 @@ mod tests {
         let bar = app.view.layout.hint_bar;
         let width = bar.w;
         let prefix = crate::input::prefix_display(&app.view.config.prefix);
-        let hints = hints_for(HintContext::Pane, app.lang(), &prefix);
+        let hints = app.context_hints(HintContext::Pane);
         let pages = hint_pages(&hints, usize::from(width));
         assert!(pages.len() > 1, "pane hints must overflow the test screen");
         let span = crate::client::hints::hint_page_span(&hints, &pages[0]);

@@ -12,12 +12,15 @@ pub mod panels;
 pub mod rect;
 pub mod split;
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, SIDEBAR_WIDTH_RANGE};
 use crate::i18n;
+use crate::model::ops::tiled_panes;
 use crate::model::state::Axis;
-use crate::model::view::{pane_title_custom, tab_custom_title};
+use crate::model::view::{pane_display_title, pane_title_custom, tab_custom_title};
 use crate::model::{
     Edge, FloatingPane, PaneId, PersistedState, SplitNode, Tab, TabId, WorkspaceId,
 };
@@ -174,6 +177,9 @@ pub struct LayoutSnapshot {
     /// Destination preview for the floating pane currently being docked, if any.
     #[serde(default)]
     pub dock_preview: Option<DockPreview>,
+    /// Tiled pane temporarily zoomed to fill the workspace (transient, not persisted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoomed_pane: Option<PaneId>,
 }
 
 impl LayoutSnapshot {
@@ -197,6 +203,19 @@ pub fn compute_layout(
     config: &Config,
     cols: u16,
     rows: u16,
+) -> LayoutSnapshot {
+    compute_layout_with(state, config, cols, rows, None, None)
+}
+
+/// Computes the layout with a transiently zoomed tiled pane and optional runtime pane titles
+/// (used for compact minimized-floating-pane labels on the server).
+pub fn compute_layout_with(
+    state: &PersistedState,
+    config: &Config,
+    cols: u16,
+    rows: u16,
+    zoomed_pane: Option<PaneId>,
+    pane_titles: Option<&BTreeMap<PaneId, String>>,
 ) -> LayoutSnapshot {
     let sidebar_visible = !state.sidebar_collapsed && cols >= SIDEBAR_MIN_COLS;
     let sidebar_w = if sidebar_visible {
@@ -243,25 +262,54 @@ pub fn compute_layout(
     let help_w = help_button.map_or(0, |rect| rect.w);
     let (tab_items, add_tab_button) = compute_tab_items(state, config, tab_bar, toggle_w, help_w);
 
+    let active_tab = state.active_tab();
+    let zoomed_pane = zoomed_pane.filter(|pane| {
+        active_tab.is_some_and(|tab| {
+            !workspace.is_empty()
+                && tab.pane_ids().len() > 1
+                && !tab.is_floating(*pane)
+                && tiled_panes(&tab.root).contains(pane)
+        })
+    });
+
     let mut panes = Vec::new();
     let mut dividers = Vec::new();
-    if let Some(tab) = state.active_tab()
+    if let Some(tab) = active_tab
         && !workspace.is_empty()
     {
-        let min_outer = (
-            config.min_pane_width.saturating_add(BORDER_TOTAL),
-            config.min_pane_height.saturating_add(BORDER_TOTAL),
-        );
-        compute_tiled(
-            &tab.root,
-            workspace,
-            min_outer,
-            &mut SplitPath::default(),
-            &mut panes,
-            &mut dividers,
-        );
-        compute_floating(&tab.floating, workspace, min_outer, &mut panes);
+        if let Some(pane) = zoomed_pane {
+            panes.push(PaneLayout {
+                pane,
+                outer: workspace,
+                content: workspace.shrink(BORDER),
+                floating: false,
+                z: 0,
+                buttons: None,
+            });
+        } else {
+            let min_outer = (
+                config.min_pane_width.saturating_add(BORDER_TOTAL),
+                config.min_pane_height.saturating_add(BORDER_TOTAL),
+            );
+            compute_tiled(
+                &tab.root,
+                workspace,
+                min_outer,
+                &mut SplitPath::default(),
+                &mut panes,
+                &mut dividers,
+            );
+            compute_floating(&tab.floating, workspace, min_outer, &mut panes);
+        }
     }
+
+    let minimized_panes = if zoomed_pane.is_some() {
+        Vec::new()
+    } else {
+        active_tab
+            .map(|tab| compute_minimized_panes(tab, hint_bar, config, pane_titles))
+            .unwrap_or_default()
+    };
 
     LayoutSnapshot {
         cols,
@@ -270,9 +318,7 @@ pub fn compute_layout(
         tab_bar,
         workspace,
         hint_bar,
-        minimized_panes: state
-            .active_tab()
-            .map_or_else(Vec::new, |tab| compute_minimized_panes(tab, hint_bar)),
+        minimized_panes,
         sidebar_items,
         tab_items,
         add_tab_button,
@@ -281,12 +327,38 @@ pub fn compute_layout(
         panes,
         dividers,
         dock_preview: None,
+        zoomed_pane,
     }
 }
 
-fn compute_minimized_panes(tab: &Tab, bar: Rect) -> Vec<MinimizedPaneLayout> {
-    const MAX_ITEM_WIDTH: u16 = 18;
+/// Maximum width of one compact minimized-pane chip (including brackets).
+const MINIMIZED_PANE_MAX_WIDTH: u16 = 28;
+/// Horizontal gap between adjacent minimized-pane chips.
+const MINIMIZED_PANE_GAP: u16 = 1;
 
+fn minimized_pane_label(
+    tab: &Tab,
+    pane: PaneId,
+    config: &Config,
+    pane_titles: Option<&BTreeMap<PaneId, String>>,
+) -> String {
+    let title = pane_titles
+        .and_then(|titles| titles.get(&pane))
+        .cloned()
+        .unwrap_or_else(|| {
+            let custom = tab.panes.get(&pane).and_then(pane_title_custom);
+            pane_display_title(custom, None, false, config.language)
+        });
+    let max_title = usize::from(MINIMIZED_PANE_MAX_WIDTH.saturating_sub(2));
+    format!("[{}]", truncate_to_width(&title, max_title))
+}
+
+fn compute_minimized_panes(
+    tab: &Tab,
+    bar: Rect,
+    config: &Config,
+    pane_titles: Option<&BTreeMap<PaneId, String>>,
+) -> Vec<MinimizedPaneLayout> {
     let mut ids: Vec<_> = tab
         .floating
         .iter()
@@ -294,20 +366,75 @@ fn compute_minimized_panes(tab: &Tab, bar: Rect) -> Vec<MinimizedPaneLayout> {
         .map(|pane| pane.pane)
         .collect();
     ids.sort_unstable();
-    let count = ids.len().min(usize::from(bar.w)) as u16;
-    if bar.is_empty() || count == 0 {
+    if bar.is_empty() || ids.is_empty() {
         return Vec::new();
     }
 
-    // Reserve room for hints when possible, but keep one clickable cell per item on narrow
-    // terminals. If even that will not fit, restoring an item reveals the next one.
-    let width = ((bar.w / 2) / count).clamp(1, MAX_ITEM_WIDTH);
-    let start = bar.right() - count * width;
-    ids.into_iter()
-        .zip(0..count)
-        .map(|(pane, index)| MinimizedPaneLayout {
-            pane,
-            rect: Rect::new(start + index * width, bar.y, width, bar.h),
+    // Each chip is only as wide as its own `[title]` label (capped for very long titles), with
+    // a single-cell gap between chips. When the chips fit in half the bar, the other half stays
+    // available for hints; otherwise the cluster may grow toward the full bar width.
+    let entries: Vec<(PaneId, u16)> = ids
+        .into_iter()
+        .map(|pane| {
+            let label = minimized_pane_label(tab, pane, config, pane_titles);
+            let width = u16::try_from(display_width(&label))
+                .unwrap_or(u16::MAX)
+                .clamp(1, MINIMIZED_PANE_MAX_WIDTH);
+            (pane, width)
+        })
+        .collect();
+    let ideal_total = |items: &[(PaneId, u16)]| -> u16 {
+        let widths = items
+            .iter()
+            .fold(0u16, |sum, (_, width)| sum.saturating_add(*width));
+        let gaps = u16::try_from(items.len().saturating_sub(1))
+            .unwrap_or(u16::MAX)
+            .saturating_mul(MINIMIZED_PANE_GAP);
+        widths.saturating_add(gaps)
+    };
+    let max_group = if ideal_total(&entries) <= bar.w / 2 {
+        ideal_total(&entries)
+    } else {
+        bar.w
+    };
+
+    let mut chosen: Vec<(PaneId, u16)> = Vec::new();
+    let mut used: u16 = 0;
+    for (pane, ideal_width) in entries {
+        if chosen.len() >= usize::from(bar.w) {
+            break;
+        }
+        let gap = if chosen.is_empty() {
+            0
+        } else {
+            MINIMIZED_PANE_GAP
+        };
+        let remaining = max_group.saturating_sub(used.saturating_add(gap));
+        if remaining == 0 {
+            break;
+        }
+        if ideal_width > remaining {
+            if chosen.is_empty() {
+                chosen.push((pane, remaining));
+                used = remaining;
+            }
+            break;
+        }
+        used = used.saturating_add(gap).saturating_add(ideal_width);
+        chosen.push((pane, ideal_width));
+    }
+    if chosen.is_empty() {
+        return Vec::new();
+    }
+
+    let start = bar.right().saturating_sub(used);
+    let mut x = start;
+    chosen
+        .into_iter()
+        .map(|(pane, width)| {
+            let rect = Rect::new(x, bar.y, width, bar.h);
+            x = x.saturating_add(width).saturating_add(MINIMIZED_PANE_GAP);
+            MinimizedPaneLayout { pane, rect }
         })
         .collect()
 }
@@ -1677,6 +1804,149 @@ mod tests {
             floating::dock_preview_layout(&root, Rect::new(0, 0, 0, 0), min_outer, Edge::Left)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn zoomed_pane_fills_workspace_and_hides_other_panes_without_changing_chrome() {
+        let mut config = test_config();
+        config.sidebar_width = 20;
+        let mut state = test_state();
+        let second = ops::alloc_id(&mut state);
+        let floating = ops::alloc_id(&mut state);
+        let minimized = ops::alloc_id(&mut state);
+        {
+            let tab = state.active_tab_mut().expect("tab");
+            assert!(ops::split_leaf(
+                &mut tab.root,
+                3,
+                Axis::Horizontal,
+                second,
+                RATIO_EVEN
+            ));
+            tab.panes.insert(
+                second,
+                crate::model::Pane {
+                    id: second,
+                    cwd: PathBuf::from("/work/proj"),
+                    argv: Vec::new(),
+                    startup_command: None,
+                    startup_command_delay_ms: 0,
+                    title: None,
+                },
+            );
+        }
+        add_floating(&mut state, floating, 4, 3, 20, 8, 1);
+        add_floating(&mut state, minimized, 2, 2, 18, 6, 2);
+        state
+            .active_tab_mut()
+            .expect("tab")
+            .floating
+            .iter_mut()
+            .find(|entry| entry.pane == minimized)
+            .expect("minimized entry")
+            .minimized = true;
+
+        let normal = compute_layout(&state, &config, 80, 24);
+        let zoomed = compute_layout_with(&state, &config, 80, 24, Some(3), None);
+        assert_eq!(zoomed.zoomed_pane, Some(3));
+        assert_eq!(zoomed.workspace, normal.workspace);
+        assert_eq!(zoomed.sidebar, normal.sidebar);
+        assert_eq!(zoomed.tab_bar, normal.tab_bar);
+        assert_eq!(zoomed.hint_bar, normal.hint_bar);
+        assert_eq!(zoomed.panes.len(), 1);
+        let pane = &zoomed.panes[0];
+        assert_eq!(pane.pane, 3);
+        assert_eq!(pane.outer, zoomed.workspace);
+        assert_eq!(pane.content, zoomed.workspace.shrink(BORDER));
+        assert!(!pane.floating);
+        assert!(pane.buttons.is_none());
+        assert!(zoomed.dividers.is_empty());
+        assert!(zoomed.minimized_panes.is_empty());
+        assert!(!normal.minimized_panes.is_empty());
+
+        // Floating panes and single-pane tabs cannot be zoomed.
+        let ignored = compute_layout_with(&state, &config, 80, 24, Some(floating), None);
+        assert_eq!(ignored.zoomed_pane, None);
+        assert_eq!(ignored.panes, normal.panes);
+        assert_eq!(ignored.dividers, normal.dividers);
+        let single = compute_layout_with(&test_state(), &config, 80, 24, Some(3), None);
+        assert_eq!(single.zoomed_pane, None);
+        assert_eq!(single.panes.len(), 1);
+        assert_eq!(single.panes[0].outer, normal.workspace);
+    }
+
+    #[test]
+    fn minimized_panes_are_as_wide_as_their_titles_with_single_cell_gaps() {
+        let mut state = test_state();
+        let short = ops::alloc_id(&mut state);
+        let medium = ops::alloc_id(&mut state);
+        let long = ops::alloc_id(&mut state);
+        add_floating(&mut state, short, 0, 0, 20, 6, 1);
+        add_floating(&mut state, medium, 1, 0, 20, 6, 2);
+        add_floating(&mut state, long, 2, 0, 20, 6, 3);
+        {
+            let tab = state.active_tab_mut().expect("tab");
+            tab.panes.get_mut(&short).expect("short").title = Some("api".to_string());
+            tab.panes.get_mut(&medium).expect("medium").title = Some("logs".to_string());
+            tab.panes.get_mut(&long).expect("long").title =
+                Some("a very long minimized pane title".to_string());
+            for entry in &mut tab.floating {
+                entry.minimized = true;
+            }
+        }
+        let layout = compute_layout(&state, &test_config(), 80, 24);
+        let items = &layout.minimized_panes;
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].pane, short);
+        assert_eq!(items[0].rect.w, "[api]".len() as u16);
+        assert_eq!(items[1].pane, medium);
+        assert_eq!(items[1].rect.w, "[logs]".len() as u16);
+        assert_eq!(items[2].pane, long);
+        assert_eq!(items[2].rect.w, MINIMIZED_PANE_MAX_WIDTH);
+        for pair in items.windows(2) {
+            assert_eq!(
+                pair[1].rect.x,
+                pair[0].rect.right() + MINIMIZED_PANE_GAP,
+                "compact chips are separated by one cell"
+            );
+        }
+        assert_eq!(items[0].rect.x, layout.hint_bar.right() - 41);
+        assert_eq!(items[2].rect.right(), layout.hint_bar.right());
+        assert_eq!(layout.hint_area().right() + 1, items[0].rect.x);
+
+        // Runtime titles supplied by the server drive the width too (for example OSC titles).
+        let mut titles = BTreeMap::new();
+        titles.insert(short, "server".to_string());
+        titles.insert(medium, "worker".to_string());
+        let with_runtime = compute_layout_with(&state, &test_config(), 80, 24, None, Some(&titles));
+        assert_eq!(
+            with_runtime.minimized_panes[0].rect.w,
+            "[server]".len() as u16
+        );
+        assert_eq!(
+            with_runtime.minimized_panes[1].rect.w,
+            "[worker]".len() as u16
+        );
+
+        // On a narrow bar, remaining chips are deferred rather than squeezing labels together
+        // and each visible chip still stays on the bar with one-cell gaps.
+        let narrow = compute_layout(&state, &test_config(), 20, 24);
+        assert_eq!(narrow.minimized_panes.len(), 2);
+        assert_eq!(narrow.minimized_panes[0].rect.w, 5);
+        assert_eq!(narrow.minimized_panes[1].rect.w, 6);
+        assert_eq!(
+            narrow.minimized_panes[1].rect.x,
+            narrow.minimized_panes[0].rect.right() + 1
+        );
+        assert_eq!(
+            narrow.minimized_panes[1].rect.right(),
+            narrow.hint_bar.right()
+        );
+
+        // A single chip wider than a very narrow bar is clipped to the bar instead of spilling.
+        let tiny = compute_layout(&state, &test_config(), 3, 24);
+        assert_eq!(tiny.minimized_panes.len(), 1);
+        assert_eq!(tiny.minimized_panes[0].rect, tiny.hint_bar);
     }
 
     #[test]

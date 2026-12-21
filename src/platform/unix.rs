@@ -232,6 +232,10 @@ pub fn terminate_pane(killer: &mut dyn ChildKiller, pid: Option<u32>) {
     }
 }
 
+pub fn polled_control_key() -> Option<bool> {
+    None
+}
+
 pub fn secure_dir(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(CONFIG_DIR_MODE))
 }

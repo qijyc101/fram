@@ -16,7 +16,9 @@ use ratatui::DefaultTerminal;
 ///
 /// Entering enables raw mode, the alternate screen, a panic hook that restores the terminal
 /// (installed by `ratatui::try_init`), mouse capture, focus events and (on Unix) kitty keyboard
-/// protocol disambiguation so modified keys such as `Shift+Enter` are reported distinctly.
+/// protocol disambiguation, event types, alternate keys and all-key reporting so modified keys
+/// such as `Shift+Enter`, shifted characters and lone `Control` presses/releases reach the client
+/// distinctly.
 ///
 /// [`finish`]: TerminalGuard::finish
 pub struct TerminalGuard {
@@ -70,9 +72,17 @@ fn enable_capture_modes() -> io::Result<()> {
     #[cfg(unix)]
     execute!(
         io::stdout(),
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        PushKeyboardEnhancementFlags(keyboard_enhancement_flags())
     )?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn keyboard_enhancement_flags() -> KeyboardEnhancementFlags {
+    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+        | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
 }
 
 fn disable_capture_modes() -> io::Result<()> {
@@ -98,4 +108,19 @@ fn write_bracketed_paste(enabled: bool) -> io::Result<()> {
         b"\x1b[?2004l"
     })?;
     out.flush()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_enhancement_reports_alternate_and_all_keys() {
+        let flags = keyboard_enhancement_flags();
+        assert!(flags.contains(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
+        assert!(flags.contains(KeyboardEnhancementFlags::REPORT_EVENT_TYPES));
+        // Alternate keys preserve shifted characters such as `+` when all keys are CSI-u reports.
+        assert!(flags.contains(KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS));
+        assert!(flags.contains(KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES));
+    }
 }

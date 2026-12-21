@@ -159,6 +159,13 @@ pub fn terminate_pane(killer: &mut dyn ChildKiller, pid: Option<u32>) {
     imp::terminate_pane(killer, pid);
 }
 
+/// Returns whether Control is currently held when the platform cannot deliver lone modifier
+/// press/release events (Windows console input); Unix clients receive them through the kitty
+/// keyboard protocol instead and return `None`.
+pub fn polled_control_key() -> Option<bool> {
+    imp::polled_control_key()
+}
+
 /// Restricts the permissions of a private directory (mode `0700` on Unix, no-op on Windows).
 pub fn secure_dir(path: &Path) -> io::Result<()> {
     imp::secure_dir(path)

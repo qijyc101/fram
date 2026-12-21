@@ -3347,6 +3347,105 @@ fn m3_configured_floating_dimensions_apply_to_new_and_made_floating() {
 }
 
 #[test]
+fn m5_zoom_pane_and_compact_minimized_commands_roundtrip() {
+    let server = TestServer::start_with_config("sidebar_width = 20\n");
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let left = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(left),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split for zoom", |view| {
+        view.layout
+            .panes
+            .iter()
+            .filter(|pane| !pane.floating)
+            .count()
+            == 2
+            && view.focused.is_some_and(|pane| pane != left)
+    });
+    let right = client.view.focused.expect("right pane");
+
+    // Zoom fills the workspace and hides the other tiled pane and all dividers.
+    client.command(Command::ZoomPane { pane: left });
+    client.wait_view(FRAME_TIMEOUT, "zoom left pane", |view| {
+        view.layout.zoomed_pane == Some(left)
+            && view.focused == Some(left)
+            && view.layout.panes.len() == 1
+            && view.layout.panes[0].pane == left
+            && view.layout.panes[0].outer == view.layout.workspace
+            && view.layout.dividers.is_empty()
+            && view.layout.minimized_panes.is_empty()
+    });
+    let workspace = client.view.layout.workspace;
+    client.wait_screen_geometry(left, workspace.w - 2, workspace.h - 2);
+
+    // The command toggles the same pane's zoom off and restores both tiled panes.
+    client.command(Command::ZoomPane { pane: left });
+    client.wait_view(FRAME_TIMEOUT, "unzoom left pane", |view| {
+        view.layout.zoomed_pane.is_none()
+            && view.layout.panes.len() == 2
+            && view
+                .layout
+                .panes
+                .iter()
+                .map(|pane| pane.pane)
+                .eq([left, right])
+    });
+
+    // A floating pane can be minimized and restored by command with a compact title chip.
+    client.command(Command::NewFloating {
+        workspace: None,
+        at: None,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "new floating for minimize", |view| {
+        view.state
+            .active_tab()
+            .is_some_and(|tab| tab.floating.len() == 1)
+            && view
+                .focused
+                .is_some_and(|pane| pane != left && pane != right)
+    });
+    let floating = client.view.focused.expect("floating pane");
+    let pid_before = status_pane(&paths, floating).pid;
+    client.command(Command::SetFloatingMinimized {
+        pane: floating,
+        minimized: true,
+    });
+    client.wait_view(FRAME_TIMEOUT, "minimize floating pane by command", |view| {
+        view.layout
+            .panes
+            .iter()
+            .all(|pane| !pane.floating && pane.pane != floating)
+            && view.layout.minimized_panes.len() == 1
+            && view.layout.minimized_panes[0].pane == floating
+            && view.layout.minimized_panes[0].rect.w == "[Shell]".len() as u16
+    });
+    let item = client.view.layout.minimized_panes[0].clone();
+    assert_eq!(item.rect.right(), client.view.layout.hint_bar.right());
+    assert_eq!(status_pane(&paths, floating).pid, pid_before);
+
+    client.command(Command::SetFloatingMinimized {
+        pane: floating,
+        minimized: false,
+    });
+    client.wait_view(FRAME_TIMEOUT, "restore floating pane by command", |view| {
+        view.focused == Some(floating)
+            && view.layout.minimized_panes.is_empty()
+            && view
+                .layout
+                .panes
+                .iter()
+                .any(|pane| pane.pane == floating && pane.floating)
+            && floating_entry(view, floating).is_some_and(|entry| !entry.minimized)
+    });
+    assert_eq!(status_pane(&paths, floating).pid, pid_before);
+}
+
+#[test]
 fn m3_floating_geometry_and_z_order_persist_across_crash_restart() {
     let dir = temp_config_dir("fram-m3-persist-");
     let paths = Paths::from_config_dir(dir.path().to_path_buf());
@@ -4037,6 +4136,72 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
 
     drop(client);
     server.kill_hard();
+}
+
+#[test]
+fn menu_detach_command_keeps_server_even_with_on_close_quit_and_quit_stops_it() {
+    // The context menu's plain Exit sends `Command::Detach`, which always detaches only the
+    // client even when `on_close = "quit"`; its Control variant sends `Command::Quit`.
+    let dir = temp_config_dir("fram-menu-exit-");
+    let paths = Paths::from_config_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("create config dirs");
+    std::fs::write(paths.config_file(), "on_close = \"quit\"\n").expect("write config");
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+
+    let mut client = TestClient::attach(&paths, 80, 24);
+    assert_eq!(client.view.config.on_close, fram::config::OnClose::Quit);
+    let pane = client.view.focused.expect("focused pane");
+    let pid_before = status_pane(&paths, pane).pid.expect("pane pid");
+    client.type_text("echo menu_exit_alive\n");
+    client.wait_screen_row(pane, "menu_exit_alive");
+
+    client.send(ClientMsg::Command(Command::Detach));
+    match client.conn.recv_until(FRAME_TIMEOUT, |msg| {
+        matches!(msg, ServerMsg::Detached { .. })
+    }) {
+        ServerMsg::Detached { reason } => assert_eq!(reason, DetachReason::ClientRequest),
+        other => panic!("expected Detached, got {other:?}"),
+    }
+    drop(client);
+    thread::sleep(Duration::from_millis(150));
+    assert!(
+        server.child.try_wait().expect("try_wait").is_none(),
+        "Command::Detach exited the server despite on_close=quit; log:\n{}",
+        server.log()
+    );
+
+    // The shell and server survived the menu Exit; reattaching sees the same pane process.
+    let mut client = TestClient::attach(&paths, 80, 24);
+    assert_eq!(status_pane(&paths, pane).pid, Some(pid_before));
+    client.type_text("echo menu_exit_reattached\n");
+    client.wait_screen_row(pane, "menu_exit_reattached");
+
+    // The Control variant sends Command::Quit, which flushes state and stops the server.
+    client.send(ClientMsg::Command(Command::Quit));
+    match client.conn.recv_until(FRAME_TIMEOUT, |msg| {
+        matches!(msg, ServerMsg::Detached { .. })
+    }) {
+        ServerMsg::Detached { reason } => assert_eq!(reason, DetachReason::Shutdown),
+        other => panic!("expected Detached(Shutdown), got {other:?}"),
+    }
+    drop(client);
+    let status = server.wait_exit(EXIT_TIMEOUT);
+    assert!(
+        status.success(),
+        "Command::Quit server failed: {status:?}; log:\n{}",
+        server.log()
+    );
+    let log = server.log();
+    assert!(log.contains("state saved on shutdown"), "log:\n{log}");
+    assert!(
+        !paths.socket_file().exists(),
+        "socket file remains after Command::Quit"
+    );
+    assert!(
+        read_saved_state(&paths).is_some(),
+        "state.json must exist after Command::Quit"
+    );
 }
 
 #[test]

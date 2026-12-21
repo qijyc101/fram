@@ -49,8 +49,12 @@ on every OS.
   `src/theme.rs`; every other token (dim/disabled text, subtle hover borders, error/accent
   text, dialogs, menus, tabs, toasts, cursor, selection highlight, etc.) is computed
   deterministically from those three bases, so no unrelated hues or hardcoded colors appear in
-  the client. Shortcut key chords (bottom hint bar, dialog hint line, dropdown hints and menu
-  shortcut hints) use the base **text** color, not accent; focused panes and active tabs use the
+  the client. Shortcut key chords use the base **text** color, not accent, in the bottom hint
+  bar, dialog hint line and dropdown hints; right-aligned menu shortcut hints use a slightly
+  dimmer derived color (three-quarters of the text base), while menu item labels use the base
+  text color. Highlighted context-menu rows and hovered settings rows share the same clearly
+  visible style: brighter accent text (mixed toward the text base) and bold on a transparent
+  row. Focused panes and active tabs use the
   accent border, while inactive pane borders use the configured base **border** color. Hovering
   a pane border lightens that border's own color: a focused pane uses `border_focused_hover` (a
   slightly brighter accent) and an inactive pane uses `border_hover` (the configured border
@@ -67,8 +71,9 @@ on every OS.
   dropdown popup and toasts stay at full brightness. Hover
   feedback is local to the client and never changes server state (except with `auto_focus`,
   where entering a different pane sends a focus command): tabs, tab close, `+`, menu
-  items, pane borders/dividers/title drag handles (lightening the hovered pane's own border
-  color), floating headers and edges, floating pane buttons, the sidebar resize edge,
+  items (brighter-accent bold text), pane borders/dividers/title drag handles
+  (lightening the hovered pane's own border color), floating headers and edges, floating pane
+  buttons, the sidebar resize edge, settings rows (the same full-row highlight as menu items),
   dropdown options and dialog buttons highlight under the pointer.
 * **Split tree** — panes split horizontally or vertically with draggable dividers, per-mille
   ratios and configurable minimum pane size; each pane has an application-owned 1-cell frame
@@ -105,6 +110,24 @@ on every OS.
   pane: the last tiled pane cannot be made floating (the command shows an error toast) or
   detached by dragging its title (silently ignored), and the last remaining tab cannot be
   closed.
+* **Pane zoom & compact minimized panes** — double-click a tiled pane's title (or choose
+  **Zoom pane** in its context menu; an inactive pane's first click only focuses it) to make it
+  temporarily fill the workspace while every other tiled and floating pane, minimized chip and
+  divider is hidden. A bold localized ` ZOOM ` / ` ЗУМ ` badge just left of the top-right corner
+  marks the zoomed pane, whose shell keeps its runtime and receives focus/input/resize; hidden
+  panes get none. Double-clicking the zoomed title again, choosing **Unzoom pane**, switching
+  tabs or workspaces, or any structural layout change restores the exact prior tiled/floating
+  layout and redraws the restored panes. Single-pane tabs and floating panes cannot zoom, and
+  zoom is transient server state that is never persisted. Double-clicking a floating title no
+  longer minimizes it (it only focuses/raises): minimize from the `[−]` button or the floating
+  pane menu (**Minimize**), and restore from the same menu's **Restore** or by clicking its
+  minimized chip. Minimized floating panes appear right-aligned in the bottom bar as
+  compact `[title]` chips sized to their own displayed title (custom, OSC or exited title;
+  capped at 28 cells and ellipsized when longer), separated by one-cell gaps. Chips stay within
+  half the bar while they fit so hints keep the left side; otherwise the chip cluster expands
+  toward the full bar width and later chips are deferred on narrow terminals. Clicking a chip
+  restores and raises its pane without replacing the runtime; right-clicking a chip opens that
+  floating pane's menu with **Restore**.
 * **Full terminal emulation** — `alacritty_terminal` 0.26 grid per pane: alternate screen,
   10,000 lines of scrollback, wide characters and six configurable cursor styles: `block`
   (reversed cell), `underline` (underlined cell) and `beam` (a `▏` bar in the theme cursor
@@ -134,12 +157,21 @@ on every OS.
   disabled; fram does not read clipboard text. The outer terminal tab/window title follows the
   active workspace name, and `translate_hotkeys` maps Russian-layout shortcut chords to their
   Latin equivalents (`Ctrl+ч` → `Ctrl+x`).
-* **Context menus everywhere** — panes, floating panes, tabs, sidebar and empty workspace; the
-  tiled and floating pane menus include **Set startup command…** and **Restart shell**. Every
+* **Context menus everywhere** — panes, floating panes, minimized-pane chips, tabs, sidebar and
+  empty workspace; the tiled and floating pane menus include **Set startup command…** and
+  **Restart shell**. Tiled pane menus also toggle **Zoom pane** / **Unzoom pane**, and floating
+  pane menus toggle **Minimize** / **Restore**. Every
   menu has a localized title in its top border, semantic separators between item groups, a
-  **Settings** item (`prefix s`), and right-aligned shortcut hints in the base text color for existing
-  bindings; menus open at the click point, flip/clamp at screen edges, and may overlap pane
-  content.
+  **Settings** item (`prefix s`), an **Exit** item (`Control + Click`), and right-aligned shortcut
+  hints in a slightly dimmer derived color (three-quarters of the base text color) for existing
+  bindings; the hovered or keyboard-selected row is highlighted across its full transparent
+  width in bold brighter-accent text. Menus open at the click point, flip/clamp at
+  screen edges, and may overlap pane content. While a menu is open, pressing or releasing
+  Control live-updates its modifier-dependent labels and re-places it at the original anchor:
+  **Restart shell** / **Restart all** gain a **without command** suffix and **Exit** becomes
+  **Exit and stop server**. Plain **Exit** detaches only the client while the server and shells
+  keep running (even when `on_close = "quit"`); activating it with Control held sends
+  `Command::Quit` and stops the server too, like `fram kill`.
 * **Per-pane startup commands & shell restart** — an optional explicit single-line
   `startup_command` per pane (max 4096 UTF-8 bytes, no control characters) plus a per-pane
   `startup_command_delay_ms` delay (default `0`, range `0..=60000` ms), set from
@@ -150,14 +182,18 @@ on every OS.
   and floating panes together. Each shell runs its saved command after its own delay. An
   explicit `argv` takes precedence during restore when it starts successfully.
   **Restart shell** starts a fresh shell and runs the saved command again. **Restart all**
-  in a tab's context menu does the same for every pane in that tab. Hold `Ctrl` or `Shift`
-  when selecting either action to skip commands once. Automatic title updates keep an open
-  menu and its highlighted row in place.
+  in a tab's context menu does the same for every pane in that tab. Hold `Control` (not
+  `Shift`) when selecting either action to skip commands once; the menu shows a
+  **Control + Click** hint when a targeted pane has a startup command, and while Control is held
+  the labels read **Restart shell without command** / **Restart all without command**.
+  Automatic title updates keep an open menu and its highlighted row in place.
 * **Settings screen + TOML config** — fields grouped into General (language, default shell,
   prefix key, close behavior), Layout (minimum pane size, sidebar width, optional floating pane
   width and height, path visibility, auto-focus on hover, shortcut translation) and Appearance (text, border and accent base colors, six
-  cursor styles, border corner style rounded/square), with a per-field description tooltip shown
-  only after hovering a row for 250 ms or pressing `Shift+?` on the keyboard-focused row (drawn
+  cursor styles, border corner style rounded/square): hovering a row immediately highlights its
+  full width with the same brighter-accent bold style as a highlighted context-menu row, and a
+  per-field description tooltip is shown only after hovering a row for 250 ms or
+  pressing `Shift+?` on the keyboard-focused row (drawn
   on top of the dialog and any open dropdown; the dialog's hint line advertises
   `Shift+? Hint` / `Shift+? Подсказка`, and hovering another row discards a keyboard-invoked
   tooltip for good). Single-choice fields use a closed select box (`[ value ▾ ]`, `[ ■ value ▾ ]`
@@ -223,7 +259,8 @@ on every OS.
   may degrade (see [Platform differences and limitations](#platform-differences-and-limitations)).
 * A modern terminal emulator with SGR mouse reporting and focus events
   (macOS Terminal/iTerm2/Ghostty/Kitty/WezTerm, Windows Terminal); kitty keyboard protocol
-  support (Kitty/Ghostty/WezTerm/Alacritty/iTerm2) is needed to distinguish `Shift+Enter`.
+  support (Kitty/Ghostty/WezTerm/Alacritty/iTerm2) is needed to distinguish `Shift+Enter` and
+  to deliver lone Control press/release events for live context-menu labels.
 
 ## Installation
 
@@ -325,6 +362,7 @@ ignored); click again to act in the now-focused pane.
 | `Ctrl+b` `%` | split the focused pane to the right |
 | `Ctrl+b` `"` | split the focused pane downward |
 | `Ctrl+b` `f` | make the focused tiled pane floating; tile the focused floating pane back; create a new floating pane when no pane is focused |
+| `Ctrl+b` `z` | toggle transient zoom for the focused tiled pane (same as **Zoom pane** / **Unzoom pane** in its context menu) |
 | `Ctrl+b` `x` | close the focused pane |
 | `Ctrl+b` `←` `→` `↑` `↓` | focus the pane in that direction |
 | `Ctrl+b` `[` / `]` | previous / next tab (wraps around) |
@@ -344,8 +382,8 @@ forwarding. Plain Cyrillic typing and Shift-only input are never translated. The
 off by default.
 
 When the inner application enables kitty keyboard protocol disambiguation (the client requests
-keyboard disambiguation from the outer terminal on Unix), modified Enter chords are forwarded
-unambiguously: `Shift+Enter` becomes `ESC [ 13 ; 2 u`, `Alt+Enter` `ESC [ 13 ; 3 u` and
+keyboard disambiguation, event types, alternate keys and all-key reporting from the outer terminal
+on Unix), modified Enter chords are forwarded unambiguously: `Shift+Enter` becomes `ESC [ 13 ; 2 u`, `Alt+Enter` `ESC [ 13 ; 3 u` and
 `Ctrl+Enter` `ESC [ 13 ; 5 u`; plain `Enter` stays `CR`. Without the inner protocol request the
 classic `CR` / `ESC CR` encodings are kept.
 
@@ -371,9 +409,14 @@ system clipboard themselves. OSC 52 remains disabled.
 | left click / drag split divider | focus the pane under the pointer and resize the adjacent panes (per-mille ratio, minimum pane sizes enforced); in a vertical split the upper band row resizes the split, while the lower pane's non-title top border cells resize the adjacent vertical divider; the lower pane's title text cells start a title drag/click instead |
 | hover a tiled pane title text / border / divider | lightens the hovered pane's own border color (focused accent hover or inactive base-border hover); a shared divider uses the focused accent hover when it borders the focused pane, otherwise the inactive base-border hover |
 | hover a pane with `auto_focus = true` | moving the pointer into a different pane focuses it (when disabled, the default, hover never changes focus) |
+| hover an enabled context-menu item | highlights the full row with brighter accent bold text on a transparent background; right-aligned shortcut hints use a slightly dimmer derived color |
+| hover a settings row | immediately highlights the full row with the same brighter-accent bold style as a highlighted context-menu item; the field description tooltip still appears only after the 250 ms hover delay |
 | left click floating `[×]` button | close the floating pane (the tab keeps its tiled pane); tile back from the floating menu, `Ctrl+b f` or dragging the header to an edge |
-| double-click floating title bar or click `[−]` | minimize the pane to the right of the bottom key hints; its shell keeps running |
-| left click a minimized pane in the bottom bar | restore it in the same position and bring it to the front |
+| click the floating `[−]` button or choose **Minimize** in its context menu | minimize the pane to a compact `[title]` chip at the right side of the bottom bar; its shell keeps running |
+| double-click a tiled pane title (or choose **Zoom pane** / **Unzoom pane** in its context menu) | toggle a transient zoom: the pane fills the workspace with a localized ` ZOOM ` / ` ЗУМ ` badge in its top-right border and all other panes/dividers/minimized chips are hidden; toggling again or any tab/workspace switch or structural layout change restores the prior layout; single-pane tabs and floating panes cannot zoom |
+| double-click floating title bar | focus/raise the pane only (it never minimizes); double-clicking a minimized chip is also absorbed to avoid opening two panes as the bar reflows |
+| left click a minimized `[title]` chip in the bottom bar | restore the pane in the same position and bring it to the front (same shell); the chip width matches its displayed title, capped at 28 cells with ellipsis and one-cell gaps between chips |
+| right click a minimized `[title]` chip | open that floating pane's context menu with **Restore** (without focusing it first) |
 | left drag floating title bar | move the pane (clamped to the workspace); when the pane is pushed toward a workspace edge and its outer side is within 2 cells of that boundary, a live destination preview appears: the existing tiled panes reflow to their post-dock geometry and an empty dashed frame marks the incoming pane's slot; a 1-cell perpendicular jitter buffer keeps the current docking axis and preview through small cross-axis movement, while moving 2 or more net cells perpendicular switches axis; release tiles it at the previewed edge, otherwise it stays floating |
 | left drag floating border / corner | resize within `min_pane_width` / `min_pane_height` and workspace bounds |
 | left click tab / sidebar workspace | select it and clear pane focus |
@@ -384,10 +427,10 @@ system clipboard themselves. OSC 52 remains disabled.
 | middle click tab | close that tab (closing the last tab of a workspace shows an error toast) |
 | left click `+` on the tab bar | menu: new tab, new floating pane |
 | left click `?` at the right of the tab bar | open the keyboard-shortcuts help dialog (all prefix commands, dialog/menu keys; `↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End`, the wheel and its scrollbar—click the track or drag the thumb—scroll the list; a scrollbar appears on the right while it overflows; `Esc`/`Enter`, **Close** at the bottom right, or clicking it closes it) |
-| right click tiled pane border (including a lower pane's title text in a vertical split) | pane menu: split right, split down / make floating / rename…, set startup command…, restart shell, close pane / settings |
-| right click floating header or border | floating pane menu: tile back / rename…, set startup command…, restart shell, close pane / settings |
-| right click tab | rename tab, restart all, close tab or open settings |
-| right click sidebar workspace/empty area, empty workspace | context menu for that region; the empty-workspace menu creates a split pane or a floating pane at the click point |
+| right click tiled pane border (including a lower pane's title text in a vertical split) | pane menu: split right, split down / make floating / zoom pane (or unzoom pane while zoomed) / rename…, set startup command…, restart shell, close pane / settings, exit |
+| right click floating header, border or minimized chip | floating pane menu: tile back / minimize (or restore when minimized) / rename…, set startup command…, restart shell, close pane / settings, exit |
+| right click tab | rename tab, restart all, close tab / settings, exit |
+| right click sidebar workspace/empty area, empty workspace | context menu for that region (including settings and exit); the empty-workspace menu creates a split pane or a floating pane at the click point |
 | right click focused pane content | forwarded to the application inside the pane when mouse reporting is enabled and Alt is not held; otherwise nothing happens (no fram menu, not forwarded) |
 | right click inactive pane content | opens that pane's context menu (pane or floating pane) without focusing it and without forwarding |
 | click a toast (top-right box) | dismiss it |
@@ -397,13 +440,28 @@ Context menus open with their **top-left corner at the click point**; near the r
 screen edge the menu flips left/up and is always clamped fully inside the screen. Menus may
 overlap pane content. Every menu has a localized **title** embedded in its top border
 (`╭─ Pane ─────────╮` rounded or `┌─ Pane ─────────┐` square), **semantic separators** between groups (`├───────┤`, drawn with the same
-border color token, without dimming), a **Settings** item
-with hint `Ctrl+b s` (the configured prefix plus `s`) that opens the settings screen, and
-**shortcut hints** right-aligned on item rows
-(`Ctrl+b %`, `Ctrl+b "`, `Ctrl+b f`, `Ctrl+b x`, `Ctrl+b c`, `Ctrl+b w`, `Ctrl+b s`) reflecting the
-configured prefix. Keyboard navigation (`↑`/`↓`, `Enter`/`Space`, `Esc`) and mouse hover skip
-separators and disabled rows; clicking a separator, border or padding keeps the menu open, while
-clicking outside or right-clicking closes it.
+border color token, without dimming), a **Settings** item with hint `Ctrl+b s` (the configured
+prefix plus `s`) that opens the settings screen, and an **Exit** item with hint
+`Control + Click` that detaches only the client unless activated with Control held, in which case
+it sends `Command::Quit` and stops the server. Other items show right-aligned **shortcut hints**
+on item rows (`Ctrl+b %`, `Ctrl+b "`, `Ctrl+b f`, `Ctrl+b z`, `Ctrl+b x`, `Ctrl+b c`, `Ctrl+b w`,
+`Ctrl+b s`) reflecting the configured prefix, but only when the shortcut performs the same action
+in that context: pane-target shortcuts appear only when the menu targets the currently focused
+pane (not on inactive pane menus or minimized-chip menus, since right click does not focus them),
+**New floating pane** shows `prefix f` only when no pane is focused, and **Zoom pane** hides its
+hint when the target pane cannot zoom (a single-pane tab or floating pane; the bottom hint bar
+likewise omits zoom when the focused pane cannot zoom). Restart items show `Control + Click` when
+a targeted pane has a startup command. Prefix shortcuts also work while a menu is open: they
+close the menu and run their normal focused-pane action (a pending prefix can still be cancelled
+with `Esc` while the menu stays open). Holding Control while a menu is open (tracked from mouse
+and key modifier state, including lone Control press/release events under the kitty keyboard
+protocol) live-updates **Restart shell** / **Restart all** to **Restart shell without command** /
+**Restart all without command** and **Exit** to **Exit and stop server**, keeping the selection/hover row and re-placing
+the resized menu at its original anchor. Activating either restart with Control held (or
+Control+Click / Control+Enter) sets `skip_startup: true` once; Shift does not. Keyboard navigation
+(`↑`/`↓`, `Enter`/`Space`, `Esc`) and mouse hover skip separators and disabled rows; clicking a
+separator, border or padding keeps the menu open, while clicking outside or right-clicking closes
+it.
 
 #### Mouse routing inside pane content
 
@@ -505,7 +563,10 @@ to dropdown controls (choose / confirm / close) while a settings select list is 
 come from the English/Russian dictionaries. When the hints do not fit, the line shows an `…`
 indicator: clicking it (or using the wheel over the hint row) moves to the page with the hints
 that did not fit and back; the bottom desktop hint bar uses the same paging and truncates
-cleanly on narrow terminals. Settings hints are centered inside the dialog width.
+cleanly on narrow terminals. The right side of the bottom bar holds compact minimized floating
+pane chips (`[title]` per chip with one-cell gaps); the hint area shrinks to the remaining
+left side, and while a pane is zoomed no minimized chips are shown. Settings hints are centered
+inside the dialog width.
 
 ### Dialogs and settings screen
 
@@ -551,12 +612,17 @@ localized inline delay error, and either error keeps the dialog open. The comman
 saved for the next restore or restart. Saving leaves the running shell alone.
 **Cancel** / `Esc` closes without changing the stored command or delay. **Restart shell**
 and **Restart all** take effect immediately. If any targeted pane has a startup command,
-the menu shows a reminder that `Ctrl` or `Shift` with a click or `Enter` skips it once.
+the menu shows a **Control + Click** hint. Hold `Control` (not `Shift`) during activation—by
+clicking or pressing `Enter`—to skip all targeted startup commands for that restart once; while
+Control is held the menu labels read **Restart shell without command** / **Restart all without
+command**.
 
 The settings screen (`prefix s`, for example `Ctrl+b s`, or the **Settings** context-menu item)
 edits fields grouped into three sections (separated by a blank row on tall screens). Moving the
-mouse onto a setting row starts a 250 ms hover delay; once it elapses a tooltip popover describes
-that field. Leaving the row (or moving to another row, which starts a new delay) hides it.
+mouse onto a setting row immediately highlights the full row with the same brighter-accent bold
+style used by highlighted context-menu rows and starts a 250 ms hover delay; once it
+elapses a tooltip popover describes that field. Leaving the row (or moving to another row, which
+starts a new delay) hides the tooltip and moves the row highlight.
 Keyboard navigation never opens the tooltip by itself: press `Shift+?` on the focused field to
 toggle its description (`Shift+?` works in text fields and select rows too). Hovering a
 different row discards the keyboard tooltip immediately; once the delayed hover tooltip appears,
@@ -620,8 +686,9 @@ changes. After the server confirms the save, the dialog closes and language, col
 sizes, sidebar width, floating pane sizes, auto-focus, cursor style, border style and prefix switch live. A server-side save failure shows an
 error toast and keeps the dialog open. With the mouse, clicking a select row opens its list,
 clicking an option commits it, hovering highlights it, and any click outside an open list closes
-the popup and is consumed. Dialog buttons, menu items and dropdown options highlight under the
-pointer (hover is client-local and never changes server state).
+the popup and is consumed. Dialog buttons, menu items, settings rows and dropdown options
+highlight under the pointer (hover is client-local and never changes server state); menu items
+and settings rows share the brighter-accent bold row highlight.
 
 ### Workspaces, tabs, panes and floating panes
 
@@ -643,8 +710,17 @@ pointer (hover is client-local and never changes server state).
   has at least one other tiled pane; making the last tiled pane
   floating shows an error toast, and dragging its title is silently ignored. Floating panes show
   title-bar controls at 6×2 cells or more, sit above the tiled grid in z-order, and can be
-  minimized, moved, resized, raised, tiled back (floating context menu, `Ctrl+b f`, or by dragging
-  the title bar toward a workspace edge) or closed. Edge docking is smart and
+  minimized (the `[−]` button or the floating context menu's **Minimize** / **Restore**, never a
+  title double-click), moved, resized, raised, tiled back (floating context menu, `Ctrl+b f`, or
+  by dragging the title bar toward a workspace edge) or closed. Minimized floating panes sit
+  right-aligned in the bottom bar as compact `[title]` chips sized to their displayed title
+  (capped at 28 cells, one-cell gaps, overflow deferred on narrow bars); clicking a chip restores
+  and raises the pane, and right-clicking opens its floating menu with **Restore**. A tiled
+  pane's title double-click (or **Zoom pane** / **Unzoom pane** in its menu) toggles a transient
+  workspace-filling zoom marked by a localized bold ` ZOOM ` / ` ЗУМ ` badge at the top-right
+  of its top border; other panes are hidden (no focus, input or resize), and zooming a
+  single-pane tab or floating pane is a no-op. Zoom resets on another double-click/menu toggle,
+  tab or workspace switch, and structural layout changes. Edge docking is smart and
   direction-based: only the edge the pane moves toward is considered, using the pane's own outer
   frame (moving right requires the pane's right side within 2 cells of the workspace right
   boundary, and similarly for left/top/bottom), so moving a pane at the top sideways never docks
@@ -737,9 +813,9 @@ screen writes `0` for a disabled axis and validates other values as positive int
 | `floating_height` | integer (cells); omit/comment out or `0` disables (settings field empty or `0`) | unset | standard floating pane height applied per axis to new/made-floating panes (fallback: 70% of workspace) and to title-drag detaches (fallback: pane's current height), clamped to the minimum pane height and workspace |
 | `show_paths` | `true` / `false` | `true` | show workspace paths in the sidebar |
 | `auto_focus` | `true` / `false` | `false` | when enabled, moving the mouse over a pane focuses it; when disabled, panes focus on click |
-| `text_color` | color name or `"#rrggbb"` | `"white"` | base text color (labels, hint labels, shortcut key chords, normal text); other text tokens (dim, disabled, hover) are derived from it |
+| `text_color` | color name or `"#rrggbb"` | `"white"` | base text color (labels, hint labels, shortcut key chords, main menu text, normal text); other text tokens (dim, disabled, hover, slightly dimmer menu shortcut hints) are derived from it |
 | `border_color` | color name or `"#rrggbb"` | `"gray"` | base border color (menus, dialogs, inactive tabs, inactive pane borders and their lighter hover step, floating edges, toast outline) |
-| `accent_color` | color name or `"#rrggbb"` | `"cyan"` | base accent color (focused pane and its lighter hover step, active tab, cursor, selection, errors, toast right border, docking preview outline mixed with the text base) |
+| `accent_color` | color name or `"#rrggbb"` | `"cyan"` | base accent color (focused pane and its lighter hover step, active tab, cursor, selection, menu/settings row hover highlight mixed toward the text base, errors, toast right border, docking preview outline mixed with the text base) |
 | `on_close` | `"detach"` or `"quit"` | `"detach"` | what happens to the server when the client detaches, closes or loses its connection |
 | `cursor_style` | `"block"`, `"block_blink"`, `"underline"`, `"underline_blink"`, `"beam"` or `"beam_blink"` | `"block"` | cursor style (shape plus static/blinking) drawn in focused panes and every dialog text input; old static names remain valid, blinking uses a 500 ms half-period, static styles never blink; invalid values fall back to the default during sanitization |
 | `border_style` | `"rounded"` or `"square"` | `"rounded"` | box corner style for panes, floating panes, the docking preview, menus, dialogs, select dropdowns, toasts and tab widgets |
@@ -756,11 +832,13 @@ separated by `-`, followed by one character (`b`, `,`, `%`, …) or a key name: 
 **Theme and transparency**: the client takes every color from the token struct in
 `src/theme.rs`. The theme is built from exactly three base colors — `text_color` (default
 `white`), `border_color` (default `gray`) and `accent_color` (default `cyan`) — and every other
-token is derived deterministically from them (dim/disabled/hover text, focus-aware border hover
+token is derived deterministically from them (dim/disabled/hover text, three-quarter-strength
+menu shortcut hints, brighter-accent highlighted rows, focus-aware border hover
 steps — focused accent lightened and inactive border lightened independently, drag highlights,
 error text, dialog/menu/tab/toast/cursor tokens) so the UI never introduces unrelated hues.
-Shortcut key chords use the text base and inactive pane borders use the border base; focused
-panes and active tabs stay accent-colored. `border_style` selects the corner glyphs for every
+Shortcut key chords use the text base (except the dimmer menu shortcut hints), menu/settings
+row highlights use the brighter accent step, and inactive pane borders use the border base;
+focused panes and active tabs stay accent-colored. `border_style` selects the corner glyphs for every
 boxed surface without affecting colors. The old `active_border` / `inactive_border` keys are
 ignored. Terminal default foreground/background/cursor cells are sent
 as a transparent sentinel and rendered with `Color::Reset`, so the terminal's own background is
@@ -811,10 +889,12 @@ The server owns all state and serializes it to `state.json` (schema version `1`)
 name, path), tabs (id, title, split tree with per-mille ratios, pane metadata, active pane),
 per-pane metadata (saved `cwd`, optional explicit `argv`, optional `startup_command`,
 `startup_command_delay_ms`, title), floating panes (pane id, workspace-relative
-`x`/`y`/`w`/`h`, stacking `z`), sidebar collapsed flag, active workspace, active tab and active
-pane. The optional pane `startup_command` is omitted from `state.json` when unset and
-`startup_command_delay_ms` is omitted when `0`; older schema-v1 files without either key load
-cleanly as `None` / `0` without warnings.
+`x`/`y`/`w`/`h`, stacking `z`, minimized flag), sidebar collapsed flag, active workspace, active
+tab and active pane. The optional pane `startup_command` is omitted from `state.json` when
+unset and `startup_command_delay_ms` is omitted when `0`; older schema-v1 files without either
+key load cleanly as `None` / `0` without warnings. The transient pane zoom is never written to
+`state.json` (and is omitted from layout snapshots while off); it resets on server restart and
+on tab/workspace switches or structural changes.
 Every mutation marks the state dirty and schedules an atomic write (temp file in the same
 directory, sync, rename) after a ~500 ms debounce. Detach and shutdown flush pending state
 immediately; a clean shutdown writes it before terminating the shells. A failed debounced write
@@ -826,7 +906,9 @@ Two levels of survival:
    PTYs and shells keep running; the next attach gets a snapshot with everything as it was.
    With `on_close = "quit"` the server flushes `state.json`, terminates the panes and exits.
    `Command::Quit`, `fram kill`, termination signals and the settings' `on_close` follow the same
-   state-saving path.
+   state-saving path. The context-menu **Exit** item sends `Command::Detach` to close only the
+   attached client (the server and panes keep running regardless of `on_close`), or
+   `Command::Quit` when activated with Control held (`Control + Click` / `Control+Enter`).
 2. **Server killed / computer restarted** — the server loads the saved layout. When a client
    attaches, only the active tab in the selected workspace starts its shells. Each other tab
    starts all its panes the first time it is displayed, even with no individual pane focused.
@@ -889,10 +971,11 @@ The pane keeps its id, layout, focus, saved `cwd`, title, command, delay and flo
 Manual restart preserves explicit `argv` for future restores. **Restart all**
 (`Command::RestartTab`) applies the same action to every tiled and floating pane of the
 right-clicked tab, including exited panes. This also starts an unopened tab immediately and
-keeps the current tab selected. Hold `Ctrl` or `Shift` during activation to skip all targeted
-startup commands for that restart (`skip_startup: true`). If the terminal intercepts
-`Shift` with the mouse, use `Ctrl` or select the item with the arrow keys and press
-`Shift+Enter`.
+keeps the current tab selected. Hold `Control` (not `Shift`) during activation—by clicking or
+pressing `Enter`, including `Control+Click` / `Control+Enter`—to skip all targeted startup
+commands for that restart (`skip_startup: true`). The menu hint is `Control + Click`, and while
+Control is held the item labels change to **Restart shell without command** / **Restart all
+without command**.
 
 Because restart terminates the pane's session/process group, daemons that escaped into another
 session or process group may survive. State writes are
@@ -966,8 +1049,14 @@ in `src/platform/` differ:
   request only 1015 without SGR (1006) or UTF-8 (1005) receive the legacy X10 encoding instead
   (1-based coordinates capped at 223, release code 3). SGR is preferred whenever 1006 is on;
   1005 is used only when 1006 is off.
-* **Kitty keyboard protocol**: the client requests disambiguation from the outer terminal on Unix
-  (terminals without support cannot distinguish `Shift+Enter` from `Enter`), the inner emulator
+* **Kitty keyboard protocol**: the client requests disambiguation, event types, alternate keys
+  and all-key reporting from the outer terminal on Unix so modified keys, shifted characters
+  (for example `Shift+=` arrives as `+` rather than `=`) and lone Control press/release events
+  are delivered (Unix terminals without support cannot distinguish `Shift+Enter` from `Enter`
+  and may not deliver lone Control events; live menu labels then update on mouse events that
+  carry modifier state or on the next key chord). On Windows, console input cannot deliver lone
+  modifier events either, so while a context menu is open the client polls the Control key state
+  at ~16 ms intervals. The inner emulator
   tracks applications' kitty keyboard push/pop flags, and modified Enter (`Shift+Enter`,
   `Alt+Enter`, `Ctrl+Enter`) is emitted as `CSI u` while the application enabled disambiguation;
   other keys use classic xterm encodings and modifyOtherKeys reporting is not used.
@@ -1034,23 +1123,31 @@ logged with `tracing` and surfaced as localized toasts where a client is attache
 Tests:
 
 * **Unit tests** cover the layout engine and hit-testing (including divider-ignoring hit
-  resolution), menu placement at the click point, model ops and state
+  resolution, transient zoomed-pane workspace layout, and compact title-sized minimized-pane
+  chips with one-cell gaps/truncation/overflow), menu placement at the click point, zoom badge
+  and compact minimized-chip rendering, zoom/unzoom and minimize/restore menu items and client
+  context actions, model ops and state
   persistence/migration/repair (including optional `startup_command` validation, omission and
   text-free repair warnings, and per-pane `startup_command_delay_ms` validation, zero-delay
   omission, clamping and legacy decoding), config parsing/sanitizing/comment-preserving saves,
   OSC 7 parsing,
-  keyboard/focus encoding, prefix machine and prefix display formatting, mouse encoding matrix
+  keyboard/focus encoding, prefix machine (including `prefix z` zoom) and prefix display formatting,
+  kitty enhancement flags (alternate keys + all keys), mouse encoding matrix
   (SGR/UTF-8/X10, buttons,
   modifiers, coordinates, reporting-mode filtering, alternate-scroll arrows), kitty keyboard
   modified-Enter encoding and terminal kitty-mode tracking, input routing
   (including Alt override), terminal extraction (cursor, modes, scrollback, wide chars,
   synchronized updates, selection highlight), auto-focus hover transitions, sidebar
   collapse/expand toggle layout and rendering, protocol framing/serde compatibility, i18n
-  dictionary parity/sorting, client menu model/placement/rendering (including **Set startup
-  command…** and **Restart shell** pane-menu items), dialog/settings/right-click
-  routing, settings grouping, select dropdown state/geometry/rendering and color palette labels,
-  true-color swatches for palette/custom colors, theme derivation from three bases, backdrop
-  dimming behind dialogs, focus-area/hint contexts, focus-aware border hover rendering, dialog
+  dictionary parity/sorting, keyboard-shortcuts help dialog rows (including zoom), client menu
+  model/placement/rendering (including **Set startup command…**, **Restart shell**, **Exit** in
+  every menu, live Control label updates, context-aware shortcut hints that omit unavailable
+  pane actions and zoom, prefix shortcuts from an open menu, zoom/minimize actions),
+  dialog/settings/right-click routing, settings grouping, select dropdown state/geometry/rendering and color palette labels,
+  true-color swatches for palette/custom colors, theme derivation from three bases (including
+  dimmer menu shortcut hints and brighter highlighted rows), backdrop dimming behind dialogs,
+  focus-area/hint contexts, focus-aware border hover rendering, context-menu and
+  settings-row hover highlighting, dialog
   layout with body-only vertical padding, footer separator, plain buttons and rename
   placeholders, top-right multi-row wrapped toasts, tab geometry/close hit rects and mandatory
   space + dash + close titles, six cursor shapes/styles and blink phase transitions applied to
@@ -1063,11 +1160,14 @@ Tests:
   persistence with OSC 7 restore after `SIGKILL`, settings/config saves, `on_close`, corrupt/old
   state recovery, floating panes (creation, drag, resize, z-order, smart edge docking with live
   dashed destination preview, persistence),
-  last-tab and last-tiled-pane guards (close/floating/drag-detach rejection), scrollback wheel,
+  last-tab and last-tiled-pane guards (close/floating/drag-detach rejection), transient zoom
+  and compact minimized-pane commands (zoom fill/unzoom restore, compact title chip, preserved
+  runtime), scrollback wheel,
   selection highlight/replace/clear on typing, mouse reporting passthrough + Alt override,
   alternate-screen wheel arrows, bracketed-paste mode reporting, focus-gated inactive clicks,
   title-text-only drag detach and non-title lower-border adjacent-divider resizing, extreme
-  screen-size clamping and attach recovery, per-pane startup commands (set/clear persistence
+  screen-size clamping and attach recovery, context-menu `Command::Detach` keeping the server
+  alive even with `on_close = "quit"` and `Command::Quit` stopping it, per-pane startup commands (set/clear persistence
   with the omitted JSON keys, no live execution, execution on first tab display,
   cleared commands staying off across restarts), per-pane differing startup delays defaulting to
   `0` (JSON omission and delayed restore ordering), **Restart shell** (fresh grid, pid
@@ -1099,18 +1199,18 @@ Two GitHub Actions workflows keep the project tested and shipped automatically:
 To prepare a release, bump `version` in `Cargo.toml`, commit the change and push a matching tag:
 
 ```sh
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
 The same Windows archive and Scoop manifest can be produced locally from an already built
 `target/release/fram.exe`:
 
 ```powershell
-powershell -File tools/package.ps1 -Version 0.2.0 -UpdateManifest
+powershell -File tools/package.ps1 -Version 0.3.0 -UpdateManifest
 ```
 
-On macOS, `bash tools/package-macos.sh 0.2.0` produces the matching architecture's `.tar.gz` and
+On macOS, `bash tools/package-macos.sh 0.3.0` produces the matching architecture's `.tar.gz` and
 checksum. `pwsh -File tools/update-packages.ps1` regenerates the Scoop manifest and Homebrew
 formula from the three release archives.
 

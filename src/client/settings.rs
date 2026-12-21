@@ -520,8 +520,8 @@ impl SettingsForm {
     }
 
     /// Updates the row under the mouse pointer, starting the hover delay for a newly hovered
-    /// row and hiding any currently shown hover tooltip. Returns whether the visible tooltip
-    /// changed.
+    /// row and hiding any currently shown hover tooltip. Returns whether the pointer moved to a
+    /// different row (highlight/tooltip state changed).
     pub fn set_hovered_field(
         &mut self,
         field: Option<usize>,
@@ -534,15 +534,13 @@ impl SettingsForm {
         }
         self.hovered_field = field;
         self.hover_ready_at = field.map(|_| now + TOOLTIP_HOVER_DELAY);
-        let mut changed = self.hover_tooltip;
         self.hover_tooltip = false;
         // Hovering a different row takes over from a keyboard-invoked tooltip: discard the old
         // tooltip immediately so it neither lingers nor returns after the hover ends.
         if field.is_some() && self.keyboard_tooltip && field != Some(self.active_field) {
             self.keyboard_tooltip = false;
-            changed = true;
         }
-        changed
+        true
     }
 
     /// Promotes the pending hover tooltip once its delay elapsed. Returns whether the tooltip

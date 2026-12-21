@@ -240,6 +240,16 @@ fn sample_client_messages() -> Vec<ClientMsg> {
             pane: 3,
             zone: Some(Edge::Left),
         }),
+        ClientMsg::Command(Command::ZoomPane { pane: 3 }),
+        ClientMsg::Command(Command::SetFloatingMinimized {
+            pane: 3,
+            minimized: true,
+        }),
+        ClientMsg::Command(Command::SetFloatingMinimized {
+            pane: 3,
+            minimized: false,
+        }),
+        ClientMsg::Command(Command::Detach),
         ClientMsg::Command(Command::Quit),
         ClientMsg::SetConfig(Box::default()),
         ClientMsg::ResyncPane { pane: 3 },
@@ -641,6 +651,10 @@ fn snapshot_carries_layout_geometry_on_the_wire() {
     assert_eq!(layout["panes"][0]["buttons"], serde_json::Value::Null);
     assert_eq!(layout["dividers"], serde_json::json!([]));
     assert_eq!(layout["dock_preview"], serde_json::Value::Null);
+    assert!(
+        layout.get("zoomed_pane").is_none(),
+        "zoom is transient and omitted from normal snapshots"
+    );
 
     // The whole snapshot round-trips through the encoded frame and keeps the layout intact.
     let frame = encode_frame(&snapshot).expect("encode");
@@ -730,6 +744,68 @@ fn dock_preview_wire_shape_and_backward_compatible_default() {
     let layout: fram::layout::LayoutSnapshot =
         serde_json::from_value(layout_value).expect("layout without dock_preview");
     assert_eq!(layout.dock_preview, None);
+}
+
+#[test]
+fn zoom_and_floating_minimize_wire_shapes_are_stable() {
+    let zoom = ClientMsg::Command(Command::ZoomPane { pane: 3 });
+    assert_eq!(
+        serde_json::to_string(&zoom).expect("json"),
+        r#"{"t":"command","c":"zoom_pane","pane":3}"#
+    );
+    let minimize = ClientMsg::Command(Command::SetFloatingMinimized {
+        pane: 3,
+        minimized: true,
+    });
+    assert_eq!(
+        serde_json::to_string(&minimize).expect("json"),
+        r#"{"t":"command","c":"set_floating_minimized","pane":3,"minimized":true}"#
+    );
+    let restore = ClientMsg::Command(Command::SetFloatingMinimized {
+        pane: 3,
+        minimized: false,
+    });
+    assert_eq!(
+        serde_json::to_string(&restore).expect("json"),
+        r#"{"t":"command","c":"set_floating_minimized","pane":3,"minimized":false}"#
+    );
+    let menu_detach = ClientMsg::Command(Command::Detach);
+    assert_eq!(
+        serde_json::to_string(&menu_detach).expect("json"),
+        r#"{"t":"command","c":"detach"}"#
+    );
+    let quit = ClientMsg::Command(Command::Quit);
+    assert_eq!(
+        serde_json::to_string(&quit).expect("json"),
+        r#"{"t":"command","c":"quit"}"#
+    );
+    for message in [zoom, minimize, restore, menu_detach, quit] {
+        let decoded: ClientMsg =
+            decode_frame(&encode_frame(&message).expect("encode")).expect("decode");
+        assert_eq!(decoded, message);
+        let decoded_json: ClientMsg =
+            serde_json::from_str(&serde_json::to_string(&message).expect("json")).expect("decode");
+        assert_eq!(decoded_json, message);
+    }
+
+    // A zoomed layout carries the pane id; omitting the field means no zoom.
+    let mut snapshot = sample_snapshot();
+    snapshot.view.layout.zoomed_pane = Some(3);
+    let value = serde_json::to_value(&snapshot).expect("json");
+    assert_eq!(value["view"]["layout"]["zoomed_pane"], 3);
+    let decoded: SessionView =
+        serde_json::from_value(value["view"].clone()).expect("view with zoom");
+    assert_eq!(decoded.layout.zoomed_pane, Some(3));
+
+    // Older peers omit the field; it deserializes as `None`.
+    let mut legacy_layout = value["view"]["layout"].clone();
+    legacy_layout
+        .as_object_mut()
+        .expect("layout object")
+        .remove("zoomed_pane");
+    let layout: fram::layout::LayoutSnapshot =
+        serde_json::from_value(legacy_layout).expect("layout without zoom");
+    assert_eq!(layout.zoomed_pane, None);
 }
 
 #[test]

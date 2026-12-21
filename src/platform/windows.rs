@@ -26,6 +26,7 @@ use windows_sys::Win32::System::Console::{
     AttachConsole, ENABLE_VIRTUAL_TERMINAL_INPUT, FreeConsole, GetConsoleMode, GetConsoleWindow,
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
 
 use super::{BindError, SERVER_ARG, ShellSpec};
 use crate::paths::Paths;
@@ -164,6 +165,13 @@ pub fn terminate_pane(killer: &mut dyn ChildKiller, _pid: Option<u32>) {
     if let Err(e) = killer.kill() {
         tracing::debug!(error = %e, "failed to kill pane process");
     }
+}
+
+pub fn polled_control_key() -> Option<bool> {
+    // SAFETY: GetAsyncKeyState has no pointer preconditions; it reads the current global key
+    // state. The high bit is set while the key is down.
+    let state = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) };
+    Some((state as u16 & 0x8000) != 0)
 }
 
 /// Whether the pane's child console currently has `ENABLE_VIRTUAL_TERMINAL_INPUT` set by an

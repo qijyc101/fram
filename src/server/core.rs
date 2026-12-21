@@ -23,7 +23,7 @@ use crate::layout::floating::{
 use crate::layout::{
     BORDER_TOTAL, DockPreview, EdgeMask, FloatingButton, Hit, LayoutSnapshot, Rect,
     SIDEBAR_COLLAPSE_COL, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_COLS, SIDEBAR_MIN_WIDTH,
-    adjacent_vertical_divider, compute_layout, find_neighbor, floating_screen_rect, hit_test,
+    adjacent_vertical_divider, compute_layout_with, find_neighbor, floating_screen_rect, hit_test,
     hit_test_ignoring_dividers, ratio_from_pointer, tiled_title_span,
 };
 use crate::model::ops;
@@ -247,8 +247,10 @@ pub struct ServerState {
     pub dock_preview: Option<DockPreview>,
     /// Set after a consumed left press; suppress its drag and release.
     pub focus_click_suppress: bool,
-    /// Last completed click on a floating title, for double-click detection.
-    floating_title_click: Option<(PaneId, Pos, Instant)>,
+    /// Tiled pane transiently zoomed to fill the workspace (not persisted).
+    pub zoomed_pane: Option<PaneId>,
+    /// Last completed click on a tiled pane title, for double-click zoom detection.
+    tiled_title_click: Option<(PaneId, Pos, Instant)>,
     /// Prevents double-clicking a minimized title from opening two panes as the bar reflows.
     floating_restore_click: Option<(Pos, Instant)>,
     /// Active text selection drag in a pane's content, if any.
@@ -299,7 +301,8 @@ impl ServerState {
             drag: DragState::None,
             dock_preview: None,
             focus_click_suppress: false,
-            floating_title_click: None,
+            zoomed_pane: None,
+            tiled_title_click: None,
             floating_restore_click: None,
             selection_drag: None,
             pane_tx,
@@ -434,8 +437,40 @@ fn sync_layout(state: &mut ServerState) {
         return;
     }
 
-    let mut layout = compute_layout(&state.state, &state.config, cols, rows);
-    layout.dock_preview = state.dock_preview.clone();
+    let pane_titles: BTreeMap<PaneId, String> = state
+        .state
+        .active_tab()
+        .map(|tab| {
+            tab.pane_ids()
+                .into_iter()
+                .filter_map(|pane| {
+                    let meta = tab.panes.get(&pane)?;
+                    let runtime = state.runtime.get(&pane);
+                    let custom = pane_title_custom(meta);
+                    let osc = runtime.and_then(|rt| rt.osc_title.as_deref());
+                    let exited = runtime.is_some_and(|rt| rt.exited.is_some());
+                    Some((
+                        pane,
+                        pane_display_title(custom, osc, exited, state.config.language),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut layout = compute_layout_with(
+        &state.state,
+        &state.config,
+        cols,
+        rows,
+        state.zoomed_pane,
+        Some(&pane_titles),
+    );
+    state.zoomed_pane = layout.zoomed_pane;
+    layout.dock_preview = if state.zoomed_pane.is_some() {
+        None
+    } else {
+        state.dock_preview.clone()
+    };
     let changed = layout != state.layout;
     state.layout = layout;
     state.layout_dirty = false;
@@ -1279,7 +1314,6 @@ async fn handle_event(state: &mut ServerState, event: ServerEvent) {
             let (cols, rows) = clamp_screen_size(cols, rows);
             attached.cols = cols;
             attached.rows = rows;
-            state.floating_title_click = None;
             state.layout_dirty = true;
             state.view_dirty = true;
             tracing::debug!(conn, cols, rows, "client resized");
@@ -1292,6 +1326,11 @@ async fn handle_event(state: &mut ServerState, event: ServerEvent) {
                 Command::Quit => {
                     tracing::info!(conn, "quit requested by client");
                     begin_shutdown(state).await;
+                }
+                Command::Detach => {
+                    tracing::info!(conn, "detach requested by client menu");
+                    close_attached(state, DetachReason::ClientRequest).await;
+                    flush_state_now(state);
                 }
                 other => handle_command(state, other),
             }
@@ -1607,7 +1646,6 @@ fn handle_input(state: &mut ServerState, event: InputEvent) {
             }
         }
         InputEvent::Focus { focused } => {
-            state.floating_title_click = None;
             let Some(pane) = active_pane(state) else {
                 return;
             };
@@ -1655,6 +1693,9 @@ fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
 }
 
 fn focus_pane(state: &mut ServerState, pane: PaneId) {
+    if state.zoomed_pane.is_some_and(|zoomed| zoomed != pane) {
+        return;
+    }
     let Some(tab) = state.state.active_tab_mut() else {
         return;
     };
@@ -1692,11 +1733,79 @@ fn reset_drags(state: &mut ServerState) {
     state.drag = DragState::None;
     state.selection_drag = None;
     state.focus_click_suppress = false;
-    state.floating_title_click = None;
+    state.tiled_title_click = None;
     state.floating_restore_click = None;
     if state.dock_preview.take().is_some() {
         state.layout_dirty = true;
         state.view_dirty = true;
+    }
+}
+
+/// Returns the tiled pane whose title text lies under `(col, row)` for `hit`, if any.
+fn tiled_title_click_target(state: &ServerState, hit: &Hit, col: u16, row: u16) -> Option<PaneId> {
+    let Hit::PaneBorder {
+        pane,
+        floating: false,
+        ..
+    } = hit
+    else {
+        return None;
+    };
+    let outer = state
+        .layout
+        .panes
+        .iter()
+        .find(|layout| layout.pane == *pane && !layout.floating)?
+        .outer;
+    let span = tiled_pane_title_span(state, *pane, outer)?;
+    (row == span.y && col >= span.x && col < span.right()).then_some(*pane)
+}
+
+/// Adds or removes a transient zoom for a tiled pane in the active tab.
+fn toggle_zoom(state: &mut ServerState, pane: PaneId) {
+    if state.zoomed_pane == Some(pane) {
+        clear_zoom(state);
+        reset_drags(state);
+        refresh_visible(state);
+        return;
+    }
+    let valid = state.state.active_tab().is_some_and(|tab| {
+        tab.panes.contains_key(&pane)
+            && tab.pane_ids().len() > 1
+            && !tab.is_floating(pane)
+            && ops::tiled_panes(&tab.root).contains(&pane)
+    });
+    if !valid {
+        if pane_owner(&state.state, pane).is_none() {
+            toast_key(state, ToastLevel::Error, "error.pane_not_found");
+        }
+        return;
+    }
+    state.zoomed_pane = Some(pane);
+    focus_pane(state, pane);
+    reset_drags(state);
+    refresh_visible(state);
+}
+
+/// Clears a transient zoom before a tab/workspace switch or structural layout change.
+///
+/// Panes hidden during zoom missed their incremental updates, so every pane of the restored tab
+/// is marked for a full redraw.
+fn clear_zoom(state: &mut ServerState) {
+    if state.zoomed_pane.take().is_some() {
+        state.layout_dirty = true;
+        state.view_dirty = true;
+        let panes: Vec<PaneId> = state
+            .state
+            .active_tab()
+            .map(Tab::pane_ids)
+            .unwrap_or_default();
+        for pane in panes {
+            if state.runtime.contains_key(&pane) {
+                state.dirty_panes.insert(pane);
+                state.force_full.insert(pane);
+            }
+        }
     }
 }
 
@@ -1724,10 +1833,8 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
     }
 
     let hit = hit_test(&state.layout, m.col, m.row);
+    let tiled_title = tiled_title_click_target(state, &hit, m.col, m.row);
 
-    if m.kind == MouseKindDto::Down && !(left_down && matches!(hit, Hit::FloatingHeader { .. })) {
-        state.floating_title_click = None;
-    }
     if left_down {
         let last_restore = state.floating_restore_click.take();
         let visibility_change = match hit {
@@ -1756,7 +1863,7 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
     }
 
     // Clicks focus the hit pane and raise floating panes. Consume a focus-only click, except on
-    // floating titles: they also start a move or complete a double-click.
+    // floating and tiled titles: they also start a move or a double-click zoom.
     if left_down {
         let active_before = active_pane(state);
         if let Hit::Divider { .. } = hit {
@@ -1785,6 +1892,10 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
             if active_before != Some(pane) {
                 focus_pane(state, pane);
                 reset_drags(state);
+                if tiled_title == Some(pane) {
+                    state.tiled_title_click =
+                        Some((pane, Pos { x: m.col, y: m.row }, Instant::now()));
+                }
                 state.focus_click_suppress = true;
                 return;
             }
@@ -1837,38 +1948,37 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
             );
             return;
         }
-        DragState::PaneTitleDrag { .. } if left_up => {
-            reset_drags(state);
-            return;
-        }
-        DragState::FloatMove {
+        DragState::PaneTitleDrag {
             pane,
-            moved,
             start_col,
             start_row,
+            moved,
             ..
         } if left_up => {
+            let last_click = state.tiled_title_click.take();
+            reset_drags(state);
+            if !moved && (start_col, start_row) == (m.col, m.row) {
+                let repeated = last_click.is_some_and(|(previous, pos, at)| {
+                    previous == pane
+                        && pos.y == m.row
+                        && pos.x.abs_diff(m.col) <= DOUBLE_CLICK_COL_TOLERANCE
+                        && at.elapsed() <= DOUBLE_CLICK_INTERVAL
+                });
+                if repeated {
+                    toggle_zoom(state, pane);
+                } else {
+                    state.tiled_title_click =
+                        Some((pane, Pos { x: m.col, y: m.row }, Instant::now()));
+                }
+            }
+            return;
+        }
+        DragState::FloatMove { pane, moved, .. } if left_up => {
             let preview_edge = state.dock_preview.as_ref().map(|preview| preview.edge);
-            let last_title_click = state.floating_title_click;
             reset_drags(state);
             match preview_edge {
                 Some(edge) => cmd_tile_back(state, pane, Some(edge)),
                 None if moved => mark_state_dirty(state),
-                None if (start_col, start_row) == (m.col, m.row)
-                    && hit == (Hit::FloatingHeader { pane }) =>
-                {
-                    if last_title_click.is_some_and(|(previous, pos, at)| {
-                        previous == pane
-                            && pos.y == m.row
-                            && pos.x.abs_diff(m.col) <= DOUBLE_CLICK_COL_TOLERANCE
-                            && at.elapsed() <= DOUBLE_CLICK_INTERVAL
-                    }) {
-                        set_floating_minimized(state, pane, true);
-                    } else {
-                        state.floating_title_click =
-                            Some((pane, Pos { x: m.col, y: m.row }, Instant::now()));
-                    }
-                }
                 None => {}
             }
             return;
@@ -2048,6 +2158,7 @@ fn drag_pane_title(
     });
     ops::normalize_floating_z(tab);
     tab.active_pane = Some(pane);
+    clear_zoom(state);
 
     let new_outer_x = i32::from(workspace.x) + i32::from(new_x);
     let new_outer_y = i32::from(workspace.y) + i32::from(new_y);
@@ -2644,6 +2755,7 @@ fn select_tab(state: &mut ServerState, tab: TabId) -> bool {
     reset_drags(state);
     mark_state_dirty(state);
     if changed {
+        clear_zoom(state);
         refresh_visible(state);
     } else {
         state.view_dirty = true;
@@ -2655,6 +2767,7 @@ fn select_workspace(state: &mut ServerState, ws_id: WorkspaceId) -> bool {
     if !state.state.workspaces.iter().any(|ws| ws.id == ws_id) {
         return false;
     }
+    let changed = state.state.active_workspace != Some(ws_id);
     // Clicking the sidebar clears focus: on the previously active tab and on the selected one.
     if let Some(tab) = state.state.active_tab_mut() {
         tab.active_pane = None;
@@ -2664,6 +2777,9 @@ fn select_workspace(state: &mut ServerState, ws_id: WorkspaceId) -> bool {
         tab.active_pane = None;
     }
     reset_drags(state);
+    if changed {
+        clear_zoom(state);
+    }
     mark_state_dirty(state);
     refresh_visible(state);
     true
@@ -2704,7 +2820,11 @@ fn handle_command(state: &mut ServerState, cmd: Command) {
         Command::NewFloating { workspace, at, cwd } => cmd_new_floating(state, workspace, at, cwd),
         Command::MakeFloating { pane, at } => cmd_make_floating(state, pane, at),
         Command::TileBack { pane, zone } => cmd_tile_back(state, pane, zone),
-        Command::Quit => {
+        Command::ZoomPane { pane } => cmd_zoom_pane(state, pane),
+        Command::SetFloatingMinimized { pane, minimized } => {
+            cmd_set_floating_minimized(state, pane, minimized)
+        }
+        Command::Detach | Command::Quit => {
             // Handled asynchronously in `handle_event`.
         }
     }
@@ -2757,6 +2877,7 @@ fn cmd_add_workspace(state: &mut ServerState, name: Option<String>, path: String
     let pane_id = ops::alloc_id(&mut state.state);
     ops::new_workspace(&mut state.state, workspace_name, resolved.clone(), pane_id);
     reset_drags(state);
+    clear_zoom(state);
     mark_state_dirty(state);
     spawn_new_pane(state, pane_id, resolved, &[]);
     state.view_dirty = true;
@@ -2768,11 +2889,15 @@ fn cmd_remove_workspace(state: &mut ServerState, workspace: WorkspaceId) {
         toast_key(state, ToastLevel::Error, "error.workspace_not_found");
         return;
     }
+    let was_active = state.state.active_workspace == Some(workspace);
     let panes = ops::close_workspace(&mut state.state, workspace);
     for pane in panes {
         kill_runtime(state, pane);
     }
     reset_drags(state);
+    if was_active {
+        clear_zoom(state);
+    }
     state.layout_dirty = true;
     if state.state.workspaces.is_empty() {
         let home = home_dir_or_dot();
@@ -2849,6 +2974,7 @@ fn cmd_new_tab(state: &mut ServerState, workspace: Option<WorkspaceId>, cwd: Opt
         meta.cwd = pane_cwd.clone();
     }
     reset_drags(state);
+    clear_zoom(state);
     mark_state_dirty(state);
     spawn_new_pane(state, pane_id, pane_cwd, &[]);
     state.view_dirty = true;
@@ -2886,6 +3012,7 @@ fn cmd_close_tab(state: &mut ServerState, tab: TabId) {
         active.active_pane = None;
     }
     if was_active {
+        clear_zoom(state);
         refresh_visible(state);
     } else {
         state.view_dirty = true;
@@ -2961,6 +3088,7 @@ fn cmd_split_pane(state: &mut ServerState, pane: Option<PaneId>, axis: Axis, cwd
             .map(|meta| meta.cwd.clone());
         (target, target_cwd)
     };
+    clear_zoom(state);
     sync_layout(state);
     let available = match target {
         Some(target) => state
@@ -3028,6 +3156,8 @@ fn cmd_close_pane(state: &mut ServerState, pane: PaneId) {
         toast_key(state, ToastLevel::Error, "error.last_pane");
         return;
     }
+    let in_active_tab = state.state.active_workspace == Some(ws_id)
+        && state.state.active_tab().is_some_and(|tab| tab.id == tab_id);
     kill_runtime(state, pane);
     reset_drags(state);
 
@@ -3036,6 +3166,9 @@ fn cmd_close_pane(state: &mut ServerState, pane: PaneId) {
         && !ops::remove_pane_everywhere(tab, pane)
     {
         return;
+    }
+    if in_active_tab {
+        clear_zoom(state);
     }
     state.layout_dirty = true;
     mark_state_dirty(state);
@@ -3148,6 +3281,7 @@ fn cmd_new_floating(
     tab.active_pane = Some(pane_id);
     ops::normalize_floating_z(tab);
 
+    clear_zoom(state);
     reset_drags(state);
     mark_state_dirty(state);
     state.layout_dirty = true;
@@ -3198,10 +3332,27 @@ fn set_floating_minimized(state: &mut ServerState, pane: PaneId, minimized: bool
         state.force_full.insert(pane);
     }
 
+    clear_zoom(state);
     reset_drags(state);
     state.layout_dirty = true;
     state.view_dirty = true;
     mark_state_dirty(state);
+}
+
+fn cmd_set_floating_minimized(state: &mut ServerState, pane: PaneId, minimized: bool) {
+    let found = state
+        .state
+        .active_tab()
+        .is_some_and(|tab| tab.floating.iter().any(|entry| entry.pane == pane));
+    if !found {
+        toast_key(state, ToastLevel::Error, "error.pane_not_found");
+        return;
+    }
+    set_floating_minimized(state, pane, minimized);
+}
+
+fn cmd_zoom_pane(state: &mut ServerState, pane: PaneId) {
+    toggle_zoom(state, pane);
 }
 
 fn cmd_make_floating(state: &mut ServerState, pane: PaneId, at: Option<Pos>) {
@@ -3233,6 +3384,7 @@ fn cmd_make_floating(state: &mut ServerState, pane: PaneId, at: Option<Pos>) {
         // Not a tiled leaf (already floating or detached); ignore gracefully.
         return;
     }
+    clear_zoom(state);
     reset_drags(state);
     state.dirty_panes.insert(pane);
     state.force_full.insert(pane);
@@ -3253,6 +3405,7 @@ fn cmd_tile_back(state: &mut ServerState, pane: PaneId, zone: Option<Edge>) {
         }
         return;
     }
+    clear_zoom(state);
     let fallback_axis = {
         sync_layout(state);
         state
@@ -3307,6 +3460,7 @@ fn cmd_rename_pane(state: &mut ServerState, pane: PaneId, title: Option<String>)
         changed = true;
     }
     if changed {
+        state.layout_dirty = true;
         state.view_dirty = true;
         mark_state_dirty(state);
     }
@@ -3460,6 +3614,13 @@ fn handle_pane_event(state: &mut ServerState, event: PaneEvent) {
             rt.flush_sync();
             state.dirty_panes.insert(pane);
             state.view_dirty = true;
+            if state
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.is_minimized(pane))
+            {
+                state.layout_dirty = true;
+            }
             let text = i18n::t(state.config.language, "toast.pane_exited").to_string();
             enqueue_toast(state, ToastLevel::Info, text);
         }
@@ -3494,6 +3655,13 @@ fn handle_pane_event(state: &mut ServerState, event: PaneEvent) {
                 tracing::debug!(pane, title = ?title, "pane title changed");
                 rt.osc_title = title;
                 state.view_dirty = true;
+                if state
+                    .state
+                    .active_tab()
+                    .is_some_and(|tab| tab.is_minimized(pane))
+                {
+                    state.layout_dirty = true;
+                }
             }
         }
         PaneEvent::PtyWrite {
@@ -3964,7 +4132,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn floating_title_and_button_minimize_without_replacing_the_runtime() {
+    async fn floating_title_double_click_does_not_minimize_but_button_and_command_do() {
         let temp = tempfile::tempdir().unwrap();
         let mut state = test_state(temp.path());
         state.config.default_shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into();
@@ -4004,32 +4172,278 @@ mod tests {
         click(&mut state, title_x, title_y);
         assert_eq!(active_pane(&state), Some(pane));
         assert!(pane_visible(&state, pane));
+        // A double click on the floating title focuses/raises only; it never minimizes.
         click(&mut state, title_x, title_y);
+        sync_layout(&mut state);
+        assert!(pane_visible(&state, pane));
+        assert!(state.layout.minimized_panes.is_empty());
+        assert_eq!(active_pane(&state), Some(pane));
 
-        for _ in 0..2 {
-            sync_layout(&mut state);
-            assert!(!pane_visible(&state, pane));
-            assert_eq!(active_pane(&state), Some(tiled));
-            assert_eq!(state.runtime[&pane].generation, generation);
-            let item = &state.layout.minimized_panes[0];
-            assert_eq!(item.pane, pane);
-            let rect = item.rect;
-            assert_eq!(rect.right(), state.layout.hint_bar.right());
-            assert!(state.layout.hint_area().right() < rect.x);
+        // The minimize button still collapses the floating pane to a compact title chip.
+        let button = floating.buttons.as_ref().unwrap().minimize;
+        click(&mut state, button.x, button.y);
+        sync_layout(&mut state);
+        assert!(!pane_visible(&state, pane));
+        assert_eq!(active_pane(&state), Some(tiled));
+        assert_eq!(state.runtime[&pane].generation, generation);
+        let item = state.layout.minimized_panes[0].clone();
+        assert_eq!(item.pane, pane);
+        assert_eq!(item.rect.w, 7, "[Shell] is seven cells wide");
+        assert_eq!(item.rect.right(), state.layout.hint_bar.right());
+        assert!(state.layout.hint_area().right() < item.rect.x);
 
-            click(&mut state, rect.x, rect.y);
-            sync_layout(&mut state);
-            assert!(state.layout.minimized_panes.is_empty());
-            assert_eq!(active_pane(&state), Some(pane));
-            assert_eq!(state.runtime[&pane].generation, generation);
-            assert!(state.force_full.contains(&pane));
-            assert!(state.layout.panes.contains(&floating));
+        // Clicking the compact chip restores the pane without replacing its runtime.
+        click(&mut state, item.rect.x, item.rect.y);
+        sync_layout(&mut state);
+        assert!(state.layout.minimized_panes.is_empty());
+        assert_eq!(active_pane(&state), Some(pane));
+        assert_eq!(state.runtime[&pane].generation, generation);
+        assert!(state.force_full.contains(&pane));
+        assert!(state.layout.panes.contains(&floating));
 
-            let button = floating.buttons.as_ref().unwrap().minimize;
-            focus_pane(&mut state, tiled);
-            click(&mut state, button.x, button.y);
-        }
+        // The context-menu protocol command toggles minimize and restore as well.
+        cmd_set_floating_minimized(&mut state, pane, true);
+        sync_layout(&mut state);
+        assert!(!pane_visible(&state, pane));
+        assert_eq!(state.layout.minimized_panes[0].pane, pane);
+        cmd_set_floating_minimized(&mut state, pane, false);
+        sync_layout(&mut state);
+        assert!(pane_visible(&state, pane));
+        assert!(state.layout.minimized_panes.is_empty());
+        assert_eq!(active_pane(&state), Some(pane));
+        assert_eq!(state.runtime[&pane].generation, generation);
+
         kill_runtime(&mut state, pane);
+    }
+
+    #[tokio::test]
+    async fn zoom_pane_fills_workspace_toggles_by_title_and_command_and_restores_layout() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = test_state(temp.path());
+        state.config.default_shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into();
+        let (pane_tx, _pane_rx) = mpsc::channel(32);
+        state.pane_tx = pane_tx;
+        let _rx = attach_test_client(&mut state, 32);
+        let left = single_pane_id(&state);
+        spawn_new_pane(&mut state, left, temp.path().to_path_buf(), &[]);
+        let click = |state: &mut ServerState, col, row| {
+            for kind in [MouseKindDto::Down, MouseKindDto::Up] {
+                handle_mouse(
+                    state,
+                    MouseInput {
+                        kind,
+                        button: Some(MouseButtonDto::Left),
+                        col,
+                        row,
+                        mods: Default::default(),
+                    },
+                );
+            }
+        };
+
+        // A tab with only one pane cannot be zoomed.
+        sync_layout(&mut state);
+        let single_outer = state.layout.panes[0].outer;
+        click(&mut state, single_outer.x + 2, single_outer.y);
+        click(&mut state, single_outer.x + 2, single_outer.y);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, None);
+        assert_eq!(state.layout.zoomed_pane, None);
+
+        cmd_split_pane(&mut state, Some(left), Axis::Horizontal, None);
+        let right = active_pane(&state).unwrap();
+        cmd_new_floating(&mut state, None, None, None);
+        let floating = active_pane(&state).unwrap();
+        cmd_set_floating_minimized(&mut state, floating, true);
+        focus_pane(&mut state, right);
+        sync_layout(&mut state);
+        let normal_layout = state.layout.clone();
+        assert_eq!(normal_layout.panes.len(), 2);
+        assert_eq!(normal_layout.minimized_panes.len(), 1);
+        let right_size_before_zoom = state.runtime[&right].size;
+
+        // Double-clicking an inactive tiled title first focuses the pane and only then zooms it.
+        let left_outer = normal_layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == left)
+            .unwrap()
+            .outer;
+        let title = tiled_pane_title_span(&state, left, left_outer).unwrap();
+        click(&mut state, title.x, title.y);
+        sync_layout(&mut state);
+        assert_eq!(active_pane(&state), Some(left));
+        assert_eq!(state.zoomed_pane, None);
+        let saved_state = state.state.clone();
+        click(&mut state, title.x, title.y);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(left));
+        assert_eq!(state.layout.zoomed_pane, Some(left));
+        assert_eq!(state.layout.panes.len(), 1);
+        assert_eq!(state.layout.panes[0].pane, left);
+        assert_eq!(state.layout.panes[0].outer, state.layout.workspace);
+        assert_eq!(
+            state.layout.panes[0].content,
+            state.layout.workspace.shrink(BORDER_TOTAL / 2)
+        );
+        assert!(state.layout.panes[0].buttons.is_none());
+        assert!(state.layout.dividers.is_empty());
+        assert!(state.layout.minimized_panes.is_empty());
+        assert_eq!(active_pane(&state), Some(left));
+        assert_eq!(
+            state.state, saved_state,
+            "zoom never mutates persisted state"
+        );
+        assert!(state.force_full.contains(&left));
+        assert_eq!(
+            state.runtime[&right].size, right_size_before_zoom,
+            "hidden panes are not resized while another pane is zoomed"
+        );
+
+        // Hidden panes cannot take focus; the zoomed pane resizes to the full workspace.
+        focus_pane(&mut state, right);
+        focus_pane(&mut state, floating);
+        assert_eq!(active_pane(&state), Some(left));
+        assert_eq!(
+            state.runtime[&left].size,
+            (state.layout.workspace.w - 2, state.layout.workspace.h - 2)
+        );
+
+        // Double-clicking the zoomed title restores the exact tiled/floating layout.
+        click(&mut state, title.x, title.y);
+        click(&mut state, title.x, title.y);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, None);
+        assert_eq!(state.layout.zoomed_pane, None);
+        assert_eq!(state.layout.panes, normal_layout.panes);
+        assert_eq!(state.layout.dividers, normal_layout.dividers);
+        assert_eq!(state.layout.minimized_panes, normal_layout.minimized_panes);
+        assert!(state.force_full.contains(&right));
+        assert!(state.force_full.contains(&floating));
+
+        // The context-menu command toggles zoom for another tiled pane and ignores floating panes.
+        cmd_zoom_pane(&mut state, right);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(right));
+        assert_eq!(active_pane(&state), Some(right));
+        assert_eq!(state.layout.panes.len(), 1);
+        assert_eq!(state.layout.panes[0].pane, right);
+        cmd_zoom_pane(&mut state, floating);
+        assert_eq!(state.zoomed_pane, Some(right));
+        cmd_zoom_pane(&mut state, right);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, None);
+        assert_eq!(state.layout.panes.len(), 2);
+
+        // Switching to a new tab clears the transient zoom.
+        cmd_zoom_pane(&mut state, left);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(left));
+        cmd_new_tab(&mut state, None, None);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, None);
+        assert_eq!(state.layout.zoomed_pane, None);
+
+        let panes: Vec<PaneId> = state.runtime.keys().copied().collect();
+        for pane in panes {
+            kill_runtime(&mut state, pane);
+        }
+    }
+
+    #[tokio::test]
+    async fn zoom_clears_on_workspace_switch_and_structural_layout_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = test_state(temp.path());
+        state.config.default_shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into();
+        let (pane_tx, _pane_rx) = mpsc::channel(32);
+        state.pane_tx = pane_tx;
+        let _rx = attach_test_client(&mut state, 32);
+        let left = single_pane_id(&state);
+        spawn_new_pane(&mut state, left, temp.path().to_path_buf(), &[]);
+        cmd_split_pane(&mut state, Some(left), Axis::Horizontal, None);
+        let right = active_pane(&state).unwrap();
+        sync_layout(&mut state);
+        assert_eq!(state.layout.panes.len(), 2);
+
+        // Splitting the tree clears zoom.
+        cmd_zoom_pane(&mut state, left);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(left));
+        cmd_split_pane(&mut state, Some(right), Axis::Vertical, None);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, None);
+        let third = active_pane(&state).unwrap();
+        assert_ne!(third, right);
+
+        // Closing a pane in the active tab clears zoom.
+        cmd_zoom_pane(&mut state, left);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(left));
+        cmd_close_pane(&mut state, third);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, None);
+
+        // Making a tiled pane floating and tiling it back clear zoom.
+        cmd_zoom_pane(&mut state, left);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(left));
+        cmd_make_floating(&mut state, right, None);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, None);
+        cmd_zoom_pane(&mut state, left);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(left));
+        cmd_tile_back(&mut state, right, None);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, None);
+
+        // Creating a floating pane and minimizing it clear zoom too.
+        cmd_zoom_pane(&mut state, left);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(left));
+        cmd_new_floating(&mut state, None, None, None);
+        let floating = active_pane(&state).unwrap();
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, None);
+        cmd_zoom_pane(&mut state, left);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(left));
+        cmd_set_floating_minimized(&mut state, floating, true);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, None);
+        assert_eq!(state.layout.minimized_panes[0].pane, floating);
+
+        // Adding another workspace switches to it and clears zoom; switching back and forth
+        // clears zoom on the workspace change as well.
+        let first_workspace = state.state.active_workspace.unwrap();
+        let second_dir = temp.path().join("second");
+        std::fs::create_dir_all(&second_dir).unwrap();
+        cmd_zoom_pane(&mut state, left);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(left));
+        cmd_add_workspace(
+            &mut state,
+            Some("second".to_string()),
+            second_dir.to_string_lossy().into_owned(),
+        );
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, None);
+        let second_workspace = state.state.active_workspace.unwrap();
+        assert_ne!(first_workspace, second_workspace);
+
+        assert!(select_workspace(&mut state, first_workspace));
+        sync_layout(&mut state);
+        cmd_zoom_pane(&mut state, left);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(left));
+        assert!(select_workspace(&mut state, second_workspace));
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, None);
+
+        let panes: Vec<PaneId> = state.runtime.keys().copied().collect();
+        for pane in panes {
+            kill_runtime(&mut state, pane);
+        }
     }
 
     #[tokio::test]

@@ -19,7 +19,7 @@ use super::app::ClientApp;
 use super::borders::{DASHED_HORIZONTAL, DASHED_VERTICAL, glyphs as border_glyphs};
 use super::cursor::CursorRender;
 use super::dialogs::DialogState;
-use super::hints::{HintContext, hints_for};
+use super::hints::HintContext;
 use super::menu::MenuKind;
 use super::overlays::{
     clamp_rect_to, draw_box, draw_dialog_with_hint_page, draw_hint_line_page, draw_menu, draw_text,
@@ -547,6 +547,22 @@ fn draw_pane(
     let border = base_style().fg(border_color);
     draw_box(buf, outer, border, app.theme.border_style);
 
+    // A zoomed pane carries a localized badge on the right end of its top border so the
+    // temporary single-pane view is never mistaken for a tab with only one pane.
+    let zoomed = !floating && app.view.layout.zoomed_pane == Some(pane.pane);
+    let zoom_badge = if zoomed {
+        let text = i18n::t(lang, "pane.zoomed_badge");
+        let width = u16::try_from(layout::display_width(text)).unwrap_or(u16::MAX);
+        if full_outer.width >= width.saturating_add(8) {
+            let x = full_outer.right().saturating_sub(2).saturating_sub(width);
+            Some((Rect::new(x, full_outer.y, width, 1), text))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // Title on the top border: " title " or " title (exited) ".
     let title = pane_display_title_for(&app.view, active_tab, pane.pane, lang);
     let title_text = format!(" {title} ");
@@ -555,7 +571,7 @@ fn draw_pane(
         title_style = title_style.add_modifier(Modifier::BOLD);
     }
     // Tiled titles use the whole top border; floating titles stop left of the buttons.
-    let title_width = match (&pane.buttons, floating) {
+    let mut title_width = match (&pane.buttons, floating) {
         (Some(buttons), true) => usize::from(
             buttons
                 .left()
@@ -563,6 +579,9 @@ fn draw_pane(
         ),
         _ => usize::from(full_outer.width.saturating_sub(2)),
     };
+    if let Some((badge, _)) = zoom_badge {
+        title_width = title_width.saturating_sub(usize::from(badge.width.saturating_add(2)));
+    }
     if title_width > 0 {
         let clipped = layout::truncate_to_width(&title_text, title_width);
         draw_text(
@@ -572,6 +591,18 @@ fn draw_pane(
             &clipped,
             title_width,
             title_style,
+        );
+    }
+    if let Some((badge, text)) = zoom_badge {
+        draw_text(
+            buf,
+            badge.x,
+            badge.y,
+            text,
+            usize::from(badge.width),
+            base_style()
+                .fg(app.theme.text_accent)
+                .add_modifier(Modifier::BOLD),
         );
     }
     if floating && let Some(buttons) = &pane.buttons {
@@ -629,25 +660,22 @@ fn draw_hint_bar(buf: &mut Buffer, area: Rect, app: &ClientApp) {
         row.width.min(app.view.layout.hint_area().w)
     };
     if hint_width > 0 {
-        let prefix = crate::input::prefix_display(&app.view.config.prefix);
         let context = app.hint_context();
-        let hints = hints_for(context, app.lang(), &prefix);
+        let hints = app.context_hints(context);
         let page = app.hint_page_for(context, hint_width);
         let hint_rect = Rect::new(row.x, row.y, hint_width, row.height);
         draw_hint_line_page(buf, hint_rect, &hints, page, &app.theme, false);
     }
 
     let tab = app.view.state.active_tab();
-    for (index, item) in app.view.layout.minimized_panes.iter().enumerate() {
+    for item in &app.view.layout.minimized_panes {
         let Some(rect) = clamp_rect_to(to_ui(item.rect), row) else {
             continue;
         };
         let width = usize::from(rect.width);
-        let label = if width >= 5 {
+        let label = if width >= 3 {
             let title = pane_display_title_for(&app.view, tab, item.pane, app.lang());
             format!("[{}]", layout::truncate_to_width(&title, width - 2))
-        } else if width >= 3 && index < 9 {
-            format!("[{}]", index + 1)
         } else {
             "▴".to_string()
         };
@@ -1484,7 +1512,7 @@ mod tests {
         };
         app.open_menu(
             MenuKind::PaneBorder {
-                pane: layout.panes[0].pane,
+                pane: app.view.focused.expect("focused pane"),
             },
             anchor,
         );
@@ -1509,10 +1537,10 @@ mod tests {
             first_item_row.contains("Ctrl+b %"),
             "menu hint missing: {first_item_row:?}"
         );
-        // The last row is the Settings item with its prefix shortcut hint.
+        // The last two rows are Settings with its prefix shortcut and Exit.
         let settings_row: String = (0..rect.width)
             .map(|x| {
-                buf[(rect.x + x, rect.y + rect.height - 2)]
+                buf[(rect.x + x, rect.y + rect.height - 3)]
                     .symbol()
                     .to_string()
             })
@@ -1520,6 +1548,17 @@ mod tests {
         assert!(
             settings_row.contains("Settings") && settings_row.contains("Ctrl+b s"),
             "settings row: {settings_row:?}"
+        );
+        let exit_row: String = (0..rect.width)
+            .map(|x| {
+                buf[(rect.x + x, rect.y + rect.height - 2)]
+                    .symbol()
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            exit_row.contains("Exit") && exit_row.contains("Control + Click"),
+            "exit row: {exit_row:?}"
         );
         // Content is still rendered outside the menu (the right pane is past its right edge).
         let right_content_row = row_string(&buf, layout.panes[1].content.y, size.0);
@@ -2188,6 +2227,116 @@ mod tests {
     }
 
     #[test]
+    fn zoomed_pane_draws_localized_badge_in_top_right_and_hides_other_panes() {
+        let size = (90, 24);
+        for (lang, badge_text) in [(Lang::En, " ZOOM "), (Lang::Ru, " ЗУМ ")] {
+            let (mut view, _) = sample_view(size);
+            view.config.language = lang;
+            let pane = view
+                .layout
+                .panes
+                .iter()
+                .find(|pane| !pane.floating)
+                .expect("tiled pane")
+                .pane;
+            let zoomed = layout::compute_layout_with(
+                &view.state,
+                &view.config,
+                size.0,
+                size.1,
+                Some(pane),
+                None,
+            );
+            assert_eq!(zoomed.zoomed_pane, Some(pane));
+            assert_eq!(zoomed.panes.len(), 1);
+            let content = zoomed.panes[0].content;
+            let delta = pane_delta(pane, content.w.max(2), content.h.max(1), "zoomed");
+            view.layout = zoomed.clone();
+            view.focused = Some(pane);
+            let app = ClientApp::new(view, vec![delta], Box::new(NoopTransport), size);
+            let buf = render(&app, size);
+            let outer = zoomed.panes[0].outer;
+            let top = row_string(&buf, outer.y, size.0);
+            assert!(
+                top.contains(badge_text),
+                "badge ({lang:?}) missing from top border: {top:?}"
+            );
+            let badge_width = layout::display_width(badge_text) as u16;
+            let badge_x = outer.right() - 2 - badge_width;
+            let badge = &buf[(badge_x, outer.y)];
+            assert_eq!(badge.symbol(), " ");
+            assert_eq!(badge.fg, app.theme.text_accent);
+            assert!(badge.modifier.contains(Modifier::BOLD));
+            assert_eq!(
+                buf[(outer.right() - 1, outer.y)].symbol(),
+                "╮",
+                "badge sits just left of the top-right corner"
+            );
+            assert_eq!(buf[(outer.right() - 2, outer.y)].symbol(), "─");
+            // The zoomed pane fills the workspace and no other pane frame is drawn.
+            assert_eq!(buf[(outer.x, outer.y)].symbol(), "╭");
+            assert_eq!(outer, zoomed.workspace);
+        }
+    }
+
+    #[test]
+    fn multiple_minimized_floating_chips_are_compact_with_single_cell_gap() {
+        let size = (90, 24);
+        let (mut view, _) = floating_sample(size);
+        let first = view
+            .state
+            .active_tab()
+            .and_then(|tab| tab.floating.first())
+            .map(|entry| entry.pane)
+            .expect("first floating pane");
+        let second = ops::alloc_id(&mut view.state);
+        {
+            let tab = view.state.active_tab_mut().expect("active tab");
+            let meta = crate::model::Pane {
+                id: second,
+                cwd: PathBuf::from("/work/proj"),
+                argv: Vec::new(),
+                startup_command: None,
+                startup_command_delay_ms: 0,
+                title: Some("logs".to_string()),
+            };
+            tab.panes.insert(second, meta);
+            tab.panes.get_mut(&first).expect("first pane").title = Some("api".to_string());
+            for entry in &mut tab.floating {
+                entry.minimized = true;
+            }
+            tab.floating.push(crate::model::FloatingPane {
+                pane: second,
+                x: 4,
+                y: 2,
+                w: 24,
+                h: 8,
+                z: 2,
+                minimized: true,
+            });
+        }
+        view.layout = layout::compute_layout(&view.state, &view.config, size.0, size.1);
+        let items = view.layout.minimized_panes.clone();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].rect.w, 5, "[api]");
+        assert_eq!(items[1].rect.w, 6, "[logs]");
+        assert_eq!(items[1].rect.x, items[0].rect.right() + 1);
+        let app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+        let bottom = row_string(&buf, size.1 - 1, size.0);
+        assert!(
+            bottom.contains("[api] [logs]"),
+            "compact minimized chips: {bottom:?}"
+        );
+        let gap_x = items[0].rect.right();
+        assert_eq!(buf[(gap_x, items[0].rect.y)].symbol(), " ");
+        assert!(
+            !bottom.contains("[1]") && !bottom.contains("[2]"),
+            "chips show titles, not fixed index slots: {bottom:?}"
+        );
+    }
+
+    #[test]
     fn inactive_floating_pane_uses_the_inactive_border_color() {
         let size = (90, 24);
         let (mut view, panes) = floating_sample(size);
@@ -2652,6 +2801,8 @@ mod tests {
         let buf = render(&app, size);
         assert_eq!(buf[(row.x, row.y)].fg, app.theme.menu_selected_fg);
         assert_eq!(buf[(row.x, row.y)].bg, app.theme.menu_selected_bg);
+        assert!(buf[(row.x, row.y)].modifier.contains(Modifier::BOLD));
+        assert!(!buf[(row.x, row.y)].modifier.contains(Modifier::UNDERLINED));
     }
 
     #[test]

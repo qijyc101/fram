@@ -27,7 +27,8 @@ pub enum MenuAction {
     Command(Command),
     OpenDialog(DialogKind),
     OpenSettings,
-    Detach,
+    /// Close the client; with Control held also stop the server.
+    Exit,
 }
 
 /// Context a menu was opened for.
@@ -79,20 +80,35 @@ impl MenuEntry {
 /// Extra application state needed to build menu items.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuContext {
+    /// Currently focused pane (tiled or floating), matching the target of prefix actions.
+    pub focused_pane: Option<PaneId>,
     /// Focused pane when it is a tiled pane; used by the empty-workspace split actions.
     pub focused_tiled: Option<PaneId>,
     /// Nicely formatted configured prefix key (for example `Ctrl+b`).
     pub prefix_display: String,
     /// At least one pane targeted by the restart action has a saved command.
     pub has_startup_command: bool,
+    /// Tiled pane currently zoomed to fill the workspace, if any.
+    pub zoomed_pane: Option<PaneId>,
+    /// The pane menu's target tiled pane can toggle zoom (its tab has more than one pane).
+    pub zoom_available: bool,
+    /// Target floating pane is currently minimized (its menu offers Restore instead of Minimize).
+    pub floating_minimized: bool,
+    /// Control is currently held, switching modifier actions to their alternative labels.
+    pub control_held: bool,
 }
 
 impl Default for MenuContext {
     fn default() -> Self {
         MenuContext {
+            focused_pane: None,
             focused_tiled: None,
             prefix_display: crate::input::prefix_display(super::app::DEFAULT_PREFIX),
             has_startup_command: false,
+            zoomed_pane: None,
+            zoom_available: false,
+            floating_minimized: false,
+            control_held: false,
         }
     }
 }
@@ -101,6 +117,14 @@ impl Default for MenuContext {
 pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Vec<MenuEntry>) {
     let prefix = &ctx.prefix_display;
     let binding = |key: &str| Some(format!("{prefix} {key}"));
+    let pane_binding = |key: &str, pane: PaneId| {
+        (ctx.focused_pane == Some(pane)).then(|| format!("{prefix} {key}"))
+    };
+    let unfocused_binding = |key: &str| {
+        ctx.focused_pane
+            .is_none()
+            .then(|| format!("{prefix} {key}"))
+    };
     let item = |key: &'static str, hint: Option<String>, action: MenuAction| {
         MenuEntry::Item(MenuItem {
             label: i18n::t(lang, key).to_string(),
@@ -117,9 +141,26 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             enabled: true,
         })
     };
+    let control_hint = || Some(i18n::t(lang, "menu.control_click_hint").to_string());
     let restart_hint = || {
         ctx.has_startup_command
-            .then(|| i18n::t(lang, "menu.restart_hint").to_string())
+            .then(|| i18n::t(lang, "menu.control_click_hint").to_string())
+    };
+    let exit = || {
+        MenuEntry::Item(MenuItem {
+            label: i18n::t(
+                lang,
+                if ctx.control_held {
+                    "menu.exit_stop_server"
+                } else {
+                    "menu.exit"
+                },
+            )
+            .to_string(),
+            hint: control_hint(),
+            action: MenuAction::Exit,
+            enabled: true,
+        })
     };
     let separator = || MenuEntry::Separator;
 
@@ -138,7 +179,7 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
         MenuKind::PaneBorder { pane } => vec![
             item(
                 "menu.pane.split_right",
-                binding("%"),
+                pane_binding("%", *pane),
                 MenuAction::Command(Command::SplitPane {
                     pane: Some(*pane),
                     axis: Axis::Horizontal,
@@ -147,7 +188,7 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             ),
             item(
                 "menu.pane.split_down",
-                binding("\""),
+                pane_binding("\"", *pane),
                 MenuAction::Command(Command::SplitPane {
                     pane: Some(*pane),
                     axis: Axis::Vertical,
@@ -157,12 +198,25 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             separator(),
             item(
                 "menu.pane.make_floating",
-                binding("f"),
+                pane_binding("f", *pane),
                 MenuAction::Command(Command::MakeFloating {
                     pane: *pane,
                     at: None,
                 }),
             ),
+            item(
+                if ctx.zoomed_pane == Some(*pane) {
+                    "menu.pane.unzoom"
+                } else {
+                    "menu.pane.zoom"
+                },
+                if ctx.zoomed_pane == Some(*pane) || ctx.zoom_available {
+                    pane_binding("z", *pane)
+                } else {
+                    None
+                },
+                MenuAction::Command(Command::ZoomPane { pane: *pane }),
+            ),
             separator(),
             item(
                 "menu.pane.rename",
@@ -175,7 +229,11 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
                 MenuAction::OpenDialog(DialogKind::StartupCommand(*pane)),
             ),
             item(
-                "menu.pane.restart_shell",
+                if ctx.control_held {
+                    "menu.pane.restart_shell_without_command"
+                } else {
+                    "menu.pane.restart_shell"
+                },
                 restart_hint(),
                 MenuAction::Command(Command::RestartPane {
                     pane: *pane,
@@ -184,21 +242,34 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             ),
             item(
                 "menu.pane.close",
-                binding("x"),
+                pane_binding("x", *pane),
                 MenuAction::Command(Command::ClosePane { pane: *pane }),
             ),
             separator(),
             settings(),
+            exit(),
         ],
         MenuKind::FloatingPane { pane } => vec![
             item(
                 "menu.pane.tile_back",
-                binding("f"),
+                pane_binding("f", *pane),
                 MenuAction::Command(Command::TileBack {
                     pane: *pane,
                     zone: None,
                 }),
             ),
+            item(
+                if ctx.floating_minimized {
+                    "menu.pane.restore"
+                } else {
+                    "menu.pane.minimize"
+                },
+                None,
+                MenuAction::Command(Command::SetFloatingMinimized {
+                    pane: *pane,
+                    minimized: !ctx.floating_minimized,
+                }),
+            ),
             separator(),
             item(
                 "menu.pane.rename",
@@ -211,7 +282,11 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
                 MenuAction::OpenDialog(DialogKind::StartupCommand(*pane)),
             ),
             item(
-                "menu.pane.restart_shell",
+                if ctx.control_held {
+                    "menu.pane.restart_shell_without_command"
+                } else {
+                    "menu.pane.restart_shell"
+                },
                 restart_hint(),
                 MenuAction::Command(Command::RestartPane {
                     pane: *pane,
@@ -220,11 +295,12 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             ),
             item(
                 "menu.pane.close",
-                binding("x"),
+                pane_binding("x", *pane),
                 MenuAction::Command(Command::ClosePane { pane: *pane }),
             ),
             separator(),
             settings(),
+            exit(),
         ],
         MenuKind::Tab { tab } => vec![
             item(
@@ -233,7 +309,11 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
                 MenuAction::OpenDialog(DialogKind::RenameTab(*tab)),
             ),
             item(
-                "menu.tab.restart_all",
+                if ctx.control_held {
+                    "menu.tab.restart_all_without_command"
+                } else {
+                    "menu.tab.restart_all"
+                },
                 restart_hint(),
                 MenuAction::Command(Command::RestartTab {
                     tab: *tab,
@@ -247,6 +327,7 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             ),
             separator(),
             settings(),
+            exit(),
         ],
         MenuKind::TabsAdd | MenuKind::TabBarEmpty => vec![
             item(
@@ -259,7 +340,7 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             ),
             item(
                 "menu.tabs.new_floating",
-                binding("f"),
+                unfocused_binding("f"),
                 MenuAction::Command(Command::NewFloating {
                     workspace: None,
                     at: None,
@@ -268,6 +349,7 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             ),
             separator(),
             settings(),
+            exit(),
         ],
         MenuKind::WorkspaceEmpty { at } => vec![
             item(
@@ -291,7 +373,7 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             separator(),
             item(
                 "menu.empty.new_floating",
-                binding("f"),
+                unfocused_binding("f"),
                 MenuAction::Command(Command::NewFloating {
                     workspace: None,
                     at: Some(*at),
@@ -300,6 +382,7 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             ),
             separator(),
             settings(),
+            exit(),
         ],
         MenuKind::SidebarEmpty => vec![
             item(
@@ -309,6 +392,7 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             ),
             separator(),
             settings(),
+            exit(),
         ],
         MenuKind::SidebarWorkspace { workspace } => vec![
             item(
@@ -325,6 +409,7 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             ),
             separator(),
             settings(),
+            exit(),
         ],
     };
 
@@ -482,8 +567,13 @@ mod tests {
 
     fn ctx() -> MenuContext {
         MenuContext {
+            focused_pane: Some(5),
             focused_tiled: Some(5),
             has_startup_command: true,
+            zoomed_pane: None,
+            zoom_available: true,
+            floating_minimized: false,
+            control_held: false,
             prefix_display: "Ctrl+b".to_string(),
         }
     }
@@ -508,21 +598,36 @@ mod tests {
             .collect()
     }
 
-    fn has_leading_settings(entries: &[MenuEntry]) -> bool {
-        entries.last().is_some_and(|entry| {
-            matches!(
-                entry,
-                MenuEntry::Item(item) if item.action == MenuAction::OpenSettings
-                    && item.label == i18n::t(Lang::En, "menu.settings")
-                    && item.hint.as_deref() == Some("Ctrl+b s")
-                    && item.enabled
-            )
-        })
+    fn has_trailing_app_items(entries: &[MenuEntry]) -> bool {
+        let Some(settings) = entries.len().checked_sub(2).and_then(|i| entries.get(i)) else {
+            return false;
+        };
+        let Some(exit) = entries.last() else {
+            return false;
+        };
+        matches!(
+            settings,
+            MenuEntry::Item(item) if item.action == MenuAction::OpenSettings
+                && item.label == i18n::t(Lang::En, "menu.settings")
+                && item.hint.as_deref() == Some("Ctrl+b s")
+                && item.enabled
+        ) && matches!(
+            exit,
+            MenuEntry::Item(item) if item.action == MenuAction::Exit
+                && item.label == i18n::t(Lang::En, "menu.exit")
+                && item.hint.as_deref() == Some("Control + Click")
+                && item.enabled
+        )
     }
 
     #[test]
     fn pane_menu_has_grouped_items_shortcuts_and_settings() {
-        let (title, entries) = build_menu(&MenuKind::PaneBorder { pane: 7 }, Lang::En, &ctx());
+        let focused = MenuContext {
+            focused_pane: Some(7),
+            focused_tiled: Some(7),
+            ..ctx()
+        };
+        let (title, entries) = build_menu(&MenuKind::PaneBorder { pane: 7 }, Lang::En, &focused);
         assert_eq!(title, "Pane");
         assert_eq!(
             item_keys(&entries),
@@ -531,6 +636,7 @@ mod tests {
                 Some("Split down"),
                 None,
                 Some("Make floating"),
+                Some("Zoom pane"),
                 None,
                 Some("Rename…"),
                 Some("Set startup command…"),
@@ -538,6 +644,7 @@ mod tests {
                 Some("Close pane"),
                 None,
                 Some("Settings"),
+                Some("Exit"),
             ]
         );
         assert_eq!(
@@ -547,22 +654,24 @@ mod tests {
                 Some("Ctrl+b \""),
                 None,
                 Some("Ctrl+b f"),
+                Some("Ctrl+b z"),
                 None,
                 None,
                 None,
-                Some("Ctrl/Shift — skip command"),
+                Some("Control + Click"),
                 Some("Ctrl+b x"),
                 None,
                 Some("Ctrl+b s"),
+                Some("Control + Click"),
             ]
         );
-        assert!(has_leading_settings(&entries));
+        assert!(has_trailing_app_items(&entries));
         let actions: Vec<&MenuAction> = entries
             .iter()
             .filter_map(MenuEntry::as_item)
             .map(|item| &item.action)
             .collect();
-        assert_eq!(actions.len(), 8);
+        assert_eq!(actions.len(), 10);
         assert_eq!(
             actions[0],
             &MenuAction::Command(Command::SplitPane {
@@ -585,54 +694,133 @@ mod tests {
         );
         assert_eq!(
             actions[3],
-            &MenuAction::OpenDialog(DialogKind::RenamePane(7))
+            &MenuAction::Command(Command::ZoomPane { pane: 7 })
         );
         assert_eq!(
             actions[4],
-            &MenuAction::OpenDialog(DialogKind::StartupCommand(7))
+            &MenuAction::OpenDialog(DialogKind::RenamePane(7))
         );
         assert_eq!(
             actions[5],
+            &MenuAction::OpenDialog(DialogKind::StartupCommand(7))
+        );
+        assert_eq!(
+            actions[6],
             &MenuAction::Command(Command::RestartPane {
                 pane: 7,
                 skip_startup: false
             })
         );
         assert_eq!(
-            actions[6],
+            actions[7],
             &MenuAction::Command(Command::ClosePane { pane: 7 })
         );
-        assert_eq!(actions[7], &MenuAction::OpenSettings);
+        assert_eq!(actions[8], &MenuAction::OpenSettings);
+        assert_eq!(actions[9], &MenuAction::Exit);
         // The restart hint is localized along with the action.
         let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
+        assert_eq!(items[3].label, i18n::t(Lang::En, "menu.pane.zoom"));
         assert_eq!(
-            items[4].label,
+            items[5].label,
             i18n::t(Lang::En, "menu.pane.set_startup_command")
         );
-        assert_eq!(items[5].label, i18n::t(Lang::En, "menu.pane.restart_shell"));
-        assert_eq!(items[4].hint, None);
-        assert_eq!(items[5].hint.as_deref(), Some("Ctrl/Shift — skip command"));
-        let (_, ru_entries) = build_menu(&MenuKind::PaneBorder { pane: 7 }, Lang::Ru, &ctx());
+        assert_eq!(items[6].label, i18n::t(Lang::En, "menu.pane.restart_shell"));
+        assert_eq!(items[5].hint, None);
+        assert_eq!(items[6].hint.as_deref(), Some("Control + Click"));
+        assert_eq!(items[9].label, "Exit");
+        assert_eq!(items[9].hint.as_deref(), Some("Control + Click"));
+        let (_, ru_entries) = build_menu(&MenuKind::PaneBorder { pane: 7 }, Lang::Ru, &focused);
         let ru_items: Vec<&MenuItem> = ru_entries.iter().filter_map(MenuEntry::as_item).collect();
-        assert_eq!(ru_items[4].label, "Задать команду запуска…");
-        assert_eq!(ru_items[5].label, "Перезапустить оболочку");
-        assert_eq!(ru_items[4].hint, None);
-        assert_eq!(
-            ru_items[5].hint.as_deref(),
-            Some("Ctrl/Shift — без команды")
-        );
-        assert_eq!(ru_items[4].action, items[4].action);
+        assert_eq!(ru_items[3].label, "Зумировать панель");
+        assert_eq!(ru_items[5].label, "Задать команду запуска…");
+        assert_eq!(ru_items[6].label, "Перезапустить оболочку");
+        assert_eq!(ru_items[5].hint, None);
+        assert_eq!(ru_items[6].hint.as_deref(), Some("Control + Click"));
+        assert_eq!(ru_items[9].label, "Выйти");
         assert_eq!(ru_items[5].action, items[5].action);
+        assert_eq!(ru_items[6].action, items[6].action);
+
+        // A zoomed pane's menu swaps in the unzoom action.
+        let zoomed = MenuContext {
+            zoomed_pane: Some(7),
+            ..focused.clone()
+        };
+        let (_, zoomed_entries) = build_menu(&MenuKind::PaneBorder { pane: 7 }, Lang::En, &zoomed);
+        let zoomed_items: Vec<&MenuItem> = zoomed_entries
+            .iter()
+            .filter_map(MenuEntry::as_item)
+            .collect();
+        assert_eq!(zoomed_items[3].label, "Unzoom pane");
+        assert_eq!(
+            zoomed_items[3].action,
+            MenuAction::Command(Command::ZoomPane { pane: 7 })
+        );
+
+        // Holding Control changes the restart and exit labels without changing actions/order.
+        let held = MenuContext {
+            control_held: true,
+            ..focused.clone()
+        };
+        let (_, held_entries) = build_menu(&MenuKind::PaneBorder { pane: 7 }, Lang::En, &held);
+        let held_items: Vec<&MenuItem> =
+            held_entries.iter().filter_map(MenuEntry::as_item).collect();
+        assert_eq!(held_items[6].label, "Restart shell without command");
+        assert_eq!(held_items[6].hint.as_deref(), Some("Control + Click"));
+        assert_eq!(held_items[9].label, "Exit and stop server");
+        assert_eq!(held_items[9].hint.as_deref(), Some("Control + Click"));
+        assert_eq!(held_items[6].action, items[6].action);
+        assert_eq!(held_items[9].action, MenuAction::Exit);
+        let (_, held_ru) = build_menu(&MenuKind::PaneBorder { pane: 7 }, Lang::Ru, &held);
+        let held_ru_items: Vec<&MenuItem> = held_ru.iter().filter_map(MenuEntry::as_item).collect();
+        assert_eq!(held_ru_items[6].label, "Перезапустить оболочку без команды");
+        assert_eq!(held_ru_items[9].label, "Выйти и остановить сервер");
+
+        // A single-pane tab cannot zoom, so its focused pane menu omits the zoom shortcut hint.
+        let no_zoom = MenuContext {
+            zoom_available: false,
+            ..focused.clone()
+        };
+        let (_, no_zoom_entries) =
+            build_menu(&MenuKind::PaneBorder { pane: 7 }, Lang::En, &no_zoom);
+        assert_eq!(hints(&no_zoom_entries)[4], None);
+
+        // A menu opened for an unfocused pane must not advertise pane shortcuts that would act
+        // on the focused pane instead. Settings and modifier hints remain valid.
+        let (_, unfocused) = build_menu(&MenuKind::PaneBorder { pane: 7 }, Lang::En, &ctx());
+        assert_eq!(
+            hints(&unfocused),
+            vec![
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("Control + Click"),
+                None,
+                None,
+                Some("Ctrl+b s"),
+                Some("Control + Click"),
+            ]
+        );
     }
 
     #[test]
     fn floating_pane_menu_is_grouped_and_localized() {
-        let (title, entries) = build_menu(&MenuKind::FloatingPane { pane: 4 }, Lang::En, &ctx());
+        let focused = MenuContext {
+            focused_pane: Some(4),
+            focused_tiled: None,
+            ..ctx()
+        };
+        let (title, entries) = build_menu(&MenuKind::FloatingPane { pane: 4 }, Lang::En, &focused);
         assert_eq!(title, "Floating pane");
         assert_eq!(
             item_keys(&entries),
             vec![
                 Some("Tile back"),
+                Some("Minimize"),
                 None,
                 Some("Rename…"),
                 Some("Set startup command…"),
@@ -640,6 +828,7 @@ mod tests {
                 Some("Close pane"),
                 None,
                 Some("Settings"),
+                Some("Exit"),
             ]
         );
         assert_eq!(
@@ -649,29 +838,39 @@ mod tests {
                 None,
                 None,
                 None,
-                Some("Ctrl/Shift — skip command"),
+                None,
+                Some("Control + Click"),
                 Some("Ctrl+b x"),
                 None,
                 Some("Ctrl+b s"),
+                Some("Control + Click"),
             ]
         );
-        assert!(has_leading_settings(&entries));
+        assert!(has_trailing_app_items(&entries));
         let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(
-            items[2].action,
-            MenuAction::OpenDialog(DialogKind::StartupCommand(4))
+            items[1].action,
+            MenuAction::Command(Command::SetFloatingMinimized {
+                pane: 4,
+                minimized: true
+            })
         );
         assert_eq!(
             items[3].action,
+            MenuAction::OpenDialog(DialogKind::StartupCommand(4))
+        );
+        assert_eq!(
+            items[4].action,
             MenuAction::Command(Command::RestartPane {
                 pane: 4,
                 skip_startup: false
             })
         );
-        assert_eq!(items[2].hint, None);
-        assert_eq!(items[3].hint.as_deref(), Some("Ctrl/Shift — skip command"));
+        assert_eq!(items[3].hint, None);
+        assert_eq!(items[4].hint.as_deref(), Some("Control + Click"));
+        assert_eq!(items[7].label, "Exit");
 
-        let (ru_title, ru) = build_menu(&MenuKind::FloatingPane { pane: 4 }, Lang::Ru, &ctx());
+        let (ru_title, ru) = build_menu(&MenuKind::FloatingPane { pane: 4 }, Lang::Ru, &focused);
         assert_eq!(ru_title, "Плавающая панель");
         let en_items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
         let ru_items: Vec<&MenuItem> = ru.iter().filter_map(MenuEntry::as_item).collect();
@@ -679,19 +878,41 @@ mod tests {
         for (en_item, ru_item) in en_items.iter().zip(ru_items.iter()) {
             assert_ne!(en_item.label, ru_item.label);
             assert_eq!(en_item.action, ru_item.action);
-            if matches!(
-                en_item.action,
-                MenuAction::Command(Command::RestartPane { .. })
-            ) {
-                assert_eq!(ru_item.hint.as_deref(), Some("Ctrl/Shift — без команды"));
-            } else {
-                assert_eq!(en_item.hint, ru_item.hint);
-            }
+            assert_eq!(en_item.hint, ru_item.hint);
         }
         assert_eq!(ru_items[0].label, "Вернуть в тайлинг");
-        assert_eq!(ru_items[2].label, "Задать команду запуска…");
-        assert_eq!(ru_items[3].label, "Перезапустить оболочку");
-        assert_eq!(ru_items[4].label, "Закрыть панель");
+        assert_eq!(ru_items[1].label, "Свернуть");
+        assert_eq!(ru_items[3].label, "Задать команду запуска…");
+        assert_eq!(ru_items[4].label, "Перезапустить оболочку");
+        assert_eq!(ru_items[5].label, "Закрыть панель");
+
+        // A minimized floating pane's menu offers Restore instead of Minimize.
+        let minimized = MenuContext {
+            floating_minimized: true,
+            ..ctx()
+        };
+        let (_, restored) = build_menu(&MenuKind::FloatingPane { pane: 4 }, Lang::En, &minimized);
+        let restored_items: Vec<&MenuItem> =
+            restored.iter().filter_map(MenuEntry::as_item).collect();
+        assert_eq!(restored_items[1].label, "Restore");
+        // A minimized chip opened without focusing its pane hides shortcuts that target the
+        // focused pane (`prefix f` tiles the focused floating pane, not this chip).
+        assert_eq!(restored_items[0].hint, None);
+        assert_eq!(restored_items[5].hint, None);
+        assert_eq!(restored_items[6].hint.as_deref(), Some("Ctrl+b s"));
+        assert_eq!(restored_items[7].hint.as_deref(), Some("Control + Click"));
+        assert_eq!(
+            restored_items[1].action,
+            MenuAction::Command(Command::SetFloatingMinimized {
+                pane: 4,
+                minimized: false
+            })
+        );
+        let (_, ru_restored) =
+            build_menu(&MenuKind::FloatingPane { pane: 4 }, Lang::Ru, &minimized);
+        let ru_restored_items: Vec<&MenuItem> =
+            ru_restored.iter().filter_map(MenuEntry::as_item).collect();
+        assert_eq!(ru_restored_items[1].label, "Восстановить");
     }
 
     #[test]
@@ -705,20 +926,22 @@ mod tests {
                 Some("Restart all"),
                 Some("Close tab"),
                 None,
-                Some("Settings")
+                Some("Settings"),
+                Some("Exit"),
             ]
         );
         assert_eq!(
             hints(&entries),
             vec![
                 None,
-                Some("Ctrl/Shift — skip command"),
+                Some("Control + Click"),
                 None,
                 None,
-                Some("Ctrl+b s")
+                Some("Ctrl+b s"),
+                Some("Control + Click"),
             ]
         );
-        assert!(has_leading_settings(&entries));
+        assert!(has_trailing_app_items(&entries));
         let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(
             items[0].action,
@@ -745,20 +968,45 @@ mod tests {
                     Some("New tab"),
                     Some("New floating pane"),
                     None,
-                    Some("Settings")
+                    Some("Settings"),
+                    Some("Exit"),
                 ]
             );
             assert_eq!(
                 hints(&entries),
-                vec![Some("Ctrl+b c"), Some("Ctrl+b f"), None, Some("Ctrl+b s")]
+                vec![
+                    Some("Ctrl+b c"),
+                    None,
+                    None,
+                    Some("Ctrl+b s"),
+                    Some("Control + Click"),
+                ]
             );
-            assert!(has_leading_settings(&entries));
+            assert!(has_trailing_app_items(&entries));
+
+            // New floating pane is `prefix f` only while no pane is focused; otherwise the
+            // prefix toggles the focused pane itself.
+            let unfocused = MenuContext {
+                focused_pane: None,
+                focused_tiled: None,
+                ..ctx()
+            };
+            let (_, entries) = build_menu(&kind, Lang::En, &unfocused);
+            assert_eq!(hints(&entries)[1], Some("Ctrl+b f"));
         }
         let (ru_title, ru) = build_menu(&MenuKind::Tab { tab: 1 }, Lang::Ru, &ctx());
         assert_eq!(ru_title, "Вкладка");
         assert_eq!(i18n::t(Lang::Ru, "menu.tabs.new_tab"), "Новая вкладка");
         assert_eq!(item_keys(&ru)[1], Some("Перезапустить все"));
         assert_eq!(item_keys(&ru)[4], Some("Настройки"));
+        assert_eq!(item_keys(&ru)[5], Some("Выйти"));
+        let held = MenuContext {
+            control_held: true,
+            ..ctx()
+        };
+        let (_, held) = build_menu(&MenuKind::Tab { tab: 9 }, Lang::En, &held);
+        assert_eq!(item_keys(&held)[1], Some("Restart all without command"));
+        assert_eq!(item_keys(&held)[5], Some("Exit and stop server"));
     }
 
     #[test]
@@ -777,6 +1025,7 @@ mod tests {
                 Some("New floating pane"),
                 None,
                 Some("Settings"),
+                Some("Exit"),
             ]
         );
         assert_eq!(
@@ -785,12 +1034,13 @@ mod tests {
                 Some("Ctrl+b %"),
                 Some("Ctrl+b \""),
                 None,
-                Some("Ctrl+b f"),
+                None,
                 None,
                 Some("Ctrl+b s"),
+                Some("Control + Click"),
             ]
         );
-        assert!(has_leading_settings(&entries));
+        assert!(has_trailing_app_items(&entries));
         let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(
             items[0].action,
@@ -827,6 +1077,13 @@ mod tests {
                 cwd: None
             })
         );
+        // With no focused pane, `prefix f` creates a new floating pane just like this menu item.
+        assert_eq!(
+            unfocused.1[3]
+                .as_item()
+                .and_then(|item| item.hint.as_deref()),
+            Some("Ctrl+b f")
+        );
 
         let (ru_title, _ru) = build_menu(&kind, Lang::Ru, &ctx());
         assert_eq!(ru_title, "Рабочая область");
@@ -842,13 +1099,18 @@ mod tests {
         assert_eq!(title, "Workspaces");
         assert_eq!(
             item_keys(&entries),
-            vec![Some("Add workspace…"), None, Some("Settings")]
+            vec![Some("Add workspace…"), None, Some("Settings"), Some("Exit")]
         );
         assert_eq!(
             hints(&entries),
-            vec![Some("Ctrl+b w"), None, Some("Ctrl+b s")]
+            vec![
+                Some("Ctrl+b w"),
+                None,
+                Some("Ctrl+b s"),
+                Some("Control + Click"),
+            ]
         );
-        assert!(has_leading_settings(&entries));
+        assert!(has_trailing_app_items(&entries));
         let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(
             items[0].action,
@@ -868,10 +1130,14 @@ mod tests {
                 Some("Remove workspace"),
                 None,
                 Some("Settings"),
+                Some("Exit"),
             ]
         );
-        assert_eq!(hints(&entries), vec![None, None, None, Some("Ctrl+b s")]);
-        assert!(has_leading_settings(&entries));
+        assert_eq!(
+            hints(&entries),
+            vec![None, None, None, Some("Ctrl+b s"), Some("Control + Click"),]
+        );
+        assert!(has_trailing_app_items(&entries));
         let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(
             items[0].action,
@@ -886,13 +1152,17 @@ mod tests {
     #[test]
     fn menus_are_localized_and_hints_use_the_configured_prefix() {
         let custom = MenuContext {
-            focused_tiled: None,
+            focused_pane: Some(3),
+            focused_tiled: Some(3),
             prefix_display: "Alt+Space".to_string(),
             has_startup_command: true,
+            zoom_available: true,
+            ..MenuContext::default()
         };
         let (_, entries) = build_menu(&MenuKind::PaneBorder { pane: 3 }, Lang::En, &custom);
         assert_eq!(hints(&entries)[0], Some("Alt+Space %"));
         assert_eq!(hints(&entries)[3], Some("Alt+Space f"));
+        assert_eq!(hints(&entries)[4], Some("Alt+Space z"));
 
         let en = build_menu(&MenuKind::PaneBorder { pane: 3 }, Lang::En, &ctx());
         let ru = build_menu(&MenuKind::PaneBorder { pane: 3 }, Lang::Ru, &ctx());
@@ -903,23 +1173,24 @@ mod tests {
         for (en_item, ru_item) in en_items.iter().zip(ru_items.iter()) {
             assert_ne!(en_item.label, ru_item.label);
             assert_eq!(en_item.action, ru_item.action);
-            if matches!(
-                en_item.action,
-                MenuAction::Command(Command::RestartPane { .. })
-            ) {
-                assert_eq!(ru_item.hint.as_deref(), Some("Ctrl/Shift — без команды"));
-            } else {
-                assert_eq!(en_item.hint, ru_item.hint);
-            }
+            assert_eq!(en_item.hint, ru_item.hint);
         }
         assert_eq!(ru_items[2].label, "Сделать плавающей");
-        assert_eq!(ru_items[4].label, "Задать команду запуска…");
-        assert_eq!(ru_items[5].label, "Перезапустить оболочку");
-        assert_eq!(ru_items[4].action, en_items[4].action);
+        assert_eq!(ru_items[3].label, "Зумировать панель");
+        assert_eq!(ru_items[5].label, "Задать команду запуска…");
+        assert_eq!(ru_items[6].label, "Перезапустить оболочку");
         assert_eq!(ru_items[5].action, en_items[5].action);
+        assert_eq!(ru_items[6].action, en_items[6].action);
         assert_eq!(
             ru.1.last()
                 .and_then(MenuEntry::as_item)
+                .map(|i| i.label.as_str()),
+            Some("Выйти")
+        );
+        assert_eq!(
+            ru.1.iter()
+                .filter_map(MenuEntry::as_item)
+                .nth(ru_items.len() - 2)
                 .map(|i| i.label.as_str()),
             Some("Настройки")
         );
@@ -947,16 +1218,18 @@ mod tests {
     #[test]
     fn menu_size_accounts_for_title_hints_gap_and_borders() {
         // Pane border menu at prefix Ctrl+b: widest item is "Make floating" (13) + gap 2 +
-        // "Ctrl+b f" (8) + 2 padding + 2 borders = 27 wide; 11 entries (8 items + 3 separators)
-        // + 2 = 13 high when no startup command is configured.
-        let (title, entries) = build_menu(
-            &MenuKind::PaneBorder { pane: 3 },
-            Lang::En,
-            &MenuContext::default(),
-        );
+        // "Ctrl+b f" (8) + 2 padding + 2 borders = 27 wide; 13 entries (10 items + 3 separators)
+        // + 2 = 15 high when no startup command is configured.
+        let focused = MenuContext {
+            focused_pane: Some(3),
+            focused_tiled: Some(3),
+            zoom_available: true,
+            ..MenuContext::default()
+        };
+        let (title, entries) = build_menu(&MenuKind::PaneBorder { pane: 3 }, Lang::En, &focused);
         let (w, h) = menu_size(&title, &entries);
-        assert_eq!(entries.len(), 11);
-        assert_eq!(h, 13);
+        assert_eq!(entries.len(), 13);
+        assert_eq!(h, 15);
         let widest = entries
             .iter()
             .filter_map(MenuEntry::as_item)
@@ -985,7 +1258,7 @@ mod tests {
         let wide = vec![MenuEntry::Item(MenuItem {
             label: "日本語".to_string(),
             hint: None,
-            action: MenuAction::Detach,
+            action: MenuAction::Exit,
             enabled: true,
         })];
         let (w, h) = menu_size("T", &wide);
@@ -1004,35 +1277,37 @@ mod tests {
             MenuKind::PaneBorder { pane: 3 },
             title,
             entries,
-            Rect::new(10, 5, 25, 13),
+            Rect::new(10, 5, 25, 15),
         );
-        // Border: x 10..35, y 5..18; interior x 11..34, y 6..17.
+        // Border: x 10..35, y 5..20; interior x 11..34, y 6..19.
         assert_eq!(menu.item_at(11, 6), Some(0));
         assert_eq!(menu.item_at(33, 6), Some(0));
         assert_eq!(menu.item_at(11, 7), Some(1));
-        // Row 8 is the first semantic separator; row 10 and row 15 are the others.
+        // Row 8 is the first semantic separator; rows 11 and 16 are the others.
         assert_eq!(menu.item_at(11, 8), None);
         assert_eq!(menu.item_at(11, 9), Some(3));
-        assert_eq!(menu.item_at(11, 10), None);
-        assert_eq!(menu.item_at(11, 11), Some(5));
+        assert_eq!(menu.item_at(11, 10), Some(4));
+        assert_eq!(menu.item_at(11, 11), None);
         assert_eq!(menu.item_at(11, 12), Some(6));
         assert_eq!(menu.item_at(11, 13), Some(7));
         assert_eq!(menu.item_at(11, 14), Some(8));
-        assert_eq!(menu.item_at(11, 15), None);
-        assert_eq!(menu.item_at(11, 16), Some(10));
+        assert_eq!(menu.item_at(11, 15), Some(9));
+        assert_eq!(menu.item_at(11, 16), None);
+        assert_eq!(menu.item_at(11, 17), Some(11));
+        assert_eq!(menu.item_at(11, 18), Some(12));
         // Border cells and beyond the last entry are not items.
         assert_eq!(menu.item_at(10, 6), None);
         assert_eq!(menu.item_at(34, 6), None);
         assert_eq!(menu.item_at(11, 5), None);
-        assert_eq!(menu.item_at(11, 17), None);
+        assert_eq!(menu.item_at(11, 19), None);
         assert!(!menu.is_inside(9, 6));
         assert!(!menu.is_inside(35, 6));
         assert!(!menu.is_inside(10, 4));
-        assert!(!menu.is_inside(10, 18));
+        assert!(!menu.is_inside(10, 20));
         assert!(menu.is_inside(10, 5));
-        assert!(menu.is_inside(34, 16));
+        assert!(menu.is_inside(34, 18));
         assert_eq!(menu.item_rect(0), Rect::new(11, 6, 23, 1));
-        assert_eq!(menu.item_rect(10), Rect::new(11, 16, 23, 1));
+        assert_eq!(menu.item_rect(12), Rect::new(11, 18, 23, 1));
     }
 
     #[test]
@@ -1041,7 +1316,7 @@ mod tests {
             MenuEntry::Item(MenuItem {
                 label: "one".to_string(),
                 hint: None,
-                action: MenuAction::Detach,
+                action: MenuAction::Exit,
                 enabled: true,
             }),
             MenuEntry::Separator,
@@ -1066,7 +1341,7 @@ mod tests {
         );
         assert_eq!(menu.selected, 0);
         assert_eq!(menu.highlighted_entry(), 0);
-        assert_eq!(menu.activate_selected(), Some(MenuAction::Detach));
+        assert_eq!(menu.activate_selected(), Some(MenuAction::Exit));
 
         menu.move_selection(1);
         assert_eq!(menu.selected, 3, "separator and disabled item are skipped");
@@ -1097,7 +1372,7 @@ mod tests {
             MenuEntry::Item(MenuItem {
                 label: "disabled".to_string(),
                 hint: None,
-                action: MenuAction::Detach,
+                action: MenuAction::Exit,
                 enabled: false,
             }),
             MenuEntry::Separator,

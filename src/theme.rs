@@ -364,13 +364,13 @@ pub struct Theme {
     pub menu_border: Color,
     /// Menu separator line.
     pub menu_separator: Color,
-    /// Right-aligned shortcut hint.
+    /// Right-aligned shortcut hint (dimmed relative to the item label).
     pub menu_hint: Color,
     /// Disabled menu item.
     pub menu_disabled: Color,
-    /// Highlighted menu item text.
+    /// Highlighted menu item or hovered settings row text.
     pub menu_selected_fg: Color,
-    /// Highlighted menu item background (transparent).
+    /// Highlighted menu item or hovered settings row background (transparent).
     pub menu_selected_bg: Color,
 
     /// Dialog body text.
@@ -497,9 +497,9 @@ impl Theme {
             menu_title: accent,
             menu_border: border,
             menu_separator: border,
-            menu_hint: text,
+            menu_hint: rgb_color(text_rgb.scale(3, 4)),
             menu_disabled: text_disabled,
-            menu_selected_fg: accent,
+            menu_selected_fg: accent_bright,
             menu_selected_bg: transparent,
             dialog_fg: text,
             dialog_dim: text_dim,
@@ -713,10 +713,22 @@ mod tests {
         // border color and shortcut key chords use the base text color.
         assert_eq!(default_theme.border_focused, default_theme.accent);
         assert_eq!(default_theme.tab_active_border, default_theme.accent);
-        assert_eq!(default_theme.menu_selected_fg, default_theme.accent);
+        assert_eq!(
+            default_theme.menu_selected_fg,
+            rgb_color(DEFAULT_ACCENT_RGB.mix(DEFAULT_TEXT_RGB, 1, 4)),
+            "highlighted rows use a brighter accent step"
+        );
+        assert_ne!(default_theme.menu_selected_fg, default_theme.accent);
         assert_eq!(default_theme.cursor, default_theme.text);
         assert_eq!(default_theme.hint_bar_key_fg, default_theme.text);
-        assert_eq!(default_theme.menu_hint, default_theme.text);
+        // Menu shortcut hints are slightly dimmer than the main item text.
+        assert_eq!(
+            default_theme.menu_hint,
+            rgb_color(DEFAULT_TEXT_RGB.scale(3, 4))
+        );
+        assert_ne!(default_theme.menu_hint, default_theme.text);
+        assert!(sum(default_theme.text_dim) < sum(default_theme.menu_hint));
+        assert!(sum(default_theme.menu_hint) < sum(default_theme.text));
         assert_eq!(default_theme.border_unfocused, default_theme.border);
         assert_ne!(default_theme.border_unfocused, default_theme.accent);
         assert_ne!(default_theme.border_hover, default_theme.border_unfocused);
@@ -749,6 +761,7 @@ mod tests {
         // Changing a base changes the derived tokens in the matching group only.
         let changed_text = Theme::from_colors(colors("#ff0000", "gray", "cyan"));
         assert_ne!(changed_text.text_dim, default_theme.text_dim);
+        assert_ne!(changed_text.menu_hint, default_theme.menu_hint);
         assert_ne!(changed_text.cursor, default_theme.cursor);
         assert_eq!(changed_text.border_focused, default_theme.border_focused);
         assert_eq!(changed_text.menu_border, default_theme.menu_border);

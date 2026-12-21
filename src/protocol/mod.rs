@@ -665,6 +665,14 @@ pub enum Command {
         pane: PaneId,
         zone: Option<Edge>,
     },
+    ZoomPane {
+        pane: PaneId,
+    },
+    SetFloatingMinimized {
+        pane: PaneId,
+        minimized: bool,
+    },
+    Detach,
     Quit,
 }
 

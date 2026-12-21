@@ -18,6 +18,8 @@ pub enum PrefixAction {
     /// Make the focused pane floating, tile a floating pane back, or create a floating pane
     /// when no pane is focused.
     ToggleFloating,
+    /// Toggle the transient workspace-filling zoom for the focused tiled pane.
+    ToggleZoom,
     ClosePane,
     FocusDir(Dir),
     PrevTab,
@@ -49,6 +51,7 @@ pub fn action_for(chord: &KeyChord) -> PrefixAction {
             '%' => PrefixAction::SplitRight,
             '"' => PrefixAction::SplitDown,
             'f' => PrefixAction::ToggleFloating,
+            'z' => PrefixAction::ToggleZoom,
             'x' => PrefixAction::ClosePane,
             '[' => PrefixAction::PrevTab,
             ']' => PrefixAction::NextTab,
@@ -187,6 +190,7 @@ mod tests {
             (KeyCodeDto::Char('"'), PrefixAction::SplitDown),
             (KeyCodeDto::Char('f'), PrefixAction::ToggleFloating),
             (KeyCodeDto::Char('F'), PrefixAction::ToggleFloating),
+            (KeyCodeDto::Char('z'), PrefixAction::ToggleZoom),
             (KeyCodeDto::Char('x'), PrefixAction::ClosePane),
             (KeyCodeDto::Left, PrefixAction::FocusDir(Dir::Left)),
             (KeyCodeDto::Right, PrefixAction::FocusDir(Dir::Right)),
@@ -253,7 +257,6 @@ mod tests {
         for code in [
             KeyCodeDto::Char('0'),
             KeyCodeDto::Char('y'),
-            KeyCodeDto::Char('z'),
             KeyCodeDto::Esc,
             KeyCodeDto::Enter,
             KeyCodeDto::F(5),
@@ -329,7 +332,7 @@ mod tests {
         let mut machine = PrefixMachine::new(prefix.clone());
         assert_eq!(machine.on_key(&prefix), PrefixOutcome::PrefixPressed);
         assert_eq!(
-            machine.on_key(&chord(KeyCodeDto::Char('z'), false)),
+            machine.on_key(&chord(KeyCodeDto::Char('y'), false)),
             PrefixOutcome::Action(PrefixAction::Unknown)
         );
         assert!(!machine.pending());

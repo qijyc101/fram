@@ -42,6 +42,8 @@ pub const LOG_ENV_VAR: &str = "FRAM_LOG";
 /// Default tracing filter.
 pub const DEFAULT_LOG_FILTER: &str = "info";
 const TICK: Duration = Duration::from_millis(100);
+/// Maximum redraw latency while a context menu tracks a polled modifier on Windows.
+const MENU_MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(16);
 /// Capacity of the bounded client event queue shared by the input and network threads.
 pub const CLIENT_EVENT_QUEUE_CAPACITY: usize = 1024;
 /// Maximum number of queued events drained per event-loop iteration so that continuous input
@@ -119,6 +121,11 @@ fn run_attach_inner(paths: &Paths) -> Result<(), String> {
     let mut first_frame = true;
     let mut last_title: Option<String> = None;
     let exit_reason: Option<ExitReason> = loop {
+        let polled_control = crate::platform::polled_control_key();
+        if let Some(held) = polled_control {
+            app.sync_polled_control(held);
+        }
+
         let title = app.terminal_title();
         if last_title.as_deref() != Some(title.as_str()) {
             if let Err(error) = write_terminal_title(&title) {
@@ -136,6 +143,9 @@ fn run_attach_inner(paths: &Paths) -> Result<(), String> {
         let mut timeout = TICK;
         if let Some(deadline) = app.tooltip_deadline() {
             timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
+        }
+        if polled_control.is_some() && app.menu.is_some() {
+            timeout = timeout.min(MENU_MODIFIER_POLL_INTERVAL);
         }
         match rx.recv_timeout(timeout) {
             Ok(event) => {

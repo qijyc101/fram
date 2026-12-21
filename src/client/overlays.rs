@@ -308,6 +308,15 @@ pub fn draw_toasts(buf: &mut Buffer, area: Rect, toasts: &[ToastEntry], theme: &
 // Menus
 // ---------------------------------------------------------------------------------------------
 
+/// Shared prominent highlight for the hovered/selected context-menu row and hovered settings
+/// row: brighter accent text and bold on a transparent row.
+fn row_hover_style(theme: &Theme) -> Style {
+    Style::default()
+        .fg(theme.menu_selected_fg)
+        .bg(theme.menu_selected_bg)
+        .add_modifier(Modifier::BOLD)
+}
+
 /// Draws an open context menu: transparent background, rounded border with an embedded title,
 /// items, semantic separators, right-aligned shortcut hints and the highlighted row.
 pub fn draw_menu(buf: &mut Buffer, menu: &MenuState, theme: &Theme) {
@@ -377,11 +386,10 @@ pub fn draw_menu(buf: &mut Buffer, menu: &MenuState, theme: &Theme) {
                         .bg(theme.background);
                     (disabled, disabled)
                 } else if index == highlighted {
-                    let selected = Style::default()
-                        .fg(theme.menu_selected_fg)
-                        .bg(theme.menu_selected_bg)
-                        .add_modifier(Modifier::BOLD);
-                    (selected, hint_base.add_modifier(Modifier::BOLD))
+                    (
+                        row_hover_style(theme),
+                        hint_base.add_modifier(Modifier::BOLD),
+                    )
                 } else {
                     (base, hint_base)
                 };
@@ -512,6 +520,7 @@ pub fn draw_dialog_with_hint_page(
                     field,
                     &ws.path,
                     ws.active_field == 0,
+                    false,
                     theme,
                     "",
                     cursor,
@@ -531,6 +540,7 @@ pub fn draw_dialog_with_hint_page(
                     field,
                     &ws.name,
                     ws.active_field == 1,
+                    false,
                     theme,
                     "",
                     cursor,
@@ -544,6 +554,7 @@ pub fn draw_dialog_with_hint_page(
                     field,
                     &rename.input,
                     true,
+                    false,
                     theme,
                     &rename.placeholder,
                     cursor,
@@ -565,6 +576,7 @@ pub fn draw_dialog_with_hint_page(
                     field,
                     &dlg.input,
                     dlg.active_field == super::dialogs::STARTUP_COMMAND_FIELD,
+                    false,
                     theme,
                     i18n::t(lang, "dialog.startup_command.placeholder"),
                     cursor,
@@ -584,6 +596,7 @@ pub fn draw_dialog_with_hint_page(
                     field,
                     &dlg.delay_input,
                     dlg.active_field == super::dialogs::STARTUP_DELAY_FIELD,
+                    false,
                     theme,
                     "0",
                     cursor,
@@ -919,11 +932,17 @@ fn draw_settings(
             continue;
         };
         let active = index == form.active_field;
+        let hovered = form.open_select.is_none() && form.hovered_field == Some(index);
+        if hovered {
+            fill_rect(buf, *row, row_hover_style(theme));
+        }
         let label_style = if error_field == Some(index) {
             Style::default()
                 .fg(theme.dialog_error)
                 .bg(theme.background)
                 .add_modifier(Modifier::BOLD)
+        } else if hovered {
+            row_hover_style(theme)
         } else if active {
             active_label
         } else {
@@ -955,7 +974,16 @@ fn draw_settings(
                 } else {
                     ""
                 };
-                draw_input(buf, value_rect, input, active, theme, placeholder, cursor)
+                draw_input(
+                    buf,
+                    value_rect,
+                    input,
+                    active,
+                    hovered,
+                    theme,
+                    placeholder,
+                    cursor,
+                )
             }
             _ => draw_select_closed(
                 buf,
@@ -963,6 +991,7 @@ fn draw_settings(
                 value,
                 lang,
                 active,
+                hovered,
                 form.open_select == Some(index),
                 theme,
                 cursor.blink_on,
@@ -977,6 +1006,9 @@ pub const COLOR_SWATCH_GLYPH: &str = "■";
 pub const POPUP_SWATCH_WIDTH: u16 = 2;
 
 /// Draws a closed select value (`[ Visible value ▾ ]`) in a transparent field-like box.
+///
+/// When `hovered`, the box uses the shared full-row hover highlight; active styling applies
+/// otherwise.
 #[allow(clippy::too_many_arguments)]
 fn draw_select_closed(
     buf: &mut Buffer,
@@ -984,6 +1016,7 @@ fn draw_select_closed(
     value: &SettingsValue,
     lang: Lang,
     active: bool,
+    hovered: bool,
     open: bool,
     theme: &Theme,
     blink_on: bool,
@@ -996,7 +1029,11 @@ fn draw_select_closed(
     } else {
         theme.dialog_field_bg
     };
-    let base = Style::default().fg(theme.dialog_field_fg).bg(field_bg);
+    let base = if hovered {
+        row_hover_style(theme).bg(field_bg)
+    } else {
+        Style::default().fg(theme.dialog_field_fg).bg(field_bg)
+    };
     fill_rect(buf, rect, base);
     let inner_width = rect.width.saturating_sub(2);
     if inner_width == 0 {
@@ -1004,7 +1041,9 @@ fn draw_select_closed(
     }
     let label = value.display_label(lang).unwrap_or_default();
     let indicator = if open { "▴" } else { "▾" };
-    let style = if active {
+    let style = if hovered {
+        row_hover_style(theme).bg(field_bg)
+    } else if active {
         Style::default()
             .fg(theme.text_accent)
             .bg(field_bg)
@@ -1224,7 +1263,8 @@ fn draw_button(
 
 /// Draws a single-line text input field with its cursor when focused.
 ///
-/// When the input is empty, `placeholder` is drawn inline with the dim text token; the configured
+/// When `hovered`, the field and any placeholder use the shared row hover highlight. When the
+/// input is empty, `placeholder` is drawn inline with the dim text token; the configured
 /// cursor shape is painted over the first placeholder cell (block reverse, underline or beam)
 /// and follows the blink phase. Cursor positions are painted over the cell at the insertion point
 /// using the shared cursor helper, and at the end of the text on the next cell inside the field.
@@ -1234,6 +1274,7 @@ fn draw_input(
     rect: Rect,
     input: &TextInput,
     active: bool,
+    hovered: bool,
     theme: &Theme,
     placeholder: &str,
     cursor_render: CursorRender,
@@ -1246,13 +1287,17 @@ fn draw_input(
     } else {
         theme.dialog_field_bg
     };
-    let base = Style::default()
-        .fg(if active {
-            theme.dialog_field_active_fg
-        } else {
-            theme.dialog_field_fg
-        })
-        .bg(field_bg);
+    let base = if hovered {
+        row_hover_style(theme).bg(field_bg)
+    } else {
+        Style::default()
+            .fg(if active {
+                theme.dialog_field_active_fg
+            } else {
+                theme.dialog_field_fg
+            })
+            .bg(field_bg)
+    };
     fill_rect(buf, rect, base);
     let pad_x = rect.x.saturating_add(1);
     let pad_w = rect.width.saturating_sub(2);
@@ -1262,7 +1307,11 @@ fn draw_input(
     let placeholder_shown = input.value.is_empty() && !placeholder.is_empty();
     if placeholder_shown {
         let clipped = truncate_to_width(placeholder, usize::from(pad_w));
-        let placeholder_style = Style::default().fg(theme.text_dim).bg(field_bg);
+        let placeholder_style = if hovered {
+            row_hover_style(theme).bg(field_bg)
+        } else {
+            Style::default().fg(theme.text_dim).bg(field_bg)
+        };
         draw_text(
             buf,
             pad_x,
@@ -1530,7 +1579,11 @@ mod tests {
 
     #[test]
     fn menu_renders_title_separators_hints_highlight_and_settings() {
-        let ctx = MenuContext::default();
+        let ctx = MenuContext {
+            focused_pane: Some(3),
+            focused_tiled: Some(3),
+            ..MenuContext::default()
+        };
         let kind = MenuKind::PaneBorder { pane: 3 };
         let (title, entries) = build_menu(&kind, Lang::En, &ctx);
         let size = menu_size(&title, &entries);
@@ -1597,7 +1650,13 @@ mod tests {
             theme.menu_fg,
             "normal item uses menu foreground"
         );
-        // Selected row (entry 1): bold highlighted text on a transparent background.
+        assert!(
+            !buf[(rect.x + 2, rect.y + 1)]
+                .modifier
+                .contains(ratatui::style::Modifier::UNDERLINED),
+            "normal rows are not underlined"
+        );
+        // Selected row (entry 1): brighter accent bold text on a transparent row.
         let split_down = row_text_of(rect.y + 2);
         assert!(split_down.contains("Split down"), "row: {split_down:?}");
         assert!(split_down.contains("Ctrl+b \""), "hint: {split_down:?}");
@@ -1606,10 +1665,20 @@ mod tests {
             theme.menu_selected_fg,
             "selected row uses the selected foreground"
         );
+        assert_ne!(
+            theme.menu_selected_fg, theme.menu_fg,
+            "selected row uses a brighter accent than the normal text color"
+        );
         assert!(
             buf[(rect.x + 2, rect.y + 2)]
                 .modifier
                 .contains(ratatui::style::Modifier::BOLD)
+        );
+        assert!(
+            !buf[(rect.x + 2, rect.y + 2)]
+                .modifier
+                .contains(ratatui::style::Modifier::UNDERLINED),
+            "highlighted rows stay unlined"
         );
         assert_eq!(
             buf[(rect.x + 1, rect.y + 2)].bg,
@@ -1617,6 +1686,11 @@ mod tests {
             "selected row stays transparent"
         );
         assert_eq!(buf[(rect.x + rect.width - 2, rect.y + 2)].bg, Color::Reset);
+        let hover_padding = &buf[(rect.x + rect.width - 2, rect.y + 2)];
+        assert_eq!(hover_padding.symbol(), " ");
+        assert_eq!(hover_padding.fg, theme.menu_selected_fg);
+        assert!(hover_padding.modifier.contains(Modifier::BOLD));
+        assert!(!hover_padding.modifier.contains(Modifier::UNDERLINED));
 
         // Hint is right-aligned: last hint cell is rect.x + width - 3 and the cell before the
         // right border is a padding space.
@@ -1627,10 +1701,15 @@ mod tests {
             .map(|x| buf[(x, rect.y + 2)].symbol().to_string())
             .collect();
         assert_eq!(rendered, hint);
-        // Shortcut key chords use the base text color, even on a highlighted row.
+        // Shortcut key chords use the dimmer menu-hint color, even on a highlighted row.
         assert_eq!(buf[(hint_x, rect.y + 2)].fg, theme.menu_hint);
-        assert_eq!(theme.menu_hint, theme.text);
+        assert_ne!(theme.menu_hint, theme.text);
         assert_eq!(theme.hint_bar_key_fg, theme.text);
+        assert!(
+            !buf[(hint_x, rect.y + 2)]
+                .modifier
+                .contains(ratatui::style::Modifier::UNDERLINED)
+        );
         assert_eq!(buf[(rect.x + rect.width - 2, rect.y + 2)].symbol(), " ");
         // Label starts at rect.x + 2.
         assert_eq!(buf[(rect.x + 2, rect.y + 2)].symbol(), "S");
@@ -1654,11 +1733,15 @@ mod tests {
         );
         assert_eq!(buf[(rect.x, sep_y)].bg, Color::Reset);
 
-        // Last entry is Settings with the prefix shortcut hint.
-        let settings_y = rect.y + 1 + (menu.entries.len() as u16 - 1);
+        // The last two entries are Settings with its prefix shortcut and Exit.
+        let exit_y = rect.y + 1 + (menu.entries.len() as u16 - 1);
+        let settings_y = exit_y - 1;
         let settings_row = row_text_of(settings_y);
         assert!(settings_row.contains("Settings"), "row: {settings_row:?}");
         assert!(settings_row.contains("Ctrl+b s"), "hint: {settings_row:?}");
+        let exit_row = row_text_of(exit_y);
+        assert!(exit_row.contains("Exit"), "row: {exit_row:?}");
+        assert!(exit_row.contains("Control + Click"), "hint: {exit_row:?}");
 
         // Everything outside the menu stays untouched.
         assert_eq!(buf[(0, 0)].symbol(), " ");
@@ -1677,17 +1760,18 @@ mod tests {
         let kind = MenuKind::Tab { tab: 1 };
         let (title, entries) = build_menu(&kind, Lang::Ru, &ctx);
         let mut menu = MenuState::new(kind, title, entries, Rect::new(0, 0, 60, 7));
-        for (width, hint) in [
-            (60, "Ctrl/Shift — без команды"),
-            (36, "Ctrl/Shift"),
-            (24, ""),
-        ] {
+        for (width, hint) in [(60, Some("Control + Click")), (36, None), (24, None)] {
             menu.rect.width = width;
             let mut buf = Buffer::empty(menu.rect);
             draw_menu(&mut buf, &menu, &theme());
             let row: String = (0..width).map(|x| buf[(x, 2)].symbol()).collect();
             assert!(row.contains("Перезапустить все"), "{row}");
-            assert!(row.contains(hint) && row.ends_with('│'), "{row}");
+            assert!(row.ends_with('│'), "{row}");
+            if let Some(hint) = hint {
+                assert!(row.contains(hint), "{row}");
+            } else {
+                assert!(!row.contains("Control"), "{row}");
+            }
         }
     }
 
@@ -1706,7 +1790,7 @@ mod tests {
             MenuEntry::Item(crate::client::menu::MenuItem {
                 label: "日本語".to_string(),
                 hint: None,
-                action: crate::client::menu::MenuAction::Detach,
+                action: crate::client::menu::MenuAction::Exit,
                 enabled: true,
             }),
         ];
@@ -2183,6 +2267,7 @@ mod tests {
             Rect::new(0, 0, 14, 1),
             &input,
             true,
+            false,
             &theme,
             "",
             block_cursor(),
@@ -2204,6 +2289,7 @@ mod tests {
             Rect::new(0, 0, 10, 1),
             &input,
             true,
+            false,
             &theme,
             "",
             block_cursor(),
@@ -2318,6 +2404,93 @@ mod tests {
             page_row.contains("… Shift+? Hint"),
             "second hint page: {page_row:?}"
         );
+    }
+
+    #[test]
+    fn settings_rows_highlight_on_hover_like_menu_items() {
+        use crate::client::settings::{FIELD_DEFAULT_SHELL, FIELD_FLOATING_WIDTH, FIELD_ON_CLOSE};
+
+        let screen = (80, 30);
+        let theme = theme();
+        let mut form = SettingsForm::from_config(&Config::default());
+        form.active_field = FIELD_DEFAULT_SHELL;
+
+        // Hovering the inactive select row highlights the full row with the same prominent
+        // style used by highlighted context-menu rows.
+        form.hovered_field = Some(FIELD_ON_CLOSE);
+        let dialog = DialogState::Settings(form.clone());
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let rows = layout.settings.as_ref().expect("settings").rows.clone();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 30));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        let row = rows[FIELD_ON_CLOSE];
+        let label_cell = &buf[(row.x, row.y)];
+        assert_eq!(label_cell.fg, theme.menu_selected_fg);
+        assert_eq!(label_cell.bg, theme.menu_selected_bg);
+        assert!(label_cell.modifier.contains(Modifier::BOLD));
+        assert!(!label_cell.modifier.contains(Modifier::UNDERLINED));
+        let value_padding = &buf[(row.x + SETTINGS_LABEL_WIDTH, row.y)];
+        assert_eq!(value_padding.symbol(), " ");
+        assert_eq!(value_padding.fg, theme.menu_selected_fg);
+        assert_eq!(value_padding.bg, theme.dialog_field_bg);
+        assert!(value_padding.modifier.contains(Modifier::BOLD));
+        assert!(!value_padding.modifier.contains(Modifier::UNDERLINED));
+        let value_cell = &buf[(row.x + SETTINGS_LABEL_WIDTH + 1, row.y)];
+        assert_eq!(value_cell.symbol(), "[");
+        assert_eq!(value_cell.fg, theme.menu_selected_fg);
+        assert_eq!(value_cell.bg, theme.dialog_field_bg);
+        assert!(value_cell.modifier.contains(Modifier::BOLD));
+        assert!(!value_cell.modifier.contains(Modifier::UNDERLINED));
+        // The hover style spans the whole row, including blank padding after the label.
+        let padding = &buf[(row.x + SETTINGS_LABEL_WIDTH - 1, row.y)];
+        assert_eq!(padding.symbol(), " ");
+        assert_eq!(padding.fg, theme.menu_selected_fg);
+        assert_eq!(padding.bg, theme.menu_selected_bg);
+        assert!(padding.modifier.contains(Modifier::BOLD));
+        assert!(!padding.modifier.contains(Modifier::UNDERLINED));
+        // The active row keeps its regular active style rather than the hover style.
+        let active = rows[FIELD_DEFAULT_SHELL];
+        let active_label = &buf[(active.x, active.y)];
+        assert_eq!(active_label.fg, theme.text_accent);
+        assert_ne!(active_label.fg, theme.menu_selected_fg);
+        assert!(!active_label.modifier.contains(Modifier::UNDERLINED));
+
+        // Hovering an empty text field highlights its label and placeholder too.
+        let mut text_form = SettingsForm::from_config(&Config::default());
+        text_form.active_field = FIELD_DEFAULT_SHELL;
+        text_form.hovered_field = Some(FIELD_FLOATING_WIDTH);
+        let dialog = DialogState::Settings(text_form);
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let rows = layout.settings.as_ref().expect("settings").rows.clone();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 30));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        let row = rows[FIELD_FLOATING_WIDTH];
+        let label_cell = &buf[(row.x, row.y)];
+        assert_eq!(label_cell.fg, theme.menu_selected_fg);
+        assert!(label_cell.modifier.contains(Modifier::BOLD));
+        assert!(!label_cell.modifier.contains(Modifier::UNDERLINED));
+        let placeholder = &buf[(row.x + SETTINGS_LABEL_WIDTH + 1, row.y)];
+        assert_eq!(placeholder.symbol(), "o");
+        assert_eq!(placeholder.fg, theme.menu_selected_fg);
+        assert_eq!(placeholder.bg, theme.dialog_field_bg);
+        assert!(placeholder.modifier.contains(Modifier::BOLD));
+        assert!(!placeholder.modifier.contains(Modifier::UNDERLINED));
     }
 
     #[test]
