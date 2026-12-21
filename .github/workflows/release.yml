@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Windows release and Scoop manifest
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --all-targets --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package release and update Scoop manifest
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          ./tools/package.ps1 -Version $version -UpdateManifest
+
+      - name: Commit Scoop manifest to main
+        shell: pwsh
+        run: |
+          $manifestFile = Join-Path (Get-Location) "bucket/fram.json"
+          $manifest = [System.IO.File]::ReadAllText($manifestFile)
+          git checkout -- bucket/fram.json
+          if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
+          git fetch origin main
+          if ($LASTEXITCODE -ne 0) { throw "git fetch failed" }
+          git checkout -B release-manifest origin/main
+          if ($LASTEXITCODE -ne 0) { throw "git checkout main failed" }
+          [System.IO.File]::WriteAllText($manifestFile, $manifest, (New-Object System.Text.UTF8Encoding($false)))
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/fram.json
+          if ($LASTEXITCODE -ne 0) { throw "git add failed" }
+          $changes = git status --porcelain -- bucket/fram.json
+          if (-not $changes) {
+            Write-Host "Scoop manifest is already up to date."
+          } else {
+            git commit -m "chore(release): update Scoop manifest for ${{ github.ref_name }}"
+            if ($LASTEXITCODE -ne 0) { throw "git commit failed" }
+            git push origin release-manifest:main
+            if ($LASTEXITCODE -ne 0) { throw "git push failed" }
+          }
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tag = "${{ github.ref_name }}"
+          $version = $tag -replace '^v', ''
+          $zip = "dist/fram-v$version-windows-amd64.zip"
+          $sha = "$zip.sha256"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip $sha --clobber
+          } else {
+            gh release create $tag $zip $sha --title "fram $tag" --generate-notes --verify-tag
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release failed with exit code $LASTEXITCODE" }

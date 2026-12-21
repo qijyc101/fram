@@ -1,11 +1,33 @@
 # fram
 
-**fram** is a cross-platform (macOS + Windows) terminal multiplexer written in Rust: one binary
-that starts a background server owning PTYs, shells, terminal emulators, layout and persisted
-state, and attaches to it with a ratatui TUI client. It is built for working with several project
+[![CI](https://github.com/qijyc101/fram/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/qijyc101/fram/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/qijyc101/fram)](https://github.com/qijyc101/fram/releases/latest) [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey)](#requirements) [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange)](Cargo.toml)
+
+**fram** is a cross-platform (Windows + macOS) terminal multiplexer written in Rust. One binary
+starts a background server owning PTYs, shells, terminal emulators, layout and persisted state,
+and attaches to it with a ratatui TUI client. It is built for working with several project
 folders at once — each folder becomes a workspace with tabs, a split-pane tree and floating
 panes — with mouse-first controls, keyboard basics, English/Russian UI and identical file paths
 on every OS.
+
+## Table of contents
+
+- [Features](#features)
+- [Status](#status)
+- [Requirements](#requirements)
+- [Installation](#installation)
+  - [Scoop (Windows)](#scoop-windows)
+  - [Build from source](#build-from-source)
+- [CLI](#cli)
+- [Using fram](#using-fram)
+- [Configuration](#configuration)
+- [Files and paths](#files-and-paths)
+- [Persistence and recovery](#persistence-and-recovery)
+- [Platform implementations](#platform-implementations)
+- [Platform differences and limitations](#platform-differences-and-limitations)
+- [Development](#development)
+  - [Continuous integration and releases](#continuous-integration-and-releases)
+- [Contributing](#contributing)
+- [License](#license)
 
 ## Features
 
@@ -217,7 +239,8 @@ All milestones **M0–M4** are implemented:
 
 ## Requirements
 
-* **Rust 1.88+** (edition 2024).
+* **Rust 1.88+** (edition 2024), only needed when building from source; the prebuilt Windows
+  release installed through Scoop does not require Rust.
 * **macOS** (primary development platform) — uses Unix domain sockets, `setsid`, `/bin/zsh` or
   `$SHELL`.
 * **Windows 10 1809+** with ConPTY — Windows Terminal is strongly recommended. Legacy `conhost`
@@ -226,10 +249,39 @@ All milestones **M0–M4** are implemented:
   (macOS Terminal/iTerm2/Ghostty/Kitty/WezTerm, Windows Terminal); kitty keyboard protocol
   support (Kitty/Ghostty/WezTerm/Alacritty/iTerm2) is needed to distinguish `Shift+Enter`.
 
-## Build and run
+## Installation
+
+### Scoop (Windows)
+
+Install the latest Windows release with [Scoop](https://scoop.sh/):
+
+```powershell
+scoop bucket add fram https://github.com/qijyc101/fram
+scoop install fram
+```
+
+Or install directly from the manifest without adding the bucket:
+
+```powershell
+scoop install https://raw.githubusercontent.com/qijyc101/fram/main/bucket/fram.json
+```
+
+Update and uninstall using the standard Scoop commands:
+
+```powershell
+scoop update fram
+scoop uninstall fram
+```
+
+Scoop adds `fram.exe` to your `PATH`. Every release publishes
+`fram-v<version>-windows-amd64.zip` together with a matching `.sha256` checksum on the
+[Releases](https://github.com/qijyc101/fram/releases) page; the manifest in
+[`bucket/fram.json`](bucket/fram.json) is updated automatically by the release workflow.
+
+### Build from source
 
 ```sh
-cargo build --release
+cargo build --release --locked
 ./target/release/fram          # attach; starts the detached server on first use
 # or, for a debug build:
 cargo run
@@ -1009,6 +1061,51 @@ Tests:
   `fram.lock` instance lock, stale-socket cleanup, refusing to remove non-socket, symlink or
   foreign paths, and `0700`/`0600` directory/file permissions.
 
+### Continuous integration and releases
+
+Two GitHub Actions workflows keep the project tested and shipped automatically:
+
+* [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push to `main`, every pull
+  request and on demand. On both `windows-latest` and `macos-latest` it checks formatting
+  (`cargo fmt --all -- --check`), lints with
+  `cargo clippy --all-targets --locked -- -D warnings`, runs `cargo test --all-targets --locked`
+  and builds the release binary.
+* [`.github/workflows/release.yml`](.github/workflows/release.yml) runs when a `v*` tag is
+  pushed. It repeats the checks on Windows, builds `fram.exe`, packages
+  `fram-v<version>-windows-amd64.zip` with a `.sha256` sidecar, updates `bucket/fram.json` with
+  the new version and checksum and commits it to `main`, then publishes the GitHub release with
+  generated release notes.
+
+To prepare a release, bump `version` in `Cargo.toml`, commit the change and push a matching tag:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The same archive and Scoop manifest can be produced locally from an already built
+`target/release/fram.exe`:
+
+```powershell
+powershell -File tools/package.ps1 -Version 0.1.0 -UpdateManifest
+```
+
+## Contributing
+
+Issues and pull requests are welcome. Before opening a pull request, make sure the local checks
+pass:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --all-targets --locked
+```
+
+Keep changes focused, add or update tests when behaviour changes, and update the README when
+user-facing behaviour or configuration changes. Do not commit secrets, local configuration
+(`config.toml`, `state.json`) or build artifacts (`target/`, `dist/`).
+
 ## License
 
-No license file is included; this is a private project.
+Proprietary — all rights reserved. No license file is included; the source is publicly visible
+for transparency and release distribution only.
