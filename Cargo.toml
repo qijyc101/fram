@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Cross-platform terminal multiplexer with a background server and TUI client"
+license = "MIT"
 repository = "https://github.com/qijyc101/fram"
 readme = "README.md"
 publish = false

@@ -37,6 +37,10 @@ if ($cargoToml -notmatch '(?m)^repository\s*=\s*"([^"]+)"') {
     throw "Could not read repository URL from Cargo.toml."
 }
 $repository = $Matches[1].TrimEnd("/")
+if ($cargoToml -notmatch '(?m)^license\s*=\s*"([^"]+)"') {
+    throw "Could not read license from Cargo.toml."
+}
+$license = $Matches[1]
 
 $binaryPath = if ([System.IO.Path]::IsPathRooted($Binary)) { $Binary } else { Join-Path $repositoryRoot $Binary }
 if (-not (Test-Path -LiteralPath $binaryPath -PathType Leaf)) {
@@ -54,6 +58,12 @@ $stageDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ("fram-package-" +
 New-Item -ItemType Directory -Force -Path $stageDirectory | Out-Null
 try {
     Copy-Item -LiteralPath $binaryPath -Destination (Join-Path $stageDirectory "fram.exe")
+    foreach ($extraFile in @("LICENSE", "README.md")) {
+        $extraPath = Join-Path $repositoryRoot $extraFile
+        if (Test-Path -LiteralPath $extraPath -PathType Leaf) {
+            Copy-Item -LiteralPath $extraPath -Destination (Join-Path $stageDirectory $extraFile)
+        }
+    }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     if (Test-Path -LiteralPath $archivePath) {
         Remove-Item -LiteralPath $archivePath -Force
@@ -80,7 +90,7 @@ if ($UpdateManifest) {
     "version": "$normalizedVersion",
     "description": "$escapedDescription",
     "homepage": "$repository",
-    "license": "Proprietary",
+    "license": "$license",
     "architecture": {
         "64bit": {
             "url": "$repository/releases/download/v$normalizedVersion/$archiveName",

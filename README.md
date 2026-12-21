@@ -1,7 +1,5 @@
 # fram
 
-[![CI](https://github.com/qijyc101/fram/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/qijyc101/fram/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/qijyc101/fram)](https://github.com/qijyc101/fram/releases/latest) [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-lightgrey)](#requirements) [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange)](Cargo.toml)
-
 **fram** is a cross-platform (Windows + macOS) terminal multiplexer written in Rust. One binary
 starts a background server owning PTYs, shells, terminal emulators, layout and persisted state,
 and attaches to it with a ratatui TUI client. It is built for working with several project
@@ -12,7 +10,6 @@ on every OS.
 ## Table of contents
 
 - [Features](#features)
-- [Status](#status)
 - [Requirements](#requirements)
 - [Installation](#installation)
   - [Scoop (Windows)](#scoop-windows)
@@ -214,28 +211,6 @@ on every OS.
 * Deliberately **not** included: plugins, WASM, built-in web client, user-installable theme
   packs, marketplaces, network/remote sessions, agent detection, built-in editor, extra languages
   beyond en/ru, and Linux support.
-
-## Status
-
-All milestones **M0–M4** are implemented:
-
-| Milestone | Delivered |
-| --- | --- |
-| **M0** | Cargo project, clap CLI, background server + TUI client over a local socket, PTY + emulator in one pane, full input/output, resize (SIGWINCH / ConPTY), logging, unified `~/.config/fram` paths, attach/detach. |
-| **M1** | Split tree with frames, focus/highlight, mouse resize, tabs, workspace sidebar, input routing (frame → app, content → terminal), context menus, base prefix bindings, layout engine. |
-| **M2** | Persistence (`state.json`, OSC 7 cwd, crash recovery, corrupt/old state → `.bak` + clean start), settings screen, `config.toml` comment-preserving saves, en/ru localization with live switching. |
-| **M3** | Floating panes: three creation paths, make-floating / tile-back preserving the shell and content, drag, resize, z-order, title close button, context menus, persisted geometry/z-order. |
-| **M4** | Mouse reporting passthrough (1000/1002/1003; SGR 1006 / UTF-8 1005 / X10 fallback), Alt override, scrollback and alternate-screen wheel handling, text selection with visual highlight only, focus in/out, error toasts, redesigned titled context menus with click-point placement and this README. |
-| **UI/UX follow-up** | Borderless sidebar with drag/collapse/standard-width toggle, focus-gated mouse routing, hover highlights, title-drag detach to floating, floating close-only button, contextual bottom hint bar, cursor-style setting, padded/adaptive dialogs; logical settings groups with dropdown selects and color palette lists, hints outside the dialog with dimmed tokens, bordered 2-row transparent tabs, last-tab/last-tiled-pane guards. |
-| **UI/UX polish** | Three-base derived theme (`text_color`/`border_color`/`accent_color`), wider bordered tabs with bold accent close glyph (`✕`) and 3-cell hit area, top-right multi-row accent-bordered wrapping toasts, compact dialogs with `├───┤` footer separator and plain-text Save/Cancel buttons, rename placeholder with empty-save no-op, title-text-only drag handle with adjacent-divider resizing on non-title borders, distinct blinking terminal cursor shapes. |
-| **UI/UX polish 2** | Shortcut key chords in the base text color everywhere (hint bar, dialog/dropdown hints, menu hints), 1-row top/bottom dialog padding (collapsible on short screens), inactive pane borders using the configured border color with a border-derived hover step, true-color `■` swatches in settings color selects and dropdown options, and uniform modal-backdrop dimming behind every dialog while dialogs, hints, dropdowns and toasts stay bright. |
-| **UI/UX polish 3** | Body-only top/bottom dialog padding (blank row after the last body row before the footer separator, footer = separator + buttons + border), focus-aware lighter pane border hover (active accent lightened, inactive configured border lightened, never accent), six static/blinking cursor styles applied to panes and every dialog text input with shape previews in the cursor select, tab title always followed by space + `─` + close, neutral add-tab button (accent on hover), cursor previews in the cursor dropdown, and configurable rounded/square border corners across every boxed surface. |
-| **UI/UX polish 4** | Smart floating-pane docking based on drag direction and the pane's outer edge proximity to the workspace boundary (no more pointer-in-edge-band accidental top docking), plus a live empty dashed-frame docking preview showing the exact destination rectangle until release. |
-| **UI/UX polish 5** | Live docking preview now also reflows existing tiled panes to their exact final post-dock geometry alongside the dashed frame for the incoming pane; optional `floating_width`/`floating_height` config sets standard sizes for new/made-floating panes and title-drag detaches so full-width/full-height panes shrink and can be moved freely (omitted/`0` keeps prior behavior), and both fields are editable in the settings screen's Layout group (empty/`0` disables). |
-| **Audit & hardening** | Bounded transport and runtime queues (64 KiB handshake, 1 MiB client frames, 32 MiB server frames, 64 connections, bounded pane/client event and PTY input queues), private `0700`/`0600` config/state/socket/lock permissions, Unix `fram.lock` instance lock with safe stale-socket cleanup (never removing non-sockets, symlinks or foreign sockets), config and state backups (`config.toml.bak`, atomic `state.json.bak`), 5 s retry of failed debounced state saves, screen-size clamping to 1024×512, the documented 8-cell minimum sidebar width, fresh tiled pane repair for floating-only malformed tabs, localized configuration-warning toasts, and range errors for overflowing settings numbers. |
-| **Startup commands & restart shell** | Per-pane optional persisted `startup_command` (explicit only, trimmed single-line UTF-8 up to 4096 bytes, control characters rejected, omitted from `state.json` when unset, legacy files load cleanly, invalid saved values repaired with text-free warnings) and `startup_command_delay_ms` (default `0`, range `0..=60000`, omitted from `state.json` when `0`, out-of-range saved values clamped during repair), tiled/floating context-menu **Set startup command…** dialog titled **Startup command** / **Команда запуска** with a command input under the restored **Runs when the pane is restored** / **Выполнится при восстановлении панели** label (example placeholder), a localized per-pane delay input, field switching, empty Save clears, `Ctrl+U` clears the active field, inline validation, and **Restart shell**, restore-time execution in fresh interactive shells across all panes/tabs/workspaces after each pane's delay with explicit `argv` precedence and default-shell fallback, clean-grid shell restart preserving pane metadata/focus/geometry without replaying the stored command while keeping it and its delay for later restores, additive `SetStartupCommand`/`RestartPane` protocol commands, and unit, protocol and real-server smoke tests. |
-| **Auto-focus, sidebar collapse button & Shift+Enter** | Opt-in `auto_focus` config/settings switch (default off) focusing panes on hover, tab-bar `‹` collapse button mirroring the `›` expand button, and kitty keyboard protocol propagation so `Shift+Enter` reaches inner applications as `CSI 13;2u` (outer client enables keyboard disambiguation on Unix; inner emulator tracks request flags). |
-| **Help, tooltips & scrollbars** | Right-aligned tab-bar `?` help button with a scrollable localized keyboard-shortcuts dialog, settings description tooltips shown only after a 250 ms mouse hover or `Shift+?` on the focused field (hovering another row discards the old keyboard tooltip), `Shift+? Hint` in the settings dialog hint line, tooltips always painted on top, and mouse-usable half-block scrollbars (dimmed border-colored track, border-colored thumb) only in fram's interface lists (help dialog and overflowing dropdown popups; never on terminal panes), with paged dialog/bottom hints constrained to the dialog width and clickable/wheel-navigable `…` overflow indicators; mouse-gesture hints removed from the bottom hint bar, bracketed/image clipboard paste forwarding, OSC 2 workspace title, and RU→EN hotkey translation. |
 
 ## Requirements
 
@@ -1107,5 +1082,4 @@ user-facing behaviour or configuration changes. Do not commit secrets, local con
 
 ## License
 
-Proprietary — all rights reserved. No license file is included; the source is publicly visible
-for transparency and release distribution only.
+Licensed under the [MIT License](LICENSE).
