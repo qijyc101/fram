@@ -1042,6 +1042,29 @@ mod tests {
         assert_eq!(text.chars().count(), (TEST_COLS as usize) - 1);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_conpty_widths_keep_legacy_columns_aligned() {
+        let (mut term, mut parser) = test_term();
+        feed(&mut term, &mut parser, "🇷🇺e\u{0301}✅\u{FE0F}".as_bytes());
+        let lines = full_lines(&term, TEST_COLS, TEST_ROWS, 0);
+        let cells: Vec<&str> = lines[0].cells.iter().map(|cell| cell.0.as_str()).collect();
+        assert_eq!(
+            &cells[..9],
+            ["🇷", "", "🇺", "", "e", "\u{0301}", "✅", "", "\u{FE0F}"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_conpty_widths_handle_astral_and_wide_marks() {
+        let (mut term, mut parser) = test_term();
+        feed(&mut term, &mut parser, "𝐀aか\u{3099}".as_bytes());
+        let lines = full_lines(&term, TEST_COLS, TEST_ROWS, 0);
+        let cells: Vec<&str> = lines[0].cells.iter().map(|cell| cell.0.as_str()).collect();
+        assert_eq!(&cells[..7], ["𝐀", "", "a", "か", "", "\u{3099}", ""]);
+    }
+
     #[test]
     fn extract_row_is_safe_outside_the_grid() {
         let (mut term, mut parser) = test_term();

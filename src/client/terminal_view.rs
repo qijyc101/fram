@@ -83,6 +83,11 @@ pub fn render_viewport(
         let Some(line) = vp.lines.get(r as usize) else {
             continue;
         };
+        // Last drawn base cell in this row as `(buffer_x, grid_col)`. Standalone zero-width
+        // cells (legacy Windows ConPTY stores combining marks, VS16 and ZWJ in their own
+        // one-column cells) are appended to it so their glyph still renders without
+        // changing the fixed grid columns.
+        let mut last_base: Option<(u16, u16)> = None;
         for c in 0..cols {
             let Some(cell) = line.get(c as usize) else {
                 continue;
@@ -100,20 +105,35 @@ pub fn render_viewport(
             }
 
             let width = UnicodeWidthStr::width(cell.0.as_str());
+            if width == 0 {
+                if let Some((base_x, base_c)) = last_base {
+                    let span = usize::from(c - base_c) + 1;
+                    let mut combined = buf[(base_x, y)].symbol().to_string();
+                    combined.push_str(cell.0.as_str());
+                    if UnicodeWidthStr::width(combined.as_str()) <= span {
+                        buf[(base_x, y)].set_symbol(&combined);
+                    }
+                }
+                if let Some(target) = buf.cell_mut((x, y)) {
+                    target.set_symbol(" ").set_style(style);
+                }
+                continue;
+            }
             if width >= 2 {
                 if c + 1 < cols {
                     buf.set_stringn(x, y, cell.0.as_str(), 2, style);
                     if let Some(continuation) = buf.cell_mut((x + 1, y)) {
                         continuation.set_style(style);
                     }
+                    last_base = Some((x, c));
                 } else {
                     // A wide character cannot be split at the right edge; draw a blank instead.
                     buf.set_stringn(x, y, " ", 1, style);
+                    last_base = None;
                 }
-            } else if width == 1 {
-                buf.set_stringn(x, y, cell.0.as_str(), 1, style);
             } else {
-                buf.set_stringn(x, y, " ", 1, style);
+                buf.set_stringn(x, y, cell.0.as_str(), 1, style);
+                last_base = Some((x, c));
             }
         }
     }
@@ -236,6 +256,64 @@ mod tests {
         assert_eq!(buf[(1, 0)].symbol(), "b");
         assert_eq!(buf[(2, 0)].symbol(), " ");
         assert_eq!(buf[(2, 0)].fg, Color::Rgb(0xFF, 0, 0));
+    }
+
+    #[test]
+    fn standalone_zero_width_cells_combine_with_their_base_cell() {
+        let area = Rect::new(0, 0, 4, 1);
+        let mut buf = Buffer::empty(area);
+        let row = vec![
+            cell("e", 0xD4D4D4, 0x1C1C1C, 0),
+            cell("\u{0301}", 0xD4D4D4, 0x1C1C1C, 0),
+            cell("a", 0xD4D4D4, 0x1C1C1C, 0),
+            blank_cell(),
+        ];
+        let vp = viewport(4, 1, vec![row]);
+
+        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
+
+        assert_eq!(buf[(0, 0)].symbol(), "e\u{0301}");
+        assert_eq!(buf[(1, 0)].symbol(), " ");
+        assert_eq!(buf[(2, 0)].symbol(), "a");
+    }
+
+    #[test]
+    fn standalone_vs16_widens_its_base_cell_without_moving_later_cells() {
+        let area = Rect::new(0, 0, 4, 1);
+        let mut buf = Buffer::empty(area);
+        let row = vec![
+            cell("❤", 0xD4D4D4, 0x1C1C1C, 0),
+            cell("\u{FE0F}", 0xD4D4D4, 0x1C1C1C, 0),
+            cell("a", 0xD4D4D4, 0x1C1C1C, 0),
+            blank_cell(),
+        ];
+        let vp = viewport(4, 1, vec![row]);
+
+        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
+
+        assert_eq!(buf[(0, 0)].symbol(), "❤\u{FE0F}");
+        assert_eq!(UnicodeWidthStr::width(buf[(0, 0)].symbol()), 2);
+        assert_eq!(buf[(1, 0)].symbol(), " ");
+        assert_eq!(buf[(2, 0)].symbol(), "a");
+    }
+
+    #[test]
+    fn standalone_zwj_after_a_wide_cell_keeps_columns_aligned() {
+        let area = Rect::new(0, 0, 4, 1);
+        let mut buf = Buffer::empty(area);
+        let row = vec![
+            cell("👨", 0xD4D4D4, 0x1C1C1C, 0),
+            cell("", 0xD4D4D4, 0x1C1C1C, 0),
+            cell("\u{200D}", 0xD4D4D4, 0x1C1C1C, 0),
+            cell("a", 0xD4D4D4, 0x1C1C1C, 0),
+        ];
+        let vp = viewport(4, 1, vec![row]);
+
+        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
+
+        assert_eq!(buf[(0, 0)].symbol(), "👨\u{200D}");
+        assert_eq!(buf[(2, 0)].symbol(), " ");
+        assert_eq!(buf[(3, 0)].symbol(), "a");
     }
 
     #[test]
