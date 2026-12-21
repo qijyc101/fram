@@ -8,7 +8,7 @@ use ratatui::style::{Modifier, Style};
 
 use crate::config::{BorderStyle, Lang};
 use crate::i18n;
-use crate::layout::{self, Hit};
+use crate::layout::{self, FloatingButton, Hit};
 use crate::model::view::{pane_title_custom, tab_custom_title};
 use crate::model::{Edge, PaneId};
 use crate::model::{Tab, Workspace};
@@ -398,6 +398,7 @@ fn draw_tab_widget(
 
 /// Label drawn on floating pane title bars; each glyph is one cell wide.
 pub const FLOAT_CLOSE_LABEL: &str = "[×]";
+const FLOAT_MINIMIZE_LABEL: &str = "[−]";
 
 fn draw_panes(buf: &mut Buffer, area: Rect, app: &ClientApp, pointer: Option<(u16, u16)>) {
     let lang = app.lang();
@@ -557,8 +558,7 @@ fn draw_pane(
     let title_width = match (&pane.buttons, floating) {
         (Some(buttons), true) => usize::from(
             buttons
-                .close
-                .x
+                .left()
                 .saturating_sub(full_outer.x.saturating_add(1)),
         ),
         _ => usize::from(full_outer.width.saturating_sub(2)),
@@ -575,21 +575,18 @@ fn draw_pane(
         );
     }
     if floating && let Some(buttons) = &pane.buttons {
-        let close = to_ui(buttons.close);
-        let close_hover = pointer_in(pointer, buttons.close);
-        let close_style = if close_hover {
-            base_style().fg(app.theme.floating_close_hover_fg)
-        } else {
-            title_style
-        };
-        draw_text(
-            buf,
-            close.x,
-            close.y,
-            FLOAT_CLOSE_LABEL,
-            usize::from(close.width),
-            close_style,
-        );
+        for (button, full, compact) in [
+            (FloatingButton::Minimize, FLOAT_MINIMIZE_LABEL, "−"),
+            (FloatingButton::Close, FLOAT_CLOSE_LABEL, "×"),
+        ] {
+            let rect = buttons.rect(button);
+            let label = if rect.w >= layout::FLOAT_BUTTON_W {
+                full
+            } else {
+                compact
+            };
+            draw_text(buf, rect.x, rect.y, label, usize::from(rect.w), title_style);
+        }
     }
 
     // Terminal content inside the frame.
@@ -612,7 +609,7 @@ fn draw_pane(
     }
 }
 
-/// Draws the contextual key-hint bar on the bottom row of `area`.
+/// Draws the contextual key hints and the minimized panes on the bottom row.
 ///
 /// Dialog hints live under the dialog border instead, so the bottom bar is left empty while a
 /// dialog is open.
@@ -626,11 +623,44 @@ fn draw_hint_bar(buf: &mut Buffer, area: Rect, app: &ClientApp) {
     if app.dialog.is_some() {
         return;
     }
-    let prefix = crate::input::prefix_display(&app.view.config.prefix);
-    let context = app.hint_context();
-    let hints = hints_for(context, app.lang(), &prefix);
-    let page = app.hint_page_for(context, row.width);
-    draw_hint_line_page(buf, row, &hints, page, &app.theme, false);
+    let hint_width = if app.view.layout.minimized_panes.is_empty() {
+        row.width
+    } else {
+        row.width.min(app.view.layout.hint_area().w)
+    };
+    if hint_width > 0 {
+        let prefix = crate::input::prefix_display(&app.view.config.prefix);
+        let context = app.hint_context();
+        let hints = hints_for(context, app.lang(), &prefix);
+        let page = app.hint_page_for(context, hint_width);
+        let hint_rect = Rect::new(row.x, row.y, hint_width, row.height);
+        draw_hint_line_page(buf, hint_rect, &hints, page, &app.theme, false);
+    }
+
+    let tab = app.view.state.active_tab();
+    for (index, item) in app.view.layout.minimized_panes.iter().enumerate() {
+        let Some(rect) = clamp_rect_to(to_ui(item.rect), row) else {
+            continue;
+        };
+        let width = usize::from(rect.width);
+        let label = if width >= 5 {
+            let title = pane_display_title_for(&app.view, tab, item.pane, app.lang());
+            format!("[{}]", layout::truncate_to_width(&title, width - 2))
+        } else if width >= 3 && index < 9 {
+            format!("[{}]", index + 1)
+        } else {
+            "▴".to_string()
+        };
+        let label_width = layout::display_width(&label) as u16;
+        draw_text(
+            buf,
+            rect.right().saturating_sub(label_width),
+            rect.y,
+            &label,
+            width,
+            base_style().fg(app.theme.text),
+        );
+    }
 }
 
 fn recolor_cells(
@@ -824,28 +854,45 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
                 let outer = layout_pane.outer;
                 let x0 = outer.x.saturating_add(1);
                 let x1 = match &layout_pane.buttons {
-                    Some(buttons) => buttons.close.x,
+                    Some(buttons) => buttons.left(),
                     None => outer.right().saturating_sub(1),
                 };
                 let color = pane_hover_color(app, pane);
                 recolor_cells(buf, x0, x1, outer.y, outer.y.saturating_add(1), color);
             }
         }
-        Hit::FloatingButton { pane, .. } => {
+        Hit::FloatingButton { pane, button } => {
             if let Some(layout_pane) = snapshot
                 .panes
                 .iter()
                 .find(|layout_pane| layout_pane.pane == pane && layout_pane.floating)
                 && let Some(buttons) = &layout_pane.buttons
             {
-                let close = buttons.close;
+                let rect = buttons.rect(button);
                 recolor_cells(
                     buf,
-                    close.x,
-                    close.right(),
-                    close.y,
-                    close.bottom(),
+                    rect.x,
+                    rect.right(),
+                    rect.y,
+                    rect.bottom(),
                     app.theme.floating_close_hover_fg,
+                );
+            }
+        }
+        Hit::MinimizedPane(pane) => {
+            if let Some(item) = snapshot
+                .minimized_panes
+                .iter()
+                .find(|item| item.pane == pane)
+            {
+                let rect = item.rect;
+                recolor_cells(
+                    buf,
+                    rect.x,
+                    rect.right(),
+                    rect.y,
+                    rect.bottom(),
+                    app.theme.accent,
                 );
             }
         }
@@ -2020,6 +2067,7 @@ mod tests {
                 w: 30,
                 h: 10,
                 z: 1,
+                minimized: false,
             });
         }
         view.state = state;
@@ -2080,6 +2128,7 @@ mod tests {
         // Top border: corners, title left of the close button, close label, right corner.
         let top = row_string(&buf, 2, size.0);
         assert!(top.contains("Shell"), "title missing: {top:?}");
+        assert!(top.contains("[−]"), "minimize button missing: {top:?}");
         assert!(top.contains("[×]"), "close button missing: {top:?}");
         assert!(
             !top.contains("[⇱]"),
@@ -2091,12 +2140,12 @@ mod tests {
             "╮"
         );
         assert_eq!(buf[(floating.outer.x, floating.outer.y + 9)].symbol(), "╰");
-        // The title never runs into the close button area.
-        let title_and_buttons: String = (floating.outer.x + 1..buttons.close.x)
+        // The title never runs into the buttons.
+        let title: String = (floating.outer.x + 1..buttons.left())
             .map(|x| buf[(x, 2)].symbol().to_string())
             .collect();
-        assert!(title_and_buttons.contains("Shell"));
-        assert!(!title_and_buttons.contains('['));
+        assert!(title.contains("Shell"));
+        assert!(!title.contains('['));
         // Focused floating pane uses the accent border color for frame, title and buttons.
         let accent = app.theme.border_focused;
         assert_eq!(buf[(floating.outer.x, floating.outer.y)].fg, accent);
@@ -2117,6 +2166,25 @@ mod tests {
         );
         assert_eq!(buf[(33, 3)].symbol(), " ");
         assert_eq!(buf[(33, 3)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn minimized_floating_pane_draws_only_in_the_right_side_of_the_hint_bar() {
+        let size = (90, 24);
+        let (mut view, panes) = floating_sample(size);
+        let tab = view.state.active_tab_mut().unwrap();
+        tab.floating[0].minimized = true;
+        tab.active_pane = crate::model::ops::last_leaf(&tab.root);
+        view.focused = tab.active_pane;
+        view.layout = layout::compute_layout(&view.state, &view.config, size.0, size.1);
+        let item = view.layout.minimized_panes[0].rect;
+        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+        let bottom = row_string(&buf, size.1 - 1, size.0);
+        assert!(bottom.contains("[Shell]"), "bottom bar: {bottom:?}");
+        assert_eq!(buf[(item.right() - 1, item.y)].symbol(), "]");
+        assert!(!row_string(&buf, 2, size.0).contains(FLOAT_MINIMIZE_LABEL));
+        assert!(!row_string(&buf, 3, size.0).contains("floaty"));
     }
 
     #[test]

@@ -5767,7 +5767,10 @@ fn startup_command_runs_on_restore_not_when_set_and_can_be_cleared() {
     // The restored active tab (C) runs its command without any key input.
     restored.wait_screen_row(pane_c, "startup_c_ok");
 
-    // Inactive tab A/B also ran their commands on restore; select the original tab to see them.
+    // The inactive tab has metadata only. Both shells start on its first selection.
+    assert_eq!(status_pane(&paths, pane_a).pid, None);
+    assert_eq!(status_pane(&paths, pane_b).pid, None);
+    let pid_c = status_pane(&paths, pane_c).pid.expect("active shell");
     restored.command(Command::SelectTab { tab: original_tab });
     restored.wait_view(FRAME_TIMEOUT, "select original tab after restore", |view| {
         view.state
@@ -5776,6 +5779,22 @@ fn startup_command_runs_on_restore_not_when_set_and_can_be_cleared() {
     });
     restored.wait_screen_row(pane_a, "startup_a_ok");
     restored.wait_screen_row(pane_b, "startup_b_ok");
+
+    let pid_a = status_pane(&paths, pane_a).pid.expect("pane A shell");
+    let pid_b = status_pane(&paths, pane_b).pid.expect("pane B shell");
+    restored.command(Command::SelectTab { tab: new_tab });
+    restored.wait_view(FRAME_TIMEOUT, "return to tab C", |view| {
+        view.state.active_tab().is_some_and(|tab| tab.id == new_tab)
+    });
+    assert_eq!(status_pane(&paths, pane_c).pid, Some(pid_c));
+    restored.command(Command::SelectTab { tab: original_tab });
+    restored.wait_view(FRAME_TIMEOUT, "return to tab A/B", |view| {
+        view.state
+            .active_tab()
+            .is_some_and(|tab| tab.id == original_tab)
+    });
+    assert_eq!(status_pane(&paths, pane_a).pid, Some(pid_a));
+    assert_eq!(status_pane(&paths, pane_b).pid, Some(pid_b));
 
     // After the startup command exits its shell remains interactive at the prompt.
     restored.command(Command::FocusPane { pane: Some(pane_a) });
@@ -5858,7 +5877,7 @@ fn startup_command_runs_on_restore_not_when_set_and_can_be_cleared() {
 }
 
 #[test]
-fn restart_shell_kills_process_preserves_pane_and_skips_startup_command() {
+fn restart_shell_preserves_pane_and_can_skip_startup_command_once() {
     let dir = temp_config_dir("fram-restart-shell-");
     let paths = Paths::from_config_dir(dir.path().to_path_buf());
     paths.ensure_dirs().expect("create config dirs");
@@ -5919,7 +5938,10 @@ fn restart_shell_kills_process_preserves_pane_and_skips_startup_command() {
     );
 
     // Restart the shell: a fresh prompt must appear quickly despite the old sleep 30.
-    client.command(Command::RestartPane { pane });
+    client.command(Command::RestartPane {
+        pane,
+        skip_startup: true,
+    });
     client.type_text("echo restarted_ok\n");
     client.wait_screen_row(pane, "restarted_ok");
     let pid_after = status_pane(&paths, pane).pid.expect("restarted pane pid");
@@ -5942,7 +5964,7 @@ fn restart_shell_kills_process_preserves_pane_and_skips_startup_command() {
         );
         assert!(
             !screen.text().contains("startup_replay_ok"),
-            "manual RestartPane must not replay the stored startup command:\n{}",
+            "RestartPane with skip_startup must not replay the stored startup command:\n{}",
             screen.text()
         );
     }
@@ -5972,6 +5994,14 @@ fn restart_shell_kills_process_preserves_pane_and_skips_startup_command() {
         .display()
         .to_string();
     client.wait_screen_text(pane, &canonical_tmp);
+
+    // A normal restart still runs the saved command after a one-off skip.
+    client.command(Command::RestartPane {
+        pane,
+        skip_startup: false,
+    });
+    client.wait_screen_row(pane, "startup_replay_ok");
+    assert_ne!(status_pane(&paths, pane).pid, Some(pid_after));
 
     // Detach gracefully (flushes pending state) and assert the persisted metadata is unchanged.
     client.send(ClientMsg::Detach);

@@ -19,10 +19,7 @@ pub static EN: &[(&str, &str)] = &[
     ("dialog.button.save", "Save"),
     ("dialog.field.name_optional", "Name (optional)"),
     ("dialog.field.path", "Path"),
-    (
-        "dialog.field.startup_command",
-        "Runs when the pane is restored",
-    ),
+    ("dialog.field.startup_command", "Runs on restore or restart"),
     (
         "dialog.field.startup_command_delay",
         "Delay before running (ms)",
@@ -48,6 +45,7 @@ pub static EN: &[(&str, &str)] = &[
     ("error.last_tab", "Cannot close the last tab"),
     ("error.name_empty", "Name cannot be empty"),
     ("error.name_required", "Name is required"),
+    ("error.pane_limit", "Pane limit reached ({limit} per tab)"),
     ("error.pane_not_found", "Pane not found"),
     ("error.path_not_dir", "Path is not a directory"),
     ("error.path_not_found", "Path not found"),
@@ -57,6 +55,10 @@ pub static EN: &[(&str, &str)] = &[
         "Protocol version mismatch; restart the server",
     ),
     ("error.spawn_failed", "Failed to start shell"),
+    (
+        "error.split_no_space",
+        "Cannot split pane: not enough space",
+    ),
     (
         "error.startup_command_control",
         "Command must be a single line without control characters",
@@ -128,12 +130,14 @@ pub static EN: &[(&str, &str)] = &[
     ("menu.pane.split_down", "Split down"),
     ("menu.pane.split_right", "Split right"),
     ("menu.pane.tile_back", "Tile back"),
+    ("menu.restart_hint", "Ctrl/Shift — skip command"),
     ("menu.settings", "Settings"),
     ("menu.sidebar.add", "Add workspace…"),
     ("menu.sidebar.remove", "Remove workspace"),
     ("menu.sidebar.rename", "Rename workspace…"),
     ("menu.tab.close", "Close tab"),
     ("menu.tab.rename", "Rename tab…"),
+    ("menu.tab.restart_all", "Restart all"),
     ("menu.tabs.new_floating", "New floating pane"),
     ("menu.tabs.new_tab", "New tab"),
     ("menu.title.floating", "Floating pane"),
@@ -307,7 +311,7 @@ pub static RU: &[(&str, &str)] = &[
     ("dialog.field.path", "Путь"),
     (
         "dialog.field.startup_command",
-        "Выполнится при восстановлении панели",
+        "При восстановлении или перезапуске",
     ),
     (
         "dialog.field.startup_command_delay",
@@ -337,6 +341,10 @@ pub static RU: &[(&str, &str)] = &[
     ("error.last_tab", "Нельзя закрыть последнюю вкладку"),
     ("error.name_empty", "Имя не может быть пустым"),
     ("error.name_required", "Укажите имя"),
+    (
+        "error.pane_limit",
+        "Достигнут лимит панелей ({limit} на вкладку)",
+    ),
     ("error.pane_not_found", "Панель не найдена"),
     ("error.path_not_dir", "Путь не является каталогом"),
     ("error.path_not_found", "Путь не найден"),
@@ -346,6 +354,10 @@ pub static RU: &[(&str, &str)] = &[
         "Несовместимая версия протокола; перезапустите сервер",
     ),
     ("error.spawn_failed", "Не удалось запустить оболочку"),
+    (
+        "error.split_no_space",
+        "Нельзя разделить панель: недостаточно места",
+    ),
     (
         "error.startup_command_control",
         "Команда должна быть одной строкой без управляющих символов",
@@ -420,12 +432,14 @@ pub static RU: &[(&str, &str)] = &[
     ("menu.pane.split_down", "Разделить вниз"),
     ("menu.pane.split_right", "Разделить вправо"),
     ("menu.pane.tile_back", "Вернуть в тайлинг"),
+    ("menu.restart_hint", "Ctrl/Shift — без команды"),
     ("menu.settings", "Настройки"),
     ("menu.sidebar.add", "Добавить воркспейс…"),
     ("menu.sidebar.remove", "Удалить воркспейс"),
     ("menu.sidebar.rename", "Переименовать воркспейс…"),
     ("menu.tab.close", "Закрыть вкладку"),
     ("menu.tab.rename", "Переименовать вкладку…"),
+    ("menu.tab.restart_all", "Перезапустить все"),
     ("menu.tabs.new_floating", "Новая плавающая панель"),
     ("menu.tabs.new_tab", "Новая вкладка"),
     ("menu.title.floating", "Плавающая панель"),
@@ -690,8 +704,8 @@ mod tests {
         let keys = [
             (
                 "dialog.field.startup_command",
-                "Runs when the pane is restored",
-                "Выполнится при восстановлении панели",
+                "Runs on restore or restart",
+                "При восстановлении или перезапуске",
             ),
             (
                 "dialog.field.startup_command_delay",

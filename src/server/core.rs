@@ -77,6 +77,9 @@ const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
 const BRACKETED_PASTE_OVERHEAD: usize = BRACKETED_PASTE_START.len() + BRACKETED_PASTE_END.len();
 /// Minimum pointer travel (cells) before dragging a tiled pane's title text detaches it.
 const DETACH_DRAG_THRESHOLD: u16 = 2;
+const MAX_PANES_PER_TAB: usize = 8;
+const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(450);
+const DOUBLE_CLICK_COL_TOLERANCE: u16 = 1;
 
 /// Mouse gesture currently in progress.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -184,7 +187,7 @@ pub enum ServerEvent {
         reply: oneshot::Sender<()>,
     },
     Pane(PaneEvent),
-    /// Delayed restore-time startup command for a pane runtime generation.
+    /// Delayed startup command for a pane runtime generation.
     StartupCommand {
         pane: PaneId,
         generation: u64,
@@ -222,6 +225,8 @@ pub struct ServerState {
     pub state: PersistedState,
     pub session_id: u64,
     pub runtime: BTreeMap<PaneId, PaneRuntime>,
+    /// Saved panes awaiting their tab's first display. Failed launches are not retried on redraw.
+    pending_restore: BTreeSet<PaneId>,
     pub attached: Option<AttachedClient>,
     /// Layout computed for `state`, `config` and the attached client size.
     pub layout: LayoutSnapshot,
@@ -240,9 +245,12 @@ pub struct ServerState {
     pub drag: DragState,
     /// Transient docking destination preview for the floating pane being dragged (not persisted).
     pub dock_preview: Option<DockPreview>,
-    /// Set after a left click consumed to focus an inactive pane: subsequent mouse events are
-    /// ignored until the left button is released.
+    /// Set after a consumed left press; suppress its drag and release.
     pub focus_click_suppress: bool,
+    /// Last completed click on a floating title, for double-click detection.
+    floating_title_click: Option<(PaneId, Pos, Instant)>,
+    /// Prevents double-clicking a minimized title from opening two panes as the bar reflows.
+    floating_restore_click: Option<(Pos, Instant)>,
     /// Active text selection drag in a pane's content, if any.
     pub selection_drag: Option<SelectionAnchor>,
     /// Shared pane-event channel endpoint; new pane reader/writer threads send here.
@@ -276,6 +284,7 @@ impl ServerState {
             state,
             session_id: 0,
             runtime,
+            pending_restore: BTreeSet::new(),
             attached: None,
             layout: LayoutSnapshot::default(),
             layout_dirty: true,
@@ -290,6 +299,8 @@ impl ServerState {
             drag: DragState::None,
             dock_preview: None,
             focus_click_suppress: false,
+            floating_title_click: None,
+            floating_restore_click: None,
             selection_drag: None,
             pane_tx,
             persist: PersistScheduler::new(DEFAULT_DEBOUNCE),
@@ -430,6 +441,11 @@ fn sync_layout(state: &mut ServerState) {
     state.layout_dirty = false;
     if changed {
         state.view_dirty = true;
+    }
+
+    // Covers attach, tab/workspace switches and automatic selection after a close.
+    if state.attached.is_some() && !state.pending_restore.is_empty() {
+        restore_active_tab(state);
     }
 
     let targets: Vec<(PaneId, u16, u16)> = state
@@ -884,20 +900,6 @@ fn resolve_restored_cwd(pane: PaneId, saved_cwd: &Path, ws_path: &Path) -> PathB
     }
 }
 
-/// Explicit `argv` takes precedence over a pane's startup command. The startup command only
-/// runs when the pane falls back to the default shell.
-fn startup_command_after_spawn(
-    used_explicit_argv: bool,
-    startup_command: Option<String>,
-) -> Option<String> {
-    if used_explicit_argv {
-        None
-    } else {
-        startup_command
-    }
-}
-
-/// Queues a restored pane's startup command for the still-current interactive shell.
 fn write_startup_command(state: &ServerState, pane: PaneId, generation: u64, command: String) {
     let Some(rt) = state.runtime.get(&pane) else {
         tracing::debug!(pane, "startup command dropped: pane runtime is gone");
@@ -917,7 +919,7 @@ fn write_startup_command(state: &ServerState, pane: PaneId, generation: u64, com
     tracing::info!(pane, "queued pane startup command");
 }
 
-/// Schedules a restored pane's startup command after its configured per-pane delay. A delay of
+/// Schedules a pane's startup command after its configured per-pane delay. A delay of
 /// zero queues it immediately; otherwise a timer event injects it only if the same pane runtime
 /// generation is still alive.
 fn schedule_startup_command(
@@ -952,14 +954,7 @@ fn schedule_startup_command(
     });
 }
 
-/// Restores pane runtimes for a loaded state and queues startup toasts.
-///
-/// Called once before the core loop starts. Every persisted pane gets a fresh shell in its
-/// saved cwd (falling back to the workspace directory, then the home directory, when the saved
-/// directory is gone). If an explicit `argv` fails to start, the pane falls back to the default
-/// shell with `argv` cleared; a pane whose fallback also fails stays without a runtime. An
-/// explicit `argv` that starts normally takes precedence over the pane's startup command; the
-/// command is queued into the default shell (including the fallback shell) when one starts.
+/// Queue recovery notices and defer each saved pane until its tab is first shown.
 pub fn initialize_runtime(state: &mut ServerState, warnings: Vec<String>) {
     let lang = state.config.language;
     if !warnings.is_empty() {
@@ -975,19 +970,14 @@ pub fn initialize_runtime(state: &mut ServerState, warnings: Vec<String>) {
         queue_pending_toast(state, ToastLevel::Warn, i18n::t(lang, key).to_string());
     }
 
-    let mut targets: Vec<(PaneId, PathBuf)> = Vec::new();
-    for ws in &state.state.workspaces {
-        for tab in &ws.tabs {
-            for &pane in tab.panes.keys() {
-                if !targets.iter().any(|(seen, _)| *seen == pane) {
-                    targets.push((pane, ws.path.clone()));
-                }
-            }
-        }
-    }
-    for (pane, ws_path) in targets {
-        spawn_restored_pane(state, pane, &ws_path);
-    }
+    state.pending_restore = state
+        .state
+        .workspaces
+        .iter()
+        .flat_map(|ws| &ws.tabs)
+        .flat_map(|tab| tab.panes.keys().copied())
+        .filter(|id| !state.runtime.contains_key(id))
+        .collect();
 
     state.layout_dirty = true;
     state.view_dirty = true;
@@ -995,7 +985,34 @@ pub fn initialize_runtime(state: &mut ServerState, warnings: Vec<String>) {
     mark_state_dirty(state);
 }
 
-fn spawn_restored_pane(state: &mut ServerState, pane_id: PaneId, ws_path: &Path) {
+fn restore_active_tab(state: &mut ServerState) {
+    let Some(ws) = state.state.active_workspace() else {
+        return;
+    };
+    let Some(tab) = ws.active_tab() else { return };
+    let panes: Vec<_> = tab
+        .panes
+        .keys()
+        .copied()
+        .filter(|id| state.pending_restore.remove(id))
+        .collect();
+    if panes.is_empty() {
+        return;
+    }
+    let path = ws.path.clone();
+    for pane in panes {
+        spawn_saved_pane(state, pane, &path, PaneLaunch::Restore);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PaneLaunch {
+    Restore,
+    Restart { skip_startup: bool },
+}
+
+/// Only automatic restore attempts explicit argv. A manual restart always opens a shell.
+fn spawn_saved_pane(state: &mut ServerState, pane_id: PaneId, ws_path: &Path, launch: PaneLaunch) {
     let Some((saved_cwd, argv, startup_command, startup_delay_ms)) =
         pane_spawn_info(&state.state, pane_id)
     else {
@@ -1011,8 +1028,10 @@ fn spawn_restored_pane(state: &mut ServerState, pane_id: PaneId, ws_path: &Path)
         mark_state_dirty(state);
     }
 
-    let target = (DEFAULT_COLS, DEFAULT_ROWS);
-    if let Some((first, rest)) = argv.split_first() {
+    let target = layout_target_size(state, pane_id);
+    if matches!(launch, PaneLaunch::Restore)
+        && let Some((first, rest)) = argv.split_first()
+    {
         let error = match try_spawn_runtime(
             state,
             pane_id,
@@ -1037,28 +1056,6 @@ fn spawn_restored_pane(state: &mut ServerState, pane_id: PaneId, ws_path: &Path)
         if with_pane_meta(&mut state.state, pane_id, |meta| meta.argv.clear()) {
             mark_state_dirty(state);
         }
-        let (program, args) = default_shell_command(&state.config);
-        if let Err(fallback_error) =
-            try_spawn_runtime(state, pane_id, program, args, resolved_cwd, target)
-        {
-            let message = format!(
-                "{}: {fallback_error}",
-                i18n::t(state.config.language, "error.spawn_failed")
-            );
-            queue_pending_toast(state, ToastLevel::Error, message);
-            tracing::error!(
-                pane = pane_id,
-                "pane has no runtime after the fallback shell failed"
-            );
-            return;
-        }
-        schedule_startup_command(
-            state,
-            pane_id,
-            startup_command_after_spawn(false, startup_command),
-            startup_delay_ms,
-        );
-        return;
     }
 
     let (program, args) = default_shell_command(&state.config);
@@ -1071,15 +1068,13 @@ fn spawn_restored_pane(state: &mut ServerState, pane_id: PaneId, ws_path: &Path)
         tracing::error!(pane = pane_id, "pane has no runtime after its shell failed");
         return;
     }
-    schedule_startup_command(
-        state,
-        pane_id,
-        startup_command_after_spawn(false, startup_command),
-        startup_delay_ms,
-    );
+    if !matches!(launch, PaneLaunch::Restart { skip_startup: true }) {
+        schedule_startup_command(state, pane_id, startup_command, startup_delay_ms);
+    }
 }
 
 fn kill_runtime(state: &mut ServerState, pane: PaneId) {
+    state.pending_restore.remove(&pane);
     if let Some(mut rt) = state.runtime.remove(&pane) {
         rt.flush_sync();
         if rt.exited.is_none() {
@@ -1284,6 +1279,7 @@ async fn handle_event(state: &mut ServerState, event: ServerEvent) {
             let (cols, rows) = clamp_screen_size(cols, rows);
             attached.cols = cols;
             attached.rows = rows;
+            state.floating_title_click = None;
             state.layout_dirty = true;
             state.view_dirty = true;
             tracing::debug!(conn, cols, rows, "client resized");
@@ -1607,6 +1603,7 @@ fn handle_input(state: &mut ServerState, event: InputEvent) {
             }
         }
         InputEvent::Focus { focused } => {
+            state.floating_title_click = None;
             let Some(pane) = active_pane(state) else {
                 return;
             };
@@ -1657,7 +1654,7 @@ fn focus_pane(state: &mut ServerState, pane: PaneId) {
     let Some(tab) = state.state.active_tab_mut() else {
         return;
     };
-    if !tab.panes.contains_key(&pane) {
+    if !tab.panes.contains_key(&pane) || tab.is_minimized(pane) {
         return;
     }
     if tab.active_pane != Some(pane) {
@@ -1691,6 +1688,8 @@ fn reset_drags(state: &mut ServerState) {
     state.drag = DragState::None;
     state.selection_drag = None;
     state.focus_click_suppress = false;
+    state.floating_title_click = None;
+    state.floating_restore_click = None;
     if state.dock_preview.take().is_some() {
         state.layout_dirty = true;
         state.view_dirty = true;
@@ -1703,12 +1702,15 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
     let left_drag = m.kind == MouseKindDto::Drag && m.button == Some(MouseButtonDto::Left);
     let left_up = m.kind == MouseKindDto::Up && m.button == Some(MouseButtonDto::Left);
 
-    // A consumed focus click swallows the rest of the gesture until the left button is released.
+    // A consumed click swallows the rest of the gesture. A new press recovers if the previous
+    // release was intercepted by a client-side overlay.
     if state.focus_click_suppress {
-        if left_up {
+        if left_up || left_down {
             state.focus_click_suppress = false;
         }
-        return;
+        if !left_down {
+            return;
+        }
     }
 
     // A new left press while a previous gesture is still active abandons that gesture and any
@@ -1719,8 +1721,38 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
 
     let hit = hit_test(&state.layout, m.col, m.row);
 
-    // Left clicks focus the hit pane; floating panes are also raised to the top of the z-order.
-    // A click on an inactive pane only focuses it (and raises it) and is consumed otherwise.
+    if m.kind == MouseKindDto::Down && !(left_down && matches!(hit, Hit::FloatingHeader { .. })) {
+        state.floating_title_click = None;
+    }
+    if left_down {
+        let last_restore = state.floating_restore_click.take();
+        let visibility_change = match hit {
+            Hit::FloatingButton {
+                pane,
+                button: FloatingButton::Minimize,
+            } => Some((pane, true)),
+            Hit::MinimizedPane(pane) => Some((pane, false)),
+            _ => None,
+        };
+        if let Some((pane, minimized)) = visibility_change {
+            let repeated_restore = !minimized
+                && last_restore.is_some_and(|(pos, at)| {
+                    pos.y == m.row && pos.x == m.col && at.elapsed() <= DOUBLE_CLICK_INTERVAL
+                });
+            if !repeated_restore {
+                set_floating_minimized(state, pane, minimized);
+                if !minimized {
+                    state.floating_restore_click =
+                        Some((Pos { x: m.col, y: m.row }, Instant::now()));
+                }
+            }
+            state.focus_click_suppress = true;
+            return;
+        }
+    }
+
+    // Clicks focus the hit pane and raise floating panes. Consume a focus-only click, except on
+    // floating titles: they also start a move or complete a double-click.
     if left_down {
         let active_before = active_pane(state);
         if let Hit::Divider { .. } = hit {
@@ -1738,7 +1770,7 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
                 state.view_dirty = true;
                 mark_state_dirty(state);
             }
-            if active_before != Some(pane) {
+            if active_before != Some(pane) && !matches!(hit, Hit::FloatingHeader { .. }) {
                 focus_pane(state, pane);
                 reset_drags(state);
                 state.focus_click_suppress = true;
@@ -1805,12 +1837,34 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
             reset_drags(state);
             return;
         }
-        DragState::FloatMove { pane, moved, .. } if left_up => {
+        DragState::FloatMove {
+            pane,
+            moved,
+            start_col,
+            start_row,
+            ..
+        } if left_up => {
             let preview_edge = state.dock_preview.as_ref().map(|preview| preview.edge);
+            let last_title_click = state.floating_title_click;
             reset_drags(state);
             match preview_edge {
                 Some(edge) => cmd_tile_back(state, pane, Some(edge)),
                 None if moved => mark_state_dirty(state),
+                None if (start_col, start_row) == (m.col, m.row)
+                    && hit == (Hit::FloatingHeader { pane }) =>
+                {
+                    if last_title_click.is_some_and(|(previous, pos, at)| {
+                        previous == pane
+                            && pos.y == m.row
+                            && pos.x.abs_diff(m.col) <= DOUBLE_CLICK_COL_TOLERANCE
+                            && at.elapsed() <= DOUBLE_CLICK_INTERVAL
+                    }) {
+                        set_floating_minimized(state, pane, true);
+                    } else {
+                        state.floating_title_click =
+                            Some((pane, Pos { x: m.col, y: m.row }, Instant::now()));
+                    }
+                }
                 None => {}
             }
             return;
@@ -1854,7 +1908,7 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
 
     let focused = active_pane(state);
     let modes = match &hit {
-        Hit::PaneContent { pane, .. } => state.runtime.get(pane).map(PaneRuntime::modes),
+        Hit::PaneContent { pane, .. } => state.runtime.get(pane).map(|rt| rt.mouse_modes(&m)),
         _ => None,
     };
     let route = route_mouse(&hit, focused, modes.as_ref(), m.mods, m.kind, m.button);
@@ -1986,6 +2040,7 @@ fn drag_pane_title(
         w,
         h,
         z,
+        minimized: false,
     });
     ops::normalize_floating_z(tab);
     tab.active_pane = Some(pane);
@@ -2280,13 +2335,20 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
                 }
             }
         }
-        Hit::FloatingButton { pane, button } => {
+        Hit::FloatingButton {
+            pane,
+            button: FloatingButton::Close,
+        } => {
             if left_down {
-                match button {
-                    FloatingButton::Close => cmd_close_pane(state, *pane),
-                }
+                cmd_close_pane(state, *pane);
             }
         }
+        // Handled before the focus and drag routing so the click cannot reach the terminal.
+        Hit::MinimizedPane(_)
+        | Hit::FloatingButton {
+            button: FloatingButton::Minimize,
+            ..
+        } => {}
         Hit::PaneBorder {
             floating: false,
             pane,
@@ -2633,7 +2695,8 @@ fn handle_command(state: &mut ServerState, cmd: Command) {
             command,
             delay_ms,
         } => cmd_set_startup_command(state, pane, command, delay_ms),
-        Command::RestartPane { pane } => cmd_restart_pane(state, pane),
+        Command::RestartPane { pane, skip_startup } => cmd_restart_pane(state, pane, skip_startup),
+        Command::RestartTab { tab, skip_startup } => cmd_restart_tab(state, tab, skip_startup),
         Command::NewFloating { workspace, at, cwd } => cmd_new_floating(state, workspace, at, cwd),
         Command::MakeFloating { pane, at } => cmd_make_floating(state, pane, at),
         Command::TileBack { pane, zone } => cmd_tile_back(state, pane, zone),
@@ -2880,6 +2943,9 @@ fn cmd_split_pane(state: &mut ServerState, pane: Option<PaneId>, axis: Axis, cwd
     let ws_path = state.state.workspaces[ws_idx].path.clone();
     let (target, target_cwd) = {
         let tab = &state.state.workspaces[ws_idx].tabs[tab_idx];
+        if !has_pane_capacity(state, tab) {
+            return;
+        }
         let focused = tab.active_pane;
         let requested = pane.or(focused);
         let tiled = ops::tiled_panes(&tab.root);
@@ -2891,6 +2957,27 @@ fn cmd_split_pane(state: &mut ServerState, pane: Option<PaneId>, axis: Axis, cwd
             .map(|meta| meta.cwd.clone());
         (target, target_cwd)
     };
+    sync_layout(state);
+    let available = match target {
+        Some(target) => state
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == target && !pane.floating)
+            .map_or(Rect::default(), |pane| pane.outer),
+        None => state.layout.workspace,
+    };
+    let (min_w, min_h) = min_outer_size(state);
+    let (required_w, required_h) = match (target, axis) {
+        (Some(_), Axis::Horizontal) => (u32::from(min_w) * 2, u32::from(min_h)),
+        (Some(_), Axis::Vertical) => (u32::from(min_w), u32::from(min_h) * 2),
+        (None, _) => (u32::from(min_w), u32::from(min_h)),
+    };
+    if u32::from(available.w) < required_w || u32::from(available.h) < required_h {
+        toast_key(state, ToastLevel::Warn, "error.split_no_space");
+        return;
+    }
+
     let pane_cwd = resolve_pane_cwd(cwd.as_deref(), target_cwd.as_deref(), &ws_path);
     let new_pane = ops::alloc_id(&mut state.state);
     let ws = &mut state.state.workspaces[ws_idx];
@@ -2998,12 +3085,19 @@ fn cmd_new_floating(
         toast_key(state, ToastLevel::Error, "error.workspace_not_found");
         return;
     };
-    if state.state.active_workspace != Some(ws_id) || state.state.active_tab().is_none() {
+    let Some(tab) = state
+        .state
+        .active_tab()
+        .filter(|_| state.state.active_workspace == Some(ws_id))
+    else {
         tracing::warn!(
             workspace = ws_id,
             "new floating pane requested for an inactive workspace"
         );
         toast_key(state, ToastLevel::Error, "error.workspace_not_found");
+        return;
+    };
+    if !has_pane_capacity(state, tab) {
         return;
     }
     let Some(ws_path) = state
@@ -3045,6 +3139,7 @@ fn cmd_new_floating(
         w: rect.w,
         h: rect.h,
         z,
+        minimized: false,
     });
     tab.active_pane = Some(pane_id);
     ops::normalize_floating_z(tab);
@@ -3055,6 +3150,54 @@ fn cmd_new_floating(
     state.view_dirty = true;
     spawn_new_pane(state, pane_id, pane_cwd, &[]);
     state.view_dirty = true;
+}
+
+fn has_pane_capacity(state: &ServerState, tab: &Tab) -> bool {
+    if tab.pane_ids().len() < MAX_PANES_PER_TAB {
+        return true;
+    }
+
+    let message = i18n::t(state.config.language, "error.pane_limit")
+        .replace("{limit}", &MAX_PANES_PER_TAB.to_string());
+    enqueue_toast(state, ToastLevel::Warn, message);
+    false
+}
+
+fn set_floating_minimized(state: &mut ServerState, pane: PaneId, minimized: bool) {
+    let Some(tab) = state.state.active_tab_mut() else {
+        return;
+    };
+    let Some(entry) = tab.floating.iter_mut().find(|f| f.pane == pane) else {
+        return;
+    };
+    if entry.minimized == minimized {
+        return;
+    }
+    entry.minimized = minimized;
+    if minimized {
+        if tab.active_pane == Some(pane) {
+            tab.active_pane = tab
+                .floating
+                .iter()
+                .rev()
+                .find(|entry| !entry.minimized)
+                .map(|entry| entry.pane)
+                .or_else(|| ops::last_leaf(&tab.root));
+        }
+    } else {
+        raise_floating(tab, pane);
+        tab.active_pane = Some(pane);
+        if let Some(runtime) = state.runtime.get_mut(&pane) {
+            runtime.flush_sync();
+        }
+        state.dirty_panes.insert(pane);
+        state.force_full.insert(pane);
+    }
+
+    reset_drags(state);
+    state.layout_dirty = true;
+    state.view_dirty = true;
+    mark_state_dirty(state);
 }
 
 fn cmd_make_floating(state: &mut ServerState, pane: PaneId, at: Option<Pos>) {
@@ -3221,39 +3364,37 @@ fn cmd_set_startup_command(
     }
 }
 
-fn cmd_restart_pane(state: &mut ServerState, pane: PaneId) {
-    let Some((ws_id, tab_id)) = pane_owner(&state.state, pane) else {
-        toast_key(state, ToastLevel::Error, "error.pane_not_found");
-        return;
-    };
-    let Some((saved_cwd, ws_path)) = state
+fn cmd_restart_pane(state: &mut ServerState, pane: PaneId, skip_startup: bool) {
+    let Some(ws) = state
         .state
         .workspaces
         .iter()
-        .find(|ws| ws.id == ws_id)
-        .and_then(|ws| {
-            let tab = ws.tabs.iter().find(|tab| tab.id == tab_id)?;
-            let meta = tab.panes.get(&pane)?;
-            Some((meta.cwd.clone(), ws.path.clone()))
-        })
+        .find(|ws| ws.tabs.iter().any(|tab| tab.panes.contains_key(&pane)))
     else {
         toast_key(state, ToastLevel::Error, "error.pane_not_found");
         return;
     };
+    restart_panes(state, ws.path.clone(), &[pane], skip_startup);
+}
 
-    let resolved_cwd = resolve_restored_cwd(pane, &saved_cwd, &ws_path);
-    if resolved_cwd != saved_cwd
-        && with_pane_meta(&mut state.state, pane, |meta| {
-            meta.cwd = resolved_cwd.clone();
-        })
-    {
-        mark_state_dirty(state);
-    }
+fn cmd_restart_tab(state: &mut ServerState, tab: TabId, skip_startup: bool) {
+    let Some((path, panes)) = state.state.active_workspace().and_then(|ws| {
+        let target = ws.tabs.iter().find(|t| t.id == tab)?;
+        Some((ws.path.clone(), target.pane_ids()))
+    }) else {
+        toast_key(state, ToastLevel::Error, "error.tab_not_found");
+        return;
+    };
+    restart_panes(state, path, &panes, skip_startup);
+}
 
-    tracing::info!(pane, "restarting pane shell");
+fn restart_panes(state: &mut ServerState, path: PathBuf, panes: &[PaneId], skip_startup: bool) {
     reset_drags(state);
-    kill_runtime(state, pane);
-    spawn_new_pane(state, pane, resolved_cwd, &[]);
+    for &pane in panes {
+        tracing::info!(pane, "restarting pane shell");
+        kill_runtime(state, pane);
+        spawn_saved_pane(state, pane, &path, PaneLaunch::Restart { skip_startup });
+    }
     state.view_dirty = true;
 }
 
@@ -3756,6 +3897,137 @@ mod tests {
         }
     }
 
+    #[test]
+    fn split_rejects_insufficient_space_before_allocating_a_pane() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = test_state(temp.path());
+        let mut rx = attach_test_client(&mut state, 4);
+        state.config.min_pane_width = 28;
+        state.config.min_pane_height = 10;
+        let before = state.state.clone();
+
+        for axis in [Axis::Horizontal, Axis::Vertical] {
+            cmd_split_pane(&mut state, None, axis, None);
+            assert_eq!(
+                next_toast(&mut rx).message,
+                "Cannot split pane: not enough space"
+            );
+            assert_eq!(state.state, before);
+            assert!(state.runtime.is_empty());
+        }
+    }
+
+    #[test]
+    fn pane_limit_counts_tiled_visible_and_minimized_panes() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = test_state(temp.path());
+        let mut rx = attach_test_client(&mut state, 4);
+        let tiled = single_pane_id(&state);
+        let meta = pane_meta(&state, tiled).clone();
+        for index in 1..MAX_PANES_PER_TAB {
+            let pane = ops::alloc_id(&mut state.state);
+            let tab = state.state.active_tab_mut().unwrap();
+            tab.panes.insert(
+                pane,
+                Pane {
+                    id: pane,
+                    ..meta.clone()
+                },
+            );
+            tab.floating.push(FloatingPane {
+                pane,
+                x: 0,
+                y: 0,
+                w: 30,
+                h: 10,
+                z: index as u32,
+                minimized: index % 2 == 0,
+            });
+        }
+        let before = state.state.clone();
+
+        cmd_split_pane(&mut state, Some(tiled), Axis::Horizontal, None);
+        cmd_new_floating(&mut state, None, None, None);
+
+        for _ in 0..2 {
+            assert_eq!(
+                next_toast(&mut rx).message,
+                "Pane limit reached (8 per tab)"
+            );
+        }
+        assert_eq!(state.state, before);
+        assert!(state.runtime.is_empty());
+    }
+
+    #[tokio::test]
+    async fn floating_title_and_button_minimize_without_replacing_the_runtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = test_state(temp.path());
+        state.config.default_shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into();
+        let (pane_tx, _pane_rx) = mpsc::channel(32);
+        state.pane_tx = pane_tx;
+        let _rx = attach_test_client(&mut state, 32);
+        let tiled = single_pane_id(&state);
+
+        cmd_new_floating(&mut state, None, None, None);
+        let pane = active_pane(&state).unwrap();
+        let generation = state.runtime[&pane].generation;
+        sync_layout(&mut state);
+        let floating = state
+            .layout
+            .panes
+            .iter()
+            .find(|p| p.pane == pane)
+            .unwrap()
+            .clone();
+        focus_pane(&mut state, tiled);
+
+        let click = |state: &mut ServerState, col, row| {
+            for kind in [MouseKindDto::Down, MouseKindDto::Up] {
+                handle_mouse(
+                    state,
+                    MouseInput {
+                        kind,
+                        button: Some(MouseButtonDto::Left),
+                        col,
+                        row,
+                        mods: Default::default(),
+                    },
+                );
+            }
+        };
+        let (title_x, title_y) = (floating.outer.x + 2, floating.outer.y);
+        click(&mut state, title_x, title_y);
+        assert_eq!(active_pane(&state), Some(pane));
+        assert!(pane_visible(&state, pane));
+        click(&mut state, title_x, title_y);
+
+        for _ in 0..2 {
+            sync_layout(&mut state);
+            assert!(!pane_visible(&state, pane));
+            assert_eq!(active_pane(&state), Some(tiled));
+            assert_eq!(state.runtime[&pane].generation, generation);
+            let item = &state.layout.minimized_panes[0];
+            assert_eq!(item.pane, pane);
+            let rect = item.rect;
+            assert_eq!(rect.right(), state.layout.hint_bar.right());
+            assert!(state.layout.hint_area().right() < rect.x);
+
+            click(&mut state, rect.x, rect.y);
+            sync_layout(&mut state);
+            assert!(state.layout.minimized_panes.is_empty());
+            assert_eq!(active_pane(&state), Some(pane));
+            assert_eq!(state.runtime[&pane].generation, generation);
+            assert!(state.force_full.contains(&pane));
+            assert!(state.layout.panes.contains(&floating));
+
+            let button = floating.buttons.as_ref().unwrap().minimize;
+            focus_pane(&mut state, tiled);
+            click(&mut state, button.x, button.y);
+        }
+        kill_runtime(&mut state, pane);
+    }
+
     #[tokio::test]
     async fn cmd_set_startup_command_sets_and_clears_command() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -3918,7 +4190,7 @@ mod tests {
             dragged: false,
         });
 
-        cmd_restart_pane(&mut state, 999);
+        cmd_restart_pane(&mut state, 999, false);
 
         assert_eq!(state.state, before);
         assert_eq!(state.drag, drag);
@@ -3931,6 +4203,140 @@ mod tests {
         assert_eq!(
             toast.message,
             i18n::t(state.config.language, "error.pane_not_found")
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_starts_tabs_once_and_restart_targets_only_the_requested_tab() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = test_state(temp.path());
+        state.config.default_shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into();
+        let (pane_tx, _pane_rx) = mpsc::channel(1024);
+        state.pane_tx = pane_tx;
+        let first_ws = state.state.active_workspace.unwrap();
+        let first_tab = state.state.active_tab().unwrap().id;
+        let tiled = single_pane_id(&state);
+        let floating = ops::alloc_id(&mut state.state);
+        let mut meta = pane_meta(&state, tiled).clone();
+        meta.id = floating;
+        let tab = state.state.active_tab_mut().unwrap();
+        tab.panes.insert(floating, meta);
+        tab.floating.push(FloatingPane {
+            pane: floating,
+            x: 1,
+            y: 1,
+            w: 30,
+            h: 10,
+            z: 1,
+            minimized: false,
+        });
+        let second_pane = ops::alloc_id(&mut state.state);
+        let second_tab = ops::alloc_id(&mut state.state);
+        ops::new_tab(
+            state.state.active_workspace_mut().unwrap(),
+            second_tab,
+            None,
+            second_pane,
+        );
+        let other = ops::alloc_id(&mut state.state);
+        let other_ws =
+            ops::new_workspace(&mut state.state, "other".into(), temp.path().into(), other);
+
+        initialize_runtime(&mut state, vec![]);
+        assert!(state.runtime.is_empty());
+        let _client = attach_test_client(&mut state, 32);
+        sync_layout(&mut state);
+        assert_eq!(
+            state.runtime.keys().copied().collect::<Vec<_>>(),
+            vec![other]
+        );
+        let other_gen = state.runtime[&other].generation;
+        assert!(select_workspace(&mut state, first_ws));
+        assert_eq!(state.runtime.len(), 2);
+        let second_gen = state.runtime[&second_pane].generation;
+        assert!(select_tab(&mut state, first_tab));
+        assert_eq!(state.runtime.len(), 4);
+        assert!(state.pending_restore.is_empty());
+        let tiled_gen = state.runtime[&tiled].generation;
+        let floating_gen = state.runtime[&floating].generation;
+        assert!(select_workspace(&mut state, other_ws));
+        assert!(select_workspace(&mut state, first_ws));
+        assert_eq!(state.runtime[&tiled].generation, tiled_gen);
+        assert_eq!(state.runtime[&floating].generation, floating_gen);
+        assert!(select_tab(&mut state, second_tab));
+        let before = state.state.clone();
+        handle_command(
+            &mut state,
+            Command::RestartTab {
+                tab: first_tab,
+                skip_startup: false,
+            },
+        );
+        assert_eq!(state.state, before);
+        assert_ne!(state.runtime[&tiled].generation, tiled_gen);
+        assert_ne!(state.runtime[&floating].generation, floating_gen);
+        assert_eq!(state.runtime[&second_pane].generation, second_gen);
+        assert_eq!(state.runtime[&other].generation, other_gen);
+        for id in [other, second_pane, tiled, floating] {
+            kill_runtime(&mut state, id);
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_runs_saved_command_after_delay_and_skip_is_one_shot() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = test_state(temp.path());
+        state.config.default_shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into();
+        let (pane_tx, _pane_rx) = mpsc::channel(1024);
+        state.pane_tx = pane_tx;
+        let (tx, mut rx) = mpsc::channel(8);
+        state.core_tx = tx;
+        let pane = single_pane_id(&state);
+        let meta = pane_meta_mut(&mut state, pane);
+        meta.startup_command = Some("echo fram_ok > marker.txt".into());
+        meta.startup_command_delay_ms = 25;
+        let before = state.state.clone();
+
+        cmd_restart_pane(&mut state, pane, false);
+        let old = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(old, ServerEvent::StartupCommand { .. }));
+        cmd_restart_pane(&mut state, pane, true);
+        handle_event(&mut state, old).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err()
+        );
+        let marker = temp.path().join("marker.txt");
+        assert!(!marker.exists());
+        assert_eq!(state.state, before);
+
+        let start = Instant::now();
+        let tab = state.state.active_tab().unwrap().id;
+        cmd_restart_tab(&mut state, tab, false);
+        let current = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(25));
+        assert!(
+            matches!(current, ServerEvent::StartupCommand { generation, .. }
+            if generation == state.runtime[&pane].generation)
+        );
+        handle_event(&mut state, current).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            while !std::fs::read_to_string(&marker).is_ok_and(|s| s.trim() == "fram_ok") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        kill_runtime(&mut state, pane);
+        assert!(
+            result.is_ok(),
+            "the restarted shell did not run the saved command"
         );
     }
 
@@ -3977,18 +4383,6 @@ mod tests {
         pane_meta_mut(&mut state, pane).startup_command = None;
         let (_, _, startup_command, _) = pane_spawn_info(&state.state, pane).expect("pane info");
         assert_eq!(startup_command, None);
-    }
-
-    #[test]
-    fn explicit_argv_takes_precedence_over_startup_command() {
-        let command = Some("echo hi".to_string());
-        assert_eq!(startup_command_after_spawn(true, command.clone()), None);
-        assert_eq!(startup_command_after_spawn(true, None), None);
-        assert_eq!(
-            startup_command_after_spawn(false, command),
-            Some("echo hi".to_string())
-        );
-        assert_eq!(startup_command_after_spawn(false, None), None);
     }
 
     #[test]

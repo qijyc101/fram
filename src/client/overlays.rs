@@ -388,14 +388,23 @@ pub fn draw_menu(buf: &mut Buffer, menu: &MenuState, theme: &Theme) {
                 fill_rect(buf, row, style);
 
                 let label_x = rect.x.saturating_add(2);
-                let hint_info = item.hint.as_ref().map(|hint| {
+                // A long hint must not hide the action itself on a narrow terminal.
+                let hint_info = item.hint.as_deref().and_then(|hint| {
+                    let room = usize::from(rect.width)
+                        .saturating_sub(4 + LABEL_HINT_GAP + display_width(&item.label));
+                    let hint = if display_width(hint) <= room {
+                        hint
+                    } else {
+                        let (keys, _) = hint.split_once(" — ")?;
+                        (display_width(keys) <= room).then_some(keys)?
+                    };
                     let hint_width = display_width(hint);
                     let hint_x = rect
                         .x
                         .saturating_add(rect.width)
                         .saturating_sub(2)
                         .saturating_sub(u16::try_from(hint_width).unwrap_or(u16::MAX));
-                    (hint, hint_width, hint_x)
+                    Some((hint, hint_width, hint_x))
                 });
                 let max_label = match &hint_info {
                     Some((_, _, hint_x)) => hint_x
@@ -411,10 +420,7 @@ pub fn draw_menu(buf: &mut Buffer, menu: &MenuState, theme: &Theme) {
                 draw_text(buf, label_x, row.y, &label, max_label, style);
 
                 if let Some((hint, hint_width, hint_x)) = hint_info {
-                    let hint_room = usize::from(rect.width);
-                    let clipped = truncate_to_width(hint, hint_width.min(hint_room));
-                    let draw_width = hint_width.min(hint_room);
-                    draw_text(buf, hint_x, row.y, &clipped, draw_width, hint_style);
+                    draw_text(buf, hint_x, row.y, hint, hint_width, hint_style);
                 }
             }
         }
@@ -1663,6 +1669,29 @@ mod tests {
     }
 
     #[test]
+    fn restart_hint_preserves_action_label_on_narrow_screens() {
+        let ctx = MenuContext {
+            has_startup_command: true,
+            ..Default::default()
+        };
+        let kind = MenuKind::Tab { tab: 1 };
+        let (title, entries) = build_menu(&kind, Lang::Ru, &ctx);
+        let mut menu = MenuState::new(kind, title, entries, Rect::new(0, 0, 60, 7));
+        for (width, hint) in [
+            (60, "Ctrl/Shift — без команды"),
+            (36, "Ctrl/Shift"),
+            (24, ""),
+        ] {
+            menu.rect.width = width;
+            let mut buf = Buffer::empty(menu.rect);
+            draw_menu(&mut buf, &menu, &theme());
+            let row: String = (0..width).map(|x| buf[(x, 2)].symbol()).collect();
+            assert!(row.contains("Перезапустить все"), "{row}");
+            assert!(row.contains(hint) && row.ends_with('│'), "{row}");
+        }
+    }
+
+    #[test]
     fn menu_renders_disabled_items_dim_and_handles_wide_titles() {
         let kind = MenuKind::TabsAdd;
         let title = "Очень длинное название меню".to_string();
@@ -1908,7 +1937,7 @@ mod tests {
         assert!(title.contains("Startup command"), "title: {title:?}");
         let command_label_row = row_text(&buf, command_label.y, 80);
         assert!(
-            command_label_row.contains("Runs when the pane is restored"),
+            command_label_row.contains("Runs on restore or restart"),
             "command label: {command_label_row:?}"
         );
         assert_eq!(
@@ -1993,14 +2022,14 @@ mod tests {
             (
                 Lang::En,
                 "Startup command",
-                "Runs when the pane is restored",
+                "Runs on restore or restart",
                 "Delay before running (ms)",
                 "e.g. npm run dev",
             ),
             (
                 Lang::Ru,
                 "Команда запуска",
-                "Выполнится при восстановлении панели",
+                "При восстановлении или перезапуске",
                 "Задержка перед запуском (мс)",
                 "например: npm run dev",
             ),

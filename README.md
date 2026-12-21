@@ -68,11 +68,13 @@ on every OS.
   feedback is local to the client and never changes server state (except with `auto_focus`,
   where entering a different pane sends a focus command): tabs, tab close, `+`, menu
   items, pane borders/dividers/title drag handles (lightening the hovered pane's own border
-  color), floating headers and edges, the floating close button, the sidebar resize edge,
+  color), floating headers and edges, floating pane buttons, the sidebar resize edge,
   dropdown options and dialog buttons highlight under the pointer.
 * **Split tree** — panes split horizontally or vertically with draggable dividers, per-mille
   ratios and configurable minimum pane size; each pane has an application-owned 1-cell frame
-  around the terminal content. Dragging a tiled pane's title text (only a left press landing on
+  around the terminal content. A split that would leave either new pane below the minimum size
+  shows a toast. Each tab can hold up to eight panes, including floating and minimized panes.
+  Dragging a tiled pane's title text (only a left press landing on
   the rendered title glyph cells — custom title, OSC title, exited label or default `Shell`) by
   at least 2 cells detaches it into a floating pane (same pane id, shell/runtime and screen
   content) when the tab has another tiled pane; a plain click only focuses it, and dragging the
@@ -85,8 +87,8 @@ on every OS.
   border-derived hover.
 * **Floating panes** — per tab, created from a pane menu / prefix binding, the tab `+` menu, or
   the empty-workspace context menu; draggable title bar, edge/corner resize, z-order on click, a
-  single `[×]` close button (shown when the pane is at least 6×2 cells), smart edge docking and a
-  live destination preview. Docking follows the drag direction and the pane's own outer
+  `[−]` minimize and `[×]` close buttons (shown when the pane is at least 6×2 cells), smart edge
+  docking and a live destination preview. Docking follows the drag direction and the pane's own outer
   frame: moving right only considers the right workspace edge (when the pane's right side is
   within 2 cells of the boundary), and likewise for left, top and bottom, so sliding a
   top-positioned pane sideways never docks it to the top. A one-cell perpendicular hysteresis
@@ -144,15 +146,13 @@ on every OS.
   **Set startup command…** in the tiled/floating pane context menu and stored unencrypted in
   `state.json` (mode `0600` on Unix). Different panes can have different delays. Setting or
   clearing a command on a live pane, or detaching and reattaching a client without a server
-  restart, never runs it. On server start/restore every restored pane with a saved command
-  (including inactive tabs and workspaces) runs it in its fresh interactive shell after that
-  pane's own delay (immediately when `0`); explicit `argv` takes precedence when it starts
-  successfully, and if it fails the server clears `argv`, falls back to the default shell and
-  runs the startup command there. After the command exits the shell stays at its prompt.
-  **Restart shell** kills the pane's current process and starts a clean default/configured
-  interactive shell in the same pane with a fresh terminal grid (old screen content and
-  scrollback cleared), preserving pane id, layout, focus, cwd, title, argv, startup command and
-  its delay (kept for future restores, not replayed) and floating geometry.
+  restart, never runs it. After a server restart, the first display of a tab starts its tiled
+  and floating panes together. Each shell runs its saved command after its own delay. An
+  explicit `argv` takes precedence during restore when it starts successfully.
+  **Restart shell** starts a fresh shell and runs the saved command again. **Restart all**
+  in a tab's context menu does the same for every pane in that tab. Hold `Ctrl` or `Shift`
+  when selecting either action to skip commands once. Automatic title updates keep an open
+  menu and its highlighted row in place.
 * **Settings screen + TOML config** — fields grouped into General (language, default shell,
   prefix key, close behavior), Layout (minimum pane size, sidebar width, optional floating pane
   width and height, path visibility, auto-focus on hover, shortcut translation) and Appearance (text, border and accent base colors, six
@@ -360,12 +360,14 @@ system clipboard themselves. OSC 52 remains disabled.
 
 | Action | Effect |
 | --- | --- |
-| left click pane border, floating header, floating content or button | focus the pane; floating panes are raised to the top of the z-order. On an inactive pane this click only focuses/raises and consumes the gesture until release |
+| left click pane border, floating header, floating content or close button | focus the pane; floating panes rise to the top. On an inactive pane, clicks outside the floating header only focus/raise it |
 | left drag a tiled pane's title text by at least 2 cells | detach the pane into a floating pane at the pointer, preserving pane id, runtime and content; only a left press on the rendered title glyph cells starts this drag; a shorter click only focuses; the last tiled pane of a tab is not detached; if `floating_width`/`floating_height` are configured the detached pane takes those clamped sizes instead of its tiled size |
 | left click / drag split divider | focus the pane under the pointer and resize the adjacent panes (per-mille ratio, minimum pane sizes enforced); in a vertical split the upper band row resizes the split, while the lower pane's non-title top border cells resize the adjacent vertical divider; the lower pane's title text cells start a title drag/click instead |
 | hover a tiled pane title text / border / divider | lightens the hovered pane's own border color (focused accent hover or inactive base-border hover); a shared divider uses the focused accent hover when it borders the focused pane, otherwise the inactive base-border hover |
 | hover a pane with `auto_focus = true` | moving the pointer into a different pane focuses it (when disabled, the default, hover never changes focus) |
 | left click floating `[×]` button | close the floating pane (the tab keeps its tiled pane); tile back from the floating menu, `Ctrl+b f` or dragging the header to an edge |
+| double-click floating title bar or click `[−]` | minimize the pane to the right of the bottom key hints; its shell keeps running |
+| left click a minimized pane in the bottom bar | restore it in the same position and bring it to the front |
 | left drag floating title bar | move the pane (clamped to the workspace); when the pane is pushed toward a workspace edge and its outer side is within 2 cells of that boundary, a live destination preview appears: the existing tiled panes reflow to their post-dock geometry and an empty dashed frame marks the incoming pane's slot; a 1-cell perpendicular jitter buffer keeps the current docking axis and preview through small cross-axis movement, while moving 2 or more net cells perpendicular switches axis; release tiles it at the previewed edge, otherwise it stays floating |
 | left drag floating border / corner | resize within `min_pane_width` / `min_pane_height` and workspace bounds |
 | left click tab / sidebar workspace | select it and clear pane focus |
@@ -378,7 +380,8 @@ system clipboard themselves. OSC 52 remains disabled.
 | left click `?` at the right of the tab bar | open the keyboard-shortcuts help dialog (all prefix commands, dialog/menu keys; `↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End`, the wheel and its scrollbar—click the track or drag the thumb—scroll the list; a scrollbar appears on the right while it overflows; `Esc`/`Enter`, **Close** at the bottom right, or clicking it closes it) |
 | right click tiled pane border (including a lower pane's title text in a vertical split) | pane menu: split right, split down / make floating / rename…, set startup command…, restart shell, close pane / settings |
 | right click floating header or border | floating pane menu: tile back / rename…, set startup command…, restart shell, close pane / settings |
-| right click tab, sidebar workspace/empty area, empty workspace | context menu for that region; the empty-workspace menu creates a split pane or a floating pane at the click point |
+| right click tab | rename tab, restart all, close tab or open settings |
+| right click sidebar workspace/empty area, empty workspace | context menu for that region; the empty-workspace menu creates a split pane or a floating pane at the click point |
 | right click focused pane content | forwarded to the application inside the pane when mouse reporting is enabled and Alt is not held; otherwise nothing happens (no fram menu, not forwarded) |
 | right click inactive pane content | opens that pane's context menu (pane or floating pane) without focusing it and without forwarding |
 | click a toast (top-right box) | dismiss it |
@@ -444,6 +447,12 @@ only when that pane is focused:
     `ESC O B` while application cursor keys `DECCKM` are active); otherwise the wheel is ignored;
   * primary or alternate screen with mouse reporting on: the wheel is forwarded as mouse
     buttons 64/65/66/67 with its modifier bits (Shift/Alt/Ctrl) like any other reporting event.
+  * Windows Codex CLI compatibility (tested with 0.179.0): ConPTY can hide native mouse
+    capture. When fram sees the paired bracketed paste and Win32 input mode queries, it
+    forwards vertical wheel events to the focused pane as SGR mouse reports. This fallback
+    stops when the application adds lines to terminal history (as with `codex --no-alt-screen`)
+    or disables bracketed paste. Hold `Alt` to use local scrolling during the fallback.
+    Explicit mouse reporting always takes precedence.
 * **Selection** (local, visual only): press starts an anchor and clears the pane's previous
   selection; drag extends a simple linear selection between the anchor and the pointer (clamped
   to the pane content, also across scrollback while scrolled back); release finalizes it.
@@ -522,7 +531,7 @@ Clipboard paste is not available in dialogs either.
 
 The **Set startup command…** dialog (from the tiled or floating pane menu) is titled
 **Startup command** / **Команда запуска**. It contains a prefilled command input under the
-label **Runs when the pane is restored** / **Выполнится при восстановлении панели** (empty when
+label **Runs on restore or restart** / **При восстановлении или перезапуске** (empty when
 unset, showing the dim example placeholder **e.g. npm run dev** / **например: npm run dev**)
 and a prefilled delay input labelled **Delay before running (ms)** /
 **Задержка перед запуском (мс)** (showing the pane's stored delay, `0` by default). `Tab`,
@@ -533,10 +542,10 @@ the delay (empty means `0`, otherwise an integer from `0` to `60000`), sends
 command) and `delay_ms`, and closes the dialog. Control characters or commands over 4096 UTF-8
 bytes show a localized inline command error; non-numeric, negative or over-60000 delays show a
 localized inline delay error, and either error keeps the dialog open. The command and delay are
-saved for the next full server start/restore only — saving never runs (or stops) anything in the
-live pane. **Cancel** / `Esc` closes without changing the stored command or delay. **Restart
-shell** from the pane menu has no dialog: it sends `RestartPane` immediately and starts a clean
-shell in the pane.
+saved for the next restore or restart. Saving leaves the running shell alone.
+**Cancel** / `Esc` closes without changing the stored command or delay. **Restart shell**
+and **Restart all** take effect immediately. If any targeted pane has a startup command,
+the menu shows a reminder that `Ctrl` or `Shift` with a click or `Enter` skips it once.
 
 The settings screen (`prefix s`, for example `Ctrl+b s`, or the **Settings** context-menu item)
 edits fields grouped into three sections (separated by a blank row on tall screens). Moving the
@@ -627,9 +636,9 @@ pointer (hover is client-local and never changes server state).
   text (only presses on the title glyph cells start the drag) by at least 2 cells when the tab
   has at least one other tiled pane; making the last tiled pane
   floating shows an error toast, and dragging its title is silently ignored. Floating panes show
-  a title and a single `[×]` close button when at least 6×2 cells wide, sit above the tiled grid
-  in z-order, and can be moved, resized, raised, tiled back (floating context menu, `Ctrl+b f`,
-  or by dragging the title bar toward a workspace edge) or closed. Edge docking is smart and
+  title-bar controls at 6×2 cells or more, sit above the tiled grid in z-order, and can be
+  minimized, moved, resized, raised, tiled back (floating context menu, `Ctrl+b f`, or by dragging
+  the title bar toward a workspace edge) or closed. Edge docking is smart and
   direction-based: only the edge the pane moves toward is considered, using the pane's own outer
   frame (moving right requires the pane's right side within 2 cells of the workspace right
   boundary, and similarly for left/top/bottom), so moving a pane at the top sideways never docks
@@ -812,15 +821,11 @@ Two levels of survival:
    With `on_close = "quit"` the server flushes `state.json`, terminates the panes and exits.
    `Command::Quit`, `fram kill`, termination signals and the settings' `on_close` follow the same
    state-saving path.
-2. **Server killed / computer restarted** — at the next start the saved state is loaded and each
-   pane gets a fresh shell in its saved `cwd`. If that directory no longer exists the workspace
-   directory is used, then the home directory. A pane with an explicit `argv` whose program fails
-   to start falls back to the default shell with `argv` cleared and then runs its saved
-   `startup_command` if one is set; an explicit `argv` that starts successfully takes precedence
-   and skips the `startup_command`. Every restored pane with a startup command — including panes
-   in inactive tabs and workspaces — runs it in its fresh interactive shell after that pane's
-   `startup_command_delay_ms` delay (`0` runs immediately); setting or clearing a command on a
-   live pane, or detaching/reattaching a client without a server restart, never runs it.
+2. **Server killed / computer restarted** — the server loads the saved layout. When a client
+   attaches, only the active tab in the selected workspace starts its shells. Each other tab
+   starts all its panes the first time it is displayed, even with no individual pane focused.
+   Switching away keeps those processes running. Returning to a tab leaves exited panes exited.
+   Each pane starts in its saved `cwd`, falling back to the workspace directory and then home.
    Workspaces, tabs, split trees, floating panes (geometry and z-order), titles, active
    workspace/tab/pane and ids match the saved state; the old processes are naturally gone.
 
@@ -857,8 +862,8 @@ config directory. Hand-edited invalid command values in `state.json` are cleared
 repair with text-free warnings, and delays above `60000` are clamped to `60000` with a text-free
 warning; the command text is never echoed in those warnings or logs.
 
-A startup command is executed only when the server starts and restores panes (after a crash,
-`fram kill`, reboot or restart), including panes in inactive tabs and workspaces. After spawning
+A startup command runs when the pane is first displayed after a server restart and on manual
+restart unless skipped. The delay starts when the shell starts. After spawning
 the fresh interactive shell, the server waits that pane's saved `startup_command_delay_ms` (or
 injects immediately when `0`), then queues the command plus a carriage return into the pane's
 PTY input; when the command finishes, the shell remains interactive at its prompt. This
@@ -870,16 +875,21 @@ when it starts successfully and skips the startup command; if spawning that `arg
 server clears `argv`, falls back to the configured/default interactive shell and runs the
 startup command there after the pane's delay. Explicit startup commands are not filtered for
 `exit` or similar: a restored command like `exit` can end the pane's shell and leave the pane
-exited, so choose such commands knowingly. **Restart shell** (`Command::RestartPane` in the
-tiled/floating pane menu, no dialog) kills the pane's current process group and immediately
-starts a clean default/configured interactive shell in the same pane: the screen and scrollback
-reset to a fresh blank grid, while pane id, layout, focus, saved `cwd`, title, explicit `argv`,
-stored `startup_command`, its `startup_command_delay_ms` and floating geometry are preserved. It
-intentionally does not replay `argv` or `startup_command`; the stored command and delay stay
-saved for the next full server restore, and restart works even when the pane had already exited.
+exited, so choose such commands knowingly.
+
+**Restart shell** (`Command::RestartPane`) replaces the process with a fresh configured or
+default shell, clears the screen and scrollback, then runs the saved command after its delay.
+The pane keeps its id, layout, focus, saved `cwd`, title, command, delay and floating geometry.
+Manual restart preserves explicit `argv` for future restores. **Restart all**
+(`Command::RestartTab`) applies the same action to every tiled and floating pane of the
+right-clicked tab, including exited panes. This also starts an unopened tab immediately and
+keeps the current tab selected. Hold `Ctrl` or `Shift` during activation to skip all targeted
+startup commands for that restart (`skip_startup: true`). If the terminal intercepts
+`Shift` with the mouse, use `Ctrl` or select the item with the arrow keys and press
+`Shift+Enter`.
+
 Because restart terminates the pane's session/process group, daemons that escaped into another
-session or process group may survive. The feature lives in shared code and is tested on macOS;
-the Windows target is cross-compiled and lint-checked but not runtime-tested. State writes are
+session or process group may survive. State writes are
 debounced (~500 ms): a hard crash immediately after setting or clearing a startup command or
 delay may lose that change unless the state was flushed by detaching or a clean shutdown.
 
@@ -1052,12 +1062,11 @@ Tests:
   alternate-screen wheel arrows, bracketed-paste mode reporting, focus-gated inactive clicks,
   title-text-only drag detach and non-title lower-border adjacent-divider resizing, extreme
   screen-size clamping and attach recovery, per-pane startup commands (set/clear persistence
-  with the omitted JSON keys, no live execution, restore execution in active and inactive tabs,
+  with the omitted JSON keys, no live execution, execution on first tab display,
   cleared commands staying off across restarts), per-pane differing startup delays defaulting to
   `0` (JSON omission and delayed restore ordering), **Restart shell** (fresh grid, pid
-  replacement, preserved metadata/focus/cwd and startup command/delay skipped yet kept for a
-  later full restore), explicit `argv` precedence over startup commands, sidebar collapse/expand
-  toggle clicks,
+  replacement, preserved metadata/focus/cwd and one-time startup command skip), explicit `argv`
+  precedence over startup commands, sidebar collapse/expand toggle clicks,
   kitty-aware `Shift+Enter` forwarding, and ignored OSC 52 stores. Clipboard/paste
   features are intentionally absent.
 * **Socket and filesystem security tests** (`tests/net_security.rs`, Unix only) cover the
@@ -1084,18 +1093,18 @@ Two GitHub Actions workflows keep the project tested and shipped automatically:
 To prepare a release, bump `version` in `Cargo.toml`, commit the change and push a matching tag:
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 The same Windows archive and Scoop manifest can be produced locally from an already built
 `target/release/fram.exe`:
 
 ```powershell
-powershell -File tools/package.ps1 -Version 0.1.0 -UpdateManifest
+powershell -File tools/package.ps1 -Version 0.2.0 -UpdateManifest
 ```
 
-On macOS, `bash tools/package-macos.sh 0.1.0` produces the matching architecture's `.tar.gz` and
+On macOS, `bash tools/package-macos.sh 0.2.0` produces the matching architecture's `.tar.gz` and
 checksum. `pwsh -File tools/update-packages.ps1` regenerates the Scoop manifest and Homebrew
 formula from the three release archives.
 

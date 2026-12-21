@@ -43,6 +43,7 @@ fn edge_bit(edge: Edge) -> u8 {
 #[serde(rename_all = "snake_case")]
 pub enum FloatingButton {
     Close,
+    Minimize,
 }
 
 /// What lies under a screen cell. Never serialized: produced by [`hit_test`].
@@ -63,6 +64,7 @@ pub enum Hit {
     TabBarEmpty,
     /// Bottom contextual key-hint bar.
     HintBar,
+    MinimizedPane(PaneId),
     Divider {
         path: SplitPath,
         axis: Axis,
@@ -126,6 +128,13 @@ fn hit_test_impl(layout: &LayoutSnapshot, col: u16, row: u16, ignore_dividers: b
     }
 
     if layout.hint_bar.contains(col, row) {
+        if let Some(item) = layout
+            .minimized_panes
+            .iter()
+            .find(|item| item.rect.contains(col, row))
+        {
+            return Hit::MinimizedPane(item.pane);
+        }
         return Hit::HintBar;
     }
 
@@ -168,13 +177,15 @@ fn hit_test_impl(layout: &LayoutSnapshot, col: u16, row: u16, ignore_dividers: b
         // Floating panes sit above dividers and tiled panes; iterate in reverse layout order
         // (ascending z in the layout) so the highest floating pane wins for overlaps.
         for pane in layout.panes.iter().rev().filter(|pane| pane.floating) {
-            if let Some(buttons) = &pane.buttons
-                && buttons.close.contains(col, row)
-            {
-                return Hit::FloatingButton {
-                    pane: pane.pane,
-                    button: FloatingButton::Close,
-                };
+            if let Some(buttons) = &pane.buttons {
+                for button in [FloatingButton::Close, FloatingButton::Minimize] {
+                    if buttons.rect(button).contains(col, row) {
+                        return Hit::FloatingButton {
+                            pane: pane.pane,
+                            button,
+                        };
+                    }
+                }
             }
             if !pane.outer.contains(col, row) {
                 continue;
@@ -485,6 +496,7 @@ mod tests {
             tab_bar: Rect::new(0, 0, 30, 1),
             workspace: Rect::new(0, 1, 30, 8),
             hint_bar: Rect::new(0, 9, 30, 1),
+            minimized_panes: Vec::new(),
             sidebar_items: Vec::new(),
             tab_items: Vec::new(),
             add_tab_button: None,
@@ -537,6 +549,7 @@ mod tests {
             tab_bar: Rect::new(0, 0, 40, 1),
             workspace: Rect::new(0, 1, 40, 10),
             hint_bar: Rect::new(0, 11, 40, 1),
+            minimized_panes: Vec::new(),
             sidebar_items: Vec::new(),
             tab_items: Vec::new(),
             add_tab_button: None,
@@ -561,6 +574,7 @@ mod tests {
                     z: 1,
                     buttons: Some(super::super::FloatingButtons {
                         close: Rect::new(14, 3, 2, 1),
+                        minimize: Rect::new(11, 3, 3, 1),
                     }),
                 },
             ],
@@ -618,6 +632,7 @@ mod tests {
             tab_bar: Rect::new(0, 0, 40, 1),
             workspace: Rect::new(0, 1, 40, 10),
             hint_bar: Rect::new(0, 11, 40, 1),
+            minimized_panes: Vec::new(),
             sidebar_items: Vec::new(),
             tab_items: Vec::new(),
             add_tab_button: None,
@@ -780,6 +795,7 @@ mod tests {
         // outer (5,3,12,6): corner 5, title 6..12, close 13..15, corner 16.
         let buttons = super::super::FloatingButtons {
             close: Rect::new(13, 3, 3, 1),
+            minimize: Rect::new(10, 3, 3, 1),
         };
         let layout = floating_layout(vec![floating_pane(
             2,
@@ -818,8 +834,17 @@ mod tests {
                 other => panic!("expected corner border at {x},3, got {other:?}"),
             }
         }
-        // Remaining top-row cells between the corners and the close button are the header.
-        for x in [6, 7, 8, 9, 10, 11, 12] {
+        for x in [10, 11, 12] {
+            assert_eq!(
+                hit_test(&layout, x, 3),
+                Hit::FloatingButton {
+                    pane: 2,
+                    button: FloatingButton::Minimize,
+                }
+            );
+        }
+        // Remaining top-row cells between the corner and the minimize button are the header.
+        for x in [6, 7, 8, 9] {
             assert_eq!(hit_test(&layout, x, 3), Hit::FloatingHeader { pane: 2 });
         }
         // All four ring sides.

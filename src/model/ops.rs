@@ -315,6 +315,7 @@ pub fn make_floating(tab: &mut Tab, pane: PaneId, rect: (u16, u16, u16, u16)) ->
         w: rect.2,
         h: rect.3,
         z,
+        minimized: false,
     });
     normalize_floating_z(tab);
     tab.active_pane = Some(pane);
@@ -689,6 +690,14 @@ fn repair_tab(tab: &mut Tab, ws_path: &Path, next_id: &mut u64, issues: &mut Vec
             "tab {tab_id} active pane {active} does not exist; cleared focus"
         ));
         tab.active_pane = None;
+    }
+    if let Some(active) = tab.active_pane
+        && tab.is_minimized(active)
+    {
+        issues.push(format!(
+            "tab {tab_id} focused a minimized pane {active}; moved focus"
+        ));
+        tab.active_pane = last_leaf(&tab.root);
     }
 
     // Normalize or clear persisted startup commands, never logging their contents.
@@ -1230,7 +1239,8 @@ mod tests {
                 y: 3,
                 w: 20,
                 h: 8,
-                z: 1
+                z: 1,
+                minimized: false,
             }
         );
         // The last remaining tiled pane cannot be floated.
@@ -1279,6 +1289,7 @@ mod tests {
                 w: 5,
                 h: 5,
                 z: 1,
+                minimized: false,
             }],
             panes: BTreeMap::new(),
             active_pane: Some(3),
@@ -1434,6 +1445,7 @@ mod tests {
             w: 10,
             h: 5,
             z: 0,
+            minimized: false,
         });
         tab.floating.push(FloatingPane {
             pane: 70,
@@ -1442,6 +1454,7 @@ mod tests {
             w: 10,
             h: 5,
             z: 0,
+            minimized: false,
         });
         tab.active_pane = Some(1234);
 
@@ -1488,6 +1501,7 @@ mod tests {
             w: 10,
             h: 5,
             z: 5,
+            minimized: false,
         });
 
         let issues = validate_and_repair(&mut state);
@@ -1649,6 +1663,7 @@ mod tests {
                     w: 20,
                     h: 8,
                     z: 7,
+                    minimized: false,
                 },
                 FloatingPane {
                     pane: float_b,
@@ -1657,6 +1672,7 @@ mod tests {
                     w: 24,
                     h: 9,
                     z: 3,
+                    minimized: false,
                 },
             ];
             tab.active_pane = Some(float_a);
@@ -1773,6 +1789,7 @@ mod tests {
                 w: 0,
                 h: 1,
                 z: 1,
+                minimized: false,
             });
         }
 
@@ -1866,6 +1883,7 @@ mod tests {
             w: 20,
             h: 8,
             z: 1,
+            minimized: false,
         }
     }
 
@@ -1961,6 +1979,7 @@ mod tests {
                 w: 10,
                 h: 5,
                 z: 3,
+                minimized: false,
             },
             FloatingPane {
                 pane: 5,
@@ -1969,6 +1988,7 @@ mod tests {
                 w: 10,
                 h: 5,
                 z: 1,
+                minimized: false,
             },
             FloatingPane {
                 pane: 6,
@@ -1977,6 +1997,7 @@ mod tests {
                 w: 10,
                 h: 5,
                 z: 2,
+                minimized: false,
             },
         ];
         let mut tab = empty_tab(SplitNode::leaf(1), floating);
@@ -2034,6 +2055,7 @@ mod tests {
                 w: 10,
                 h: 5,
                 z: 9,
+                minimized: false,
             },
             FloatingPane {
                 pane: 9,
@@ -2042,6 +2064,7 @@ mod tests {
                 w: 12,
                 h: 6,
                 z: 4,
+                minimized: false,
             },
         ];
         floating.push(FloatingPane {
@@ -2051,6 +2074,7 @@ mod tests {
             w: 14,
             h: 7,
             z: 9,
+            minimized: false,
         });
         let mut state = empty_state();
         let p1 = alloc_id(&mut state);

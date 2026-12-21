@@ -26,7 +26,7 @@ pub const FLOATING_MIN_WIDTH: u16 = 4;
 pub const FLOATING_MIN_HEIGHT: u16 = 2;
 /// Maximum size in bytes of a persisted pane startup command.
 pub const STARTUP_COMMAND_MAX_BYTES: usize = 4096;
-/// Maximum delay in milliseconds before a restored pane runs its startup command.
+/// Maximum delay in milliseconds before a pane runs its startup command.
 pub const STARTUP_COMMAND_DELAY_MAX_MS: u32 = 60_000;
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -125,10 +125,10 @@ pub struct Pane {
     /// Program and arguments to run; empty means the configured/default shell.
     #[serde(default)]
     pub argv: Vec<String>,
-    /// Optional shell command executed when this pane is restored.
+    /// Optional shell command executed on restore or restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_command: Option<String>,
-    /// Delay in milliseconds before this pane's startup command runs on restore (`0` immediate).
+    /// Delay in milliseconds before this pane's startup command runs (`0` immediate).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub startup_command_delay_ms: u32,
     pub title: Option<String>,
@@ -185,6 +185,8 @@ pub struct FloatingPane {
     pub w: u16,
     pub h: u16,
     pub z: u32,
+    #[serde(default)]
+    pub minimized: bool,
 }
 
 /// Serializes the pane map as a list of `[pane_id, pane]` pairs.
@@ -251,6 +253,10 @@ impl Tab {
     /// Returns `true` if `pane` is one of the floating panes of this tab.
     pub fn is_floating(&self, pane: PaneId) -> bool {
         self.floating.iter().any(|f| f.pane == pane)
+    }
+
+    pub fn is_minimized(&self, pane: PaneId) -> bool {
+        self.floating.iter().any(|f| f.pane == pane && f.minimized)
     }
 }
 
@@ -465,6 +471,7 @@ mod tests {
                 w: 30,
                 h: 10,
                 z: 1,
+                minimized: false,
             }],
             panes: BTreeMap::new(),
             active_pane: Some(3),

@@ -97,6 +97,32 @@ pub struct PaneLayout {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FloatingButtons {
     pub close: Rect,
+    #[serde(default)]
+    pub minimize: Rect,
+}
+
+impl FloatingButtons {
+    pub fn rect(&self, button: FloatingButton) -> Rect {
+        match button {
+            FloatingButton::Close => self.close,
+            FloatingButton::Minimize => self.minimize,
+        }
+    }
+
+    pub fn left(&self) -> u16 {
+        if self.minimize.is_empty() {
+            self.close.x
+        } else {
+            self.minimize.x
+        }
+    }
+}
+
+/// One minimized floating pane in the right side of the bottom bar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinimizedPaneLayout {
+    pub pane: PaneId,
+    pub rect: Rect,
 }
 
 /// Draggable split boundary.
@@ -132,6 +158,8 @@ pub struct LayoutSnapshot {
     /// Contextual key-hint bar at the bottom of the screen.
     #[serde(default)]
     pub hint_bar: Rect,
+    #[serde(default)]
+    pub minimized_panes: Vec<MinimizedPaneLayout>,
     pub sidebar_items: Vec<SidebarItemLayout>,
     pub tab_items: Vec<TabItemLayout>,
     pub add_tab_button: Option<Rect>,
@@ -146,6 +174,17 @@ pub struct LayoutSnapshot {
     /// Destination preview for the floating pane currently being docked, if any.
     #[serde(default)]
     pub dock_preview: Option<DockPreview>,
+}
+
+impl LayoutSnapshot {
+    /// The part of the bottom bar available to key hints.
+    pub fn hint_area(&self) -> Rect {
+        let mut area = self.hint_bar;
+        if let Some(first) = self.minimized_panes.first() {
+            area.w = first.rect.x.saturating_sub(area.x).saturating_sub(1);
+        }
+        area
+    }
 }
 
 /// Computes the layout for a `cols` × `rows` screen.
@@ -231,6 +270,9 @@ pub fn compute_layout(
         tab_bar,
         workspace,
         hint_bar,
+        minimized_panes: state
+            .active_tab()
+            .map_or_else(Vec::new, |tab| compute_minimized_panes(tab, hint_bar)),
         sidebar_items,
         tab_items,
         add_tab_button,
@@ -240,6 +282,34 @@ pub fn compute_layout(
         dividers,
         dock_preview: None,
     }
+}
+
+fn compute_minimized_panes(tab: &Tab, bar: Rect) -> Vec<MinimizedPaneLayout> {
+    const MAX_ITEM_WIDTH: u16 = 18;
+
+    let mut ids: Vec<_> = tab
+        .floating
+        .iter()
+        .filter(|pane| pane.minimized)
+        .map(|pane| pane.pane)
+        .collect();
+    ids.sort_unstable();
+    let count = ids.len().min(usize::from(bar.w)) as u16;
+    if bar.is_empty() || count == 0 {
+        return Vec::new();
+    }
+
+    // Reserve room for hints when possible, but keep one clickable cell per item on narrow
+    // terminals. If even that will not fit, restoring an item reveals the next one.
+    let width = ((bar.w / 2) / count).clamp(1, MAX_ITEM_WIDTH);
+    let start = bar.right() - count * width;
+    ids.into_iter()
+        .zip(0..count)
+        .map(|(pane, index)| MinimizedPaneLayout {
+            pane,
+            rect: Rect::new(start + index * width, bar.y, width, bar.h),
+        })
+        .collect()
 }
 
 fn compute_sidebar_items(
@@ -609,7 +679,7 @@ fn compute_floating(
     min_outer: (u16, u16),
     panes: &mut Vec<PaneLayout>,
 ) {
-    let mut ordered: Vec<&FloatingPane> = floating.iter().collect();
+    let mut ordered: Vec<&FloatingPane> = floating.iter().filter(|fp| !fp.minimized).collect();
     ordered.sort_by_key(|fp| fp.z);
     for fp in ordered {
         let outer = floating_screen_rect(fp, workspace, min_outer);
@@ -634,19 +704,23 @@ pub const FLOAT_BUTTONS_MIN_WIDTH: u16 = floating::BUTTONS_MIN_WIDTH;
 /// Minimum floating outer height that fits a title-bar button row plus content/ring.
 pub const FLOAT_BUTTONS_MIN_HEIGHT: u16 = floating::BUTTONS_MIN_HEIGHT;
 
-/// Close button rectangle on a floating pane's top border (`[×]`), or `None` when the pane is
-/// too small to show it. The rightmost corner cell stays free for resizing.
+/// Button rectangles on a floating pane's top border. The corner cells stay free for resizing.
 pub fn floating_buttons(outer: Rect) -> Option<FloatingButtons> {
     if outer.w < FLOAT_BUTTONS_MIN_WIDTH || outer.h < FLOAT_BUTTONS_MIN_HEIGHT {
         return None;
     }
-    let right = outer.right();
-    let min_x = outer.x.saturating_add(floating::CORNER_WIDTH);
-    let close_x = right
-        .saturating_sub(FLOAT_BUTTON_W.saturating_add(floating::CORNER_WIDTH))
-        .max(min_x);
+    // Leave at least one title cell. Use a single-cell minimize button on narrow panes.
+    let button_space = outer.w - 2 * floating::CORNER_WIDTH - 1;
+    let minimize_width = if button_space >= 2 * FLOAT_BUTTON_W {
+        FLOAT_BUTTON_W
+    } else {
+        1
+    };
+    let close_width = FLOAT_BUTTON_W.min(button_space - minimize_width);
+    let close_x = outer.right() - floating::CORNER_WIDTH - close_width;
     Some(FloatingButtons {
-        close: Rect::new(close_x, outer.y, FLOAT_BUTTON_W, 1),
+        close: Rect::new(close_x, outer.y, close_width, 1),
+        minimize: Rect::new(close_x - minimize_width, outer.y, minimize_width, 1),
     })
 }
 
@@ -1356,6 +1430,7 @@ mod tests {
             w,
             h,
             z,
+            minimized: false,
         });
     }
 
@@ -1509,6 +1584,7 @@ mod tests {
                 w: 20,
                 h: 10,
                 z: 1,
+                minimized: false,
             });
         }
         let layout = compute_layout(&state, &test_config(), 80, 24);
@@ -1521,10 +1597,12 @@ mod tests {
         assert!(floating_buttons(Rect::new(0, 0, 5, 5)).is_none());
         assert!(floating_buttons(Rect::new(0, 0, 20, 1)).is_none());
         let buttons = floating_buttons(Rect::new(3, 4, 6, 2)).expect("buttons at minimum size");
-        // Columns: 3 (corner), 4 (title), 5..=7 close, 8 (resize corner).
-        assert_eq!(buttons.close, Rect::new(5, 4, 3, 1));
+        // Columns: 3 (corner), 4 (title), 5 (minimize), 6..=7 close, 8 (resize corner).
+        assert_eq!(buttons.minimize, Rect::new(5, 4, 1, 1));
+        assert_eq!(buttons.close, Rect::new(6, 4, 2, 1));
         let wide = floating_buttons(Rect::new(10, 2, 22, 7)).expect("buttons");
         assert_eq!(wide.close, Rect::new(10 + 22 - 4, 2, 3, 1));
+        assert_eq!(wide.minimize, Rect::new(10 + 22 - 7, 2, 3, 1));
     }
 
     #[test]

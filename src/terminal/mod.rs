@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::model::PaneId;
-use crate::protocol::{CursorView, ExitInfo, PaneModes};
+use crate::protocol::{CursorView, ExitInfo, MouseInput, PaneModes};
 
 /// Smallest supported terminal width in cells.
 pub const MIN_COLS: u16 = 2;
@@ -281,6 +281,8 @@ pub struct PaneRuntime {
     pub cwd: PathBuf,
     /// Portable OSC 7 working-directory sniffer fed with every PTY output chunk.
     pub osc7: osc7::Osc7Sniffer,
+    #[cfg(windows)]
+    conpty_wheel: ConptyWheel,
     pub exited: Option<ExitInfo>,
     /// Deadline of a pending synchronized update (DCS 2026), if any.
     pub sync_deadline: Option<Instant>,
@@ -289,6 +291,58 @@ pub struct PaneRuntime {
     /// Set when a previously computed delta could not be queued; the next delta is forced full.
     pub force_full: bool,
     size_shared: Arc<Mutex<(u16, u16)>>,
+}
+
+/// ConPTY can hide native console mouse capture and the alternate screen from the
+/// outer emulator. Codex for Windows probes these modes together during startup.
+/// This is a compatibility hint, not a mouse enable sequence. Stop inferring capture
+/// when the application produces real scrollback (inline mode) or ends the session.
+#[cfg(windows)]
+#[derive(Default)]
+struct ConptyWheel {
+    matched: usize,
+    active: bool,
+}
+
+#[cfg(windows)]
+impl ConptyWheel {
+    fn observe(&mut self, bytes: &[u8], bracketed_paste: bool, history_grew: bool) {
+        const PROBE: &[u8] = b"\x1b[?2004$p\x1b[?9001$p";
+        if !bracketed_paste {
+            *self = Self::default();
+            return;
+        }
+        if !self.active {
+            for &byte in bytes {
+                if byte == PROBE[self.matched] {
+                    self.matched += 1;
+                    if self.matched == PROBE.len() {
+                        self.matched = 0;
+                        self.active = true;
+                        break;
+                    }
+                } else {
+                    self.matched = usize::from(byte == PROBE[0]);
+                }
+            }
+        }
+        if history_grew {
+            self.active = false;
+        }
+    }
+
+    fn for_event(&self, mut modes: PaneModes, event: &MouseInput) -> PaneModes {
+        use crate::protocol::{MouseKindDto, MouseReporting};
+        if self.active
+            && modes.mouse_reporting == MouseReporting::Off
+            && !event.mods.alt
+            && matches!(event.kind, MouseKindDto::WheelUp | MouseKindDto::WheelDown)
+        {
+            modes.mouse_reporting = MouseReporting::Click;
+            modes.mouse_sgr = true;
+        }
+        modes
+    }
 }
 
 impl PaneRuntime {
@@ -330,7 +384,15 @@ impl PaneRuntime {
 
     /// Feeds PTY output into the terminal emulator.
     pub fn feed(&mut self, bytes: &[u8]) {
+        #[cfg(windows)]
+        let history_before = self.term.grid().history_size();
         self.parser.advance(&mut self.term, bytes);
+        #[cfg(windows)]
+        self.conpty_wheel.observe(
+            bytes,
+            self.bracketed_paste(),
+            self.term.grid().history_size() > history_before,
+        );
         self.sync_deadline = if self.parser.sync_bytes_count() > 0 {
             self.parser.sync_timeout().sync_timeout()
         } else {
@@ -384,6 +446,18 @@ impl PaneRuntime {
     /// Current terminal modes as sent to clients (mouse reporting, alt screen, ...).
     pub fn modes(&self) -> PaneModes {
         extract::modes_from_flags(*self.term.mode())
+    }
+
+    /// Input-only fallback. Do not advertise mouse capture to the client for clicks or drags.
+    pub(crate) fn mouse_modes(&self, event: &MouseInput) -> PaneModes {
+        let modes = self.modes();
+        #[cfg(windows)]
+        if self.display_offset() == 0 {
+            return self.conpty_wheel.for_event(modes, event);
+        }
+        #[cfg(not(windows))]
+        let _ = event;
+        modes
     }
 
     /// Whether the alternate screen buffer is active (DECSET 47/1047/1049).
@@ -519,6 +593,10 @@ pub fn spawn_pane(
 
     let pane = spec.pane;
 
+    let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(PTY_INPUT_QUEUE_CAPACITY);
+    #[cfg(windows)]
+    let mut initial_writer = Some(writer_tx.clone());
+
     // Reader thread: PTY output -> PaneEvent::Output.
     let reader_tx = tx.clone();
     let reader_name = thread_name("pty-read", pane);
@@ -530,7 +608,23 @@ pub fn spawn_pane(
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let bytes = buf[..n].to_vec();
+                        let output = &buf[..n];
+                        // portable-pty requests cursor inheritance. A fresh grid starts at 1,1.
+                        // Answer ConPTY's opening query even when the core is busy replacing
+                        // this pane: closing the pseudoconsole can block awaiting the reply.
+                        #[cfg(windows)]
+                        let output = match (initial_writer.take(), output.strip_prefix(b"\x1b[6n"))
+                        {
+                            (Some(tx), Some(rest)) => {
+                                queue_pty_input(&tx, pane, b"\x1b[1;1R");
+                                rest
+                            }
+                            _ => output,
+                        };
+                        if output.is_empty() {
+                            continue;
+                        }
+                        let bytes = output.to_vec();
                         if reader_tx
                             .blocking_send(PaneEvent::Output {
                                 pane,
@@ -557,7 +651,6 @@ pub fn spawn_pane(
     }
 
     // Writer thread: channel -> PTY input.
-    let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(PTY_INPUT_QUEUE_CAPACITY);
     let writer_events = tx.clone();
     let writer_name = thread_name("pty-write", pane);
     if let Err(e) = std::thread::Builder::new()
@@ -662,6 +755,8 @@ pub fn spawn_pane(
         osc_title: None,
         cwd: spec.cwd,
         osc7: osc7::Osc7Sniffer::new(),
+        #[cfg(windows)]
+        conpty_wheel: ConptyWheel::default(),
         exited: None,
         sync_deadline: None,
         sync_scheduled: None,
@@ -691,6 +786,97 @@ fn thread_name(prefix: &str, pane: PaneId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_probe_handles_chunk_boundaries_and_returns_to_local_scrollback() {
+        let probe = b"\x1b[?2004$p\x1b[?9001$p";
+        for split in 0..=probe.len() {
+            let mut wheel = ConptyWheel::default();
+            wheel.observe(b"\x1b[?2004h\x1b[?1004l", true, false);
+            assert!(!wheel.active);
+            wheel.observe(&probe[..split], true, false);
+            wheel.observe(&probe[split..], true, false);
+            assert!(wheel.active, "split at {split}");
+            wheel.observe(b"\x1b]0;new title\x07", true, false);
+            assert!(wheel.active);
+            wheel.observe(b"\x1b[?2004l", false, false);
+            assert!(!wheel.active);
+        }
+        let mut wheel = ConptyWheel::default();
+        wheel.observe(b"\x1b[?9001$p", true, false);
+        assert!(!wheel.active);
+        wheel.observe(probe, true, false);
+        wheel.observe(b"\r\n", true, true);
+        assert!(!wheel.active, "inline output has its own scrollback");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_fallback_only_forwards_vertical_wheel_in_the_focused_pane() {
+        use crate::input::{Route, encode_mouse, route_mouse};
+        use crate::layout::Hit;
+        use crate::protocol::{Mods, MouseKindDto, MouseReporting};
+        let wheel = ConptyWheel {
+            active: true,
+            ..Default::default()
+        };
+        let mut event = MouseInput {
+            kind: MouseKindDto::WheelUp,
+            button: None,
+            col: 29,
+            row: 8,
+            mods: Mods::default(),
+        };
+        let hit = Hit::PaneContent {
+            pane: 3,
+            col: 4,
+            row: 5,
+        };
+        let modes = wheel.for_event(PaneModes::default(), &event);
+        for (focus, route) in [
+            (Some(3), Route::TerminalReport),
+            (Some(4), Route::Ignore),
+            (None, Route::Ignore),
+        ] {
+            assert_eq!(
+                route_mouse(&hit, focus, Some(&modes), event.mods, event.kind, None),
+                route
+            );
+        }
+        assert_eq!(
+            encode_mouse(&event, 4, 5, &modes).unwrap(),
+            b"\x1b[<64;5;6M"
+        );
+        event.kind = MouseKindDto::WheelDown;
+        assert_eq!(
+            encode_mouse(&event, 4, 5, &wheel.for_event(PaneModes::default(), &event)).unwrap(),
+            b"\x1b[<65;5;6M"
+        );
+        event.mods.alt = true;
+        assert_eq!(
+            wheel.for_event(PaneModes::default(), &event),
+            PaneModes::default()
+        );
+        event.mods.alt = false;
+        let explicit = PaneModes {
+            mouse_reporting: MouseReporting::Drag,
+            ..Default::default()
+        };
+        assert_eq!(wheel.for_event(explicit.clone(), &event), explicit);
+        for kind in [
+            MouseKindDto::Down,
+            MouseKindDto::Drag,
+            MouseKindDto::Move,
+            MouseKindDto::WheelLeft,
+        ] {
+            event.kind = kind;
+            assert_eq!(
+                wheel.for_event(PaneModes::default(), &event),
+                PaneModes::default()
+            );
+        }
+    }
 
     #[test]
     fn pane_size_reports_viewport_dimensions() {

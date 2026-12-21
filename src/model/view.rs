@@ -188,6 +188,7 @@ mod tests {
                 w: 10,
                 h: 5,
                 z: 1,
+                minimized: false,
             });
         }
 

@@ -83,6 +83,8 @@ pub struct MenuContext {
     pub focused_tiled: Option<PaneId>,
     /// Nicely formatted configured prefix key (for example `Ctrl+b`).
     pub prefix_display: String,
+    /// At least one pane targeted by the restart action has a saved command.
+    pub has_startup_command: bool,
 }
 
 impl Default for MenuContext {
@@ -90,6 +92,7 @@ impl Default for MenuContext {
         MenuContext {
             focused_tiled: None,
             prefix_display: crate::input::prefix_display(super::app::DEFAULT_PREFIX),
+            has_startup_command: false,
         }
     }
 }
@@ -113,6 +116,10 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             action: MenuAction::OpenSettings,
             enabled: true,
         })
+    };
+    let restart_hint = || {
+        ctx.has_startup_command
+            .then(|| i18n::t(lang, "menu.restart_hint").to_string())
     };
     let separator = || MenuEntry::Separator;
 
@@ -169,8 +176,11 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             ),
             item(
                 "menu.pane.restart_shell",
-                None,
-                MenuAction::Command(Command::RestartPane { pane: *pane }),
+                restart_hint(),
+                MenuAction::Command(Command::RestartPane {
+                    pane: *pane,
+                    skip_startup: false,
+                }),
             ),
             item(
                 "menu.pane.close",
@@ -202,8 +212,11 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             ),
             item(
                 "menu.pane.restart_shell",
-                None,
-                MenuAction::Command(Command::RestartPane { pane: *pane }),
+                restart_hint(),
+                MenuAction::Command(Command::RestartPane {
+                    pane: *pane,
+                    skip_startup: false,
+                }),
             ),
             item(
                 "menu.pane.close",
@@ -218,6 +231,14 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
                 "menu.tab.rename",
                 None,
                 MenuAction::OpenDialog(DialogKind::RenameTab(*tab)),
+            ),
+            item(
+                "menu.tab.restart_all",
+                restart_hint(),
+                MenuAction::Command(Command::RestartTab {
+                    tab: *tab,
+                    skip_startup: false,
+                }),
             ),
             item(
                 "menu.tab.close",
@@ -462,6 +483,7 @@ mod tests {
     fn ctx() -> MenuContext {
         MenuContext {
             focused_tiled: Some(5),
+            has_startup_command: true,
             prefix_display: "Ctrl+b".to_string(),
         }
     }
@@ -528,7 +550,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
+                Some("Ctrl/Shift — skip command"),
                 Some("Ctrl+b x"),
                 None,
                 Some("Ctrl+b s"),
@@ -571,14 +593,17 @@ mod tests {
         );
         assert_eq!(
             actions[5],
-            &MenuAction::Command(Command::RestartPane { pane: 7 })
+            &MenuAction::Command(Command::RestartPane {
+                pane: 7,
+                skip_startup: false
+            })
         );
         assert_eq!(
             actions[6],
             &MenuAction::Command(Command::ClosePane { pane: 7 })
         );
         assert_eq!(actions[7], &MenuAction::OpenSettings);
-        // New items have no shortcut hint and are localized in both languages.
+        // The restart hint is localized along with the action.
         let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(
             items[4].label,
@@ -586,13 +611,16 @@ mod tests {
         );
         assert_eq!(items[5].label, i18n::t(Lang::En, "menu.pane.restart_shell"));
         assert_eq!(items[4].hint, None);
-        assert_eq!(items[5].hint, None);
+        assert_eq!(items[5].hint.as_deref(), Some("Ctrl/Shift — skip command"));
         let (_, ru_entries) = build_menu(&MenuKind::PaneBorder { pane: 7 }, Lang::Ru, &ctx());
         let ru_items: Vec<&MenuItem> = ru_entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(ru_items[4].label, "Задать команду запуска…");
         assert_eq!(ru_items[5].label, "Перезапустить оболочку");
         assert_eq!(ru_items[4].hint, None);
-        assert_eq!(ru_items[5].hint, None);
+        assert_eq!(
+            ru_items[5].hint.as_deref(),
+            Some("Ctrl/Shift — без команды")
+        );
         assert_eq!(ru_items[4].action, items[4].action);
         assert_eq!(ru_items[5].action, items[5].action);
     }
@@ -621,7 +649,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
+                Some("Ctrl/Shift — skip command"),
                 Some("Ctrl+b x"),
                 None,
                 Some("Ctrl+b s"),
@@ -635,10 +663,13 @@ mod tests {
         );
         assert_eq!(
             items[3].action,
-            MenuAction::Command(Command::RestartPane { pane: 4 })
+            MenuAction::Command(Command::RestartPane {
+                pane: 4,
+                skip_startup: false
+            })
         );
         assert_eq!(items[2].hint, None);
-        assert_eq!(items[3].hint, None);
+        assert_eq!(items[3].hint.as_deref(), Some("Ctrl/Shift — skip command"));
 
         let (ru_title, ru) = build_menu(&MenuKind::FloatingPane { pane: 4 }, Lang::Ru, &ctx());
         assert_eq!(ru_title, "Плавающая панель");
@@ -648,7 +679,14 @@ mod tests {
         for (en_item, ru_item) in en_items.iter().zip(ru_items.iter()) {
             assert_ne!(en_item.label, ru_item.label);
             assert_eq!(en_item.action, ru_item.action);
-            assert_eq!(en_item.hint, ru_item.hint);
+            if matches!(
+                en_item.action,
+                MenuAction::Command(Command::RestartPane { .. })
+            ) {
+                assert_eq!(ru_item.hint.as_deref(), Some("Ctrl/Shift — без команды"));
+            } else {
+                assert_eq!(en_item.hint, ru_item.hint);
+            }
         }
         assert_eq!(ru_items[0].label, "Вернуть в тайлинг");
         assert_eq!(ru_items[2].label, "Задать команду запуска…");
@@ -664,12 +702,22 @@ mod tests {
             item_keys(&entries),
             vec![
                 Some("Rename tab…"),
+                Some("Restart all"),
                 Some("Close tab"),
                 None,
                 Some("Settings")
             ]
         );
-        assert_eq!(hints(&entries), vec![None, None, None, Some("Ctrl+b s")]);
+        assert_eq!(
+            hints(&entries),
+            vec![
+                None,
+                Some("Ctrl/Shift — skip command"),
+                None,
+                None,
+                Some("Ctrl+b s")
+            ]
+        );
         assert!(has_leading_settings(&entries));
         let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(
@@ -678,6 +726,13 @@ mod tests {
         );
         assert_eq!(
             items[1].action,
+            MenuAction::Command(Command::RestartTab {
+                tab: 9,
+                skip_startup: false
+            })
+        );
+        assert_eq!(
+            items[2].action,
             MenuAction::Command(Command::CloseTab { tab: 9 })
         );
 
@@ -702,7 +757,8 @@ mod tests {
         let (ru_title, ru) = build_menu(&MenuKind::Tab { tab: 1 }, Lang::Ru, &ctx());
         assert_eq!(ru_title, "Вкладка");
         assert_eq!(i18n::t(Lang::Ru, "menu.tabs.new_tab"), "Новая вкладка");
-        assert_eq!(item_keys(&ru)[3], Some("Настройки"));
+        assert_eq!(item_keys(&ru)[1], Some("Перезапустить все"));
+        assert_eq!(item_keys(&ru)[4], Some("Настройки"));
     }
 
     #[test]
@@ -832,6 +888,7 @@ mod tests {
         let custom = MenuContext {
             focused_tiled: None,
             prefix_display: "Alt+Space".to_string(),
+            has_startup_command: true,
         };
         let (_, entries) = build_menu(&MenuKind::PaneBorder { pane: 3 }, Lang::En, &custom);
         assert_eq!(hints(&entries)[0], Some("Alt+Space %"));
@@ -846,7 +903,14 @@ mod tests {
         for (en_item, ru_item) in en_items.iter().zip(ru_items.iter()) {
             assert_ne!(en_item.label, ru_item.label);
             assert_eq!(en_item.action, ru_item.action);
-            assert_eq!(en_item.hint, ru_item.hint);
+            if matches!(
+                en_item.action,
+                MenuAction::Command(Command::RestartPane { .. })
+            ) {
+                assert_eq!(ru_item.hint.as_deref(), Some("Ctrl/Shift — без команды"));
+            } else {
+                assert_eq!(en_item.hint, ru_item.hint);
+            }
         }
         assert_eq!(ru_items[2].label, "Сделать плавающей");
         assert_eq!(ru_items[4].label, "Задать команду запуска…");
@@ -884,8 +948,12 @@ mod tests {
     fn menu_size_accounts_for_title_hints_gap_and_borders() {
         // Pane border menu at prefix Ctrl+b: widest item is "Make floating" (13) + gap 2 +
         // "Ctrl+b f" (8) + 2 padding + 2 borders = 27 wide; 11 entries (8 items + 3 separators)
-        // + 2 = 13 high.
-        let (title, entries) = build_menu(&MenuKind::PaneBorder { pane: 3 }, Lang::En, &ctx());
+        // + 2 = 13 high when no startup command is configured.
+        let (title, entries) = build_menu(
+            &MenuKind::PaneBorder { pane: 3 },
+            Lang::En,
+            &MenuContext::default(),
+        );
         let (w, h) = menu_size(&title, &entries);
         assert_eq!(entries.len(), 11);
         assert_eq!(h, 13);

@@ -223,7 +223,10 @@ fn sample_client_messages() -> Vec<ClientMsg> {
             command: None,
             delay_ms: 0,
         }),
-        ClientMsg::Command(Command::RestartPane { pane: 3 }),
+        ClientMsg::Command(Command::RestartPane {
+            pane: 3,
+            skip_startup: false,
+        }),
         ClientMsg::Command(Command::NewFloating {
             workspace: Some(1),
             at: Some(Pos { x: 4, y: 6 }),
@@ -922,6 +925,7 @@ fn model_types_used_by_protocol_serialize_inside_state() {
                     w: 30,
                     h: 10,
                     z: 1,
+                    minimized: true,
                 }],
                 panes: [(
                     3,
@@ -945,6 +949,10 @@ fn model_types_used_by_protocol_serialize_inside_state() {
     let json = serde_json::to_string(&state).expect("serialize");
     let parsed: PersistedState = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(parsed, state);
+
+    let legacy = json.replace(",\"minimized\":true", "");
+    let parsed: PersistedState = serde_json::from_str(&legacy).expect("deserialize legacy state");
+    assert!(!parsed.active_tab().unwrap().floating[0].minimized);
 }
 
 #[test]
@@ -985,13 +993,32 @@ fn startup_command_and_restart_pane_wire_shapes_are_stable() {
         r#"{"t":"command","c":"set_startup_command","pane":3,"command":null}"#
     );
 
-    let restart = ClientMsg::Command(Command::RestartPane { pane: 3 });
+    let restart = ClientMsg::Command(Command::RestartPane {
+        pane: 3,
+        skip_startup: false,
+    });
     assert_eq!(
         serde_json::to_string(&restart).expect("json"),
         r#"{"t":"command","c":"restart_pane","pane":3}"#
     );
 
-    for message in [set, delayed, clear, restart] {
+    let clean = ClientMsg::Command(Command::RestartPane {
+        pane: 3,
+        skip_startup: true,
+    });
+    let tab = ClientMsg::Command(Command::RestartTab {
+        tab: 2,
+        skip_startup: false,
+    });
+    let clean_tab = ClientMsg::Command(Command::RestartTab {
+        tab: 2,
+        skip_startup: true,
+    });
+    assert_eq!(
+        serde_json::to_string(&clean).expect("json"),
+        r#"{"t":"command","c":"restart_pane","pane":3,"skip_startup":true}"#
+    );
+    for message in [set, delayed, clear, restart, clean, tab, clean_tab] {
         let decoded: ClientMsg =
             decode_frame(&encode_frame(&message).expect("encode")).expect("decode");
         assert_eq!(decoded, message);

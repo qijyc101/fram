@@ -644,6 +644,13 @@ pub enum Command {
     },
     RestartPane {
         pane: PaneId,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        skip_startup: bool,
+    },
+    RestartTab {
+        tab: TabId,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        skip_startup: bool,
     },
     NewFloating {
         workspace: Option<WorkspaceId>,

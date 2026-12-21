@@ -553,11 +553,25 @@ impl ClientApp {
     fn apply_view(&mut self, view: SessionView) {
         let live = active_tab_panes(&view);
         let pending_applied = self.pending_config.as_ref() == Some(&view.config);
+        // A title can also resize the tab label. Pane menus only depend on the target
+        // pane's geometry, so keep their selection and hover across those updates.
+        if let Some(menu) = &self.menu {
+            let stale = match menu.kind {
+                MenuKind::PaneBorder { pane } | MenuKind::FloatingPane { pane } => {
+                    let target = self.view.layout.panes.iter().find(|p| p.pane == pane);
+                    !live.contains(&pane)
+                        || target.is_none()
+                        || target != view.layout.panes.iter().find(|p| p.pane == pane)
+                }
+                _ => self.view.layout != view.layout || self.view.focused != view.focused,
+            };
+            if stale || self.view.config != view.config {
+                self.menu = None;
+            }
+        }
         self.view = view;
         self.viewports.retain(|pane, _| live.contains(pane));
         self.pending_resync.retain(|pane| live.contains(pane));
-        // Any layout change invalidates an open menu.
-        self.menu = None;
         self.scroll_drag = None;
         // The settings dialog closes once the server confirmed the saved configuration, which
         // also switches the UI language immediately.
@@ -1034,6 +1048,7 @@ impl ClientApp {
             Hit::PaneBorder { .. }
             | Hit::PaneContent { .. }
             | Hit::FloatingHeader { .. }
+            | Hit::MinimizedPane(_)
             | Hit::FloatingButton { .. } => FocusArea::Pane,
         };
     }
@@ -1142,6 +1157,7 @@ impl ClientApp {
             | Hit::TabClose(_)
             | Hit::HelpButton
             | Hit::FloatingButton { .. }
+            | Hit::MinimizedPane(_)
             | Hit::SidebarResize
             | Hit::SidebarToggle
             | Hit::HintBar
@@ -1162,8 +1178,21 @@ impl ClientApp {
                 .iter()
                 .any(|layout| layout.pane == *pane && !layout.floating)
         });
+        let has_startup_command = match kind {
+            MenuKind::PaneBorder { pane } | MenuKind::FloatingPane { pane } => {
+                find_pane(&self.view, pane).is_some_and(|p| p.startup_command.is_some())
+            }
+            MenuKind::Tab { tab } => self
+                .view
+                .state
+                .active_workspace()
+                .and_then(|ws| ws.tabs.iter().find(|t| t.id == tab))
+                .is_some_and(|t| t.panes.values().any(|p| p.startup_command.is_some())),
+            _ => false,
+        };
         let ctx = MenuContext {
             focused_tiled,
+            has_startup_command,
             prefix_display: crate::input::prefix_display(&self.view.config.prefix),
         };
         let (title, entries) = build_menu(&kind, self.lang(), &ctx);
@@ -1180,18 +1209,28 @@ impl ClientApp {
         self.dirty = true;
     }
 
-    fn activate_highlighted_menu_item(&mut self) {
+    fn activate_highlighted_menu_item(&mut self, modifiers: KeyModifiers) {
         let action = self.menu.as_ref().and_then(MenuState::activate_selected);
         if let Some(action) = action {
             self.menu = None;
-            self.perform_menu_action(action);
+            self.perform_menu_action(
+                action,
+                modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            );
         }
     }
 
-    fn perform_menu_action(&mut self, action: MenuAction) {
+    fn perform_menu_action(&mut self, action: MenuAction, modified: bool) {
         self.dirty = true;
         match action {
-            MenuAction::Command(command) => self.send(ClientMsg::Command(command)),
+            MenuAction::Command(mut command) => {
+                if let Command::RestartPane { skip_startup, .. }
+                | Command::RestartTab { skip_startup, .. } = &mut command
+                {
+                    *skip_startup = modified;
+                }
+                self.send(ClientMsg::Command(command));
+            }
             MenuAction::OpenDialog(kind) => self.open_dialog(kind),
             MenuAction::OpenSettings => self.open_settings(),
             MenuAction::Detach => {
@@ -1219,12 +1258,12 @@ impl ClientApp {
                 }
                 self.dirty = true;
             }
-            KeyCode::Enter => self.activate_highlighted_menu_item(),
+            KeyCode::Enter => self.activate_highlighted_menu_item(key.modifiers),
             KeyCode::Char(' ')
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
-                self.activate_highlighted_menu_item();
+                self.activate_highlighted_menu_item(key.modifiers);
             }
             _ => {}
         }
@@ -1255,7 +1294,7 @@ impl ClientApp {
                     let action = menu.entry_action(index);
                     if let Some(action) = action {
                         self.menu = None;
-                        self.perform_menu_action(action);
+                        self.perform_menu_action(action, m.mods.ctrl || m.mods.shift);
                     }
                     // Disabled item rows keep the menu open.
                     return;
@@ -1826,7 +1865,7 @@ impl ClientApp {
     }
 
     fn handle_bottom_hint_mouse(&mut self, m: &MouseInput) -> bool {
-        let bar = self.view.layout.hint_bar;
+        let bar = self.view.layout.hint_area();
         let rect = Rect::new(bar.x, bar.y, bar.w, bar.h);
         let context = self.hint_context();
         self.handle_hint_line_mouse(m, rect, context, false)
@@ -2858,7 +2897,7 @@ mod tests {
     }
 
     #[test]
-    fn view_closes_menu_and_keeps_valid_dialog() {
+    fn title_updates_keep_menu_selection_and_layout_changes_close_menu() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
         let border = app.view.layout.panes[0].outer;
@@ -2871,7 +2910,27 @@ mod tests {
         );
         assert!(app.menu.is_some());
 
-        app.handle_server(ServerMsg::View(Box::new(session_view("C-b", TEST_SIZE))));
+        let row = app.menu.as_ref().unwrap().item_rect(1);
+        send_mouse(&mut app, mouse(MouseKindDto::Move, None, row.x, row.y));
+        let open = app.menu.clone().unwrap();
+        assert_eq!(open.hover, Some(1));
+        let mut view = app.view.clone();
+        view.runtime[0].osc_title = Some("Agent running".into());
+        app.handle_server(ServerMsg::View(Box::new(view.clone())));
+        assert_eq!(app.menu.as_ref(), Some(&open));
+        view.state
+            .active_tab_mut()
+            .unwrap()
+            .panes
+            .get_mut(&3)
+            .unwrap()
+            .title = Some("A much longer title".into());
+        view.layout = compute_layout(&view.state, &view.config, TEST_SIZE.0, TEST_SIZE.1);
+        assert_ne!(app.view.layout.tab_items, view.layout.tab_items);
+        app.handle_server(ServerMsg::View(Box::new(view.clone())));
+        assert_eq!(app.menu.as_ref(), Some(&open));
+        view.layout.panes.clear();
+        app.handle_server(ServerMsg::View(Box::new(view)));
         assert!(app.menu.is_none());
 
         // A rename dialog for an existing pane survives a view update...
@@ -5059,7 +5118,7 @@ mod tests {
                 matches!(
                     entry,
                     MenuEntry::Item(item)
-                        if item.action == MenuAction::Command(Command::RestartPane { pane: 3 })
+                        if item.action == MenuAction::Command(Command::RestartPane { pane: 3, skip_startup: false })
                 )
             })
             .expect("restart shell item");
@@ -5069,7 +5128,10 @@ mod tests {
         assert_eq!(startup_item.hint, None);
         let restart_item = menu.entries[restart_index].as_item().expect("restart item");
         assert_eq!(restart_item.label, "Restart shell");
-        assert_eq!(restart_item.hint, None);
+        assert_eq!(
+            restart_item.hint.as_deref(),
+            Some("Ctrl/Shift — skip command")
+        );
 
         // Clicking "Set startup command…" opens the dialog prefilled from the pane metadata.
         let row = menu.item_rect(startup_index);
@@ -5120,7 +5182,7 @@ mod tests {
                 matches!(
                     entry,
                     MenuEntry::Item(item)
-                        if item.action == MenuAction::Command(Command::RestartPane { pane: 3 })
+                        if item.action == MenuAction::Command(Command::RestartPane { pane: 3, skip_startup: false })
                 )
             })
             .expect("restart shell item");
@@ -5138,9 +5200,68 @@ mod tests {
         assert!(app.dialog.is_none());
         assert_eq!(
             transport.sent.borrow().last(),
-            Some(&ClientMsg::Command(Command::RestartPane { pane: 3 }))
+            Some(&ClientMsg::Command(Command::RestartPane {
+                pane: 3,
+                skip_startup: false
+            }))
         );
         assert_eq!(transport.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn modified_restart_click_and_enter_skip_commands_once() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        set_startup_command(&mut app, 3, Some("echo hello"));
+        app.open_menu(MenuKind::PaneBorder { pane: 3 }, Pos { x: 0, y: 0 });
+        let menu = app.menu.as_ref().unwrap();
+        let index = menu
+            .entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry.as_item().map(|i| &i.action),
+                    Some(MenuAction::Command(Command::RestartPane { .. }))
+                )
+            })
+            .unwrap();
+        let row = menu.item_rect(index);
+        let mut click = mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), row.x, row.y);
+        click.mods.ctrl = true;
+        send_mouse(&mut app, click);
+        assert!(app.menu.is_none());
+        let tab = app.view.layout.tab_items[0].clone();
+        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::NONE] {
+            send_mouse(
+                &mut app,
+                mouse(
+                    MouseKindDto::Down,
+                    Some(MouseButtonDto::Right),
+                    tab.rect.x + 3,
+                    tab.rect.y,
+                ),
+            );
+            press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            press_key(&mut app, KeyCode::Enter, modifiers);
+            assert!(app.menu.is_none());
+        }
+        assert_eq!(
+            *transport.sent.borrow(),
+            vec![
+                ClientMsg::Command(Command::RestartPane {
+                    pane: 3,
+                    skip_startup: true
+                }),
+                ClientMsg::Command(Command::RestartTab {
+                    tab: tab.tab,
+                    skip_startup: true
+                }),
+                ClientMsg::Command(Command::RestartTab {
+                    tab: tab.tab,
+                    skip_startup: false
+                }),
+            ]
+        );
     }
 
     #[test]
@@ -5643,6 +5764,7 @@ mod tests {
             w: 30,
             h: 10,
             z: 1,
+            minimized: false,
         });
         view.state = state;
         view.layout = compute_layout(&view.state, &view.config, TEST_SIZE.0, TEST_SIZE.1);
@@ -5823,7 +5945,10 @@ mod tests {
         );
         assert_eq!(
             actions[3],
-            &MenuAction::Command(Command::RestartPane { pane: floating })
+            &MenuAction::Command(Command::RestartPane {
+                pane: floating,
+                skip_startup: false
+            })
         );
         assert_eq!(
             actions[4],
