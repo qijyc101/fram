@@ -3425,6 +3425,7 @@ fn m3_floating_geometry_and_z_order_persist_across_crash_restart() {
             w: 61,
             h: 18,
             z: 1,
+            minimized: false,
         },
         FloatingPane {
             pane: pane0,
@@ -3433,6 +3434,7 @@ fn m3_floating_geometry_and_z_order_persist_across_crash_restart() {
             w: 56,
             h: 18,
             z: 2,
+            minimized: false,
         },
     ];
     client.wait_view(FRAME_TIMEOUT, "raise pane0 above pane1", |view| {
