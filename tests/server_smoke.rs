@@ -3884,6 +3884,7 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         floating_height: Some(16),
         show_paths: false,
         auto_focus: true,
+        translate_hotkeys: true,
         text_color: "#ff8800".to_string(),
         border_color: "blue".to_string(),
         accent_color: "magenta".to_string(),
@@ -3927,6 +3928,7 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         "floating_height = 16",
         "show_paths = false",
         "auto_focus = true",
+        "translate_hotkeys = true",
         "text_color = \"#ff8800\"",
         "border_color = \"blue\"",
         "accent_color = \"magenta\"",
@@ -3960,6 +3962,7 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         floating_height: Some(0),
         show_paths: true,
         auto_focus: false,
+        translate_hotkeys: false,
         text_color: "neon".to_string(),
         border_color: String::new(),
         accent_color: "bogus".to_string(),
@@ -4019,6 +4022,7 @@ fn m2_set_config_preserves_comments_and_applies_immediately() {
         "accent_color = \"cyan\"",
         "on_close = \"detach\"",
         "cursor_style = \"block\"",
+        "translate_hotkeys = false",
     ] {
         assert!(
             saved.contains(needle),
