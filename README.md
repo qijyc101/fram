@@ -13,6 +13,7 @@ on every OS.
 - [Requirements](#requirements)
 - [Installation](#installation)
   - [Scoop (Windows)](#scoop-windows)
+  - [Homebrew (macOS)](#homebrew-macos)
   - [Build from source](#build-from-source)
 - [CLI](#cli)
 - [Using fram](#using-fram)
@@ -214,8 +215,8 @@ on every OS.
 
 ## Requirements
 
-* **Rust 1.88+** (edition 2024), only needed when building from source; the prebuilt Windows
-  release installed through Scoop does not require Rust.
+* **Rust 1.88+** (edition 2024), only needed when building from source; the prebuilt Windows and
+  macOS releases installed through Scoop or Homebrew do not require Rust.
 * **macOS** (primary development platform) — uses Unix domain sockets, `setsid`, `/bin/zsh` or
   `$SHELL`.
 * **Windows 10 1809+** with ConPTY — Windows Terminal is strongly recommended. Legacy `conhost`
@@ -252,6 +253,33 @@ Scoop adds `fram.exe` to your `PATH`. Every release publishes
 `fram-v<version>-windows-amd64.zip` together with a matching `.sha256` checksum on the
 [Releases](https://github.com/qijyc101/fram/releases) page; the manifest in
 [`bucket/fram.json`](bucket/fram.json) is updated automatically by the release workflow.
+
+### Homebrew (macOS)
+
+Install the latest macOS release (Apple Silicon or Intel) from this repository's Homebrew tap:
+
+```sh
+brew tap qijyc101/fram https://github.com/qijyc101/fram
+brew install qijyc101/fram/fram
+```
+
+If Homebrew asks for explicit formula trust, approve it with:
+
+```sh
+brew trust --formula qijyc101/fram/fram
+```
+
+Update and uninstall:
+
+```sh
+brew upgrade qijyc101/fram/fram
+brew uninstall qijyc101/fram/fram
+```
+
+Every release publishes `fram-v<version>-macos-arm64.tar.gz` and
+`fram-v<version>-macos-x86_64.tar.gz` with matching `.sha256` checksums on the
+[Releases](https://github.com/qijyc101/fram/releases) page; the formula in
+[`Formula/fram.rb`](Formula/fram.rb) is updated automatically by the release workflow.
 
 ### Build from source
 
@@ -1046,10 +1074,12 @@ Two GitHub Actions workflows keep the project tested and shipped automatically:
   `cargo clippy --all-targets --locked -- -D warnings`, runs `cargo test --all-targets --locked`
   and builds the release binary.
 * [`.github/workflows/release.yml`](.github/workflows/release.yml) runs when a `v*` tag is
-  pushed. It repeats the checks on Windows, builds `fram.exe`, packages
-  `fram-v<version>-windows-amd64.zip` with a `.sha256` sidecar, updates `bucket/fram.json` with
-  the new version and checksum and commits it to `main`, then publishes the GitHub release with
-  generated release notes.
+  pushed. It builds Windows x86_64 (`windows-latest`), macOS arm64 (`macos-15`) and macOS x86_64
+  (`macos-15-intel`) in parallel, repeats the checks on each platform, and packages
+  `fram-v<version>-windows-amd64.zip`, `fram-v<version>-macos-arm64.tar.gz` and
+  `fram-v<version>-macos-x86_64.tar.gz` with matching `.sha256` sidecars. It then updates both
+  `bucket/fram.json` and `Formula/fram.rb` with the new version and checksums, commits both to
+  `main`, and publishes the GitHub release with all archives and generated release notes.
 
 To prepare a release, bump `version` in `Cargo.toml`, commit the change and push a matching tag:
 
@@ -1058,12 +1088,16 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The same archive and Scoop manifest can be produced locally from an already built
+The same Windows archive and Scoop manifest can be produced locally from an already built
 `target/release/fram.exe`:
 
 ```powershell
 powershell -File tools/package.ps1 -Version 0.1.0 -UpdateManifest
 ```
+
+On macOS, `bash tools/package-macos.sh 0.1.0` produces the matching architecture's `.tar.gz` and
+checksum. `pwsh -File tools/update-packages.ps1` regenerates the Scoop manifest and Homebrew
+formula from the three release archives.
 
 ## Contributing
 

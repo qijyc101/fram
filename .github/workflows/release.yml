@@ -13,13 +13,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Windows release and Scoop manifest
+  build-windows:
+    name: Windows x86_64
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -39,35 +37,164 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Package release and update Scoop manifest
+      - name: Package Windows archive
         shell: pwsh
         run: |
           $version = "${{ github.ref_name }}" -replace '^v', ''
-          ./tools/package.ps1 -Version $version -UpdateManifest
+          ./tools/package.ps1 -Version $version
 
-      - name: Commit Scoop manifest to main
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/fram-v*-windows-amd64.zip
+            dist/fram-v*-windows-amd64.zip.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  build-macos-arm64:
+    name: macOS arm64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --all-targets --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package macOS archive
+        run: bash tools/package-macos.sh "${{ github.ref_name }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: |
+            dist/fram-v*-macos-arm64.tar.gz
+            dist/fram-v*-macos-arm64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  build-macos-x86_64:
+    name: macOS x86_64
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --all-targets --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package macOS archive
+        run: bash tools/package-macos.sh "${{ github.ref_name }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-x86_64
+          path: |
+            dist/fram-v*-macos-x86_64.tar.gz
+            dist/fram-v*-macos-x86_64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    name: Publish release and package manifests
+    needs: [build-windows, build-macos-arm64, build-macos-x86_64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify release archives
         shell: pwsh
         run: |
-          $manifestFile = Join-Path (Get-Location) "bucket/fram.json"
-          $manifest = [System.IO.File]::ReadAllText($manifestFile)
-          git checkout -- bucket/fram.json
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          $expected = @(
+            "dist/fram-v$version-windows-amd64.zip",
+            "dist/fram-v$version-windows-amd64.zip.sha256",
+            "dist/fram-v$version-macos-arm64.tar.gz",
+            "dist/fram-v$version-macos-arm64.tar.gz.sha256",
+            "dist/fram-v$version-macos-x86_64.tar.gz",
+            "dist/fram-v$version-macos-x86_64.tar.gz.sha256"
+          )
+          foreach ($file in $expected) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+              throw "Missing release asset: $file"
+            }
+          }
+          Get-ChildItem dist | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Update Scoop and Homebrew manifests
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          & ./tools/update-packages.ps1 -Version $version `
+            -WindowsZip "dist/fram-v$version-windows-amd64.zip" `
+            -MacosArm64TarGz "dist/fram-v$version-macos-arm64.tar.gz" `
+            -MacosX86_64TarGz "dist/fram-v$version-macos-x86_64.tar.gz"
+
+      - name: Commit package manifests to main
+        shell: pwsh
+        run: |
+          $files = @("bucket/fram.json", "Formula/fram.rb")
+          $contents = @{}
+          foreach ($file in $files) {
+            $contents[$file] = [System.IO.File]::ReadAllText((Join-Path (Get-Location) $file))
+          }
+          git checkout -- bucket/fram.json Formula/fram.rb
           if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
           git fetch origin main
           if ($LASTEXITCODE -ne 0) { throw "git fetch failed" }
-          git checkout -B release-manifest origin/main
+          git checkout -B release-manifests origin/main
           if ($LASTEXITCODE -ne 0) { throw "git checkout main failed" }
-          [System.IO.File]::WriteAllText($manifestFile, $manifest, (New-Object System.Text.UTF8Encoding($false)))
+          foreach ($file in $files) {
+            [System.IO.File]::WriteAllText((Join-Path (Get-Location) $file), $contents[$file], (New-Object System.Text.UTF8Encoding($false)))
+          }
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add bucket/fram.json
+          git add bucket/fram.json Formula/fram.rb
           if ($LASTEXITCODE -ne 0) { throw "git add failed" }
-          $changes = git status --porcelain -- bucket/fram.json
+          $changes = git status --porcelain -- bucket/fram.json Formula/fram.rb
           if (-not $changes) {
-            Write-Host "Scoop manifest is already up to date."
+            Write-Host "Package manifests are already up to date."
           } else {
-            git commit -m "chore(release): update Scoop manifest for ${{ github.ref_name }}"
+            git commit -m "chore(release): update Scoop and Homebrew manifests for ${{ github.ref_name }}"
             if ($LASTEXITCODE -ne 0) { throw "git commit failed" }
-            git push origin release-manifest:main
+            git push origin release-manifests:main
             if ($LASTEXITCODE -ne 0) { throw "git push failed" }
           }
 
@@ -79,12 +206,16 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $tag = "${{ github.ref_name }}"
           $version = $tag -replace '^v', ''
-          $zip = "dist/fram-v$version-windows-amd64.zip"
-          $sha = "$zip.sha256"
+          $zipWin = "dist/fram-v$version-windows-amd64.zip"
+          $shaWin = "$zipWin.sha256"
+          $tarArm = "dist/fram-v$version-macos-arm64.tar.gz"
+          $shaArm = "$tarArm.sha256"
+          $tarX64 = "dist/fram-v$version-macos-x86_64.tar.gz"
+          $shaX64 = "$tarX64.sha256"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $zip $sha --clobber
+            gh release upload $tag $zipWin $shaWin $tarArm $shaArm $tarX64 $shaX64 --clobber
           } else {
-            gh release create $tag $zip $sha --title "fram $tag" --generate-notes --verify-tag
+            gh release create $tag $zipWin $shaWin $tarArm $shaArm $tarX64 $shaX64 --title "fram $tag" --generate-notes --verify-tag
           }
           if ($LASTEXITCODE -ne 0) { throw "gh release failed with exit code $LASTEXITCODE" }
