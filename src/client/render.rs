@@ -18,11 +18,12 @@ use crate::theme::dim_color;
 use super::app::ClientApp;
 use super::borders::{DASHED_HORIZONTAL, DASHED_VERTICAL, glyphs as border_glyphs};
 use super::cursor::CursorRender;
-use super::hints::hints_for;
+use super::dialogs::DialogState;
+use super::hints::{HintContext, hints_for};
 use super::menu::MenuKind;
 use super::overlays::{
-    clamp_rect_to, draw_box, draw_dialog, draw_hint_line, draw_menu, draw_text, draw_toasts,
-    fill_rect, put_cell,
+    clamp_rect_to, draw_box, draw_dialog_with_hint_page, draw_hint_line_page, draw_menu, draw_text,
+    draw_toasts, fill_rect, put_cell,
 };
 use super::terminal_view::render_viewport;
 
@@ -65,7 +66,20 @@ pub fn draw(frame: &mut Frame, app: &ClientApp) {
             color: app.theme.cursor,
             blink_on: app.blink_visible,
         };
-        draw_dialog(
+        let hint_context = match dialog {
+            DialogState::Settings(form) if form.open_select.is_some() => {
+                HintContext::SettingsDropdown
+            }
+            DialogState::Settings(_) => HintContext::Settings,
+            DialogState::Help(_) => HintContext::Help,
+            _ => HintContext::Dialog,
+        };
+        let hint_width =
+            super::dialogs::dialog_layout(dialog, app.lang(), (area.width, area.height))
+                .hint
+                .width;
+        let hint_page = app.hint_page_for(hint_context, hint_width);
+        draw_dialog_with_hint_page(
             buf,
             dialog,
             app.lang(),
@@ -73,9 +87,19 @@ pub fn draw(frame: &mut Frame, app: &ClientApp) {
             &app.theme,
             app.pointer,
             cursor,
+            hint_page,
         );
     }
     draw_toasts(buf, area, &app.toasts, &app.theme);
+    if let Some(dialog) = &app.dialog {
+        super::overlays::draw_dialog_tooltip(
+            buf,
+            dialog,
+            app.lang(),
+            (area.width, area.height),
+            &app.theme,
+        );
+    }
 }
 
 /// Uniformly dims every cell in `area` behind a modal dialog.
@@ -267,6 +291,19 @@ fn draw_tab_bar(buf: &mut Buffer, area: Rect, app: &ClientApp, pointer: Option<(
             let style = base_style().fg(fg).add_modifier(Modifier::BOLD);
             fill_rect(buf, add, base_style());
             draw_text(buf, add.x, add.y, " + ", usize::from(add.width), style);
+        }
+    }
+    if let Some(help) = app.view.layout.help_button {
+        let raw = to_ui(help);
+        if let Some(help) = clamp_rect_to(raw, tab_bar) {
+            let fg = if pointer_in(pointer, app.view.layout.help_button.unwrap_or_default()) {
+                app.theme.tab_add_hover_fg
+            } else {
+                app.theme.tab_add_fg
+            };
+            let style = base_style().fg(fg).add_modifier(Modifier::BOLD);
+            fill_rect(buf, help, base_style());
+            draw_text(buf, help.x, help.y, " ? ", usize::from(help.width), style);
         }
     }
 }
@@ -590,8 +627,10 @@ fn draw_hint_bar(buf: &mut Buffer, area: Rect, app: &ClientApp) {
         return;
     }
     let prefix = crate::input::prefix_display(&app.view.config.prefix);
-    let hints = hints_for(app.hint_context(), app.lang(), &prefix);
-    draw_hint_line(buf, row, &hints, &app.theme);
+    let context = app.hint_context();
+    let hints = hints_for(context, app.lang(), &prefix);
+    let page = app.hint_page_for(context, row.width);
+    draw_hint_line_page(buf, row, &hints, page, &app.theme, false);
 }
 
 fn recolor_cells(
@@ -1423,7 +1462,7 @@ mod tests {
             first_item_row.contains("Ctrl+b %"),
             "menu hint missing: {first_item_row:?}"
         );
-        // The last row is the Settings item with its F2 hint.
+        // The last row is the Settings item with its prefix shortcut hint.
         let settings_row: String = (0..rect.width)
             .map(|x| {
                 buf[(rect.x + x, rect.y + rect.height - 2)]
@@ -1432,7 +1471,7 @@ mod tests {
             })
             .collect();
         assert!(
-            settings_row.contains("Settings") && settings_row.contains("F2"),
+            settings_row.contains("Settings") && settings_row.contains("Ctrl+b s"),
             "settings row: {settings_row:?}"
         );
         // Content is still rendered outside the menu (the right pane is past its right edge).
@@ -1607,6 +1646,35 @@ mod tests {
     }
 
     #[test]
+    fn terminal_pane_border_never_draws_a_scrollbar() {
+        let size = (90, 24);
+        let (view, panes) = sample_view(size);
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let focused = app.view.focused.expect("focused pane");
+        app.viewports
+            .get_mut(&focused)
+            .expect("viewport")
+            .display_offset = 5;
+        let pane = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == focused)
+            .cloned()
+            .expect("focused layout pane");
+        let border_x = pane.outer.x + pane.outer.w - 1;
+        let buf = render(&app, size);
+        for y in pane.content.y..pane.content.bottom() {
+            assert_ne!(
+                buf[(border_x, y)].symbol(),
+                "▐",
+                "pane borders are terminal chrome and must not show the interface scrollbar"
+            );
+        }
+    }
+
+    #[test]
     fn tab_display_title_falls_back_to_pane_title_and_default() {
         let size = (90, 24);
         let (view, _) = sample_view(size);
@@ -1638,7 +1706,7 @@ mod tests {
         let title_row = row_string(&buf, layout.rect.y, size.0);
         assert!(title_row.contains("Settings"), "title: {title_row:?}");
         let settings = layout.settings.as_ref().expect("settings layout");
-        assert_eq!(settings.rows.len(), 16);
+        assert_eq!(settings.rows.len(), 17);
         let en_values = [
             Some("English"),
             None,
@@ -1650,6 +1718,7 @@ mod tests {
             Some("off"),
             Some("off"),
             Some("Yes"),
+            Some("No"),
             Some("No"),
             Some("White"),
             Some("Gray"),
@@ -1677,13 +1746,15 @@ mod tests {
         // Active field label/value uses accent bold.
         let active_title = &buf[(settings.rows[0].x, settings.rows[0].y)];
         assert!(active_title.modifier.contains(Modifier::BOLD));
-        // Hints are drawn below the dialog border, outside the box.
+        // Hints are drawn below the dialog border, outside the box, constrained to its width.
         assert_eq!(layout.hint.y, layout.rect.bottom());
+        assert_eq!(layout.hint.x, layout.rect.x + 1);
+        assert_eq!(layout.hint.width, layout.rect.width - 2);
         let hint_row = row_string(&buf, layout.hint.y, size.0);
         for key in [
             "hint.dialog.field",
-            "hint.dialog.open_list",
-            "hint.dialog.save",
+            "hint.settings.list",
+            "hint.settings.save",
             "hint.dialog.cancel",
         ] {
             assert!(
@@ -1691,9 +1762,40 @@ mod tests {
                 "hint row missing {key}: {hint_row:?}"
             );
         }
-        assert_eq!(
-            buf[(layout.hint.x, layout.hint.y)].fg,
-            app.theme.hint_bar_key_fg
+        assert!(hint_row.contains("…"), "overflow ellipsis: {hint_row:?}");
+        assert!(
+            !hint_row.contains(i18n::t(Lang::En, "hint.settings.description")),
+            "fifth hint belongs to the next page: {hint_row:?}"
+        );
+        assert!(
+            buf[(layout.hint.x, layout.hint.y)].fg != app.theme.hint_bar_key_fg,
+            "settings hints must not start at the left edge"
+        );
+        let key_x = (0..size.0)
+            .find(|&x| buf[(x, layout.hint.y)].fg == app.theme.hint_bar_key_fg)
+            .expect("hint key cell");
+        assert_eq!(buf[(key_x, layout.hint.y)].fg, app.theme.hint_bar_key_fg);
+        // Clicking the trailing ellipsis switches to the hidden description hint.
+        let ellipsis_x = (layout.hint.x..layout.hint.x + layout.hint.width)
+            .find(|&x| buf[(x, layout.hint.y)].symbol() == "…")
+            .expect("ellipsis cell");
+        app.handle_term(crossterm::event::Event::Mouse(
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: ellipsis_x,
+                row: layout.hint.y,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        ));
+        let buf = render(&app, size);
+        let hint_row = row_string(&buf, layout.hint.y, size.0);
+        assert!(hint_row.contains("…"), "back ellipsis: {hint_row:?}");
+        assert!(
+            hint_row.contains(&format!(
+                "Shift+? {}",
+                i18n::t(Lang::En, "hint.settings.description")
+            )),
+            "second hint page: {hint_row:?}"
         );
         let buttons = row_string(&buf, layout.save.y, size.0);
         assert!(buttons.contains("Save"), "buttons: {buttons:?}");
@@ -1720,6 +1822,7 @@ mod tests {
             Some("выкл"),
             Some("Да"),
             Some("Нет"),
+            Some("Нет"),
             Some("Белый"),
             Some("Серый"),
             Some("Голубой"),
@@ -1741,7 +1844,30 @@ mod tests {
             }
         }
         let hint_row = row_string(&buf, layout.hint.y, size.0);
-        assert!(hint_row.contains(i18n::t(Lang::Ru, "hint.dialog.save")));
+        assert!(hint_row.contains(i18n::t(Lang::Ru, "hint.settings.save")));
+        assert!(hint_row.contains("…"), "RU overflow ellipsis: {hint_row:?}");
+        assert!(
+            !hint_row.contains(i18n::t(Lang::Ru, "hint.settings.description")),
+            "RU description hint is on the next page: {hint_row:?}"
+        );
+        let ellipsis_x = (layout.hint.x..layout.hint.x + layout.hint.width)
+            .find(|&x| buf[(x, layout.hint.y)].symbol() == "…")
+            .expect("RU ellipsis cell");
+        app.handle_term(crossterm::event::Event::Mouse(
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: ellipsis_x,
+                row: layout.hint.y,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        ));
+        let buf = render(&app, size);
+        let hint_row = row_string(&buf, layout.hint.y, size.0);
+        assert!(hint_row.contains("…"), "RU back ellipsis: {hint_row:?}");
+        assert!(
+            hint_row.contains(i18n::t(Lang::Ru, "hint.settings.description")),
+            "RU second hint page: {hint_row:?}"
+        );
         let buttons = row_string(&buf, layout.save.y, size.0);
         assert!(buttons.contains("Сохранить"), "buttons: {buttons:?}");
         assert!(buttons.contains("Отмена"), "buttons: {buttons:?}");
@@ -2075,8 +2201,9 @@ mod tests {
         let buf = render(&app, size);
         let row = row_string(&buf, hint_y, size.0);
         assert!(row.contains("New workspace"), "sidebar hints: {row:?}");
-        assert!(row.contains("Right-click"), "sidebar hints: {row:?}");
-        assert!(row.contains("Drag"), "sidebar hints: {row:?}");
+        assert!(row.contains("New tab"), "sidebar hints: {row:?}");
+        assert!(!row.contains("Right-click"), "mouse hints removed: {row:?}");
+        assert!(!row.contains("Drag"), "mouse hints removed: {row:?}");
 
         // Menu and dialog overlays override the area hints.
         app.open_menu(
@@ -2106,30 +2233,88 @@ mod tests {
         let dialog = app.dialog.as_ref().expect("dialog").clone();
         let dialog_layout = crate::client::dialogs::dialog_layout(&dialog, Lang::En, size);
         assert_eq!(dialog_layout.hint.y, dialog_layout.rect.bottom());
+        assert_eq!(dialog_layout.hint.x, dialog_layout.rect.x + 1);
+        assert_eq!(dialog_layout.hint.width, dialog_layout.rect.width - 2);
         let row = row_string(&buf, dialog_layout.hint.y, size.0);
         assert!(row.contains("Field"), "dialog hints: {row:?}");
-        assert!(row.contains("Open list"), "dialog hints: {row:?}");
-        assert!(row.contains("Save / OK"), "dialog hints: {row:?}");
+        assert!(row.contains("List"), "dialog hints: {row:?}");
+        assert!(row.contains("Save"), "dialog hints: {row:?}");
         assert!(row.contains("Cancel"), "dialog hints: {row:?}");
+        assert!(row.contains("…"), "overflow ellipsis: {row:?}");
+        assert!(
+            !row.contains("Shift+? Hint"),
+            "hidden fifth hint is on the next page: {row:?}"
+        );
+        let leading = row.chars().take_while(|c| *c == ' ').count();
+        let trailing = row.chars().rev().take_while(|c| *c == ' ').count();
+        assert!(leading > 0, "dialog hints are left-aligned: {row:?}");
+        assert!(
+            leading.abs_diff(trailing) <= 1,
+            "dialog hints not centered: leading {leading}, trailing {trailing}: {row:?}"
+        );
+        let key_x = (0..size.0)
+            .find(|&x| buf[(x, dialog_layout.hint.y)].fg == app.theme.hint_bar_key_fg)
+            .expect("dialog hint key cell");
         assert_eq!(
-            buf[(dialog_layout.hint.x, dialog_layout.hint.y)].fg,
+            buf[(key_x, dialog_layout.hint.y)].fg,
             app.theme.hint_bar_key_fg
         );
 
-        // Russian hints are localized too (under the dialog).
+        // Clicking the ellipsis navigates to the hint that did not fit.
+        let ellipsis_x = (dialog_layout.hint.x..dialog_layout.hint.x + dialog_layout.hint.width)
+            .find(|&x| buf[(x, dialog_layout.hint.y)].symbol() == "…")
+            .expect("dialog ellipsis cell");
+        app.handle_term(crossterm::event::Event::Mouse(
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: ellipsis_x,
+                row: dialog_layout.hint.y,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        ));
+        let buf = render(&app, size);
+        let row = row_string(&buf, dialog_layout.hint.y, size.0);
+        assert!(row.contains("…"), "back ellipsis: {row:?}");
+        assert!(row.contains("Shift+? Hint"), "dialog hints: {row:?}");
+
+        // Russian hints are localized too (under the dialog) and paginate the same way.
         app.view.config.language = Lang::Ru;
         let buf = render(&app, size);
         let dialog = app.dialog.as_ref().expect("dialog").clone();
         let dialog_layout = crate::client::dialogs::dialog_layout(&dialog, Lang::Ru, size);
         let row = row_string(&buf, dialog_layout.hint.y, size.0);
-        assert!(row.contains("Сохранить / ОК"), "RU dialog hints: {row:?}");
+        assert!(row.contains("Сохранить"), "RU dialog hints: {row:?}");
         assert!(row.contains("Отмена"), "RU dialog hints: {row:?}");
+        assert!(row.contains("…"), "RU overflow ellipsis: {row:?}");
+        assert!(
+            !row.contains("Подсказка"),
+            "RU description hint is on the next page: {row:?}"
+        );
+        let ellipsis_x = (dialog_layout.hint.x..dialog_layout.hint.x + dialog_layout.hint.width)
+            .find(|&x| buf[(x, dialog_layout.hint.y)].symbol() == "…")
+            .expect("RU dialog ellipsis cell");
+        app.handle_term(crossterm::event::Event::Mouse(
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: ellipsis_x,
+                row: dialog_layout.hint.y,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        ));
+        let buf = render(&app, size);
+        let row = row_string(&buf, dialog_layout.hint.y, size.0);
+        assert!(row.contains("…"), "RU back ellipsis: {row:?}");
+        assert!(row.contains("Подсказка"), "RU dialog hints: {row:?}");
+        assert!(row.contains("Shift+?"), "RU dialog hints: {row:?}");
         app.dialog = None;
         app.focus_area = FocusArea::Sidebar;
         let buf = render(&app, size);
         let row = row_string(&buf, hint_y, size.0);
-        assert!(row.contains("Правый клик"), "RU sidebar hints: {row:?}");
-        assert!(row.contains("Тянуть"), "RU sidebar hints: {row:?}");
+        assert!(
+            !row.contains("Правый клик"),
+            "RU mouse hints removed: {row:?}"
+        );
+        assert!(!row.contains("Тянуть"), "RU mouse hints removed: {row:?}");
         assert!(row.contains("Новый воркспейс"), "RU sidebar hints: {row:?}");
 
         // Narrow screens truncate the line instead of overflowing.
@@ -2187,6 +2372,23 @@ mod tests {
         app.pointer = Some((add.x + 1, add.y));
         let buf = render(&app, size);
         assert_eq!(buf[(add.x + 1, add.y)].fg, app.theme.tab_add_hover_fg);
+
+        // The help button sits at the right end of the tab bar and highlights on hover.
+        let help = layout.help_button.expect("help button");
+        assert_eq!(
+            help.x + help.w,
+            layout.tab_bar.x + layout.tab_bar.w,
+            "help button is anchored to the right edge of the tab bar"
+        );
+        let help_text: String = (0..help.w)
+            .map(|dx| buf[(help.x + dx, help.y)].symbol().to_string())
+            .collect();
+        assert_eq!(help_text, " ? ");
+        assert_eq!(buf[(help.x + 1, help.y)].fg, app.theme.tab_add_fg);
+        app.pointer = Some((help.x + 1, help.y));
+        let buf = render(&app, size);
+        assert_eq!(buf[(help.x + 1, help.y)].fg, app.theme.tab_add_hover_fg);
+        assert_eq!(buf[(help.x + 1, help.y)].bg, Color::Reset);
 
         // Hover an inactive pane border cell (not the draggable title row).
         let inactive_pane = layout
@@ -2858,7 +3060,10 @@ mod tests {
         assert_eq!(save.symbol(), "S");
         assert_eq!(save.fg, app.theme.dialog_button_primary_fg);
         assert!(!save.modifier.contains(Modifier::DIM));
-        let hint_cell = &buf[(dialog_layout.hint.x, dialog_layout.hint.y)];
+        let hint_x = (0..size.0)
+            .find(|&x| buf[(x, dialog_layout.hint.y)].fg == app.theme.hint_bar_key_fg)
+            .expect("settings hint key cell");
+        let hint_cell = &buf[(hint_x, dialog_layout.hint.y)];
         assert_eq!(hint_cell.fg, app.theme.hint_bar_key_fg);
         assert_eq!(hint_cell.fg, app.theme.text);
         assert!(!hint_cell.modifier.contains(Modifier::DIM));

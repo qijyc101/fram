@@ -8,8 +8,6 @@ use crate::layout::display_width;
 use crate::model::{Axis, PaneId, Pos, TabId, WorkspaceId};
 use crate::protocol::Command;
 
-/// Hint shown on the settings item of every context menu.
-pub const SETTINGS_HINT: &str = "F2";
 /// Minimum horizontal gap between a label and its right-aligned shortcut hint.
 pub const LABEL_HINT_GAP: usize = 2;
 
@@ -111,7 +109,7 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
     let settings = || {
         MenuEntry::Item(MenuItem {
             label: i18n::t(lang, "menu.settings").to_string(),
-            hint: Some(SETTINGS_HINT.to_string()),
+            hint: binding("s"),
             action: MenuAction::OpenSettings,
             enabled: true,
         })
@@ -494,7 +492,7 @@ mod tests {
                 entry,
                 MenuEntry::Item(item) if item.action == MenuAction::OpenSettings
                     && item.label == i18n::t(Lang::En, "menu.settings")
-                    && item.hint.as_deref() == Some("F2")
+                    && item.hint.as_deref() == Some("Ctrl+b s")
                     && item.enabled
             )
         })
@@ -533,7 +531,7 @@ mod tests {
                 None,
                 Some("Ctrl+b x"),
                 None,
-                Some("F2"),
+                Some("Ctrl+b s"),
             ]
         );
         assert!(has_leading_settings(&entries));
@@ -626,7 +624,7 @@ mod tests {
                 None,
                 Some("Ctrl+b x"),
                 None,
-                Some("F2"),
+                Some("Ctrl+b s"),
             ]
         );
         assert!(has_leading_settings(&entries));
@@ -671,7 +669,7 @@ mod tests {
                 Some("Settings")
             ]
         );
-        assert_eq!(hints(&entries), vec![None, None, None, Some("F2")]);
+        assert_eq!(hints(&entries), vec![None, None, None, Some("Ctrl+b s")]);
         assert!(has_leading_settings(&entries));
         let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(
@@ -697,7 +695,7 @@ mod tests {
             );
             assert_eq!(
                 hints(&entries),
-                vec![Some("Ctrl+b c"), Some("Ctrl+b f"), None, Some("F2")]
+                vec![Some("Ctrl+b c"), Some("Ctrl+b f"), None, Some("Ctrl+b s")]
             );
             assert!(has_leading_settings(&entries));
         }
@@ -733,7 +731,7 @@ mod tests {
                 None,
                 Some("Ctrl+b f"),
                 None,
-                Some("F2"),
+                Some("Ctrl+b s"),
             ]
         );
         assert!(has_leading_settings(&entries));
@@ -790,7 +788,10 @@ mod tests {
             item_keys(&entries),
             vec![Some("Add workspace…"), None, Some("Settings")]
         );
-        assert_eq!(hints(&entries), vec![Some("Ctrl+b w"), None, Some("F2")]);
+        assert_eq!(
+            hints(&entries),
+            vec![Some("Ctrl+b w"), None, Some("Ctrl+b s")]
+        );
         assert!(has_leading_settings(&entries));
         let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(
@@ -813,7 +814,7 @@ mod tests {
                 Some("Settings"),
             ]
         );
-        assert_eq!(hints(&entries), vec![None, None, None, Some("F2")]);
+        assert_eq!(hints(&entries), vec![None, None, None, Some("Ctrl+b s")]);
         assert!(has_leading_settings(&entries));
         let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(

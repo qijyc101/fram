@@ -69,6 +69,12 @@ const SHUTDOWN_PANE_WAIT: Duration = Duration::from_millis(1500);
 const WHEEL_SCROLL_LINES: i32 = 3;
 /// Arrow key presses sent per wheel notch for alternate-screen scrolling.
 const ALT_SCROLL_ARROWS: u16 = 3;
+/// Bracketed paste marker emitted before pasted text when the inner app enabled the mode.
+const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
+/// Bracketed paste marker emitted after pasted text.
+const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+/// Total byte length of the start and end bracketed paste markers.
+const BRACKETED_PASTE_OVERHEAD: usize = BRACKETED_PASTE_START.len() + BRACKETED_PASTE_END.len();
 /// Minimum pointer travel (cells) before dragging a tiled pane's title text detaches it.
 const DETACH_DRAG_THRESHOLD: u16 = 2;
 
@@ -1613,6 +1619,37 @@ fn handle_input(state: &mut ServerState, event: InputEvent) {
             }
         }
         InputEvent::Mouse(mouse) => handle_mouse(state, mouse),
+        InputEvent::Paste { text } => {
+            let Some(pane) = active_pane(state) else {
+                return;
+            };
+            let Some(rt) = state.runtime.get_mut(&pane) else {
+                return;
+            };
+            if rt.clear_selection() {
+                state.dirty_panes.insert(pane);
+                state.force_full.insert(pane);
+            }
+            let bytes = encode_paste(&text, rt.bracketed_paste());
+            if !bytes.is_empty() {
+                rt.write_input(&bytes);
+            }
+        }
+    }
+}
+
+/// Encodes pasted text for a pane: wrapped in bracketed-paste markers when the inner application
+/// enabled that mode (an empty paste becomes an empty bracketed-paste packet), otherwise raw
+/// UTF-8 bytes.
+fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        let mut bytes = Vec::with_capacity(text.len() + BRACKETED_PASTE_OVERHEAD);
+        bytes.extend_from_slice(BRACKETED_PASTE_START);
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(BRACKETED_PASTE_END);
+        bytes
+    } else {
+        text.as_bytes().to_vec()
     }
 }
 
@@ -2160,6 +2197,9 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
         }
         Hit::TabAdd => {
             // The client opens the "+" menu locally.
+        }
+        Hit::HelpButton => {
+            // The client opens the keyboard shortcuts help dialog locally.
         }
         Hit::SidebarItem(workspace) => {
             if left_down {
@@ -3475,6 +3515,16 @@ mod tests {
             core_tx,
             pane_tx,
         )
+    }
+
+    #[test]
+    fn encode_paste_wraps_bracketed_paste_and_keeps_empty_packets() {
+        assert_eq!(encode_paste("hi", false), b"hi".to_vec());
+        assert_eq!(encode_paste("hi", true), b"\x1b[200~hi\x1b[201~".to_vec());
+        // An empty paste request becomes an empty bracketed-paste packet so bracketed-paste
+        // applications (for example opencode) can read an image from the system clipboard.
+        assert_eq!(encode_paste("", true), b"\x1b[200~\x1b[201~".to_vec());
+        assert!(encode_paste("", false).is_empty());
     }
 
     #[test]

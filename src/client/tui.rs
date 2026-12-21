@@ -66,6 +66,7 @@ impl Drop for TerminalGuard {
 
 fn enable_capture_modes() -> io::Result<()> {
     execute!(io::stdout(), EnableMouseCapture, EnableFocusChange)?;
+    write_bracketed_paste(true)?;
     #[cfg(unix)]
     execute!(
         io::stdout(),
@@ -77,5 +78,24 @@ fn enable_capture_modes() -> io::Result<()> {
 fn disable_capture_modes() -> io::Result<()> {
     #[cfg(unix)]
     execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
+    write_bracketed_paste(false)?;
     execute!(io::stdout(), DisableFocusChange, DisableMouseCapture)
+}
+
+/// Turns bracketed paste mode on or off on the outer terminal.
+///
+/// crossterm's Windows console backend cannot emit this mode itself, so the escape sequence is
+/// written directly. On Unix it lets crossterm deliver [`crossterm::event::Event::Paste`]; on
+/// Windows it lets Windows Terminal deliver empty bracketed pastes for image-only clipboards
+/// (which the client detects through the matching `v` key release).
+fn write_bracketed_paste(enabled: bool) -> io::Result<()> {
+    use std::io::Write;
+
+    let mut out = io::stdout();
+    out.write_all(if enabled {
+        b"\x1b[?2004h"
+    } else {
+        b"\x1b[?2004l"
+    })?;
+    out.flush()
 }

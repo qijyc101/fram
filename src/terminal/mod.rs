@@ -367,6 +367,11 @@ impl PaneRuntime {
         self.term.mode().contains(TermMode::FOCUS_IN_OUT)
     }
 
+    /// Whether the application enabled bracketed paste mode (DECSET 2004).
+    pub fn bracketed_paste(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
     /// Whether the inner application enabled kitty keyboard protocol disambiguation
     /// (`CSI > 1 u`, or all-keys-as-escapes `CSI > 8 u`), in which modified keys like
     /// `Shift+Enter` are encoded as `CSI u` sequences.

@@ -25,16 +25,19 @@ pub enum Route {
 ///   always [`Route::App`].
 /// * Inside pane content: events only reach the terminal/application when that pane is focused;
 ///   otherwise the event is dropped ([`Route::Ignore`]). For the focused pane, when its
-///   application enabled mouse reporting and Alt is not held, all mouse events go to the
-///   application ([`Route::TerminalReport`]). Otherwise they are handled by the client-local
-///   terminal behavior ([`Route::TerminalLocal`]).
+///   application enabled mouse reporting, mouse events go to the application
+///   ([`Route::TerminalReport`]), with one exception: holding Alt redirects clicks, drags and
+///   motion to the client-local terminal behavior ([`Route::TerminalLocal`]) for local
+///   selection/scrollback. Mouse wheel events are never overridden by Alt: applications use
+///   Alt+wheel for their own gestures (for example horizontal scrolling), so wheel events with
+///   modifiers are always reported when mouse reporting is on.
 /// * If no runtime modes are available for the pane, the event is dropped.
 pub fn route_mouse(
     hit: &Hit,
     focused: Option<PaneId>,
     modes: Option<&PaneModes>,
     mods: Mods,
-    _kind: MouseKindDto,
+    kind: MouseKindDto,
     _button: Option<MouseButtonDto>,
 ) -> Route {
     match hit {
@@ -44,7 +47,14 @@ pub fn route_mouse(
             }
             match modes {
                 Some(pane_modes) => {
-                    if pane_modes.mouse_reporting != MouseReporting::Off && !mods.alt {
+                    let wheel = matches!(
+                        kind,
+                        MouseKindDto::WheelUp
+                            | MouseKindDto::WheelDown
+                            | MouseKindDto::WheelLeft
+                            | MouseKindDto::WheelRight
+                    );
+                    if pane_modes.mouse_reporting != MouseReporting::Off && (!mods.alt || wheel) {
                         Route::TerminalReport
                     } else {
                         Route::TerminalLocal
@@ -165,7 +175,14 @@ mod tests {
                         shift: true,
                         ..Mods::default()
                     };
-                    let expected = if reporting != MouseReporting::Off && !alt {
+                    let wheel = matches!(
+                        kind,
+                        MouseKindDto::WheelUp
+                            | MouseKindDto::WheelDown
+                            | MouseKindDto::WheelLeft
+                            | MouseKindDto::WheelRight
+                    );
+                    let expected = if reporting != MouseReporting::Off && (!alt || wheel) {
                         Route::TerminalReport
                     } else {
                         Route::TerminalLocal
@@ -250,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn alt_override_routes_every_event_locally_in_every_reporting_mode() {
+    fn alt_override_routes_non_wheel_events_locally_in_every_reporting_mode() {
         let hit = Hit::PaneContent {
             pane: 7,
             col: 2,
@@ -279,10 +296,53 @@ mod tests {
                     Route::TerminalReport,
                     "without alt {kind:?} {button:?} {reporting:?}"
                 );
+                let wheel = matches!(
+                    kind,
+                    MouseKindDto::WheelUp
+                        | MouseKindDto::WheelDown
+                        | MouseKindDto::WheelLeft
+                        | MouseKindDto::WheelRight
+                );
+                let expected = if wheel {
+                    Route::TerminalReport
+                } else {
+                    Route::TerminalLocal
+                };
                 assert_eq!(
                     route_mouse(&hit, Some(7), Some(&pane_modes), alt, kind, button),
-                    Route::TerminalLocal,
+                    expected,
                     "with alt {kind:?} {button:?} {reporting:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alt_wheel_is_reported_so_apps_can_use_alt_scroll_gestures() {
+        let hit = Hit::PaneContent {
+            pane: 7,
+            col: 2,
+            row: 3,
+        };
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        for reporting in [
+            MouseReporting::Click,
+            MouseReporting::Drag,
+            MouseReporting::Motion,
+        ] {
+            for kind in [
+                MouseKindDto::WheelUp,
+                MouseKindDto::WheelDown,
+                MouseKindDto::WheelLeft,
+                MouseKindDto::WheelRight,
+            ] {
+                assert_eq!(
+                    route_mouse(&hit, Some(7), Some(&modes(reporting)), alt, kind, None),
+                    Route::TerminalReport,
+                    "{kind:?} {reporting:?}"
                 );
             }
         }

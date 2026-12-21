@@ -32,6 +32,7 @@ fn sample_snapshot() -> Snapshot {
         floating_height: None,
         show_paths: true,
         auto_focus: false,
+        translate_hotkeys: false,
         text_color: "#00ffcc".to_string(),
         border_color: "darkgray".to_string(),
         accent_color: "#ff8800".to_string(),
@@ -617,6 +618,11 @@ fn snapshot_carries_layout_geometry_on_the_wire() {
     assert_eq!(
         layout["add_tab_button"],
         serde_json::json!({"x":50,"y":0,"w":3,"h":2})
+    );
+    // The help button sits at the right edge of the tab bar.
+    assert_eq!(
+        layout["help_button"],
+        serde_json::json!({"x":97,"y":0,"w":3,"h":2})
     );
     assert_eq!(layout["panes"][0]["pane"], 3);
     assert_eq!(

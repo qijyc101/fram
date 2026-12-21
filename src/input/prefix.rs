@@ -25,6 +25,8 @@ pub enum PrefixAction {
     /// Select a tab by zero-based index (`prefix 1` selects index 0).
     SelectTabIndex(usize),
     Detach,
+    /// Open the settings screen.
+    OpenSettings,
     /// Send the prefix chord literally to the terminal.
     Literal,
     Unknown,
@@ -52,6 +54,7 @@ pub fn action_for(chord: &KeyChord) -> PrefixAction {
             ']' => PrefixAction::NextTab,
             '1'..='9' => PrefixAction::SelectTabIndex(usize::from(*c as u8 - b'1')),
             'd' => PrefixAction::Detach,
+            's' => PrefixAction::OpenSettings,
             _ => PrefixAction::Unknown,
         },
         KeyCodeDto::Left | KeyCodeDto::Right | KeyCodeDto::Up | KeyCodeDto::Down
@@ -194,6 +197,7 @@ mod tests {
             (KeyCodeDto::Char('1'), PrefixAction::SelectTabIndex(0)),
             (KeyCodeDto::Char('9'), PrefixAction::SelectTabIndex(8)),
             (KeyCodeDto::Char('d'), PrefixAction::Detach),
+            (KeyCodeDto::Char('s'), PrefixAction::OpenSettings),
         ];
         for (code, expected) in cases {
             assert_eq!(

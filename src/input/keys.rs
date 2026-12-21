@@ -44,11 +44,81 @@ pub fn key_event_to_chord(event: &KeyEvent) -> KeyChord {
     KeyChord { code, mods }
 }
 
+/// Maps a Cyrillic letter typed on the standard Russian (ЙЦУКЕН) layout to the Latin letter
+/// on the same physical key of the US (QWERTY) layout. Non-Cyrillic characters are returned
+/// unchanged.
+pub fn cyrillic_to_latin_key(c: char) -> char {
+    let lower = c.to_lowercase().next().unwrap_or(c);
+    let latin = match lower {
+        'й' => 'q',
+        'ц' => 'w',
+        'у' => 'e',
+        'к' => 'r',
+        'е' => 't',
+        'н' => 'y',
+        'г' => 'u',
+        'ш' => 'i',
+        'щ' => 'o',
+        'з' => 'p',
+        'х' => '[',
+        'ъ' => ']',
+        'ф' => 'a',
+        'ы' => 's',
+        'в' => 'd',
+        'а' => 'f',
+        'п' => 'g',
+        'р' => 'h',
+        'о' => 'j',
+        'л' => 'k',
+        'д' => 'l',
+        'ж' => ';',
+        'э' => '\'',
+        'я' => 'z',
+        'ч' => 'x',
+        'с' => 'c',
+        'м' => 'v',
+        'и' => 'b',
+        'т' => 'n',
+        'ь' => 'm',
+        'б' => ',',
+        'ю' => '.',
+        'ё' => '`',
+        _ => return c,
+    };
+    if c.is_uppercase() {
+        latin.to_ascii_uppercase()
+    } else {
+        latin
+    }
+}
+
+/// Translates a shortcut chord typed with a Russian keyboard layout into the Latin chord
+/// produced by the same physical keys on a US layout.
+///
+/// Only chords with a command modifier (`Ctrl`, `Alt` or `Super`) are translated so plain
+/// Cyrillic text typing and `Shift`-only input stay untouched. For example `Ctrl+ч` becomes
+/// `Ctrl+x`.
+pub fn translate_hotkey_chord(chord: &KeyChord) -> KeyChord {
+    if !(chord.mods.ctrl || chord.mods.alt || chord.mods.super_key) {
+        return chord.clone();
+    }
+
+    let code = match &chord.code {
+        KeyCodeDto::Char(c) => KeyCodeDto::Char(cyrillic_to_latin_key(*c)),
+        other => other.clone(),
+    };
+
+    KeyChord {
+        code,
+        mods: chord.mods,
+    }
+}
+
 /// Encodes a key chord into the byte sequence an xterm-compatible application expects.
 ///
 /// `app_cursor` selects SS3 cursor keys (`ESC O A`) instead of CSI (`ESC [ A`) for unmodified
 /// cursor/Home/End keys. Returns `None` for keys that cannot be encoded (`Unknown`, unsupported
-/// Ctrl+symbol combinations, function keys outside `F1..=F12`).
+/// Ctrl+symbol combinations, function keys outside `F1..=F24`).
 pub fn encode_key(chord: &KeyChord, app_cursor: bool) -> Option<Vec<u8>> {
     encode_key_with_kitty(chord, app_cursor, false)
 }
@@ -70,12 +140,22 @@ pub fn encode_key_with_kitty(
         KeyCodeDto::Unknown => None,
         KeyCodeDto::Char(c) => {
             if mods.ctrl {
-                let byte = control_byte(*c)?;
-                if mods.alt {
-                    out.push(ESC);
+                if let Some(byte) = control_byte(*c) {
+                    if mods.alt {
+                        out.push(ESC);
+                    }
+                    out.push(byte);
+                    return Some(out);
                 }
-                out.push(byte);
-                return Some(out);
+                // Keys without a legacy control encoding (for example Ctrl+ч on a Russian
+                // layout or Ctrl+symbol) still reach kitty-protocol applications as CSI u.
+                if kitty_disambiguate {
+                    return Some(csi_u_char(*c, param));
+                }
+                return None;
+            }
+            if mods.super_key && kitty_disambiguate {
+                return Some(csi_u_char(*c, param));
             }
             if mods.alt {
                 out.push(ESC);
@@ -162,6 +242,18 @@ fn encode_function_key(number: u8, modified: bool, param: u8) -> Option<Vec<u8>>
         10 => 21,
         11 => 23,
         12 => 24,
+        13 => 25,
+        14 => 26,
+        15 => 28,
+        16 => 29,
+        17 => 31,
+        18 => 32,
+        19 => 33,
+        20 => 34,
+        21 => 42,
+        22 => 43,
+        23 => 44,
+        24 => 45,
         _ => return None,
     };
     Some(tilde_key(code, modified, param))
@@ -213,6 +305,11 @@ fn modifier_param(mods: &Mods) -> u8 {
         + 8 * u8::from(mods.super_key)
 }
 
+/// Kitty keyboard protocol `CSI codepoint ; modifiers u` encoding for a character chord.
+fn csi_u_char(c: char, param: u8) -> Vec<u8> {
+    format!("\x1b[{};{param}u", c as u32).into_bytes()
+}
+
 fn control_byte(c: char) -> Option<u8> {
     match c {
         'a'..='z' => Some((c as u8) - b'a' + 1),
@@ -222,7 +319,7 @@ fn control_byte(c: char) -> Option<u8> {
         '\\' | '4' => Some(0x1c),
         ']' | '5' => Some(0x1d),
         '^' | '6' => Some(0x1e),
-        '_' | '7' => Some(0x1f),
+        '_' | '7' | '-' | '/' => Some(0x1f),
         '?' => Some(0x7f),
         _ => None,
     }
@@ -615,7 +712,15 @@ mod tests {
     #[test]
     fn unencodable_keys_return_none() {
         assert_eq!(encode_key(&plain(KeyCodeDto::F(0)), false), None);
-        assert_eq!(encode_key(&plain(KeyCodeDto::F(13)), false), None);
+        assert_eq!(
+            encode_key(&plain(KeyCodeDto::F(13)), false),
+            Some(b"\x1b[25~".to_vec())
+        );
+        assert_eq!(
+            encode_key(&plain(KeyCodeDto::F(24)), false),
+            Some(b"\x1b[45~".to_vec())
+        );
+        assert_eq!(encode_key(&plain(KeyCodeDto::F(25)), false), None);
         assert_eq!(encode_key(&plain(KeyCodeDto::F(255)), false), None);
         assert_eq!(encode_key(&plain(KeyCodeDto::Unknown), false), None);
         assert_eq!(
@@ -700,5 +805,68 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn kitty_disambiguation_forwards_unencodable_modified_characters() {
+        let ctrl_cyrillic = chord(KeyCodeDto::Char('ч'), false, true, false);
+        assert_eq!(encode_key_with_kitty(&ctrl_cyrillic, false, false), None);
+        assert_eq!(
+            encode_key_with_kitty(&ctrl_cyrillic, false, true).as_deref(),
+            Some(&b"\x1b[1095;5u"[..])
+        );
+
+        let super_v = KeyChord {
+            code: KeyCodeDto::Char('v'),
+            mods: Mods {
+                super_key: true,
+                ..Mods::default()
+            },
+        };
+        assert_eq!(
+            encode_key_with_kitty(&super_v, false, true).as_deref(),
+            Some(&b"\x1b[118;9u"[..])
+        );
+        // Ctrl+/ and Ctrl+- have the conventional 0x1f control encoding in legacy mode too.
+        for c in ['/', '-'] {
+            assert_eq!(
+                encode_key(&chord(KeyCodeDto::Char(c), false, true, false), false),
+                Some(vec![0x1f])
+            );
+        }
+    }
+
+    #[test]
+    fn cyrillic_shortcuts_translate_to_latin_layout_keys() {
+        assert_eq!(cyrillic_to_latin_key('ч'), 'x');
+        assert_eq!(cyrillic_to_latin_key('Ч'), 'X');
+        assert_eq!(cyrillic_to_latin_key('и'), 'b');
+        assert_eq!(cyrillic_to_latin_key('с'), 'c');
+        assert_eq!(cyrillic_to_latin_key('в'), 'd');
+        assert_eq!(cyrillic_to_latin_key('ж'), ';');
+        assert_eq!(cyrillic_to_latin_key('ё'), '`');
+        assert_eq!(cyrillic_to_latin_key('x'), 'x');
+
+        // Ctrl + Cyrillic letter encodes exactly like the Latin key on the same physical key.
+        let ru = chord(KeyCodeDto::Char('ч'), false, true, false);
+        let translated = translate_hotkey_chord(&ru);
+        assert_eq!(translated, chord(KeyCodeDto::Char('x'), false, true, false));
+        assert_eq!(encode_key(&translated, false), Some(vec![0x18]));
+        assert_eq!(
+            encode_key(
+                &translate_hotkey_chord(&chord(KeyCodeDto::Char('с'), false, true, false)),
+                false
+            ),
+            Some(vec![0x03])
+        );
+
+        // Plain Cyrillic typing and Shift-only input are never translated.
+        let plain = chord(KeyCodeDto::Char('ч'), false, false, false);
+        assert_eq!(translate_hotkey_chord(&plain), plain);
+        let shifted = chord(KeyCodeDto::Char('Ч'), true, false, false);
+        assert_eq!(translate_hotkey_chord(&shifted), shifted);
+        // Non-character chords pass through untouched.
+        let arrow = chord(KeyCodeDto::Left, false, true, false);
+        assert_eq!(translate_hotkey_chord(&arrow), arrow);
     }
 }

@@ -162,6 +162,10 @@ pub struct Config {
     pub show_paths: bool,
     /// When enabled, moving the pointer over a pane focuses it.
     pub auto_focus: bool,
+    /// When enabled, shortcut chords typed with a non-Latin keyboard layout are translated to
+    /// their Latin-layout equivalents (for example `Ctrl+ч` becomes `Ctrl+x`).
+    #[serde(default)]
+    pub translate_hotkeys: bool,
     pub text_color: String,
     pub border_color: String,
     pub accent_color: String,
@@ -183,6 +187,7 @@ impl Default for Config {
             floating_height: None,
             show_paths: true,
             auto_focus: false,
+            translate_hotkeys: false,
             text_color: DEFAULT_TEXT_COLOR.to_string(),
             border_color: DEFAULT_BORDER_COLOR.to_string(),
             accent_color: DEFAULT_ACCENT_COLOR.to_string(),
@@ -430,6 +435,12 @@ impl Config {
         );
         set_document_value(
             &mut document,
+            "translate_hotkeys",
+            toml_edit::Value::from(self.translate_hotkeys),
+            &mut deferred_prefix,
+        );
+        set_document_value(
+            &mut document,
             "text_color",
             toml_edit::Value::from(self.text_color.as_str()),
             &mut deferred_prefix,
@@ -644,6 +655,10 @@ pub const CONFIG_TEMPLATE: &str = r##"# fram configuration
 # Focus panes on mouse hover; when disabled, clicks focus panes.
 # auto_focus = false
 
+# Translate shortcut chords typed in a non-Latin keyboard layout to Latin equivalents:
+# for example Ctrl+ч (Russian layout) is sent as Ctrl+x.
+# translate_hotkeys = false
+
 # Base UI colors (color name or "#RRGGBB"). Every other token is derived from these three:
 # text (text, hint labels and shortcut key chords), border (menus, dialogs, inactive tabs
 # and inactive pane borders) and accent (focused pane, active tab, selection, errors).
@@ -679,6 +694,7 @@ mod tests {
         assert_eq!(config.floating_height, None);
         assert!(config.show_paths);
         assert!(!config.auto_focus);
+        assert!(!config.translate_hotkeys);
         assert_eq!(config.text_color, "white");
         assert_eq!(config.border_color, "gray");
         assert_eq!(config.accent_color, "cyan");
@@ -886,6 +902,7 @@ mod tests {
             "floating_height",
             "show_paths",
             "auto_focus",
+            "translate_hotkeys",
             "text_color",
             "border_color",
             "accent_color",
@@ -920,6 +937,7 @@ mod tests {
             floating_height: Some(20),
             show_paths: false,
             auto_focus: true,
+            translate_hotkeys: true,
             text_color: "#ff8800".to_string(),
             border_color: "blue".to_string(),
             accent_color: "magenta".to_string(),
@@ -941,6 +959,7 @@ mod tests {
         assert_eq!(document["floating_height"].as_integer(), Some(20));
         assert_eq!(document["show_paths"].as_bool(), Some(false));
         assert_eq!(document["auto_focus"].as_bool(), Some(true));
+        assert_eq!(document["translate_hotkeys"].as_bool(), Some(true));
         assert_eq!(document["text_color"].as_str(), Some("#ff8800"));
         assert_eq!(document["border_color"].as_str(), Some("blue"));
         assert_eq!(document["accent_color"].as_str(), Some("magenta"));
@@ -1212,6 +1231,7 @@ language = \"en\" # language note
             floating_height: Some(18),
             show_paths: false,
             auto_focus: true,
+            translate_hotkeys: false,
             text_color: "#ff8800".to_string(),
             border_color: "darkgray".to_string(),
             accent_color: "lightcyan".to_string(),

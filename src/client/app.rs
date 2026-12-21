@@ -28,14 +28,18 @@ use crate::theme::Theme;
 
 use super::connect::Conn;
 use super::dialogs::{
-    DialogState, NewWorkspaceDialog, RenameDialog, RenameTarget, STARTUP_COMMAND_FIELD,
-    STARTUP_DELAY_FIELD, StartupCommandDialog, TextInput, dialog_layout, select_popup_layout,
+    DialogLayout, DialogState, HelpDialog, NewWorkspaceDialog, RenameDialog, RenameTarget,
+    STARTUP_COMMAND_FIELD, STARTUP_DELAY_FIELD, StartupCommandDialog, TextInput, dialog_layout,
+    help_scroll_limits, help_scrollbar_track, select_popup_layout,
 };
-use super::hints::{FocusArea, HintContext};
+use super::hints::{FocusArea, HintContext, HintNav, hint_nav_at, hint_pages, hints_for};
 use super::menu::{
     DialogKind, MenuAction, MenuContext, MenuKind, MenuState, build_menu, menu_size,
 };
 use super::overlays::{rect_contains, toast_layout};
+#[cfg(windows)]
+use super::paste::clipboard_has_image_without_text;
+use super::scrollbar::{scrollbar_drag_offset, scrollbar_drag_update, scrollbar_thumb};
 use super::settings::{self, SettingsForm, SettingsValue};
 
 /// Prefix chord used when the configured one cannot be parsed.
@@ -48,6 +52,10 @@ pub const TOAST_TTL: Duration = Duration::from_secs(4);
 pub const TOAST_ERROR_TTL: Duration = Duration::from_secs(8);
 /// Cursor blink half-period (visible and hidden phases).
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+/// Number of help rows scrolled by one mouse wheel notch.
+pub const HELP_WHEEL_SCROLL_ROWS: usize = 3;
+/// Number of dropdown options moved by one mouse wheel notch.
+pub const POPUP_WHEEL_ROWS: usize = 3;
 
 /// Seam for sending frames to the server (implemented by [`Conn`], faked in tests).
 pub trait ClientTransport {
@@ -220,6 +228,32 @@ impl ExitReason {
     }
 }
 
+/// A fram-interface scrollbar currently being dragged with the left mouse button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScrollbarDrag {
+    target: ScrollbarTarget,
+    thumb_len: u16,
+    grab: u16,
+    last: usize,
+}
+
+/// Which interface list scrollbar a drag controls. Terminal panes intentionally have no
+/// scrollbar; their scrollback stays wheel-driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollbarTarget {
+    Help,
+    Popup,
+}
+
+/// Identity of the hint line state that `hint_page` belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HintPageKey {
+    context: HintContext,
+    lang: Lang,
+    prefix: String,
+    width: u16,
+}
+
 /// Client application state.
 pub struct ClientApp {
     pub view: SessionView,
@@ -241,12 +275,22 @@ pub struct ClientApp {
     hover_pane: Option<PaneId>,
     /// Last client-side UI area clicked (used for hints when no pane is focused).
     pub focus_area: FocusArea,
+    /// Active fram-interface scrollbar drag (help dialog or dropdown list).
+    scroll_drag: Option<ScrollbarDrag>,
+    /// Current page of the paged contextual hint line and the state it belongs to.
+    hint_page: usize,
+    hint_page_key: Option<HintPageKey>,
     /// Configuration sent with the last save while waiting for the server's matching View.
     pub pending_config: Option<Config>,
     /// Current cursor blink phase (`true` = visible).
     pub blink_visible: bool,
     /// When the blink phase last toggled (or was reset by input).
     blink_last_toggle: Instant,
+    /// Character keys whose press was seen but whose release has not arrived yet. Used on
+    /// Windows to detect a `Ctrl+V` press consumed by the outer terminal paste action: only
+    /// the matching key release reaches the client, with no preceding press.
+    #[cfg(windows)]
+    pressed_chars: BTreeSet<char>,
     /// Last non-empty `SessionView.config_warning` surfaced as a toast.
     last_config_warning: Option<String>,
     transport: Box<dyn ClientTransport>,
@@ -290,9 +334,14 @@ impl ClientApp {
             pointer: None,
             hover_pane: None,
             focus_area: FocusArea::default(),
+            scroll_drag: None,
+            hint_page: 0,
+            hint_page_key: None,
             pending_config: None,
             blink_visible: true,
             blink_last_toggle: Instant::now(),
+            #[cfg(windows)]
+            pressed_chars: BTreeSet::new(),
             last_config_warning: None,
             transport,
         };
@@ -307,6 +356,11 @@ impl ClientApp {
     /// active text input with a blinking configured cursor style, or (with no dialog) the focused
     /// pane's visible app cursor. Static styles and static previews never cause tick redraws.
     pub fn tick(&mut self, now: Instant) {
+        if let Some(DialogState::Settings(form)) = self.dialog.as_mut()
+            && form.tick_tooltip(now)
+        {
+            self.dirty = true;
+        }
         if now.saturating_duration_since(self.blink_last_toggle) < CURSOR_BLINK_INTERVAL {
             return;
         }
@@ -314,6 +368,14 @@ impl ClientApp {
         self.blink_last_toggle = now;
         if self.has_blinking_cursor() {
             self.dirty = true;
+        }
+    }
+
+    /// Deadline at which a pending hover tooltip should become visible, if any.
+    pub fn tooltip_deadline(&self) -> Option<Instant> {
+        match self.dialog.as_ref() {
+            Some(DialogState::Settings(form)) => form.tooltip_deadline(),
+            _ => None,
         }
     }
 
@@ -331,6 +393,7 @@ impl ClientApp {
                         form.open_select == Some(settings::FIELD_CURSOR_STYLE);
                     closed_preview_blinks || open_cursor_preview
                 }
+                DialogState::Help(_) => false,
                 DialogState::NewWorkspace(_)
                 | DialogState::Rename(_)
                 | DialogState::StartupCommand(_) => false,
@@ -347,14 +410,27 @@ impl ClientApp {
         })
     }
 
-    /// Makes the cursor visible again and restarts the blink interval (called on user input and
-    /// terminal updates so typing feels responsive).
+    /// Makes the cursor visible again and restarts the blink interval (called on local user
+    /// input so typing feels responsive). Terminal output never resets the blink timer: a
+    /// continuously updating pane (a spinner, a clock, an agent TUI) would otherwise keep the
+    /// cursor permanently frozen in the visible phase.
     fn reset_blink(&mut self) {
         self.blink_last_toggle = Instant::now();
         if !self.blink_visible {
             self.blink_visible = true;
             self.dirty = true;
         }
+    }
+
+    /// Title the client should set on its outer terminal window/tab: the active workspace name.
+    pub fn terminal_title(&self) -> String {
+        self.view
+            .state
+            .active_workspace()
+            .map(|workspace| workspace.name.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("fram")
+            .to_string()
     }
 
     pub fn lang(&self) -> Lang {
@@ -369,6 +445,7 @@ impl ClientApp {
                     HintContext::SettingsDropdown
                 }
                 DialogState::Settings(_) => HintContext::Settings,
+                DialogState::Help(_) => HintContext::Help,
                 _ => HintContext::Dialog,
             };
         }
@@ -383,6 +460,25 @@ impl ClientApp {
                 FocusArea::TabBar => HintContext::TabBar,
                 FocusArea::Workspace => HintContext::Workspace,
             }
+        }
+    }
+
+    fn hint_page_key_for(&self, context: HintContext, width: u16) -> HintPageKey {
+        HintPageKey {
+            context,
+            lang: self.lang(),
+            prefix: crate::input::prefix_display(&self.view.config.prefix),
+            width,
+        }
+    }
+
+    /// Current page shown for a paged hint line of `context` and `width`.
+    pub fn hint_page_for(&self, context: HintContext, width: u16) -> usize {
+        let key = self.hint_page_key_for(context, width);
+        if self.hint_page_key.as_ref() == Some(&key) {
+            self.hint_page
+        } else {
+            0
         }
     }
 
@@ -446,6 +542,7 @@ impl ClientApp {
         }
         self.menu = None;
         self.dialog = None;
+        self.scroll_drag = None;
         self.pending_config = None;
         self.refresh_config();
         self.surface_config_warning();
@@ -461,6 +558,7 @@ impl ClientApp {
         self.pending_resync.retain(|pane| live.contains(pane));
         // Any layout change invalidates an open menu.
         self.menu = None;
+        self.scroll_drag = None;
         // The settings dialog closes once the server confirmed the saved configuration, which
         // also switches the UI language immediately.
         if pending_applied {
@@ -533,7 +631,6 @@ impl ClientApp {
         if let Some(viewport) = self.viewports.get_mut(&pane) {
             if viewport.apply(&delta) {
                 self.pending_resync.remove(&pane);
-                self.reset_blink();
                 self.dirty = true;
             } else {
                 tracing::debug!(
@@ -551,7 +648,6 @@ impl ClientApp {
         if let Some(viewport) = ViewportState::from_full(&delta) {
             self.viewports.insert(pane, viewport);
             self.pending_resync.remove(&pane);
-            self.reset_blink();
             self.dirty = true;
         } else {
             self.request_resync(pane);
@@ -596,18 +692,16 @@ impl ClientApp {
         match event {
             Event::Key(key) => {
                 if key.kind == KeyEventKind::Release {
+                    #[cfg(windows)]
+                    self.handle_key_release(key);
                     return;
+                }
+                #[cfg(windows)]
+                if let KeyCode::Char(c) = key.code {
+                    self.pressed_chars.insert(lowercase_key(c));
                 }
                 self.reset_blink();
-                let chord = key_event_to_chord(&key);
-                if is_settings_key(&chord) {
-                    // F2 / Ctrl+, opens the settings screen unless another dialog is already
-                    // open (then the key is ignored).
-                    if self.dialog.is_none() {
-                        self.open_settings();
-                    }
-                    return;
-                }
+                let key = self.translate_shortcut_key(key);
                 if self.dialog.is_some() {
                     self.handle_dialog_key(&key);
                 } else if self.menu.is_some() {
@@ -630,12 +724,14 @@ impl ClientApp {
                     self.handle_dialog_mouse(input);
                 } else if self.menu.is_some() {
                     self.handle_menu_mouse(input);
+                } else if self.handle_bottom_hint_mouse(&input) {
+                    // The paged bottom hint line handled the click/wheel itself.
+                    self.prefix.cancel();
                 } else {
                     self.handle_mouse(input);
                 }
             }
-            // fram has no clipboard/paste support; bracketed paste is not enabled either.
-            Event::Paste(_) => {}
+            Event::Paste(text) => self.handle_paste(text),
             Event::Resize(cols, rows) => {
                 let cols = cols.max(MIN_COLS);
                 let rows = rows.max(MIN_ROWS);
@@ -652,12 +748,88 @@ impl ClientApp {
                 }
             }
             Event::FocusLost => {
+                #[cfg(windows)]
+                self.pressed_chars.clear();
                 self.reset_blink();
                 if self.dialog.is_none() {
                     self.send(ClientMsg::Input(InputEvent::Focus { focused: false }));
                 }
             }
         }
+    }
+
+    /// Translates a key chord typed in a non-Latin layout when `translate_hotkeys` is enabled.
+    fn translate_shortcut_key(&self, mut key: KeyEvent) -> KeyEvent {
+        if !self.view.config.translate_hotkeys {
+            return key;
+        }
+        let command_modifier = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        if command_modifier && let KeyCode::Char(c) = key.code {
+            key.code = KeyCode::Char(crate::input::cyrillic_to_latin_key(c));
+        }
+        key
+    }
+
+    /// Handles a key release event.
+    ///
+    /// On Windows the outer terminal (for example Windows Terminal) consumes the press of a
+    /// bound `Ctrl+V` and only the release reaches the client when the clipboard carries an
+    /// image without text. That unmatched release triggers an image paste request for panes
+    /// that enabled bracketed paste. The released character depends on the active keyboard
+    /// layout (for example `v` on US or `м` on Russian), so matching is by press/release pairing
+    /// rather than by a fixed letter.
+    #[cfg(windows)]
+    fn handle_key_release(&mut self, key: KeyEvent) {
+        let KeyCode::Char(c) = key.code else {
+            return;
+        };
+        let c = lowercase_key(c);
+        if self.pressed_chars.remove(&c) {
+            return;
+        }
+        // The outer terminal consumed the press; the released character varies with the active
+        // keyboard layout (v on US, м on Russian) and may carry Control or not depending on
+        // which key the user released first, so any unmatched character release is a candidate.
+        self.request_image_paste();
+    }
+
+    #[cfg(windows)]
+    fn request_image_paste(&mut self) {
+        if self.dialog.is_some() || self.menu.is_some() {
+            return;
+        }
+        let Some(pane) = self.view.focused else {
+            return;
+        };
+        let bracketed = self
+            .viewports
+            .get(&pane)
+            .is_some_and(|viewport| viewport.modes.bracketed_paste);
+        if !bracketed || !clipboard_has_image_without_text() {
+            return;
+        }
+        self.reset_blink();
+        tracing::debug!(
+            pane,
+            "forwarding image-only clipboard paste as empty bracketed paste"
+        );
+        self.send(ClientMsg::Input(InputEvent::Paste {
+            text: String::new(),
+        }));
+    }
+
+    /// Forwards pasted clipboard text to the focused pane.
+    fn handle_paste(&mut self, text: String) {
+        if self.dialog.is_some() || self.menu.is_some() {
+            return;
+        }
+        if self.view.focused.is_none() {
+            return;
+        }
+        self.reset_blink();
+        self.send(ClientMsg::Input(InputEvent::Paste { text }));
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -755,6 +927,7 @@ impl ClientApp {
                 self.send(ClientMsg::Detach);
                 self.should_quit = Some(ExitReason::Detached);
             }
+            PrefixAction::OpenSettings => self.open_settings(),
             PrefixAction::Literal => {
                 if self.view.focused.is_some() {
                     let prefix = self.prefix_chord.clone();
@@ -826,6 +999,10 @@ impl ClientApp {
                     self.open_menu(MenuKind::TabsAdd, Pos { x: m.col, y: m.row });
                     return;
                 }
+                if matches!(hit, Hit::HelpButton) {
+                    self.open_help();
+                    return;
+                }
                 self.send(ClientMsg::Input(InputEvent::Mouse(m)));
             }
             _ => {
@@ -848,7 +1025,9 @@ impl ClientApp {
             Hit::SidebarItem(_) | Hit::SidebarEmpty | Hit::SidebarResize | Hit::SidebarToggle => {
                 FocusArea::Sidebar
             }
-            Hit::Tab(_) | Hit::TabClose(_) | Hit::TabAdd | Hit::TabBarEmpty => FocusArea::TabBar,
+            Hit::Tab(_) | Hit::TabClose(_) | Hit::TabAdd | Hit::HelpButton | Hit::TabBarEmpty => {
+                FocusArea::TabBar
+            }
             Hit::HintBar | Hit::WorkspaceEmpty { .. } | Hit::Outside | Hit::Divider { .. } => {
                 FocusArea::Workspace
             }
@@ -961,6 +1140,7 @@ impl ClientApp {
             Hit::PaneContent { .. }
             | Hit::Divider { .. }
             | Hit::TabClose(_)
+            | Hit::HelpButton
             | Hit::FloatingButton { .. }
             | Hit::SidebarResize
             | Hit::SidebarToggle
@@ -996,6 +1176,7 @@ impl ClientApp {
         let rect = Rect::new(placed.x, placed.y, placed.w, placed.h);
         self.menu = Some(MenuState::new(kind, title, entries, rect));
         self.dialog = None;
+        self.scroll_drag = None;
         self.dirty = true;
     }
 
@@ -1050,6 +1231,9 @@ impl ClientApp {
     }
 
     fn handle_menu_mouse(&mut self, m: MouseInput) {
+        if self.handle_bottom_hint_mouse(&m) {
+            return;
+        }
         match (m.kind, m.button) {
             (MouseKindDto::Move, _) => {
                 if let Some(menu) = self.menu.as_mut() {
@@ -1185,6 +1369,7 @@ impl ClientApp {
             }
         };
         self.menu = None;
+        self.scroll_drag = None;
         self.dialog = Some(dialog);
         self.dirty = true;
     }
@@ -1193,15 +1378,26 @@ impl ClientApp {
     pub fn open_settings(&mut self) {
         self.prefix.cancel();
         self.menu = None;
+        self.scroll_drag = None;
         self.pending_config = None;
-        self.dialog = Some(DialogState::Settings(SettingsForm::from_config(
-            &self.view.config,
-        )));
+        let form = SettingsForm::from_config(&self.view.config);
+        self.dialog = Some(DialogState::Settings(form));
+        self.dirty = true;
+    }
+
+    /// Opens the keyboard-shortcuts help dialog using the configured prefix display.
+    pub fn open_help(&mut self) {
+        self.prefix.cancel();
+        self.menu = None;
+        self.scroll_drag = None;
+        let prefix = crate::input::prefix_display(&self.view.config.prefix);
+        self.dialog = Some(DialogState::Help(HelpDialog::new(prefix)));
         self.dirty = true;
     }
 
     fn close_dialog(&mut self) {
         self.dialog = None;
+        self.scroll_drag = None;
         self.pending_config = None;
         self.dirty = true;
     }
@@ -1209,6 +1405,10 @@ impl ClientApp {
     fn handle_dialog_key(&mut self, key: &KeyEvent) {
         if matches!(self.dialog, Some(DialogState::Settings(_))) {
             self.handle_settings_key(key);
+            return;
+        }
+        if matches!(self.dialog, Some(DialogState::Help(_))) {
+            self.handle_help_key(key);
             return;
         }
         match key.code {
@@ -1310,10 +1510,63 @@ impl ClientApp {
         }
     }
 
+    fn handle_help_key(&mut self, key: &KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter => {
+                self.close_dialog();
+                return;
+            }
+            _ => {}
+        }
+        let lang = self.lang();
+        let Some(dialog) = self.dialog.as_ref() else {
+            return;
+        };
+        let layout = dialog_layout(dialog, lang, self.size);
+        let (visible, max_scroll) = help_scroll_limits(lang, &layout);
+        let Some(DialogState::Help(help)) = self.dialog.as_mut() else {
+            return;
+        };
+        let before = help.scroll;
+        let page = visible.max(1);
+        match key.code {
+            KeyCode::Up => help.scroll = help.scroll.saturating_sub(1),
+            KeyCode::Down => help.scroll = help.scroll.saturating_add(1),
+            KeyCode::PageUp => help.scroll = help.scroll.saturating_sub(page),
+            KeyCode::PageDown => help.scroll = help.scroll.saturating_add(page),
+            KeyCode::Home => help.scroll = 0,
+            KeyCode::End => help.scroll = max_scroll,
+            _ => {}
+        }
+        help.scroll = help.scroll.min(max_scroll);
+        if help.scroll != before {
+            self.dirty = true;
+        }
+    }
+
     fn handle_settings_key(&mut self, key: &KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let sup = key.modifiers.contains(KeyModifiers::SUPER);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let help_key = (key.code == KeyCode::Char('?')
+            || (key.code == KeyCode::Char('/') && shift))
+            && !ctrl
+            && !alt
+            && !sup;
+
+        if let Some(DialogState::Settings(form)) = self.dialog.as_mut() {
+            let mut changed = form.clear_hover();
+            if help_key {
+                changed |= form.toggle_keyboard_tooltip();
+            }
+            if changed {
+                self.dirty = true;
+            }
+        }
+        if help_key {
+            return;
+        }
 
         let dropdown_open = matches!(
             &self.dialog,
@@ -1369,6 +1622,9 @@ impl ClientApp {
                 let Some(DialogState::Settings(form)) = self.dialog.as_mut() else {
                     return;
                 };
+                if form.active_is_select() {
+                    form.hide_keyboard_tooltip();
+                }
                 if form.open_active_select() {
                     form.clear_error();
                     self.dirty = true;
@@ -1407,6 +1663,7 @@ impl ClientApp {
             }
             KeyCode::Char(' ') if !ctrl && !alt && !sup => {
                 if form.active_is_select() {
+                    form.hide_keyboard_tooltip();
                     form.open_active_select();
                     navigated = true;
                 } else if let Some(input) = form.active_text_mut() {
@@ -1489,6 +1746,258 @@ impl ClientApp {
         }
     }
 
+    /// Maps a dropdown scrollbar position to the option highlighted at the bottom of that window.
+    fn popup_highlight_for_scroll(
+        first_visible: usize,
+        visible: usize,
+        option_count: usize,
+    ) -> usize {
+        if option_count == 0 {
+            return 0;
+        }
+        let visible = visible.max(1);
+        let max_first = option_count.saturating_sub(visible);
+        let first = first_visible.min(max_first);
+        first
+            .saturating_add(visible.saturating_sub(1))
+            .min(option_count - 1)
+    }
+
+    /// Handles click/wheel navigation of a paged hint line (`…` indicators and horizontal wheel).
+    fn handle_hint_line_mouse(
+        &mut self,
+        m: &MouseInput,
+        rect: Rect,
+        context: HintContext,
+        centered: bool,
+    ) -> bool {
+        if rect.width == 0 || !rect_contains(rect, m.col, m.row) {
+            return false;
+        }
+        let prefix = crate::input::prefix_display(&self.view.config.prefix);
+        let hints = hints_for(context, self.lang(), &prefix);
+        let width = usize::from(rect.width);
+        let pages = hint_pages(&hints, width);
+        if pages.len() <= 1 {
+            return false;
+        }
+        let key = HintPageKey {
+            context,
+            lang: self.lang(),
+            prefix,
+            width: rect.width,
+        };
+        let page = self.hint_page_for(context, rect.width).min(pages.len() - 1);
+        let nav = match (m.kind, m.button) {
+            (MouseKindDto::Down, Some(MouseButtonDto::Left)) => hint_nav_at(
+                &hints,
+                width,
+                page,
+                usize::from(m.col.saturating_sub(rect.x)),
+                centered,
+            ),
+            (MouseKindDto::WheelUp, _) | (MouseKindDto::WheelLeft, _) => Some(HintNav::Prev),
+            (MouseKindDto::WheelDown, _) | (MouseKindDto::WheelRight, _) => Some(HintNav::Next),
+            _ => None,
+        };
+        let Some(nav) = nav else {
+            return false;
+        };
+        let next = match nav {
+            HintNav::Prev => {
+                if page == 0 {
+                    pages.len() - 1
+                } else {
+                    page - 1
+                }
+            }
+            HintNav::Next => {
+                if page + 1 >= pages.len() {
+                    0
+                } else {
+                    page + 1
+                }
+            }
+        };
+        self.hint_page_key = Some(key);
+        self.hint_page = next;
+        self.dirty = true;
+        true
+    }
+
+    fn handle_bottom_hint_mouse(&mut self, m: &MouseInput) -> bool {
+        let bar = self.view.layout.hint_bar;
+        let rect = Rect::new(bar.x, bar.y, bar.w, bar.h);
+        let context = self.hint_context();
+        self.handle_hint_line_mouse(m, rect, context, false)
+    }
+
+    fn handle_dialog_hint_mouse(&mut self, m: &MouseInput, layout: &DialogLayout) -> bool {
+        let Some(dialog) = self.dialog.as_ref() else {
+            return false;
+        };
+        let context = match dialog {
+            DialogState::Settings(form) if form.open_select.is_some() => {
+                HintContext::SettingsDropdown
+            }
+            DialogState::Settings(_) => HintContext::Settings,
+            DialogState::Help(_) => HintContext::Help,
+            _ => HintContext::Dialog,
+        };
+        let centered = matches!(dialog, DialogState::Settings(_));
+        self.handle_hint_line_mouse(m, layout.hint, context, centered)
+    }
+
+    /// Updates help/dropdown scrollbar dragging; scrollbars belong only to fram's interface.
+    fn handle_dialog_scrollbar_mouse(&mut self, m: &MouseInput, layout: &DialogLayout) -> bool {
+        if let Some(drag) = self.scroll_drag {
+            match (m.kind, m.button) {
+                (MouseKindDto::Drag | MouseKindDto::Move, _) => {
+                    self.update_dialog_scrollbar_drag(drag, m, layout);
+                    return true;
+                }
+                (MouseKindDto::Up, Some(MouseButtonDto::Left)) => {
+                    self.scroll_drag = None;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if m.kind != MouseKindDto::Down || m.button != Some(MouseButtonDto::Left) {
+            return false;
+        }
+
+        if let Some(DialogState::Help(help)) = self.dialog.as_ref()
+            && let Some(track) = help_scrollbar_track(self.lang(), layout)
+            && rect_contains(track, m.col, m.row)
+        {
+            let (visible, max_scroll) = help_scroll_limits(self.lang(), layout);
+            let total = visible.saturating_add(max_scroll);
+            let offset = help.scroll.min(max_scroll);
+            let row = m.row.saturating_sub(track.y);
+            if let Some((new_offset, grab)) =
+                scrollbar_drag_offset(track.height, total, visible, offset, row)
+                && let Some((_, thumb_len)) = scrollbar_thumb(track.height, total, visible, offset)
+            {
+                if let Some(DialogState::Help(help)) = self.dialog.as_mut() {
+                    help.scroll = new_offset;
+                }
+                self.scroll_drag = Some(ScrollbarDrag {
+                    target: ScrollbarTarget::Help,
+                    thumb_len,
+                    grab,
+                    last: new_offset,
+                });
+                self.dirty = true;
+                return true;
+            }
+        }
+
+        if let Some(DialogState::Settings(form)) = self.dialog.as_ref()
+            && let Some(popup) = select_popup_layout(form, layout, self.lang(), self.size)
+            && let Some(track) = popup.scrollbar_track()
+            && rect_contains(track, m.col, m.row)
+        {
+            let total = popup.option_count;
+            let visible = popup.visible;
+            let offset = popup.first_visible;
+            let row = m.row.saturating_sub(track.y);
+            if let Some((new_first, grab)) =
+                scrollbar_drag_offset(track.height, total, visible, offset, row)
+                && let Some((_, thumb_len)) = scrollbar_thumb(track.height, total, visible, offset)
+            {
+                let highlight = Self::popup_highlight_for_scroll(new_first, visible, total);
+                if let Some(DialogState::Settings(form)) = self.dialog.as_mut() {
+                    form.highlighted_option = highlight;
+                }
+                self.scroll_drag = Some(ScrollbarDrag {
+                    target: ScrollbarTarget::Popup,
+                    thumb_len,
+                    grab,
+                    last: highlight,
+                });
+                self.dirty = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn update_dialog_scrollbar_drag(
+        &mut self,
+        drag: ScrollbarDrag,
+        m: &MouseInput,
+        layout: &DialogLayout,
+    ) {
+        match drag.target {
+            ScrollbarTarget::Help => {
+                let Some(track) = help_scrollbar_track(self.lang(), layout) else {
+                    self.scroll_drag = None;
+                    return;
+                };
+                let (visible, max_scroll) = help_scroll_limits(self.lang(), layout);
+                let total = visible.saturating_add(max_scroll);
+                let row = m.row.saturating_sub(track.y);
+                let Some(new_offset) = scrollbar_drag_update(
+                    track.height,
+                    total,
+                    visible,
+                    drag.thumb_len,
+                    drag.grab,
+                    row,
+                ) else {
+                    return;
+                };
+                let new_offset = new_offset.min(max_scroll);
+                if new_offset != drag.last {
+                    if let Some(DialogState::Help(help)) = self.dialog.as_mut() {
+                        help.scroll = new_offset;
+                    }
+                    if let Some(active) = self.scroll_drag.as_mut() {
+                        active.last = new_offset;
+                    }
+                    self.dirty = true;
+                }
+            }
+            ScrollbarTarget::Popup => {
+                let Some(DialogState::Settings(form)) = self.dialog.as_ref() else {
+                    self.scroll_drag = None;
+                    return;
+                };
+                let Some(popup) = select_popup_layout(form, layout, self.lang(), self.size) else {
+                    self.scroll_drag = None;
+                    return;
+                };
+                let Some(track) = popup.scrollbar_track() else {
+                    self.scroll_drag = None;
+                    return;
+                };
+                let row = m.row.saturating_sub(track.y);
+                let Some(new_first) = scrollbar_drag_update(
+                    track.height,
+                    popup.option_count,
+                    popup.visible,
+                    drag.thumb_len,
+                    drag.grab,
+                    row,
+                ) else {
+                    return;
+                };
+                let highlight =
+                    Self::popup_highlight_for_scroll(new_first, popup.visible, popup.option_count);
+                if highlight != drag.last {
+                    if let Some(DialogState::Settings(form)) = self.dialog.as_mut() {
+                        form.highlighted_option = highlight;
+                    }
+                    if let Some(active) = self.scroll_drag.as_mut() {
+                        active.last = highlight;
+                    }
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
     fn handle_dialog_mouse(&mut self, m: MouseInput) {
         let layout = {
             let Some(dialog) = self.dialog.as_ref() else {
@@ -1496,24 +2005,129 @@ impl ClientApp {
             };
             dialog_layout(dialog, self.lang(), self.size)
         };
+        if self.handle_dialog_scrollbar_mouse(&m, &layout) {
+            return;
+        }
 
-        // Pointer movement while a dropdown is open highlights the option under the cursor.
+        // The help dialog handles wheel scrolling, its scrollbar thumb, hint navigation and its
+        // single Close button locally.
+        let help_scroll = match self.dialog.as_ref() {
+            Some(DialogState::Help(help)) => Some(help.scroll),
+            _ => None,
+        };
+        if let Some(scroll) = help_scroll {
+            if self.handle_dialog_hint_mouse(&m, &layout) {
+                return;
+            }
+            let (_, max_scroll) = help_scroll_limits(self.lang(), &layout);
+            match m.kind {
+                MouseKindDto::WheelUp => {
+                    if let Some(DialogState::Help(help)) = self.dialog.as_mut() {
+                        help.scroll = scroll.saturating_sub(HELP_WHEEL_SCROLL_ROWS);
+                    }
+                    self.dirty = true;
+                }
+                MouseKindDto::WheelDown => {
+                    if let Some(DialogState::Help(help)) = self.dialog.as_mut() {
+                        help.scroll = scroll
+                            .saturating_add(HELP_WHEEL_SCROLL_ROWS)
+                            .min(max_scroll);
+                    }
+                    self.dirty = true;
+                }
+                MouseKindDto::Down
+                    if m.button == Some(MouseButtonDto::Left)
+                        && layout
+                            .close
+                            .is_some_and(|rect| rect_contains(rect, m.col, m.row)) =>
+                {
+                    self.close_dialog();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Pointer movement tracks the hovered settings row for its delayed tooltip, and while a
+        // dropdown is open highlights the option under the cursor.
         if m.kind == MouseKindDto::Move {
-            let hovered = {
-                let Some(DialogState::Settings(form)) = self.dialog.as_ref() else {
-                    return;
-                };
-                let Some(popup) = select_popup_layout(form, &layout, self.lang(), self.size) else {
-                    return;
-                };
-                popup.option_at(m.col, m.row)
+            let popup = match self.dialog.as_ref() {
+                Some(DialogState::Settings(form)) => {
+                    select_popup_layout(form, &layout, self.lang(), self.size)
+                }
+                _ => None,
             };
-            if let Some(option) = hovered
-                && let Some(DialogState::Settings(form)) = self.dialog.as_mut()
-                && form.highlighted_option != option
-            {
-                form.highlighted_option = option;
+            let hovered_row = if popup.is_some() {
+                None
+            } else {
+                layout.settings.as_ref().and_then(|settings| {
+                    settings
+                        .rows
+                        .iter()
+                        .position(|row| rect_contains(*row, m.col, m.row))
+                })
+            };
+            let hovered_option = popup.and_then(|popup| popup.option_at(m.col, m.row));
+            let field_count = self
+                .dialog
+                .as_ref()
+                .and_then(|dialog| match dialog {
+                    DialogState::Settings(form) => Some(form.fields.len()),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let mut changed = false;
+            let now = Instant::now();
+            if let Some(DialogState::Settings(form)) = self.dialog.as_mut() {
+                if form.set_hovered_field(hovered_row, field_count, now) {
+                    changed = true;
+                }
+                if let Some(option) = hovered_option
+                    && form.highlighted_option != option
+                {
+                    form.highlighted_option = option;
+                    changed = true;
+                }
+            }
+            if changed {
                 self.dirty = true;
+            }
+            return;
+        }
+
+        if matches!(
+            m.kind,
+            MouseKindDto::WheelUp
+                | MouseKindDto::WheelDown
+                | MouseKindDto::WheelLeft
+                | MouseKindDto::WheelRight
+        ) {
+            let popup = match self.dialog.as_ref() {
+                Some(DialogState::Settings(form)) => {
+                    select_popup_layout(form, &layout, self.lang(), self.size)
+                }
+                _ => None,
+            };
+            if let Some(popup) = popup
+                && rect_contains(popup.rect, m.col, m.row)
+                && matches!(m.kind, MouseKindDto::WheelUp | MouseKindDto::WheelDown)
+                && let Some(DialogState::Settings(form)) = self.dialog.as_mut()
+            {
+                let max = popup.option_count.saturating_sub(1);
+                let current = form.highlighted_option.min(max);
+                let next = if m.kind == MouseKindDto::WheelUp {
+                    current.saturating_sub(POPUP_WHEEL_ROWS)
+                } else {
+                    current.saturating_add(POPUP_WHEEL_ROWS).min(max)
+                };
+                if form.highlighted_option != next {
+                    form.highlighted_option = next;
+                    self.dirty = true;
+                }
+                return;
+            }
+            if self.handle_dialog_hint_mouse(&m, &layout) {
+                return;
             }
             return;
         }
@@ -1546,6 +2160,10 @@ impl ClientApp {
             return;
         }
 
+        if self.handle_dialog_hint_mouse(&m, &layout) {
+            return;
+        }
+
         if rect_contains(layout.save, m.col, m.row) {
             self.submit_dialog();
             return;
@@ -1566,11 +2184,14 @@ impl ClientApp {
                 && let Some(DialogState::Settings(form)) = self.dialog.as_mut()
             {
                 form.active_field = index;
+                form.hide_keyboard_tooltip();
                 form.clear_error();
                 if form.fields.get(index).is_some_and(SettingsValue::is_select) {
+                    form.clear_hover();
                     form.open_active_select();
                 } else {
                     form.close_select();
+                    form.set_hovered_field(Some(index), form.fields.len(), Instant::now());
                 }
                 self.dirty = true;
             }
@@ -1708,20 +2329,15 @@ impl ClientApp {
                 }));
             }
             DialogState::Settings(_) => {}
+            DialogState::Help(_) => {}
         }
         self.dirty = true;
     }
 }
 
-fn is_settings_key(chord: &KeyChord) -> bool {
-    if chord.mods.alt || chord.mods.super_key {
-        return false;
-    }
-    match chord.code {
-        crate::protocol::KeyCodeDto::F(2) => true,
-        crate::protocol::KeyCodeDto::Char(',') => chord.mods.ctrl,
-        _ => false,
-    }
+#[cfg(windows)]
+fn lowercase_key(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
 }
 
 /// Pane ids belonging to the active tab of `view` (pane map keys plus tree/floating ids).
@@ -1760,7 +2376,7 @@ fn dialog_target_exists(dialog: &DialogState, view: &SessionView) -> bool {
                 .any(|ws| ws.tabs.iter().any(|tab| tab.panes.contains_key(&id))),
         },
         DialogState::StartupCommand(startup) => find_pane(view, startup.pane).is_some(),
-        DialogState::NewWorkspace(_) | DialogState::Settings(_) => true,
+        DialogState::NewWorkspace(_) | DialogState::Settings(_) | DialogState::Help(_) => true,
     }
 }
 
@@ -1772,7 +2388,7 @@ mod tests {
     use crate::layout::{PaneLayout, compute_layout};
     use crate::model::ops;
     use crate::model::{PersistedState, TabId};
-    use crate::protocol::{CursorShapeView, LineUpdate, PaneRuntimeView, SessionView};
+    use crate::protocol::{CursorShapeView, KeyCodeDto, LineUpdate, PaneRuntimeView, SessionView};
     use ratatui::style::Color;
     use std::cell::RefCell;
     use std::path::Path;
@@ -2516,7 +3132,7 @@ mod tests {
             })
         );
 
-        // Paste events are ignored (fram has no clipboard/paste support).
+        // With no focused pane, pasted text is dropped.
         app.handle_term(Event::Paste("echo hi\n".to_string()));
         assert_eq!(transport.sent.borrow().len(), 2);
     }
@@ -2564,39 +3180,39 @@ mod tests {
     }
 
     #[test]
-    fn settings_keys_open_and_cancel_the_settings_dialog() {
+    fn settings_keys_are_forwarded_and_do_not_intercept_terminal_keys() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
 
-        // F2 opens the settings screen; it is client-side only.
-        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
-        assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
-        assert!(transport.sent.borrow().is_empty());
-        // F2 while a dialog is open is ignored.
-        let before = app.dialog.clone();
-        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
-        assert_eq!(app.dialog, before);
+        // F2, Ctrl+, and every other chord that is not the prefix go to the focused pane.
+        let chords = [
+            (KeyCode::F(2), KeyModifiers::NONE),
+            (KeyCode::Char(','), KeyModifiers::CONTROL),
+            (KeyCode::Char('c'), KeyModifiers::CONTROL),
+            (KeyCode::Char('w'), KeyModifiers::CONTROL),
+            (KeyCode::Char('x'), KeyModifiers::ALT),
+            (KeyCode::Tab, KeyModifiers::NONE),
+            (KeyCode::F(1), KeyModifiers::NONE),
+        ];
+        for (code, modifiers) in chords {
+            press_key(&mut app, code, modifiers);
+            let last = transport.sent.borrow().last().cloned();
+            assert!(
+                matches!(last, Some(ClientMsg::Input(InputEvent::Key(_)))),
+                "{code:?} with {modifiers:?} must reach the pane, got {last:?}"
+            );
+        }
+        assert!(app.dialog.is_none());
 
-        // Esc cancels without sending anything.
+        // Settings still open programmatically / from the menu, and Esc cancels locally.
+        let sent_before = transport.sent.borrow().len();
+        app.open_settings();
+        assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
         press_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.dialog.is_none());
-        assert!(transport.sent.borrow().is_empty());
+        assert_eq!(transport.sent.borrow().len(), sent_before);
 
-        // Ctrl+, also opens the settings screen.
-        press_key(&mut app, KeyCode::Char(','), KeyModifiers::CONTROL);
-        assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
-        // The dialog swallows normal keys and prefix keys.
-        press_char(&mut app, 'x');
-        press_prefix(&mut app);
-        press_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-        assert!(transport.sent.borrow().is_empty());
-
-        // A plain comma is not a settings key and goes to the focused pane.
-        press_key(&mut app, KeyCode::Char(','), KeyModifiers::NONE);
-        assert!(app.dialog.is_none());
-        assert_eq!(transport.sent.borrow().len(), 1);
-
-        // F2 with a menu open closes the menu and opens the settings screen.
+        // Opening settings while a context menu is open closes the menu.
         let outer = app.view.layout.panes[0].outer;
         send_mouse(
             &mut app,
@@ -2608,7 +3224,7 @@ mod tests {
             ),
         );
         assert!(app.menu.is_some());
-        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        app.open_settings();
         assert!(app.menu.is_none());
         assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
     }
@@ -2620,7 +3236,7 @@ mod tests {
         };
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
-        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        app.open_settings();
         assert_eq!(settings_form(&app).active_field, FIELD_LANGUAGE);
 
         // Tab / Down move forward, Up / BackTab move backward, wrapping around.
@@ -2727,7 +3343,7 @@ mod tests {
         };
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
-        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        app.open_settings();
 
         // Language: Space opens the dropdown, Down highlights Русский, Enter commits.
         press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
@@ -2840,7 +3456,7 @@ mod tests {
     fn settings_error_toast_clears_pending_and_keeps_dialog_open() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
-        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        app.open_settings();
         press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
         press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
         clear_active_text(&mut app);
@@ -2888,7 +3504,7 @@ mod tests {
         };
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
-        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        app.open_settings();
         let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
         let rows = layout
             .settings
@@ -3026,7 +3642,7 @@ mod tests {
 
         // Reopen and click Cancel: closes without sending anything.
         let sent_before = transport.sent.borrow().len();
-        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        app.open_settings();
         let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
         let cancel = layout.cancel;
         send_mouse(
@@ -3052,7 +3668,7 @@ mod tests {
         let mut app = app_with(&transport);
         app.view.config.floating_width = Some(60);
         app.view.config.floating_height = Some(22);
-        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        app.open_settings();
         let form = settings_form(&app);
         assert_eq!(form.text(FIELD_FLOATING_WIDTH).expect("width").value, "60");
         assert_eq!(
@@ -3200,7 +3816,7 @@ mod tests {
     fn settings_selected_language_cleared_on_cancel_and_snapshot() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
-        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        app.open_settings();
         // Left/Right no longer cycle select values.
         press_key(&mut app, KeyCode::Right, KeyModifiers::NONE);
         assert_eq!(
@@ -3247,7 +3863,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_focus_are_forwarded_and_paste_is_ignored() {
+    fn resize_focus_and_paste_are_forwarded() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
 
@@ -3263,14 +3879,20 @@ mod tests {
         }));
 
         let sent = transport.sent.borrow();
-        assert_eq!(sent.len(), 3, "paste and move events are ignored");
-        assert_eq!(sent[0], ClientMsg::Resize { cols: 60, rows: 20 });
+        assert_eq!(sent.len(), 4, "move events are ignored");
         assert_eq!(
-            sent[1],
+            sent[0],
+            ClientMsg::Input(InputEvent::Paste {
+                text: "echo hi\n".to_string()
+            })
+        );
+        assert_eq!(sent[1], ClientMsg::Resize { cols: 60, rows: 20 });
+        assert_eq!(
+            sent[2],
             ClientMsg::Input(InputEvent::Focus { focused: true })
         );
         assert_eq!(
-            sent[2],
+            sent[3],
             ClientMsg::Input(InputEvent::Focus { focused: false })
         );
         assert_eq!(app.size, (60, 20));
@@ -3325,6 +3947,110 @@ mod tests {
         );
         assert!(app.blink_visible);
         assert!(app.dirty);
+    }
+
+    #[test]
+    fn terminal_output_does_not_reset_cursor_blink() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.view.config.cursor_style = crate::config::CursorStyle::BlockBlink;
+        let t0 = Instant::now();
+        app.tick(t0 + CURSOR_BLINK_INTERVAL);
+        assert!(!app.blink_visible);
+
+        // Background/settings-preview cursor keeps its phase while a pane keeps producing output.
+        app.open_settings();
+        let viewport = app.viewports.get(&3).expect("viewport");
+        let delta = full_delta(3, 2, viewport.cols, viewport.rows, &["spinner"]);
+        app.handle_server(ServerMsg::Pane(Box::new(delta)));
+        assert!(
+            !app.blink_visible,
+            "terminal output must not reset the blink phase"
+        );
+
+        app.dirty = false;
+        app.tick(t0 + CURSOR_BLINK_INTERVAL * 2);
+        assert!(app.blink_visible, "blink keeps toggling after output");
+        assert!(app.dirty, "blinking preview requests a redraw");
+    }
+
+    #[test]
+    fn translate_hotkeys_maps_ctrl_cyrillic_to_latin_chords() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+
+        // Disabled by default: Cyrillic chords are forwarded unchanged.
+        press_key(&mut app, KeyCode::Char('ч'), KeyModifiers::CONTROL);
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Input(InputEvent::Key(KeyChord {
+                code: KeyCodeDto::Char('ч'),
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            })))
+        );
+
+        // Enabled: Ctrl+ч becomes Ctrl+x, while plain text stays Cyrillic.
+        app.view.config.translate_hotkeys = true;
+        transport.sent.borrow_mut().clear();
+        press_key(&mut app, KeyCode::Char('ч'), KeyModifiers::CONTROL);
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Input(InputEvent::Key(KeyChord {
+                code: KeyCodeDto::Char('x'),
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            })))
+        );
+        transport.sent.borrow_mut().clear();
+        press_key(&mut app, KeyCode::Char('ч'), KeyModifiers::NONE);
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Input(InputEvent::Key(KeyChord {
+                code: KeyCodeDto::Char('ч'),
+                mods: Mods::default(),
+            })))
+        );
+        transport.sent.borrow_mut().clear();
+        press_key(&mut app, KeyCode::Char('Ч'), KeyModifiers::SHIFT);
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Input(InputEvent::Key(KeyChord {
+                code: KeyCodeDto::Char('Ч'),
+                mods: Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+            })))
+        );
+    }
+
+    #[test]
+    fn empty_paste_requests_are_forwarded_to_the_focused_pane() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.handle_term(Event::Paste(String::new()));
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Input(InputEvent::Paste {
+                text: String::new()
+            }))
+        );
+    }
+
+    #[test]
+    fn terminal_title_tracks_the_active_workspace_name() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        assert_eq!(app.terminal_title(), "ws");
+        app.view.state.workspaces[0].name = "Проект".to_string();
+        assert_eq!(app.terminal_title(), "Проект");
+        app.view.state.workspaces[0].name = "  ".to_string();
+        assert_eq!(app.terminal_title(), "fram");
     }
 
     #[test]
@@ -3619,7 +4345,7 @@ mod tests {
             menu.entries.last(),
             Some(&MenuEntry::Item(crate::client::menu::MenuItem {
                 label: "Settings".to_string(),
-                hint: Some("F2".to_string()),
+                hint: Some("Ctrl+b s".to_string()),
                 action: MenuAction::OpenSettings,
                 enabled: true,
             }))
@@ -5506,7 +6232,7 @@ mod tests {
         use crate::config::{BorderStyle, CursorStyle};
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
-        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        app.open_settings();
         press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(
             settings_form(&app).active_field,
@@ -5572,7 +6298,7 @@ mod tests {
     fn settings_dropdown_keyboard_cancel_escape_and_tab_close_the_list() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
-        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        app.open_settings();
         // Open the language list and close it with Esc: only the dropdown closes.
         press_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
         assert_eq!(settings_form(&app).open_select, Some(0));
@@ -5608,7 +6334,8 @@ mod tests {
         use crate::client::settings::{FIELD_LANGUAGE, FIELD_TEXT_COLOR};
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
-        press_key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+        app.size = (100, 30);
+        app.open_settings();
         let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
         let rows = layout
             .settings
@@ -5689,5 +6416,493 @@ mod tests {
         );
         assert!(settings_form(&app).open_select.is_none());
         assert!(transport.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn help_button_opens_a_local_help_dialog_with_keyboard_scrolling_and_close() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let help = app.view.layout.help_button.expect("help button");
+        assert_eq!(
+            help.x + help.w,
+            app.view.layout.tab_bar.x + app.view.layout.tab_bar.w
+        );
+
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                help.x + 1,
+                help.y,
+            ),
+        );
+        assert!(matches!(app.dialog, Some(DialogState::Help(_))));
+        assert!(transport.sent.borrow().is_empty(), "help is client-side");
+        let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        let (visible, max_scroll) = help_scroll_limits(app.lang(), &layout);
+        assert!(visible > 0 && max_scroll > 0);
+        assert_eq!(scroll_of(&app), 0);
+
+        // Mouse wheel scrolls by a few rows and clamps at the end.
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::WheelDown, None, help.x, help.y),
+        );
+        assert_eq!(scroll_of(&app), HELP_WHEEL_SCROLL_ROWS.min(max_scroll));
+        send_mouse(&mut app, mouse(MouseKindDto::WheelUp, None, help.x, help.y));
+        assert_eq!(scroll_of(&app), 0);
+        for _ in 0..20 {
+            send_mouse(
+                &mut app,
+                mouse(MouseKindDto::WheelDown, None, help.x, help.y),
+            );
+        }
+        assert_eq!(scroll_of(&app), max_scroll);
+        send_mouse(&mut app, mouse(MouseKindDto::WheelUp, None, help.x, help.y));
+        assert_eq!(
+            scroll_of(&app),
+            max_scroll.saturating_sub(HELP_WHEEL_SCROLL_ROWS)
+        );
+
+        // Keyboard scrolling: Down/Up, PageDown/PageUp, Home and End.
+        press_key(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        assert_eq!(scroll_of(&app), 0);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(scroll_of(&app), 1);
+        press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(scroll_of(&app), 0);
+        press_key(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(scroll_of(&app), visible.min(max_scroll));
+        press_key(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(scroll_of(&app), 0);
+        press_key(&mut app, KeyCode::End, KeyModifiers::NONE);
+        assert_eq!(scroll_of(&app), max_scroll);
+
+        // Clicking the Close button closes the dialog without sending anything.
+        let close = layout.close.expect("close button");
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                close.x,
+                close.y,
+            ),
+        );
+        assert!(app.dialog.is_none());
+        assert!(transport.sent.borrow().is_empty());
+
+        // Esc also closes the help dialog.
+        app.open_help();
+        press_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+
+        // Right-clicking the help button opens neither a menu nor a dialog.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                help.x + 1,
+                help.y,
+            ),
+        );
+        assert!(app.dialog.is_none());
+        assert!(app.menu.is_none());
+        assert!(transport.sent.borrow().is_empty());
+    }
+
+    fn scroll_of(app: &ClientApp) -> usize {
+        match app.dialog.as_ref() {
+            Some(DialogState::Help(help)) => help.scroll,
+            other => panic!("expected help dialog, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn help_scrollbar_is_clickable_and_draggable_with_the_mouse() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.open_help();
+        let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        let track = help_scrollbar_track(app.lang(), &layout).expect("help scrollbar track");
+        let (_, max_scroll) = help_scroll_limits(app.lang(), &layout);
+        assert!(max_scroll > 0);
+        assert_eq!(scroll_of(&app), 0);
+
+        // Clicking the bare track near the bottom jumps to the end and starts a drag.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                track.x,
+                track.y + track.height - 1,
+            ),
+        );
+        assert_eq!(scroll_of(&app), max_scroll);
+        assert!(app.scroll_drag.is_some());
+
+        // Dragging to the top moves the list back to the beginning.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Drag,
+                Some(MouseButtonDto::Left),
+                track.x,
+                track.y,
+            ),
+        );
+        assert_eq!(scroll_of(&app), 0);
+
+        // Dragging into the middle scrolls partway.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Drag,
+                Some(MouseButtonDto::Left),
+                track.x,
+                track.y + track.height / 2,
+            ),
+        );
+        let middle = scroll_of(&app);
+        assert!(middle > 0 && middle < max_scroll, "middle scroll {middle}");
+
+        // Releasing ends the drag; later drag events no longer scroll.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Up,
+                Some(MouseButtonDto::Left),
+                track.x,
+                track.y + track.height / 2,
+            ),
+        );
+        assert!(app.scroll_drag.is_none());
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Drag,
+                Some(MouseButtonDto::Left),
+                track.x,
+                track.y + track.height - 1,
+            ),
+        );
+        assert_eq!(scroll_of(&app), middle);
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "scrollbar interaction is client-local"
+        );
+    }
+
+    #[test]
+    fn dropdown_scrollbar_and_wheel_are_mouse_usable() {
+        use crate::client::settings::FIELD_TEXT_COLOR;
+
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.size = (80, 24);
+        app.open_settings();
+        if let Some(DialogState::Settings(form)) = app.dialog.as_mut() {
+            form.active_field = FIELD_TEXT_COLOR;
+            assert!(form.open_active_select());
+            form.highlighted_option = 15;
+        }
+        let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        let popup = {
+            let Some(DialogState::Settings(form)) = app.dialog.as_ref() else {
+                panic!("settings dialog");
+            };
+            select_popup_layout(form, &layout, app.lang(), app.size).expect("popup")
+        };
+        let total = popup.option_count;
+        let visible = popup.visible;
+        assert_eq!(total, 16);
+        assert!(total > visible && visible > 0);
+        let track = popup.scrollbar_track().expect("popup scrollbar track");
+
+        // Clicking the top of the track scrolls to the first page.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                track.x,
+                track.y,
+            ),
+        );
+        assert_eq!(settings_form(&app).highlighted_option, visible - 1);
+        let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        let DialogState::Settings(form) = app.dialog.as_ref().expect("dialog") else {
+            panic!("settings dialog");
+        };
+        let popup = select_popup_layout(form, &layout, app.lang(), app.size).expect("popup");
+        assert_eq!(popup.first_visible, 0);
+
+        // Dragging to the bottom reaches the final option.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Drag,
+                Some(MouseButtonDto::Left),
+                track.x,
+                track.y + track.height - 1,
+            ),
+        );
+        assert_eq!(settings_form(&app).highlighted_option, total - 1);
+        let DialogState::Settings(form) = app.dialog.as_ref().expect("dialog") else {
+            panic!("settings dialog");
+        };
+        let popup = select_popup_layout(form, &layout, app.lang(), app.size).expect("popup");
+        assert_eq!(popup.first_visible, total - visible);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Up,
+                Some(MouseButtonDto::Left),
+                track.x,
+                track.y + track.height - 1,
+            ),
+        );
+        assert!(app.scroll_drag.is_none());
+
+        // The mouse wheel scrolls the open list as well.
+        let option_row = popup.option_rect(0);
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::WheelUp, None, option_row.x + 1, option_row.y),
+        );
+        assert_eq!(
+            settings_form(&app).highlighted_option,
+            total - 1 - POPUP_WHEEL_ROWS
+        );
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::WheelDown,
+                None,
+                option_row.x + 1,
+                option_row.y,
+            ),
+        );
+        assert_eq!(settings_form(&app).highlighted_option, total - 1);
+        assert!(transport.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn paged_hint_line_click_and_wheel_navigate_and_reset_per_context() {
+        use crate::client::settings::FIELD_LANGUAGE;
+
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let bar = app.view.layout.hint_bar;
+        let width = bar.w;
+        let prefix = crate::input::prefix_display(&app.view.config.prefix);
+        let hints = hints_for(HintContext::Pane, app.lang(), &prefix);
+        let pages = hint_pages(&hints, usize::from(width));
+        assert!(pages.len() > 1, "pane hints must overflow the test screen");
+        let span = crate::client::hints::hint_page_span(&hints, &pages[0]);
+        let ellipsis_col = bar.x + u16::try_from(span).expect("span") - 1;
+        assert_eq!(app.hint_page_for(HintContext::Pane, width), 0);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                ellipsis_col,
+                bar.y,
+            ),
+        );
+        assert_eq!(app.hint_page_for(HintContext::Pane, width), 1);
+        // A different context uses its own fresh first page.
+        app.view.focused = None;
+        app.focus_area = FocusArea::Sidebar;
+        assert_eq!(app.hint_page_for(HintContext::Sidebar, width), 0);
+
+        // Settings dialog hints are paged to the dialog width; click and wheel navigate them.
+        app.open_settings();
+        let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        let dialog_width = layout.hint.width;
+        let hints = hints_for(HintContext::Settings, app.lang(), &prefix);
+        let pages = hint_pages(&hints, usize::from(dialog_width));
+        assert!(pages.len() > 1);
+        let span = crate::client::hints::hint_page_span(&hints, &pages[0]);
+        let shift = (usize::from(dialog_width) - span) / 2;
+        let ellipsis_col = layout.hint.x + u16::try_from(shift + span - 1).expect("col");
+        assert_eq!(app.hint_page_for(HintContext::Settings, dialog_width), 0);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                ellipsis_col,
+                layout.hint.y,
+            ),
+        );
+        assert_eq!(app.hint_page_for(HintContext::Settings, dialog_width), 1);
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::WheelUp, None, ellipsis_col, layout.hint.y),
+        );
+        assert_eq!(app.hint_page_for(HintContext::Settings, dialog_width), 0);
+
+        // Opening a dropdown switches to the dropdown hint context starting at page 0.
+        if let Some(DialogState::Settings(form)) = app.dialog.as_mut() {
+            form.active_field = FIELD_LANGUAGE;
+            assert!(form.open_active_select());
+        }
+        let dropdown_hints = hints_for(HintContext::SettingsDropdown, app.lang(), &prefix);
+        assert_eq!(
+            hint_pages(&dropdown_hints, usize::from(dialog_width)).len(),
+            1
+        );
+        assert_eq!(
+            app.hint_page_for(HintContext::SettingsDropdown, dialog_width),
+            0
+        );
+    }
+
+    #[test]
+    fn settings_tooltip_requires_hover_delay_or_question_key() {
+        use crate::client::settings::{FIELD_DEFAULT_SHELL, FIELD_LANGUAGE, FIELD_ON_CLOSE};
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.open_settings();
+        // Opening the screen no longer shows the tooltip automatically on focus.
+        assert_eq!(settings_form(&app).tooltip_field(), None);
+
+        let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        let rows = layout.settings.as_ref().expect("settings").rows.clone();
+
+        // Hovering a row arms a 250 ms delay; the tooltip is still hidden before it elapses.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Move,
+                None,
+                rows[FIELD_ON_CLOSE].x + 1,
+                rows[FIELD_ON_CLOSE].y,
+            ),
+        );
+        assert_eq!(settings_form(&app).hovered_field, Some(FIELD_ON_CLOSE));
+        assert_eq!(settings_form(&app).tooltip_field(), None);
+        let deadline = settings_form(&app)
+            .tooltip_deadline()
+            .expect("pending hover");
+        app.tick(deadline - Duration::from_millis(1));
+        assert_eq!(settings_form(&app).tooltip_field(), None);
+        app.dirty = false;
+        app.tick(deadline);
+        assert_eq!(settings_form(&app).tooltip_field(), Some(FIELD_ON_CLOSE));
+        assert!(app.dirty);
+
+        // Moving off the rows hides and cancels a pending delay.
+        send_mouse(&mut app, mouse(MouseKindDto::Move, None, 0, 0));
+        assert_eq!(settings_form(&app).hovered_field, None);
+        assert_eq!(settings_form(&app).tooltip_field(), None);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Move,
+                None,
+                rows[FIELD_ON_CLOSE].x + 1,
+                rows[FIELD_ON_CLOSE].y,
+            ),
+        );
+        let cancelled = settings_form(&app)
+            .tooltip_deadline()
+            .expect("pending hover");
+        send_mouse(&mut app, mouse(MouseKindDto::Move, None, 0, 0));
+        app.tick(cancelled);
+        assert_eq!(settings_form(&app).tooltip_field(), None);
+
+        // Switching rows directly hides the old tooltip and restarts the delay.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Move,
+                None,
+                rows[FIELD_ON_CLOSE].x + 1,
+                rows[FIELD_ON_CLOSE].y,
+            ),
+        );
+        let first = settings_form(&app)
+            .tooltip_deadline()
+            .expect("pending hover");
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Move,
+                None,
+                rows[FIELD_DEFAULT_SHELL].x + 1,
+                rows[FIELD_DEFAULT_SHELL].y,
+            ),
+        );
+        let second = settings_form(&app)
+            .tooltip_deadline()
+            .expect("pending hover");
+        app.tick(first);
+        assert_eq!(settings_form(&app).tooltip_field(), None);
+        app.tick(second);
+        assert_eq!(
+            settings_form(&app).tooltip_field(),
+            Some(FIELD_DEFAULT_SHELL)
+        );
+
+        // Keyboard navigation hides hover state and shows nothing until `?` is pressed.
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).hovered_field, None);
+        assert_eq!(settings_form(&app).active_field, FIELD_DEFAULT_SHELL);
+        assert_eq!(settings_form(&app).tooltip_field(), None);
+        press_key(&mut app, KeyCode::Char('?'), KeyModifiers::SHIFT);
+        assert_eq!(
+            settings_form(&app).tooltip_field(),
+            Some(FIELD_DEFAULT_SHELL)
+        );
+        // Pressing `?` again hides it; navigating to another field also hides it.
+        press_key(&mut app, KeyCode::Char('?'), KeyModifiers::SHIFT);
+        assert_eq!(settings_form(&app).tooltip_field(), None);
+        press_key(&mut app, KeyCode::Char('?'), KeyModifiers::SHIFT);
+        assert_eq!(
+            settings_form(&app).tooltip_field(),
+            Some(FIELD_DEFAULT_SHELL)
+        );
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_ne!(settings_form(&app).active_field, FIELD_DEFAULT_SHELL);
+        assert_eq!(settings_form(&app).tooltip_field(), None);
+        // `?` does not insert text into an active field and works on any focused field.
+        press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).active_field, FIELD_LANGUAGE);
+        press_key(&mut app, KeyCode::Char('?'), KeyModifiers::SHIFT);
+        assert_eq!(settings_form(&app).tooltip_field(), Some(FIELD_LANGUAGE));
+        // Shift+/ produces the same `?` chord when the backend reports the shifted key code.
+        press_key(&mut app, KeyCode::Char('/'), KeyModifiers::SHIFT);
+        assert_eq!(settings_form(&app).tooltip_field(), None);
+        press_key(&mut app, KeyCode::Char('/'), KeyModifiers::SHIFT);
+        assert_eq!(settings_form(&app).tooltip_field(), Some(FIELD_LANGUAGE));
+
+        // Hovering a different row discards the keyboard tooltip immediately; once the hover
+        // tooltip is shown, leaving the row hides it without bringing the old tooltip back.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Move,
+                None,
+                rows[FIELD_ON_CLOSE].x + 1,
+                rows[FIELD_ON_CLOSE].y,
+            ),
+        );
+        assert_eq!(settings_form(&app).tooltip_field(), None);
+        let hover_deadline = settings_form(&app)
+            .tooltip_deadline()
+            .expect("pending hover");
+        app.tick(hover_deadline);
+        assert_eq!(settings_form(&app).tooltip_field(), Some(FIELD_ON_CLOSE));
+        send_mouse(&mut app, mouse(MouseKindDto::Move, None, 0, 0));
+        assert_eq!(settings_form(&app).tooltip_field(), None);
+        app.tick(hover_deadline + Duration::from_secs(1));
+        assert_eq!(settings_form(&app).tooltip_field(), None);
     }
 }

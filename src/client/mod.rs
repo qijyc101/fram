@@ -14,7 +14,9 @@ pub mod events;
 pub mod hints;
 pub mod menu;
 pub mod overlays;
+pub mod paste;
 pub mod render;
+pub mod scrollbar;
 pub mod settings;
 pub mod terminal_view;
 pub mod tui;
@@ -47,6 +49,8 @@ pub const CLIENT_EVENT_QUEUE_CAPACITY: usize = 1024;
 pub const CLIENT_EVENTS_PER_ITERATION: usize = 128;
 const FALLBACK_COLS: u16 = 80;
 const FALLBACK_ROWS: u16 = 24;
+/// Maximum number of characters written into the outer terminal title.
+const MAX_TERMINAL_TITLE_CHARS: usize = 120;
 
 /// Initializes client file logging into `<config>/logs/fram-client.log`.
 pub fn init_logging(paths: &Paths) -> Result<WorkerGuard, String> {
@@ -113,14 +117,27 @@ fn run_attach_inner(paths: &Paths) -> Result<(), String> {
     let mut app = ClientApp::new(view, panes, Box::new(conn), (cols, rows));
 
     let mut first_frame = true;
+    let mut last_title: Option<String> = None;
     let exit_reason: Option<ExitReason> = loop {
+        let title = app.terminal_title();
+        if last_title.as_deref() != Some(title.as_str()) {
+            if let Err(error) = write_terminal_title(&title) {
+                tracing::warn!(%error, "failed to set terminal title");
+            }
+            last_title = Some(title);
+        }
+
         if app.dirty || first_frame {
             first_frame = false;
             app.dirty = false;
             draw_frame(&mut guard, &app)?;
         }
 
-        match rx.recv_timeout(TICK) {
+        let mut timeout = TICK;
+        if let Some(deadline) = app.tooltip_deadline() {
+            timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
+        }
+        match rx.recv_timeout(timeout) {
             Ok(event) => {
                 apply_event(&mut app, event);
                 drain_pending_events(&rx, |event| apply_event(&mut app, event));
@@ -161,6 +178,34 @@ fn run_attach_inner(paths: &Paths) -> Result<(), String> {
             None => Ok(()),
         },
     }
+}
+
+/// Builds an OSC 2 title sequence for the outer terminal.
+///
+/// Control characters are stripped and the title is capped to a reasonable length so a
+/// workspace name can never inject terminal commands into the outer terminal.
+fn terminal_title_sequence(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_TERMINAL_TITLE_CHARS)
+        .collect();
+    let cleaned = if cleaned.trim().is_empty() {
+        "fram"
+    } else {
+        cleaned.as_str()
+    };
+    format!("\x1b]2;{cleaned}\x07")
+}
+
+/// Writes the OSC 2 title sequence to the outer terminal so its window/tab shows `title`.
+fn write_terminal_title(title: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    let mut out = std::io::stdout();
+    out.write_all(terminal_title_sequence(title).as_bytes())
+        .and_then(|_| out.flush())
+        .map_err(|error| error.to_string())
 }
 
 fn draw_frame(guard: &mut TerminalGuard, app: &ClientApp) -> Result<(), String> {
@@ -240,5 +285,22 @@ mod tests {
         assert_eq!(drain_pending_events(&rx, |_| seen += 1), 5);
         assert_eq!(seen, queued);
         assert_eq!(drain_pending_events(&rx, |_| seen += 1), 0);
+    }
+
+    #[test]
+    fn terminal_title_sequence_sanitizes_control_characters() {
+        assert_eq!(terminal_title_sequence("Проект"), "\x1b]2;Проект\x07");
+        assert_eq!(terminal_title_sequence("  "), "\x1b]2;fram\x07");
+        assert_eq!(
+            terminal_title_sequence("evil\x1b]0;x\x07name"),
+            "\x1b]2;evil]0;xname\x07"
+        );
+        let long = "a".repeat(MAX_TERMINAL_TITLE_CHARS + 20);
+        let sequence = terminal_title_sequence(&long);
+        assert!(sequence.ends_with("\x07"));
+        assert_eq!(
+            sequence.chars().filter(|c| *c == 'a').count(),
+            MAX_TERMINAL_TITLE_CHARS
+        );
     }
 }

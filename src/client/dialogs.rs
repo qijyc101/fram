@@ -1,18 +1,28 @@
 //! Client-side modal dialogs: single-line text editing, dialog state and pure layout math.
 
 use ratatui::layout::Rect;
+use unicode_width::UnicodeWidthChar;
 
 use crate::config::Lang;
 use crate::i18n;
 use crate::layout::display_width;
 use crate::model::{PaneId, TabId, WorkspaceId};
 
-use super::settings::{FIELD_COUNT, SettingsForm, starts_group};
+use super::hints::help_row_count;
+use super::settings::{FIELD_COUNT, SettingsForm, description_key, starts_group};
 
 /// Maximum dialog width in cells.
 pub const DIALOG_MAX_WIDTH: u16 = 60;
 /// Maximum width of the settings dialog in cells.
 pub const SETTINGS_MAX_WIDTH: u16 = 64;
+/// Maximum width of the keyboard shortcuts help dialog in cells.
+pub const HELP_MAX_WIDTH: u16 = 64;
+/// Maximum height of the keyboard shortcuts help dialog in cells.
+pub const HELP_MAX_HEIGHT: u16 = 21;
+/// Maximum outer width of a settings field tooltip in cells.
+pub const TOOLTIP_MAX_WIDTH: u16 = 48;
+/// Horizontal padding between a tooltip border and its text on each side.
+pub const TOOLTIP_PADDING_X: u16 = 1;
 /// Horizontal padding between the dialog border and its content on each side.
 pub const DIALOG_HPAD: u16 = 1;
 /// Vertical padding rows between the dialog border and its content (top and bottom).
@@ -186,6 +196,24 @@ pub struct StartupCommandDialog {
     pub error: Option<String>,
 }
 
+/// State of the keyboard shortcuts help dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelpDialog {
+    /// Formatted prefix key shown in the shortcut list.
+    pub prefix_display: String,
+    /// Index of the first visible help row.
+    pub scroll: usize,
+}
+
+impl HelpDialog {
+    pub fn new(prefix_display: impl Into<String>) -> HelpDialog {
+        HelpDialog {
+            prefix_display: prefix_display.into(),
+            scroll: 0,
+        }
+    }
+}
+
 /// An open modal dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogState {
@@ -193,6 +221,7 @@ pub enum DialogState {
     Rename(RenameDialog),
     StartupCommand(StartupCommandDialog),
     Settings(SettingsForm),
+    Help(HelpDialog),
 }
 
 impl DialogState {
@@ -207,6 +236,7 @@ impl DialogState {
             },
             DialogState::StartupCommand(_) => "dialog.startup_command.title",
             DialogState::Settings(_) => "settings.title",
+            DialogState::Help(_) => "help.title",
         }
     }
 
@@ -228,6 +258,7 @@ impl DialogState {
                 _ => &mut dialog.input,
             }),
             DialogState::Settings(form) => form.active_text_mut(),
+            DialogState::Help(_) => None,
         }
     }
 
@@ -239,6 +270,7 @@ impl DialogState {
             | DialogState::Rename(_)
             | DialogState::StartupCommand(_) => true,
             DialogState::Settings(form) => form.active_is_text(),
+            DialogState::Help(_) => false,
         }
     }
 
@@ -248,6 +280,7 @@ impl DialogState {
             DialogState::Rename(dialog) => dialog.error = None,
             DialogState::StartupCommand(dialog) => dialog.error = None,
             DialogState::Settings(form) => form.clear_error(),
+            DialogState::Help(_) => {}
         }
     }
 
@@ -257,6 +290,7 @@ impl DialogState {
             DialogState::Rename(dialog) => dialog.error.as_deref(),
             DialogState::StartupCommand(dialog) => dialog.error.as_deref(),
             DialogState::Settings(form) => form.error.as_ref().map(|(_, text)| text.as_str()),
+            DialogState::Help(_) => None,
         }
     }
 }
@@ -292,6 +326,233 @@ pub struct DialogLayout {
     pub save: Rect,
     pub cancel: Rect,
     pub settings: Option<SettingsLayout>,
+    /// Visible scrollable body of the keyboard shortcuts help dialog.
+    pub help: Option<Rect>,
+    /// Single Close button of the keyboard shortcuts help dialog.
+    pub close: Option<Rect>,
+}
+
+/// Screen geometry and wrapped text of a settings field tooltip popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TooltipLayout {
+    /// Settings field whose description is shown.
+    pub field: usize,
+    /// Outer rounded-border rectangle of the tooltip (clamped to the screen).
+    pub rect: Rect,
+    /// Wrapped description lines drawn inside the border.
+    pub lines: Vec<String>,
+}
+
+/// Wraps `text` into lines of at most `max_width` display cells.
+fn wrap_tooltip_text(text: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut line_width = 0usize;
+    for ch in text.chars() {
+        if ch == '\n' {
+            lines.push(std::mem::take(&mut line));
+            line_width = 0;
+            continue;
+        }
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if line_width.saturating_add(width) > max_width && !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            line_width = 0;
+            if ch == ' ' {
+                continue;
+            }
+        }
+        if line.is_empty() && ch == ' ' && !lines.is_empty() {
+            continue;
+        }
+        line.push(ch);
+        line_width = line_width.saturating_add(width);
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// Computes the tooltip popover for the hovered/focused settings row.
+///
+/// The hovered row wins while the mouse stays over the list; keyboard navigation clears hover
+/// so the focused row's description is shown instead.
+pub fn settings_tooltip_layout(
+    form: &SettingsForm,
+    layout: &DialogLayout,
+    lang: Lang,
+    screen: (u16, u16),
+) -> Option<TooltipLayout> {
+    let (cols, rows) = screen;
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    let field = form.tooltip_field()?;
+    let row = *layout.settings.as_ref()?.rows.get(field)?;
+    let text = i18n::t(lang, description_key(field));
+    if text.trim().is_empty() {
+        return None;
+    }
+
+    let max_width = TOOLTIP_MAX_WIDTH.min(cols).max(1);
+    let chrome = 2u16.saturating_add(2 * TOOLTIP_PADDING_X);
+    let max_text_width = usize::from(max_width.saturating_sub(chrome).max(1));
+    let mut lines = wrap_tooltip_text(text, max_text_width);
+    if lines.is_empty() {
+        return None;
+    }
+    let widest = lines
+        .iter()
+        .map(|line| display_width(line))
+        .max()
+        .unwrap_or(0);
+    let content_width = u16::try_from(widest)
+        .unwrap_or(u16::MAX)
+        .min(max_width.saturating_sub(chrome));
+    let width = content_width.saturating_add(chrome).clamp(1, max_width);
+    let max_lines = usize::from(rows.saturating_sub(2).max(1));
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+    }
+    let Ok(line_count) = u16::try_from(lines.len()) else {
+        return None;
+    };
+    let height = line_count.saturating_add(2).min(rows).max(1);
+
+    let below_y = row.y.saturating_add(row.height);
+    let y = if below_y.saturating_add(height) <= rows {
+        below_y
+    } else if row.y >= height {
+        row.y.saturating_sub(height)
+    } else {
+        rows.saturating_sub(height)
+    };
+    let x = row.x.min(cols.saturating_sub(width));
+    Some(TooltipLayout {
+        field,
+        rect: Rect::new(x, y, width, height),
+        lines,
+    })
+}
+
+/// Builds the layout of the keyboard shortcuts help dialog.
+fn help_dialog_layout(lang: Lang, size: (u16, u16)) -> DialogLayout {
+    let (cols, rows) = size;
+    if cols == 0 || rows == 0 {
+        return DialogLayout::default();
+    }
+    let max_width = if cols > 2 { cols - 2 } else { cols };
+    let width = HELP_MAX_WIDTH.min(max_width).max(1).min(cols);
+    let x = cols.saturating_sub(width) / 2;
+    let content_rows = u16::try_from(help_row_count(lang)).unwrap_or(u16::MAX);
+    let max_height = if rows > 1 {
+        rows.saturating_sub(1).min(HELP_MAX_HEIGHT)
+    } else {
+        rows
+    }
+    .max(1);
+    let height = content_rows
+        .saturating_add(6)
+        .min(HELP_MAX_HEIGHT)
+        .min(max_height)
+        .max(1);
+    let pair_height = height.saturating_add(u16::from(height > 0));
+    let y = if rows == 0 || height == 0 {
+        0
+    } else if pair_height <= rows {
+        (rows - pair_height) / 2
+    } else {
+        0
+    };
+    let rect = Rect::new(x, y, width, height);
+
+    let hpad = if width >= 4 {
+        DIALOG_HPAD.min(width.saturating_sub(2) / 2)
+    } else {
+        0
+    };
+    let content_x = rect
+        .x
+        .saturating_add(1)
+        .saturating_add(hpad)
+        .min(rect.right().saturating_sub(1).max(rect.x));
+    let content_w = width.saturating_sub(2 + 2 * hpad);
+    let vpad = if height >= 8 { DIALOG_VPAD } else { 0 };
+
+    let close_label = i18n::t(lang, "dialog.button.close");
+    let mut close_w = u16::try_from(display_width(close_label))
+        .unwrap_or(u16::MAX)
+        .min(content_w);
+    let mut layout = DialogLayout {
+        rect,
+        ..DialogLayout::default()
+    };
+    let (content_y, content_h, footer) = if height >= 4 {
+        let sep_y = rect.bottom().saturating_sub(3);
+        let buttons_y = rect.bottom().saturating_sub(2);
+        let top = rect.y.saturating_add(1).saturating_add(vpad);
+        let bottom = sep_y.saturating_sub(vpad);
+        let content_h = bottom.saturating_sub(top);
+        layout.separator = Some(Rect::new(
+            rect.x.saturating_add(1),
+            sep_y,
+            width.saturating_sub(2),
+            u16::from(width > 2),
+        ));
+        (top, content_h, Some(buttons_y))
+    } else if height == 3 {
+        (
+            rect.y.saturating_add(1),
+            0,
+            Some(rect.bottom().saturating_sub(2)),
+        )
+    } else {
+        (rect.y.saturating_add(1), 0, None)
+    };
+    if content_w > 0 {
+        layout.help = Some(Rect::new(content_x, content_y, content_w, content_h));
+    }
+    if let Some(buttons_y) = footer {
+        close_w = close_w.max(1).min(content_w.max(1));
+        // The single Close button is right-aligned inside the dialog content area.
+        let close_x = content_x.saturating_add(content_w.saturating_sub(close_w));
+        layout.close = Some(Rect::new(close_x, buttons_y, close_w, 1));
+    }
+    let hint_y = rect.y.saturating_add(height);
+    layout.hint = Rect::new(
+        rect.x.saturating_add(1),
+        hint_y,
+        rect.width.saturating_sub(2),
+        u16::from(height > 0 && rect.width > 2),
+    );
+    layout
+}
+
+/// Returns `(visible_rows, max_scroll)` for the help dialog with `layout`.
+pub fn help_scroll_limits(lang: Lang, layout: &DialogLayout) -> (usize, usize) {
+    let total = help_row_count(lang);
+    let visible = layout.help.map_or(0, |rect| usize::from(rect.height));
+    let max_scroll = total.saturating_sub(visible);
+    (visible, max_scroll)
+}
+
+/// Screen rectangle of the help list's one-column scrollbar track when the list overflows.
+pub fn help_scrollbar_track(lang: Lang, layout: &DialogLayout) -> Option<Rect> {
+    let body = layout.help?;
+    let (visible, max_scroll) = help_scroll_limits(lang, layout);
+    if visible == 0 || max_scroll == 0 || body.width <= 2 || body.height == 0 {
+        return None;
+    }
+    Some(Rect::new(
+        body.x.saturating_add(body.width.saturating_sub(1)),
+        body.y,
+        1,
+        body.height,
+    ))
 }
 
 /// Computes where the dialog and its widgets are drawn on a `size`-cell screen.
@@ -306,6 +567,9 @@ pub struct DialogLayout {
 /// vertically. On short screens the inter-group gaps collapse first, then the error gap, and
 /// finally the body vertical padding shrinks to zero, so the dialog never overflows the screen.
 pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> DialogLayout {
+    if matches!(dialog, DialogState::Help(_)) {
+        return help_dialog_layout(lang, size);
+    }
     let (cols, rows) = size;
     let has_error = dialog.error().is_some();
     let (max_dialog_width, field_rows, group_breaks) = match dialog {
@@ -317,6 +581,7 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
             FIELD_COUNT as u16,
             super::settings::FIELD_GROUP_STARTS.len() as u16,
         ),
+        DialogState::Help(_) => (HELP_MAX_WIDTH, 0, 0),
     };
     let max_width = if cols > 2 {
         max_dialog_width.min(cols - 2)
@@ -502,6 +767,7 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
             }
             layout.settings = Some(settings);
         }
+        DialogState::Help(_) => {}
     }
     if has_error {
         offset = offset.saturating_add(error_gap);
@@ -517,10 +783,11 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
         cancel_w,
         button_h,
     );
-    // The hint line is aligned inside the dialog border so it can use the full inner width.
+    // The hint line is aligned with the dialog's inner width directly under its bottom border.
+    let hint_y = rect.y.saturating_add(height);
     layout.hint = Rect::new(
         rect.x.saturating_add(1),
-        rect.y.saturating_add(height),
+        hint_y,
         rect.width.saturating_sub(2),
         u16::from(height > 0 && rect.width > 2),
     );
@@ -578,6 +845,26 @@ impl SelectPopupLayout {
         }
         let option = self.first_visible.saturating_add(visible_index);
         (option < self.option_count).then_some(option)
+    }
+
+    /// Screen rectangle of the one-column scrollbar track inside the popup border when the list
+    /// overflows.
+    pub fn scrollbar_track(&self) -> Option<Rect> {
+        if self.option_count <= self.visible
+            || self.visible == 0
+            || self.rect.width < 3
+            || self.rect.height < 3
+        {
+            return None;
+        }
+        Some(Rect::new(
+            self.rect
+                .x
+                .saturating_add(self.rect.width.saturating_sub(2)),
+            self.rect.y.saturating_add(1),
+            1,
+            self.rect.height.saturating_sub(2),
+        ))
     }
 }
 
@@ -691,6 +978,7 @@ mod tests {
     use crate::client::settings::{FIELD_CURSOR_STYLE, FIELD_TEXT_COLOR};
     use crate::config::Config;
     use crate::theme::COLOR_PALETTE;
+    use std::time::Duration;
 
     fn new_ws_dialog(error: Option<&str>) -> DialogState {
         DialogState::NewWorkspace(NewWorkspaceDialog {
@@ -1107,14 +1395,17 @@ mod tests {
     fn settings_dialog_groups_fields_semantically_and_stays_compact() {
         let dialog = DialogState::Settings(SettingsForm::from_config(&Config::default()));
         let layout = dialog_layout(&dialog, Lang::En, (80, 24));
-        // 16 fields + collapsed group gaps + 2 body vertical padding rows + separator + button
-        // row + 2 borders = 22; with the outside hint row the pair is 23 rows -> y = 0.
-        assert_eq!(layout.rect, Rect::new(8, 0, 64, 22));
+        // 17 fields + collapsed group gaps + 2 body vertical padding rows + separator + button
+        // row + 2 borders = 23; with the outside hint row the pair is 24 rows -> y = 0.
+        assert_eq!(layout.rect, Rect::new(8, 0, 64, 23));
         assert_eq!(
-            layout.rect.height, 22,
+            layout.rect.height, 23,
             "settings dialog must stay compact and fit 80x24"
         );
-        assert_eq!(layout.hint.y, 22, "hint row stays on the 24-row screen");
+        assert_eq!(layout.hint.y, 23, "hint row stays on the 24-row screen");
+        assert_eq!(layout.hint.x, layout.rect.x + 1);
+        assert_eq!(layout.hint.width, layout.rect.width - 2);
+        assert_eq!(layout.hint.y, layout.rect.bottom());
         assert!(
             layout.save.y < layout.rect.bottom(),
             "buttons stay inside the dialog"
@@ -1126,7 +1417,7 @@ mod tests {
         );
         let settings = layout.settings.expect("settings layout");
         assert_eq!(settings.rows.len(), FIELD_COUNT);
-        assert_eq!(FIELD_COUNT, 16);
+        assert_eq!(FIELD_COUNT, 17);
         assert_eq!(
             settings.rows[0].y,
             layout.rect.y + 1 + DIALOG_VPAD,
@@ -1147,7 +1438,7 @@ mod tests {
                 "row {index} group spacing"
             );
         }
-        assert!(starts_group(4) && starts_group(11), "Layout and Appearance");
+        assert!(starts_group(4) && starts_group(12), "Layout and Appearance");
         // One body bottom padding row separates the last group from the footer separator.
         let last_row = settings.rows[FIELD_COUNT - 1];
         assert_eq!(layout.hint.y, layout.rect.bottom());
@@ -1161,11 +1452,11 @@ mod tests {
         // Tall screens keep the semantic grouping and compact height.
         let tall = dialog_layout(&dialog, Lang::En, (120, 40));
         assert_eq!(tall.rect.width, SETTINGS_MAX_WIDTH);
-        assert_eq!(tall.rect.height, 24);
+        assert_eq!(tall.rect.height, 25);
         let tall_settings = tall.settings.expect("settings layout");
         assert_eq!(tall_settings.rows.len(), FIELD_COUNT);
         assert_eq!(tall_settings.rows[4].y, tall_settings.rows[3].y + 2);
-        assert_eq!(tall_settings.rows[11].y, tall_settings.rows[10].y + 2);
+        assert_eq!(tall_settings.rows[12].y, tall_settings.rows[11].y + 2);
         assert_eq!(tall_settings.rows[1].y, tall_settings.rows[0].y + 1);
         for row in &tall_settings.rows {
             assert!(row.x >= tall.rect.x + 2);
@@ -1184,12 +1475,12 @@ mod tests {
             (80, 24),
         );
         let with_error = dialog_layout(&errored, Lang::Ru, (80, 24));
-        // Adding the error row collapses the error gap while keeping all 16 rows, the error row,
-        // footer and outside hint row on screen.
-        assert_eq!(plain.rect.height, 22);
-        assert_eq!(with_error.rect.height, 23);
+        // Adding the error row collapses the group gaps and body padding while keeping all 17
+        // rows, the error row, footer and outside hint row on screen.
+        assert_eq!(plain.rect.height, 23);
+        assert_eq!(with_error.rect.height, 22);
         assert_eq!(with_error.rect.y, 0);
-        assert_eq!(with_error.hint.y, 23);
+        assert_eq!(with_error.hint.y, 22);
         let settings = with_error.settings.expect("settings layout");
         assert!(settings.error.is_some());
         assert_eq!(settings.error, with_error.error);
@@ -1201,11 +1492,11 @@ mod tests {
             settings.rows[FIELD_COUNT - 1].y + 1,
             "error row follows immediately with its gap collapsed"
         );
-        assert_eq!(with_error.save.y, settings.error.expect("error").y + 3);
+        assert_eq!(with_error.save.y, settings.error.expect("error").y + 2);
         assert_eq!(
             with_error.separator.expect("separator").y,
-            settings.error.expect("error").y + 2,
-            "body bottom padding row separates the error from the footer"
+            settings.error.expect("error").y + 1,
+            "body vertical padding collapses on error so the separator follows the error row"
         );
         assert_eq!(with_error.hint.y, with_error.rect.bottom());
 
@@ -1214,16 +1505,16 @@ mod tests {
         let short = dialog_layout(
             &DialogState::Settings(SettingsForm::from_config(&Config::default())),
             Lang::En,
-            (80, 20),
+            (80, 22),
         );
-        assert!(short.rect.y + short.rect.height <= 20);
-        assert_eq!(short.rect.height, 20);
-        assert_eq!(short.hint.y, 20);
+        assert!(short.rect.y + short.rect.height <= 22);
+        assert_eq!(short.rect.height, 21);
+        assert_eq!(short.hint.y, 21);
         let short_settings = short.settings.expect("settings layout");
         assert_eq!(
             short_settings.rows[0].y,
             short.rect.y + 1,
-            "body vertical padding collapsed to 0 on a 20-row screen"
+            "body vertical padding collapsed to 0 on a short screen"
         );
         for pair in short_settings.rows.windows(2) {
             assert_eq!(pair[1].y, pair[0].y + 1, "groups collapse on short screen");
@@ -1233,7 +1524,7 @@ mod tests {
             short_settings.rows[FIELD_COUNT - 1].y + 1,
             "zero body padding puts the separator directly below the last row"
         );
-        assert!(short.hint.y <= 20, "hint row stays within/below the screen");
+        assert!(short.hint.y <= 22, "hint row stays within/below the screen");
 
         // Below the minimum the box clips to the screen without overflowing.
         let clipped = dialog_layout(
@@ -1472,5 +1763,135 @@ mod tests {
         assert!(popup.rect.y + popup.rect.height <= screen.1);
         assert!(popup.rect.x + popup.rect.width <= screen.0);
         assert!(popup.visible >= 1);
+    }
+
+    #[test]
+    fn help_dialog_layout_fits_the_screen_and_reports_scroll_limits() {
+        let dialog = DialogState::Help(HelpDialog::new("Ctrl+b"));
+        let screen = (80, 24);
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        assert_eq!(layout.rect, Rect::new(8, 1, HELP_MAX_WIDTH, 21));
+        let body = layout.help.expect("help body");
+        assert_eq!(body, Rect::new(10, 3, 60, 15));
+        let separator = layout.separator.expect("footer separator");
+        assert_eq!(separator.y, 19);
+        let close = layout.close.expect("close button");
+        assert_eq!(close.y, 20);
+        assert_eq!(close.x + close.width, layout.rect.right() - 2);
+        assert!(close.x > layout.rect.x + layout.rect.width / 2);
+        assert_eq!(layout.hint.y, 22);
+        assert!(layout.hint.y < screen.1);
+        let (visible, max_scroll) = help_scroll_limits(Lang::En, &layout);
+        assert_eq!(visible, 15);
+        assert_eq!(max_scroll, help_row_count(Lang::En) - 15);
+        assert!(max_scroll > 0);
+        let (ru_visible, ru_max) = help_scroll_limits(Lang::Ru, &layout);
+        assert_eq!(ru_visible, visible);
+        assert_eq!(ru_max, max_scroll);
+
+        // Small screens never overflow and still keep the hint inside the screen.
+        for size in [(20, 10), (10, 5), (40, 3), (1, 1), (0, 0)] {
+            let layout = dialog_layout(&dialog, Lang::En, size);
+            assert!(layout.rect.x + layout.rect.width <= size.0);
+            assert!(layout.rect.y + layout.rect.height <= size.1);
+            assert!(layout.hint.y + layout.hint.height <= size.1);
+        }
+    }
+
+    #[test]
+    fn settings_tooltip_appears_after_hover_delay_or_keyboard_toggle() {
+        use crate::client::settings::{FIELD_DEFAULT_SHELL, FIELD_ON_CLOSE, TOOLTIP_HOVER_DELAY};
+        use std::time::Instant;
+
+        let mut form = SettingsForm::from_config(&Config::default());
+        let dialog = DialogState::Settings(form.clone());
+        let screen = (90, 24);
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        assert!(settings_tooltip_layout(&form, &layout, Lang::En, screen).is_none());
+
+        // Hovering starts a 250 ms delay before the description appears.
+        let t0 = Instant::now();
+        assert!(!form.set_hovered_field(Some(FIELD_ON_CLOSE), FIELD_COUNT, t0));
+        assert_eq!(form.hovered_field, Some(FIELD_ON_CLOSE));
+        assert_eq!(form.tooltip_field(), None);
+        assert_eq!(form.tooltip_deadline(), Some(t0 + TOOLTIP_HOVER_DELAY));
+        assert!(!form.tick_tooltip(t0 + TOOLTIP_HOVER_DELAY - Duration::from_millis(1)));
+        assert!(settings_tooltip_layout(&form, &layout, Lang::En, screen).is_none());
+        assert!(form.tick_tooltip(t0 + TOOLTIP_HOVER_DELAY));
+        assert_eq!(form.tooltip_field(), Some(FIELD_ON_CLOSE));
+        let tooltip =
+            settings_tooltip_layout(&form, &layout, Lang::En, screen).expect("hover tooltip");
+        assert_eq!(tooltip.field, FIELD_ON_CLOSE);
+        assert!(tooltip.rect.width > 0 && tooltip.rect.height >= 3);
+        assert!(tooltip.rect.x + tooltip.rect.width <= screen.0);
+        assert!(tooltip.rect.y + tooltip.rect.height <= screen.1);
+        let text = tooltip.lines.join(" ");
+        assert!(text.contains("server"), "hover description: {text:?}");
+
+        // Moving directly to another row hides the old tooltip and restarts the delay.
+        let t1 = t0 + TOOLTIP_HOVER_DELAY + Duration::from_millis(10);
+        assert!(form.set_hovered_field(Some(FIELD_DEFAULT_SHELL), FIELD_COUNT, t1));
+        assert_eq!(form.tooltip_field(), None);
+        assert!(settings_tooltip_layout(&form, &layout, Lang::En, screen).is_none());
+        assert!(!form.tick_tooltip(t1 + TOOLTIP_HOVER_DELAY - Duration::from_millis(1)));
+        assert!(form.tick_tooltip(t1 + TOOLTIP_HOVER_DELAY));
+        assert_eq!(form.tooltip_field(), Some(FIELD_DEFAULT_SHELL));
+
+        // Leaving the rows hides the tooltip and cancels a pending delay.
+        assert!(form.set_hovered_field(None, FIELD_COUNT, t1 + TOOLTIP_HOVER_DELAY));
+        assert_eq!(form.hovered_field, None);
+        assert_eq!(form.tooltip_field(), None);
+        assert_eq!(form.tooltip_deadline(), None);
+        assert!(!form.set_hovered_field(Some(FIELD_ON_CLOSE), FIELD_COUNT, t1));
+        form.clear_hover();
+        assert!(!form.tick_tooltip(t1 + Duration::from_secs(1)));
+        assert_eq!(form.tooltip_field(), None);
+
+        // Keyboard navigation alone shows nothing; `?` toggles the active field description.
+        assert_eq!(form.tooltip_field(), None);
+        assert!(form.toggle_keyboard_tooltip());
+        let tooltip =
+            settings_tooltip_layout(&form, &layout, Lang::En, screen).expect("keyboard tooltip");
+        assert_eq!(tooltip.field, 0);
+        assert!(tooltip.lines.join(" ").contains("Interface language"));
+        let ru_tooltip =
+            settings_tooltip_layout(&form, &layout, Lang::Ru, screen).expect("ru tooltip");
+        assert!(
+            ru_tooltip.lines.join(" ").contains("Язык интерфейса"),
+            "ru description: {:?}",
+            ru_tooltip.lines
+        );
+        assert!(form.toggle_keyboard_tooltip());
+        assert_eq!(form.tooltip_field(), None);
+
+        // A field near the bottom still keeps the popover fully inside the screen.
+        form.active_field = FIELD_COUNT - 1;
+        assert!(form.toggle_keyboard_tooltip());
+        let tall = (90, 30);
+        let tall_dialog = DialogState::Settings(form.clone());
+        let tall_layout = dialog_layout(&tall_dialog, Lang::En, tall);
+        let tooltip =
+            settings_tooltip_layout(&form, &tall_layout, Lang::En, tall).expect("bottom tooltip");
+        assert_eq!(tooltip.field, FIELD_COUNT - 1);
+        assert!(tooltip.rect.x + tooltip.rect.width <= tall.0);
+        assert!(tooltip.rect.y + tooltip.rect.height <= tall.1);
+        let compact = (90, 24);
+        let compact_layout = dialog_layout(&tall_dialog, Lang::En, compact);
+        let compact_last =
+            compact_layout.settings.as_ref().expect("settings").rows[FIELD_COUNT - 1];
+        let compact_tip =
+            settings_tooltip_layout(&form, &compact_layout, Lang::En, compact).expect("tooltip");
+        assert!(
+            compact_tip.rect.y + compact_tip.rect.height <= compact.1,
+            "compact tooltip {:?} row {compact_last:?}",
+            compact_tip.rect
+        );
+        for size in [(20, 6), (3, 2)] {
+            let layout = dialog_layout(&dialog, Lang::En, size);
+            if let Some(tooltip) = settings_tooltip_layout(&form, &layout, Lang::En, size) {
+                assert!(tooltip.rect.x + tooltip.rect.width <= size.0);
+                assert!(tooltip.rect.y + tooltip.rect.height <= size.1);
+            }
+        }
     }
 }

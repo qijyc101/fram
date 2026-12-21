@@ -59,6 +59,8 @@ pub const TAB_CLOSE_GLYPH: &str = "✕";
 pub const TAB_CLOSE_HIT_WIDTH: u16 = 3;
 /// Width of the add-tab button (`" + "`).
 pub const ADD_TAB_BUTTON_WIDTH: u16 = 3;
+/// Width of the keyboard-shortcuts help button (`" ? "`) at the right of the tab bar.
+pub const HELP_BUTTON_WIDTH: u16 = 3;
 /// Height of a sidebar entry with a visible path.
 pub const SIDEBAR_ITEM_HEIGHT_WITH_PATH: u16 = 2;
 /// Height of the contextual key-hint bar at the bottom of the screen.
@@ -133,6 +135,9 @@ pub struct LayoutSnapshot {
     pub sidebar_items: Vec<SidebarItemLayout>,
     pub tab_items: Vec<TabItemLayout>,
     pub add_tab_button: Option<Rect>,
+    /// Keyboard-shortcuts help button at the right end of the tab bar.
+    #[serde(default)]
+    pub help_button: Option<Rect>,
     /// Sidebar expand/collapse arrow shown at the left of the tab bar.
     #[serde(default)]
     pub sidebar_toggle: Option<Rect>,
@@ -188,7 +193,16 @@ pub fn compute_layout(
     let toggle_w = sidebar_toggle.map_or(0, |rect| rect.w);
 
     let sidebar_items = compute_sidebar_items(state, config, sidebar);
-    let (tab_items, add_tab_button) = compute_tab_items(state, config, tab_bar, toggle_w);
+    let help_button = if tab_bar_h >= TAB_BAR_HEIGHT && bar_w >= HELP_BUTTON_WIDTH {
+        let x = tab_bar
+            .x
+            .saturating_add(bar_w.saturating_sub(HELP_BUTTON_WIDTH));
+        Some(Rect::new(x, tab_bar.y, HELP_BUTTON_WIDTH, TAB_BAR_HEIGHT))
+    } else {
+        None
+    };
+    let help_w = help_button.map_or(0, |rect| rect.w);
+    let (tab_items, add_tab_button) = compute_tab_items(state, config, tab_bar, toggle_w, help_w);
 
     let mut panes = Vec::new();
     let mut dividers = Vec::new();
@@ -220,6 +234,7 @@ pub fn compute_layout(
         sidebar_items,
         tab_items,
         add_tab_button,
+        help_button,
         sidebar_toggle,
         panes,
         dividers,
@@ -380,10 +395,11 @@ fn compute_tab_items(
     config: &Config,
     tab_bar: Rect,
     toggle_w: u16,
+    help_w: u16,
 ) -> (Vec<TabItemLayout>, Option<Rect>) {
     let mut items = Vec::new();
     let start_x = tab_bar.x.saturating_add(toggle_w);
-    let available_total = tab_bar.w.saturating_sub(toggle_w);
+    let available_total = tab_bar.w.saturating_sub(toggle_w).saturating_sub(help_w);
     if tab_bar.h < TAB_BAR_HEIGHT || available_total < ADD_TAB_BUTTON_WIDTH {
         return (items, None);
     }
@@ -947,15 +963,16 @@ mod tests {
             let ws = state.active_workspace_mut().expect("ws");
             ops::new_tab(ws, tab_id, Some("tab".to_string()), pane); // width 13 each
         }
-        // 7 tabs total, each 13 wide. Screen 40 -> sidebar 20, tab_bar 20 wide, toggle 3, avail
-        // 17 -> 1 active tab fits without clipping.
+        // 7 tabs total, each 13 wide. Screen 40 -> sidebar 20, tab_bar 20 wide, toggle 3,
+        // help 3, so available space is 14 minus "+" 3 = 11; the active tab is clipped to 11.
         let layout = compute_layout(&state, &test_config(), 40, 24);
         assert_eq!(layout.tab_items.len(), 1);
         // Active is the last tab (index 6).
         let ws = state.active_workspace().expect("ws");
         assert_eq!(layout.tab_items[0].tab, ws.tabs[6].id);
-        assert_eq!(layout.tab_items[0].rect, Rect::new(23, 0, 13, 2));
-        assert_eq!(layout.add_tab_button, Some(Rect::new(23 + 13, 0, 3, 2)));
+        assert_eq!(layout.tab_items[0].rect, Rect::new(23, 0, 11, 2));
+        assert_eq!(layout.add_tab_button, Some(Rect::new(23 + 11, 0, 3, 2)));
+        assert_eq!(layout.help_button, Some(Rect::new(37, 0, 3, 2)));
         assert!(
             layout
                 .tab_items
@@ -966,11 +983,13 @@ mod tests {
         // Active tab wider than the available area is the only item and is clipped.
         let state = state_with_tabs(&[Some("a very long tab title indeed")]);
         let layout = compute_layout(&state, &test_config(), 41, 24);
-        // sidebar 20 -> tab_bar 21, toggle 3, available 18 minus "+" 3 = 15; active width 38 > 15.
+        // sidebar 20 -> tab_bar 21, toggle 3, help 3; available 15 minus "+" 3 = 12;
+        // active width 38 > 12.
         assert_eq!(layout.tab_items.len(), 1);
-        assert_eq!(layout.tab_items[0].rect, Rect::new(23, 0, 15, 2));
-        assert_eq!(layout.tab_items[0].close, Rect::new(33, 0, 3, 1));
-        assert_eq!(layout.add_tab_button, Some(Rect::new(38, 0, 3, 2)));
+        assert_eq!(layout.tab_items[0].rect, Rect::new(23, 0, 12, 2));
+        assert_eq!(layout.tab_items[0].close, Rect::new(30, 0, 3, 1));
+        assert_eq!(layout.add_tab_button, Some(Rect::new(35, 0, 3, 2)));
+        assert_eq!(layout.help_button, Some(Rect::new(38, 0, 3, 2)));
     }
 
     #[test]
@@ -980,17 +999,24 @@ mod tests {
         // sidebar 21 -> tab_bar 21 >= 4; add button exists right after the tab.
         assert!(layout.add_tab_button.is_some());
 
-        // With three free cells the add button alone fits at the start.
+        // The help button alone fills a three-cell tab bar.
         let layout = compute_layout(&state, &test_config(), 3, 5);
         assert_eq!(layout.sidebar.w, 0);
         assert_eq!(layout.tab_bar.w, 3);
         assert!(layout.tab_items.is_empty());
-        assert_eq!(layout.add_tab_button, Some(Rect::new(0, 0, 3, 2)));
+        assert_eq!(layout.add_tab_button, None);
+        assert_eq!(layout.help_button, Some(Rect::new(0, 0, 3, 2)));
 
-        // With fewer than three cells not even "+" fits.
+        // With fewer than three cells not even the help button fits.
         let layout = compute_layout(&state, &test_config(), 2, 5);
         assert!(layout.tab_items.is_empty());
         assert!(layout.add_tab_button.is_none());
+        assert!(layout.help_button.is_none());
+
+        // Six cells fit the add button at the left and the help button at the right.
+        let layout = compute_layout(&state, &test_config(), 6, 5);
+        assert_eq!(layout.add_tab_button, Some(Rect::new(0, 0, 3, 2)));
+        assert_eq!(layout.help_button, Some(Rect::new(3, 0, 3, 2)));
     }
 
     #[test]

@@ -16,11 +16,15 @@ use super::app::{MAX_TOASTS, ToastEntry};
 use super::borders::glyphs;
 use super::cursor::{CursorRender, paint_cursor, paint_cursor_preview};
 use super::dialogs::{
-    DialogLayout, DialogState, SETTINGS_LABEL_WIDTH, SelectPopupLayout, TextInput, dialog_layout,
-    select_popup_layout,
+    DialogLayout, DialogState, HelpDialog, SETTINGS_LABEL_WIDTH, SelectPopupLayout,
+    TOOLTIP_PADDING_X, TextInput, TooltipLayout, dialog_layout, select_popup_layout,
+    settings_tooltip_layout,
 };
-use super::hints::{Hint, HintContext, hints_for};
+use super::hints::{
+    HelpRow, Hint, HintContext, help_rows, help_sections, hint_page_span, hint_pages, hints_for,
+};
 use super::menu::{LABEL_HINT_GAP, MenuEntry, MenuState};
+use super::scrollbar::{draw_vertical_scrollbar, scrollbar_styles};
 use super::settings::{
     FIELD_FLOATING_HEIGHT, FIELD_FLOATING_WIDTH, SettingsForm, SettingsValue, label_key,
 };
@@ -436,6 +440,21 @@ pub fn draw_dialog(
     pointer: Option<(u16, u16)>,
     cursor: CursorRender,
 ) {
+    draw_dialog_with_hint_page(buf, dialog, lang, screen, theme, pointer, cursor, 0);
+}
+
+/// Draws a modal dialog showing `hint_page` of its contextual hint line.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_dialog_with_hint_page(
+    buf: &mut Buffer,
+    dialog: &DialogState,
+    lang: Lang,
+    screen: (u16, u16),
+    theme: &Theme,
+    pointer: Option<(u16, u16)>,
+    cursor: CursorRender,
+    hint_page: usize,
+) {
     let layout = dialog_layout(dialog, lang, screen);
     let rect = layout.rect;
     let base = Style::default().fg(theme.dialog_fg).bg(theme.background);
@@ -568,6 +587,11 @@ pub fn draw_dialog(
         DialogState::Settings(form) => {
             draw_settings(buf, &layout, form, lang, theme, active_label, dim, cursor);
         }
+        DialogState::Help(help) => {
+            if let Some(body) = layout.help {
+                draw_help(buf, body, help, lang, theme);
+            }
+        }
     }
 
     if let Some(error_rect) = layout.error
@@ -606,41 +630,212 @@ pub fn draw_dialog(
     }
 
     let hovered = |rect: Rect| pointer.is_some_and(|(col, row)| rect_contains(rect, col, row));
-    draw_button(
-        buf,
-        layout.save,
-        i18n::t(lang, "dialog.button.save"),
-        true,
-        hovered(layout.save),
-        theme,
-    );
-    draw_button(
-        buf,
-        layout.cancel,
-        i18n::t(lang, "dialog.button.cancel"),
-        false,
-        hovered(layout.cancel),
-        theme,
-    );
+    if let DialogState::Help(_) = dialog {
+        if let Some(close) = layout.close {
+            draw_button(
+                buf,
+                close,
+                i18n::t(lang, "dialog.button.close"),
+                true,
+                hovered(close),
+                theme,
+            );
+        }
+    } else {
+        draw_button(
+            buf,
+            layout.save,
+            i18n::t(lang, "dialog.button.save"),
+            true,
+            hovered(layout.save),
+            theme,
+        );
+        draw_button(
+            buf,
+            layout.cancel,
+            i18n::t(lang, "dialog.button.cancel"),
+            false,
+            hovered(layout.cancel),
+            theme,
+        );
+    }
 
     // Contextual hints are drawn outside the dialog, directly below its bottom border.
     let hint_context = match dialog {
         DialogState::Settings(form) if form.open_select.is_some() => HintContext::SettingsDropdown,
         DialogState::Settings(_) => HintContext::Settings,
+        DialogState::Help(_) => HintContext::Help,
         _ => HintContext::Dialog,
     };
-    draw_hint_line(buf, layout.hint, &hints_for(hint_context, lang, ""), theme);
+    let hints = hints_for(hint_context, lang, "");
+    draw_hint_line_page(
+        buf,
+        layout.hint,
+        &hints,
+        hint_page,
+        theme,
+        matches!(dialog, DialogState::Settings(_)),
+    );
 
-    // The open dropdown paints over everything drawn so far (including border, buttons and hints).
     if let DialogState::Settings(form) = dialog
         && let Some(popup) = select_popup_layout(form, &layout, lang, screen)
     {
         draw_select_popup(buf, form, &popup, lang, theme, cursor.blink_on);
     }
+
+    // The settings description tooltip is always drawn last so it stays on top of the dialog,
+    // its controls and any open dropdown popup.
+    draw_dialog_tooltip(buf, dialog, lang, screen, theme);
+}
+
+/// Draws the settings field description tooltip over everything else (including toasts).
+pub fn draw_dialog_tooltip(
+    buf: &mut Buffer,
+    dialog: &DialogState,
+    lang: Lang,
+    screen: (u16, u16),
+    theme: &Theme,
+) {
+    let DialogState::Settings(form) = dialog else {
+        return;
+    };
+    if form.tooltip_field().is_none() {
+        return;
+    }
+    let layout = dialog_layout(dialog, lang, screen);
+    if let Some(tooltip) = settings_tooltip_layout(form, &layout, lang, screen) {
+        draw_tooltip(buf, &tooltip, theme);
+    }
+}
+
+/// Draws the scrollable keyboard shortcuts list inside `body`.
+fn draw_help(buf: &mut Buffer, body: Rect, help: &HelpDialog, lang: Lang, theme: &Theme) {
+    if body.width == 0 || body.height == 0 {
+        return;
+    }
+    let rows = help_rows(&help_sections(lang, &help.prefix_display));
+    let visible = usize::from(body.height);
+    let max_scroll = rows.len().saturating_sub(visible);
+    let scroll = help.scroll.min(max_scroll);
+    let scrollable = rows.len() > visible && body.width > 1;
+    let content_width = if scrollable {
+        usize::from(body.width.saturating_sub(2))
+    } else {
+        usize::from(body.width)
+    };
+    if content_width == 0 {
+        return;
+    }
+    let key_style = Style::default()
+        .fg(theme.hint_bar_key_fg)
+        .bg(theme.background)
+        .add_modifier(Modifier::BOLD);
+    let label_style = Style::default().fg(theme.dialog_fg).bg(theme.background);
+    let section_style = Style::default()
+        .fg(theme.text_accent)
+        .bg(theme.background)
+        .add_modifier(Modifier::BOLD);
+    let key_col = rows
+        .iter()
+        .filter_map(|row| match row {
+            HelpRow::Item(item) => Some(display_width(&item.keys)),
+            HelpRow::Section(_) | HelpRow::Spacer => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let max_key_col = content_width.saturating_sub(8).max(1);
+    let key_col = key_col.min(max_key_col);
+    let label_offset = key_col.saturating_add(2);
+    for (index, row) in rows.iter().skip(scroll).take(visible).enumerate() {
+        let Ok(offset) = u16::try_from(index) else {
+            break;
+        };
+        let y = body.y.saturating_add(offset);
+        match row {
+            HelpRow::Spacer => {}
+            HelpRow::Section(title) => {
+                let clipped = truncate_to_width(title, content_width);
+                draw_text(buf, body.x, y, &clipped, content_width, section_style);
+            }
+            HelpRow::Item(item) => {
+                let keys = truncate_to_width(&item.keys, key_col);
+                draw_text(buf, body.x, y, &keys, key_col, key_style);
+                let label_width = content_width.saturating_sub(label_offset);
+                if label_width > 0 {
+                    let label = truncate_to_width(&item.text, label_width);
+                    let label_x = body.x.saturating_add(label_offset as u16);
+                    draw_text(buf, label_x, y, &label, label_width, label_style);
+                }
+            }
+        }
+    }
+    if scrollable {
+        let track_x = body.x.saturating_add(body.width.saturating_sub(1));
+        let track = Rect::new(track_x, body.y, 1, body.height);
+        let (track_style, thumb_style) = scrollbar_styles(theme.dialog_border, theme.background);
+        draw_vertical_scrollbar(
+            buf,
+            track,
+            rows.len(),
+            visible,
+            scroll,
+            track_style,
+            thumb_style,
+        );
+    }
+}
+
+/// Draws the settings field tooltip popover.
+fn draw_tooltip(buf: &mut Buffer, tooltip: &TooltipLayout, theme: &Theme) {
+    let rect = tooltip.rect;
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let base = Style::default().fg(theme.dialog_fg).bg(theme.background);
+    let border = Style::default()
+        .fg(theme.select_border)
+        .bg(theme.background);
+    fill_rect(buf, rect, base);
+    draw_box(buf, rect, border, theme.border_style);
+    let text_x = rect.x.saturating_add(1 + TOOLTIP_PADDING_X);
+    let max_width = usize::from(rect.width.saturating_sub(2 + 2 * TOOLTIP_PADDING_X));
+    if max_width == 0 || rect.height < 3 {
+        return;
+    }
+    let last_y = rect.y.saturating_add(rect.height.saturating_sub(1));
+    for (index, line) in tooltip.lines.iter().enumerate() {
+        let Ok(offset) = u16::try_from(index) else {
+            break;
+        };
+        let y = rect.y.saturating_add(1).saturating_add(offset);
+        if y >= last_y {
+            break;
+        }
+        let clipped = truncate_to_width(line, max_width);
+        draw_text(buf, text_x, y, &clipped, max_width, base);
+    }
 }
 
 /// Draws one contextual hint line into `rect` using the dim hint-bar tokens.
 pub fn draw_hint_line(buf: &mut Buffer, rect: Rect, hints: &[Hint], theme: &Theme) {
+    draw_hint_line_page(buf, rect, hints, 0, theme, false);
+}
+
+/// Draws one contextual hint line horizontally centered inside `rect`.
+pub fn draw_hint_line_centered(buf: &mut Buffer, rect: Rect, hints: &[Hint], theme: &Theme) {
+    draw_hint_line_page(buf, rect, hints, 0, theme, true);
+}
+
+/// Draws `page` of a contextual hint line, adding clickable ellipsis indicators when hints do
+/// not fit `rect.width`.
+pub fn draw_hint_line_page(
+    buf: &mut Buffer,
+    rect: Rect,
+    hints: &[Hint],
+    page: usize,
+    theme: &Theme,
+    centered: bool,
+) {
     if rect.width == 0 || rect.height == 0 {
         return;
     }
@@ -653,9 +848,25 @@ pub fn draw_hint_line(buf: &mut Buffer, rect: Rect, hints: &[Hint], theme: &Them
     let sep_style = Style::default()
         .fg(theme.hint_bar_sep_fg)
         .bg(theme.background);
-    let mut x = rect.x;
+    let width = usize::from(rect.width);
+    let pages = hint_pages(hints, width);
+    let Some(current) = pages.get(page.min(pages.len().saturating_sub(1))) else {
+        return;
+    };
+    let span = hint_page_span(hints, current);
+    let shift = if centered {
+        u16::try_from(width.saturating_sub(span) / 2).unwrap_or(u16::MAX)
+    } else {
+        0
+    };
+    let mut x = rect.x.saturating_add(shift);
     let end = rect.x.saturating_add(rect.width);
-    for (index, hint) in hints.iter().enumerate() {
+    if current.leading_more {
+        draw_hint_segment(buf, &mut x, end, rect.y, "… ", label_style);
+    }
+    let start = current.start.min(hints.len());
+    let stop = current.end.min(hints.len()).max(start);
+    for (index, hint) in hints[start..stop].iter().enumerate() {
         if index > 0 {
             draw_hint_segment(buf, &mut x, end, rect.y, " · ", sep_style);
         }
@@ -665,6 +876,9 @@ pub fn draw_hint_line(buf: &mut Buffer, rect: Rect, hints: &[Hint], theme: &Them
         if x >= end {
             break;
         }
+    }
+    if current.trailing_more && x < end {
+        draw_hint_segment(buf, &mut x, end, rect.y, " …", label_style);
     }
 }
 
@@ -938,6 +1152,18 @@ fn draw_select_popup(
             draw_text(buf, label_x, row.y, &clipped, label_width, style);
         }
     }
+    if let Some(track) = popup.scrollbar_track() {
+        let (track_style, thumb_style) = scrollbar_styles(theme.select_border, theme.select_bg);
+        draw_vertical_scrollbar(
+            buf,
+            track,
+            popup.option_count,
+            popup.visible,
+            popup.first_visible,
+            track_style,
+            thumb_style,
+        );
+    }
 }
 
 fn draw_label(
@@ -1123,6 +1349,7 @@ struct InputGlyph {
 mod tests {
     use super::*;
     use crate::client::cursor::BEAM_CURSOR_GLYPH;
+    use crate::client::dialogs::help_scroll_limits;
     use crate::client::dialogs::{
         DIALOG_VPAD, NewWorkspaceDialog, RenameDialog, RenameTarget, STARTUP_COMMAND_FIELD,
         STARTUP_DELAY_FIELD, StartupCommandDialog,
@@ -1421,11 +1648,11 @@ mod tests {
         );
         assert_eq!(buf[(rect.x, sep_y)].bg, Color::Reset);
 
-        // Last entry is Settings with F2.
+        // Last entry is Settings with the prefix shortcut hint.
         let settings_y = rect.y + 1 + (menu.entries.len() as u16 - 1);
         let settings_row = row_text_of(settings_y);
         assert!(settings_row.contains("Settings"), "row: {settings_row:?}");
-        assert!(settings_row.contains("F2"), "hint: {settings_row:?}");
+        assert!(settings_row.contains("Ctrl+b s"), "hint: {settings_row:?}");
 
         // Everything outside the menu stays untouched.
         assert_eq!(buf[(0, 0)].symbol(), " ");
@@ -2019,13 +2246,49 @@ mod tests {
 
         // Hints are drawn outside the dialog, directly below the bottom border, with dimmed tokens.
         assert_eq!(layout.hint.y, layout.rect.bottom());
+        assert_eq!(layout.hint.x, layout.rect.x + 1);
+        assert_eq!(layout.hint.width, layout.rect.width - 2);
         let hint_row = row_text(&buf, layout.hint.y, 80);
-        assert!(hint_row.contains("Open list"), "hint: {hint_row:?}");
-        assert!(hint_row.contains("Save / OK"), "hint: {hint_row:?}");
-        let key_cell = &buf[(layout.hint.x, layout.hint.y)];
+        assert!(hint_row.contains("List"), "hint: {hint_row:?}");
+        assert!(hint_row.contains("Save"), "hint: {hint_row:?}");
+        assert!(hint_row.contains("…"), "overflow ellipsis: {hint_row:?}");
+        assert!(
+            !hint_row.contains("Shift+? Hint"),
+            "description hint is on the next page: {hint_row:?}"
+        );
+        // Settings hints are centered horizontally, not left-aligned.
+        let leading = hint_row.chars().take_while(|c| *c == ' ').count();
+        let trailing = hint_row.chars().rev().take_while(|c| *c == ' ').count();
+        assert!(leading > 0, "hint row is left-aligned: {hint_row:?}");
+        assert!(
+            leading.abs_diff(trailing) <= 1,
+            "hint row not centered: leading {leading}, trailing {trailing}: {hint_row:?}"
+        );
+        let key_x = (0..80)
+            .find(|&x| buf[(x, layout.hint.y)].fg == theme.hint_bar_key_fg)
+            .expect("hint key cell");
+        let key_cell = &buf[(key_x, layout.hint.y)];
         assert_eq!(key_cell.fg, theme.hint_bar_key_fg);
         assert!(key_cell.modifier.contains(Modifier::BOLD));
         assert!(hint_row.contains("Field"), "hint label: {hint_row:?}");
+
+        // The next page shows the remaining description hint with a leading back ellipsis.
+        let mut page_buf = Buffer::empty(Rect::new(0, 0, 80, 30));
+        draw_dialog_with_hint_page(
+            &mut page_buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+            1,
+        );
+        let page_row = row_text(&page_buf, layout.hint.y, 80);
+        assert!(
+            page_row.contains("… Shift+? Hint"),
+            "second hint page: {page_row:?}"
+        );
     }
 
     #[test]
@@ -2221,8 +2484,9 @@ mod tests {
         assert!(hint_row.contains("Choose"), "hint: {hint_row:?}");
         assert!(hint_row.contains("Confirm"), "hint: {hint_row:?}");
         assert!(hint_row.contains("Close"), "hint: {hint_row:?}");
-        assert!(!hint_row.contains("Open list"), "hint: {hint_row:?}");
-        assert!(!hint_row.contains("Save / OK"), "hint: {hint_row:?}");
+        assert!(!hint_row.contains("Field"), "hint: {hint_row:?}");
+        assert!(!hint_row.contains("List"), "hint: {hint_row:?}");
+        assert!(!hint_row.contains("Shift+?"), "hint: {hint_row:?}");
     }
 
     #[test]
@@ -2243,9 +2507,9 @@ mod tests {
         };
         let popup = select_popup_layout(form, &layout, Lang::En, screen).expect("open color popup");
         // Width includes the 2 extra cells reserved for each option's color swatch + space.
-        assert_eq!(popup.rect, Rect::new(40, 0, 21, 13));
-        assert_eq!(popup.first_visible, 5);
-        assert_eq!(popup.visible, 11);
+        assert_eq!(popup.rect, Rect::new(40, 0, 21, 14));
+        assert_eq!(popup.first_visible, 4);
+        assert_eq!(popup.visible, 12);
         assert_eq!(popup.option_count, 16);
         assert_eq!(popup.highlighted, 15);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
@@ -2264,21 +2528,53 @@ mod tests {
         assert_eq!(buf[(popup.rect.x, 0)].symbol(), "╭");
         let first = popup.option_rect(0);
         let first_row = row_text(&buf, first.y, popup.rect.x + popup.rect.width);
-        assert!(
-            first_row.contains("Magenta"),
-            "first visible: {first_row:?}"
-        );
+        assert!(first_row.contains("Blue"), "first visible: {first_row:?}");
         assert!(!first_row.contains("Black"), "scrolled out: {first_row:?}");
 
+        // The scrollable list draws a continuous half-block scrollbar inside the right border.
+        let thumb_glyph = crate::client::scrollbar::SCROLLBAR_THUMB_GLYPH;
+        let track_x = popup.rect.x + popup.rect.width - 2;
+        let scrollbar_rows = popup.rect.y + 1..popup.rect.y + popup.rect.height - 1;
+        assert!(
+            scrollbar_rows
+                .clone()
+                .all(|y| buf[(track_x, y)].symbol() == thumb_glyph),
+            "dropdown scrollbar track missing"
+        );
+        let dim_track = crate::theme::dim_color(theme.select_border);
+        assert!(
+            scrollbar_rows
+                .clone()
+                .any(|y| buf[(track_x, y)].fg == theme.select_border),
+            "dropdown scrollbar thumb must use the border color"
+        );
+        assert!(
+            scrollbar_rows
+                .clone()
+                .all(|y| buf[(track_x, y)].fg == dim_track
+                    || buf[(track_x, y)].fg == theme.select_border),
+            "dropdown scrollbar track is dimmed and thumb uses the border color"
+        );
+        assert!(
+            scrollbar_rows
+                .clone()
+                .any(|y| buf[(track_x, y)].fg == dim_track),
+            "dropdown scrollbar track must be dimmed"
+        );
+        assert_eq!(
+            buf[(popup.rect.x + popup.rect.width - 1, popup.rect.y + 1)].symbol(),
+            "│"
+        );
+
         // Option 14 (current "lightcyan") is visible and checked; option 15 is highlighted.
-        let current = popup.option_rect(9);
+        let current = popup.option_rect(10);
         let current_row = row_text(&buf, current.y, popup.rect.x + popup.rect.width);
         assert!(
             current_row.contains("Light cyan"),
             "current: {current_row:?}"
         );
         assert_eq!(buf[(current.x + 1, current.y)].symbol(), "✓");
-        let highlighted = popup.option_rect(10);
+        let highlighted = popup.option_rect(11);
         let highlighted_row = row_text(&buf, highlighted.y, popup.rect.x + popup.rect.width);
         assert!(
             highlighted_row.contains("White"),
@@ -2311,7 +2607,7 @@ mod tests {
         };
         let popup =
             select_popup_layout(form, &layout, Lang::En, screen).expect("open border popup");
-        assert_eq!(popup.rect, Rect::new(40, 18, 13, 4));
+        assert_eq!(popup.rect, Rect::new(40, 19, 13, 4));
         assert_eq!(
             popup.rect.y,
             layout.settings.as_ref().expect("settings").rows[FIELD_BORDER_STYLE].y + 1
@@ -2336,8 +2632,11 @@ mod tests {
         assert_eq!(buf[(popup.rect.x, bottom)].fg, theme.select_border);
         assert_eq!(buf[(popup.rect.x, bottom)].bg, theme.select_bg);
         assert_eq!(buf[(popup.rect.x + 1, bottom)].symbol(), "─");
-        // Hint text left of the popup and the hint row below stay visible with hint styling.
-        let left_hint = &buf[(layout.hint.x, layout.hint.y)];
+        // Hint text in the centered hint row stays visible with hint styling.
+        let hint_x = (0..80)
+            .find(|&x| buf[(x, layout.hint.y)].fg == theme.hint_bar_key_fg)
+            .expect("hint key cell");
+        let left_hint = &buf[(hint_x, layout.hint.y)];
         assert_eq!(left_hint.symbol(), "↑");
         assert_eq!(left_hint.fg, theme.hint_bar_key_fg);
         // Buttons under the popup were overwritten with the popup background.
@@ -3219,7 +3518,7 @@ mod tests {
         let popup =
             select_popup_layout(form_ref, &layout, Lang::En, screen).expect("open color popup");
         assert_eq!(popup.rect.width, 21);
-        assert_eq!(popup.first_visible, 6);
+        assert_eq!(popup.first_visible, 5);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         draw_dialog(
             &mut buf,
@@ -3248,11 +3547,11 @@ mod tests {
             assert_eq!(swatch.bg, theme.select_bg);
             assert!(!swatch.modifier.contains(Modifier::BOLD));
         }
-        // First visible option is palette cyan; its label starts after the swatch + space.
+        // First visible option is palette magenta; its label starts after the swatch + space.
         let first = popup.option_rect(0);
         assert_eq!(buf[(first.x + 1, first.y)].symbol(), " ");
-        assert_eq!(buf[(first.x + 5, first.y)].symbol(), "C");
-        assert!(row_text(&buf, first.y, 80).contains("Cyan"));
+        assert_eq!(buf[(first.x + 5, first.y)].symbol(), "M");
+        assert!(row_text(&buf, first.y, 80).contains("Magenta"));
         assert_eq!(buf[(first.x + 5, first.y)].fg, theme.select_fg);
         // The custom option is current (checkmark) and highlighted; label/marker styling still
         // applies while the swatch shows the custom RGB color.
@@ -3272,5 +3571,207 @@ mod tests {
                 .contains(Modifier::BOLD)
         );
         assert!(row_text(&buf, custom.y, 80).contains("#ff8800"));
+    }
+
+    #[test]
+    fn help_dialog_renders_shortcuts_scrolls_and_closes() {
+        let mut help = HelpDialog::new("Ctrl+b");
+        let dialog = DialogState::Help(help.clone());
+        let screen = (80, 24);
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let theme = theme();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        let title_row = row_text(&buf, layout.rect.y, 80);
+        assert!(title_row.contains("Keyboard shortcuts"), "{title_row:?}");
+        let body = layout.help.expect("help body");
+        let first = row_text(&buf, body.y, 80);
+        assert!(first.contains("General"), "first help row: {first:?}");
+        let second = row_text(&buf, body.y + 1, 80);
+        assert!(second.contains("Ctrl+b"), "second help row: {second:?}");
+        assert!(second.contains("Prefix key"), "second help row: {second:?}");
+        // The scrollable shortcut list shows a continuous half-block scrollbar track in its
+        // rightmost body column with a border-colored thumb.
+        let track_glyph = crate::client::scrollbar::SCROLLBAR_TRACK_GLYPH;
+        let track_x = body.x + body.width - 1;
+        let scrollbar_rows = body.y..body.y + body.height;
+        assert!(
+            scrollbar_rows
+                .clone()
+                .all(|y| buf[(track_x, y)].symbol() == track_glyph),
+            "help scrollbar track missing"
+        );
+        assert!(
+            scrollbar_rows
+                .clone()
+                .any(|y| buf[(track_x, y)].fg == theme.dialog_border),
+            "help scrollbar thumb must use the border color"
+        );
+        assert!(
+            scrollbar_rows
+                .clone()
+                .any(|y| buf[(track_x, y)].fg == crate::theme::dim_color(theme.dialog_border)),
+            "help scrollbar track must be dimmed"
+        );
+        let close = layout.close.expect("close button");
+        let close_row = row_text(&buf, close.y, 80);
+        assert!(close_row.contains("Close"), "close row: {close_row:?}");
+        let hint_row = row_text(&buf, layout.hint.y, 80);
+        assert!(hint_row.contains("Scroll"), "help hint: {hint_row:?}");
+        assert!(hint_row.contains("Close"), "help hint: {hint_row:?}");
+
+        // Scrolling to the end reaches the menus section and the closing shortcut.
+        let (_, max_scroll) = help_scroll_limits(Lang::En, &layout);
+        help.scroll = max_scroll;
+        let scrolled = DialogState::Help(help);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &scrolled,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        let last_y = body.y + body.height - 1;
+        let last_row = row_text(&buf, last_y, 80);
+        assert!(
+            last_row.contains("Esc") && last_row.contains("Close"),
+            "{last_row:?}"
+        );
+        let all_body: String = (0..body.height)
+            .map(|offset| row_text(&buf, body.y + offset, 80))
+            .collect();
+        assert!(all_body.contains("Menus"), "scrolled help: {all_body:?}");
+
+        // Russian help localizes the title, section names and hints.
+        let ru_dialog = DialogState::Help(HelpDialog::new("Ctrl+b"));
+        let ru_layout = dialog_layout(&ru_dialog, Lang::Ru, screen);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &ru_dialog,
+            Lang::Ru,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        let title_row = row_text(&buf, ru_layout.rect.y, 80);
+        assert!(title_row.contains("Сочетания клавиш"), "{title_row:?}");
+        let first_body = row_text(&buf, ru_layout.help.expect("body").y, 80);
+        assert!(first_body.contains("Основное"), "{first_body:?}");
+        let close = ru_layout.close.expect("close");
+        assert!(row_text(&buf, close.y, 80).contains("Закрыть"));
+    }
+
+    #[test]
+    fn settings_tooltip_renders_after_delay_for_hover_and_on_keyboard_and_stays_on_top() {
+        use crate::client::settings::TOOLTIP_HOVER_DELAY;
+        use std::time::Instant;
+
+        let screen = (90, 24);
+        let theme = theme();
+        let mut form = SettingsForm::from_config(&Config::default());
+        let now = Instant::now();
+        form.set_hovered_field(
+            Some(crate::client::settings::FIELD_ON_CLOSE),
+            crate::client::settings::FIELD_COUNT,
+            now,
+        );
+
+        // Before the hover delay elapses no tooltip is drawn.
+        let dialog = DialogState::Settings(form.clone());
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        assert!(settings_tooltip_layout(&form, &layout, Lang::En, screen).is_none());
+        assert!(form.tick_tooltip(now + TOOLTIP_HOVER_DELAY));
+
+        let dialog = DialogState::Settings(form.clone());
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let tooltip =
+            settings_tooltip_layout(&form, &layout, Lang::En, screen).expect("hover tooltip");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 90, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        let r = tooltip.rect;
+        assert_eq!(buf[(r.x, r.y)].symbol(), "╭");
+        assert_eq!(buf[(r.x, r.y)].fg, theme.select_border);
+        let text_x = r.x + 1 + TOOLTIP_PADDING_X;
+        let mut rendered = String::new();
+        for line in 0..tooltip.lines.len() {
+            rendered.push_str(&row_text(&buf, r.y + 1 + line as u16, 90));
+        }
+        assert!(
+            rendered.contains("detach keeps panes running"),
+            "hover tooltip text: {rendered:?}"
+        );
+        assert_eq!(buf[(text_x.min(89), r.y + 1)].bg, Color::Reset);
+
+        // Clearing hover hides it; `?` reveals the active field's description.
+        assert!(form.clear_hover());
+        assert!(form.toggle_keyboard_tooltip());
+        let dialog = DialogState::Settings(form.clone());
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let tooltip =
+            settings_tooltip_layout(&form, &layout, Lang::En, screen).expect("keyboard tooltip");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 90, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        let r = tooltip.rect;
+        let mut rendered = String::new();
+        for line in 0..tooltip.lines.len() {
+            rendered.push_str(&row_text(&buf, r.y + 1 + line as u16, 90));
+        }
+        assert!(
+            rendered.contains("applied after saving"),
+            "keyboard tooltip text: {rendered:?}"
+        );
+
+        // The tooltip is drawn last, so it stays visible on top of an open dropdown popup.
+        assert!(form.open_active_select());
+        let dialog = DialogState::Settings(form.clone());
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let tooltip = settings_tooltip_layout(&form, &layout, Lang::En, screen)
+            .expect("tooltip over dropdown");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 90, 24));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        let all: String = (0..24).map(|y| row_text(&buf, y, 90)).collect();
+        assert!(
+            all.contains("applied after saving"),
+            "tooltip must stay on top of the dropdown: {all:?}"
+        );
+        let r = tooltip.rect;
+        assert_eq!(buf[(r.x, r.y)].symbol(), "╭");
     }
 }

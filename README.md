@@ -97,18 +97,25 @@ on every OS.
   rows.
 * **Mouse-first terminal handling** — generated mouse events are forwarded to applications that
   enable mouse reporting (`DECSET 1000`/`1002`/`1003`, with SGR `1006`, UTF-8 `1005` or
-  legacy X10 encoding), with an **Alt override** that always keeps mouse input local; wheel
-  scrollback in the primary screen and alternate-scroll arrow keys in the alternate screen;
-  drag selection with a visual highlight (nothing is copied). Input is focus-gated: an inactive
-  pane's left click only focuses/raises it and consumes the rest of that gesture, and terminal
-  mouse events (including pointer motion) only reach the focused pane. An opt-in `auto_focus`
-  setting focuses panes when the pointer hovers over them.
-* **No clipboard by design** — fram intentionally has no copy/paste or OS clipboard integration:
-  no clipboard dependency, no paste events, no OSC 52 forwarding. Text selection is visual only.
+  legacy X10 encoding), with an **Alt override** for clicks/drags/motion (but not wheel, so
+  Alt+wheel gestures reach the application); wheel scrollback in the primary screen and
+  alternate-scroll arrow keys in the alternate screen (terminal panes have no scrollbar; the
+  scrollbar belongs only to fram's own scrollable interface lists); drag selection with a
+  visual highlight
+  (nothing is copied). Input is focus-gated: an inactive pane's left click only focuses/raises
+  it and consumes the rest of that gesture, and terminal mouse events (including pointer motion)
+  only reach the focused pane. An opt-in `auto_focus` setting focuses panes when the pointer
+  hovers over them.
+* **Clipboard paste and titles** — bracketed paste is negotiated with the outer terminal and
+  forwarded to the focused pane, including empty bracketed-paste packets (image-only clipboard
+  pastes: opencode in a pane reads the clipboard image itself on `Ctrl+V`). OSC 52 stays
+  disabled; fram does not read clipboard text. The outer terminal tab/window title follows the
+  active workspace name, and `translate_hotkeys` maps Russian-layout shortcut chords to their
+  Latin equivalents (`Ctrl+ч` → `Ctrl+x`).
 * **Context menus everywhere** — panes, floating panes, tabs, sidebar and empty workspace; the
   tiled and floating pane menus include **Set startup command…** and **Restart shell**. Every
   menu has a localized title in its top border, semantic separators between item groups, a
-  **Settings** item (`F2`), and right-aligned shortcut hints in the base text color for existing
+  **Settings** item (`prefix s`), and right-aligned shortcut hints in the base text color for existing
   bindings; menus open at the click point, flip/clamp at screen edges, and may overlap pane
   content.
 * **Per-pane startup commands & shell restart** — an optional explicit single-line
@@ -128,8 +135,12 @@ on every OS.
   its delay (kept for future restores, not replayed) and floating geometry.
 * **Settings screen + TOML config** — fields grouped into General (language, default shell,
   prefix key, close behavior), Layout (minimum pane size, sidebar width, optional floating pane
-  width and height, path visibility, auto-focus on hover) and Appearance (text, border and accent base colors, six
-  cursor styles, border corner style rounded/square). Single-choice fields use a closed select box (`[ value ▾ ]`, `[ ■ value ▾ ]`
+  width and height, path visibility, auto-focus on hover, shortcut translation) and Appearance (text, border and accent base colors, six
+  cursor styles, border corner style rounded/square), with a per-field description tooltip shown
+  only after hovering a row for 250 ms or pressing `Shift+?` on the keyboard-focused row (drawn
+  on top of the dialog and any open dropdown; the dialog's hint line advertises
+  `Shift+? Hint` / `Shift+? Подсказка`, and hovering another row discards a keyboard-invoked
+  tooltip for good). Single-choice fields use a closed select box (`[ value ▾ ]`, `[ ■ value ▾ ]`
   with a true-color square swatch for the three color fields, or a one-cell cursor preview
   `[ ▮ value ▾ ]` for the cursor style) that opens a dropdown list with a `✓` marker,
   per-option color swatches or per-option cursor shape previews, scrolling for long color lists
@@ -155,13 +166,27 @@ on every OS.
   shells alive; after a crash or reboot the layout, floating geometry, z-order, titles, active
   workspace/tab/pane, pane working directories and optional pane startup commands (with their
   per-pane delays) are restored with fresh shells.
-* **Contextual hint bar** — a one-row bar at the bottom of the screen shows localized shortcut
-  hints for the current context (focused pane, sidebar, tab bar, workspace or menu); shortcut
+* **Contextual hint bar** — a one-row bar at the bottom of the screen shows localized keyboard shortcut
+  hints for the current context (focused pane, sidebar, tab bar, workspace or menu; mouse hints are omitted); shortcut
   key chords use the base text color while descriptive labels and separators use dim text
   tokens. Layout reserves the row, and the bar updates with the active language and configured
   prefix. Floating toasts are drawn in the top-right corner of the screen. While a dialog is
   open the bottom bar stays empty and the dialog's hints (including dropdown controls when a
   list is open) are drawn under the dialog border with the same text-colored key chords.
+* **Help button & shortcuts dialog** — a `?` button at the right end of the tab bar opens a
+  scrollable modal dialog listing every keyboard shortcut (prefix commands and dialog/menu keys,
+  localized with the configured prefix, with a scrollbar on the right when the list overflows
+  and a right-aligned **Close** button in its footer).
+  The settings screen shows a per-field description tooltip after a 250 ms mouse hover or when
+  `Shift+?` is pressed on the keyboard-focused field; tooltips are always painted last (on top of
+  the dialog, controls, any open dropdown and toasts), and starting a mouse hover discards an
+  older keyboard-invoked tooltip so it never returns. Scrollable dropdown lists and the help
+  list draw fram-interface scrollbars (never on terminal panes): a continuous half-block `▐`
+  track in the dimmed border color with a brighter border-colored `▐` thumb. The scrollbar is
+  mouse-usable: click the track to jump, drag the thumb to scroll, and use the wheel over the
+  list. Dialog hint lines fit the dialog's inner width, are centered for settings, and show a
+  clickable `…` when hints overflow; clicking the ellipsis (or scrolling the hint line) moves
+  between pages to reach the hidden hints. The bottom screen hint bar uses the same paging.
 * **Localization** — all UI strings go through one small `i18n` module with complete English and
   Russian dictionaries; switching language is live and never needs a restart.
 * Deliberately **not** included: plugins, WASM, built-in web client, user-installable theme
@@ -188,6 +213,7 @@ All milestones **M0–M4** are implemented:
 | **Audit & hardening** | Bounded transport and runtime queues (64 KiB handshake, 1 MiB client frames, 32 MiB server frames, 64 connections, bounded pane/client event and PTY input queues), private `0700`/`0600` config/state/socket/lock permissions, Unix `fram.lock` instance lock with safe stale-socket cleanup (never removing non-sockets, symlinks or foreign sockets), config and state backups (`config.toml.bak`, atomic `state.json.bak`), 5 s retry of failed debounced state saves, screen-size clamping to 1024×512, the documented 8-cell minimum sidebar width, fresh tiled pane repair for floating-only malformed tabs, localized configuration-warning toasts, and range errors for overflowing settings numbers. |
 | **Startup commands & restart shell** | Per-pane optional persisted `startup_command` (explicit only, trimmed single-line UTF-8 up to 4096 bytes, control characters rejected, omitted from `state.json` when unset, legacy files load cleanly, invalid saved values repaired with text-free warnings) and `startup_command_delay_ms` (default `0`, range `0..=60000`, omitted from `state.json` when `0`, out-of-range saved values clamped during repair), tiled/floating context-menu **Set startup command…** dialog titled **Startup command** / **Команда запуска** with a command input under the restored **Runs when the pane is restored** / **Выполнится при восстановлении панели** label (example placeholder), a localized per-pane delay input, field switching, empty Save clears, `Ctrl+U` clears the active field, inline validation, and **Restart shell**, restore-time execution in fresh interactive shells across all panes/tabs/workspaces after each pane's delay with explicit `argv` precedence and default-shell fallback, clean-grid shell restart preserving pane metadata/focus/geometry without replaying the stored command while keeping it and its delay for later restores, additive `SetStartupCommand`/`RestartPane` protocol commands, and unit, protocol and real-server smoke tests. |
 | **Auto-focus, sidebar collapse button & Shift+Enter** | Opt-in `auto_focus` config/settings switch (default off) focusing panes on hover, tab-bar `‹` collapse button mirroring the `›` expand button, and kitty keyboard protocol propagation so `Shift+Enter` reaches inner applications as `CSI 13;2u` (outer client enables keyboard disambiguation on Unix; inner emulator tracks request flags). |
+| **Help, tooltips & scrollbars** | Right-aligned tab-bar `?` help button with a scrollable localized keyboard-shortcuts dialog, settings description tooltips shown only after a 250 ms mouse hover or `Shift+?` on the focused field (hovering another row discards the old keyboard tooltip), `Shift+? Hint` in the settings dialog hint line, tooltips always painted on top, and mouse-usable half-block scrollbars (dimmed border-colored track, border-colored thumb) only in fram's interface lists (help dialog and overflowing dropdown popups; never on terminal panes), with paged dialog/bottom hints constrained to the dialog width and clickable/wheel-navigable `…` overflow indicators; mouse-gesture hints removed from the bottom hint bar, bracketed/image clipboard paste forwarding, OSC 2 workspace title, and RU→EN hotkey translation. |
 
 ## Requirements
 
@@ -228,12 +254,12 @@ server if none is running, and opens the TUI.
 
 ### Keyboard
 
-All keys go to the focused pane except the prefix chord (default `Ctrl+b`) and the settings keys.
-With no focused pane, keys are dropped; prefix commands and settings still work. Clicking pane
-content, a pane frame or a floating title focuses that pane; clicking empty workspace, tab bar,
-sidebar or a tab clears focus. An inactive pane's first left click only focuses/raises it and is
-consumed (drag/move/release of that gesture are ignored); click again to act in the now-focused
-pane.
+All key chords go to the focused pane except the configured prefix chord (default `Ctrl+b`).
+With no focused pane, keys are dropped; prefix commands still work. Settings are opened from
+the context menu (**Settings**). Clicking pane content, a pane frame or a floating title focuses
+that pane; clicking empty workspace, tab bar, sidebar or a tab clears focus. An inactive pane's
+first left click only focuses/raises it and is consumed (drag/move/release of that gesture are
+ignored); click again to act in the now-focused pane.
 
 | Keys | Action |
 | --- | --- |
@@ -249,12 +275,18 @@ pane.
 | `Ctrl+b` `[` / `]` | previous / next tab (wraps around) |
 | `Ctrl+b` `1`…`9` | select a tab of the active workspace by index |
 | `Ctrl+b` `d` | detach (server and shells keep running when `on_close = "detach"`) |
+| `Ctrl+b` `s` | open the settings screen |
 | `Ctrl+b` `Ctrl+b` | send the prefix chord literally to the pane |
-| `F2` or `Ctrl+,` | open the settings screen |
 
 Second keys after the prefix do not accept Ctrl/Alt/Super; Shift is ignored for character keys
 (so `%`, `"` and uppercase letters work on any layout). Unknown prefix keys show a localized
 info toast.
+
+With `translate_hotkeys = true` in the settings, chords containing Ctrl, Alt or Super are
+translated from the Russian (ЙЦУКЕН) keyboard layout to the Latin keys on the same physical
+keys (for example `Ctrl+ч` → `Ctrl+x`, `Ctrl+с` → `Ctrl+c`) before prefix matching and terminal
+forwarding. Plain Cyrillic typing and Shift-only input are never translated. The setting is
+off by default.
 
 When the inner application enables kitty keyboard protocol disambiguation (the client requests
 keyboard disambiguation from the outer terminal on Unix), modified Enter chords are forwarded
@@ -262,8 +294,12 @@ unambiguously: `Shift+Enter` becomes `ESC [ 13 ; 2 u`, `Alt+Enter` `ESC [ 13 ; 3
 `Ctrl+Enter` `ESC [ 13 ; 5 u`; plain `Enter` stays `CR`. Without the inner protocol request the
 classic `CR` / `ESC CR` encodings are kept.
 
-fram does not handle paste events: bracketed paste is not enabled and the terminal emulator's
-paste shortcut does nothing in fram (there is no clipboard integration; see below).
+Bracketed paste is enabled on the outer terminal. Pasted text is forwarded to the focused pane
+(wrapped in `ESC [ 200 ~` … `ESC [ 201 ~` when the inner application enabled bracketed paste,
+otherwise as raw text). On Windows, where the outer terminal consumes `Ctrl+V` for an image-only
+clipboard, the client detects the unmatched key release and sends an empty bracketed-paste
+packet so bracketed-paste-aware applications (such as opencode) can read the image from the
+system clipboard themselves. OSC 52 remains disabled.
 
 ### Mouse
 
@@ -284,6 +320,7 @@ paste shortcut does nothing in fram (there is no clipboard integration; see belo
 | left drag a tab | reorder tabs in the active workspace |
 | middle click tab | close that tab (closing the last tab of a workspace shows an error toast) |
 | left click `+` on the tab bar | menu: new tab, new floating pane |
+| left click `?` at the right of the tab bar | open the keyboard-shortcuts help dialog (all prefix commands, dialog/menu keys; `↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End`, the wheel and its scrollbar—click the track or drag the thumb—scroll the list; a scrollbar appears on the right while it overflows; `Esc`/`Enter`, **Close** at the bottom right, or clicking it closes it) |
 | right click tiled pane border (including a lower pane's title text in a vertical split) | pane menu: split right, split down / make floating / rename…, set startup command…, restart shell, close pane / settings |
 | right click floating header or border | floating pane menu: tile back / rename…, set startup command…, restart shell, close pane / settings |
 | right click tab, sidebar workspace/empty area, empty workspace | context menu for that region; the empty-workspace menu creates a split pane or a floating pane at the click point |
@@ -297,8 +334,9 @@ screen edge the menu flips left/up and is always clamped fully inside the screen
 overlap pane content. Every menu has a localized **title** embedded in its top border
 (`╭─ Pane ─────────╮` rounded or `┌─ Pane ─────────┐` square), **semantic separators** between groups (`├───────┤`, drawn with the same
 border color token, without dimming), a **Settings** item
-with hint `F2` that opens the settings screen, and **shortcut hints** right-aligned on item rows
-(`Ctrl+b %`, `Ctrl+b "`, `Ctrl+b f`, `Ctrl+b x`, `Ctrl+b c`, `Ctrl+b w`, `F2`) reflecting the
+with hint `Ctrl+b s` (the configured prefix plus `s`) that opens the settings screen, and
+**shortcut hints** right-aligned on item rows
+(`Ctrl+b %`, `Ctrl+b "`, `Ctrl+b f`, `Ctrl+b x`, `Ctrl+b c`, `Ctrl+b w`, `Ctrl+b s`) reflecting the
 configured prefix. Keyboard navigation (`↑`/`↓`, `Enter`/`Space`, `Esc`) and mouse hover skip
 separators and disabled rows; clicking a separator, border or padding keeps the menu open, while
 clicking outside or right-clicking closes it.
@@ -336,8 +374,11 @@ only when that pane is focused:
   `DECSET 1001` is not tracked by the emulator (applications should use 1000/1002/1003);
   `DECSET 1015` (urxvt) is not supported by `alacritty_terminal` 0.26 and applications that
   enable it without 1006/1005 fall back to the legacy X10 encoding.
-* **Alt override**: holding **Alt** while clicking, dragging, moving or using the wheel inside
+* **Alt override**: holding **Alt** while clicking, dragging, moving or right-clicking inside
   pane content makes the event terminal-local — it is never forwarded to the inner application.
+  **Wheel events are the exception**: when mouse reporting is enabled, wheel up/down/left/right
+  with any modifiers (including Alt) are always reported to the application so Alt+wheel
+  gestures such as horizontal scrolling work inside panes.
   On macOS, whether Option/Alt is reported in mouse events depends on the terminal emulator
   (iTerm2, Kitty, WezTerm, Ghostty and Windows Terminal report it; Terminal.app may not, and
   Option may also be used for character composition depending on its "Option as Meta" setting).
@@ -346,8 +387,8 @@ only when that pane is focused:
   * alternate screen, event local: if the application enabled alternate scroll (`DECSET 1007`),
     three arrow keys per notch are written to the PTY (`ESC [ A`/`ESC [ B`, or `ESC O A`/
     `ESC O B` while application cursor keys `DECCKM` are active); otherwise the wheel is ignored;
-  * alternate screen with mouse reporting on (and no Alt): the wheel is forwarded as mouse
-    buttons 64/65/66/67 like any other reporting event.
+  * primary or alternate screen with mouse reporting on: the wheel is forwarded as mouse
+    buttons 64/65/66/67 with its modifier bits (Shift/Alt/Ctrl) like any other reporting event.
 * **Selection** (local, visual only): press starts an anchor and clears the pane's previous
   selection; drag extends a simple linear selection between the anchor and the pointer (clamped
   to the pane content, also across scrollback while scrolled back); release finalizes it.
@@ -355,28 +396,31 @@ only when that pane is focused:
   background colors (so highlighting stays visible even when terminal defaults are transparent),
   and selection changes force a full repaint. A **plain click without dragging only clears the
   selection**. Selecting while scrolled back keeps the selection attached to the history lines.
-  Typing into the pane clears its selection. Nothing is copied: fram has no clipboard
-  integration, no content menu and no copy/paste shortcuts.
+  Typing into the pane clears its selection. Text selection is visual only (nothing is copied);
+  fram has no copy shortcuts, while clipboard paste is forwarded as described below.
 * **Right click in focused pane content**: when mouse reporting is enabled and Alt is **not**
   held, the click (and release) is encoded and forwarded to the inner application. In every other
   case (reporting off, or Alt held) right click does nothing — it neither opens a fram menu nor
   reaches the application. Right click on an inactive pane's content opens that pane's menu
   instead (without focusing or forwarding). Horizontal wheel and pointer motion outside `1003`
   are not sent to applications.
-* **No clipboard / OSC 52**: `alacritty_terminal`'s OSC 52 handling is set to disabled, so OSC 52
-  *store* and *load* requests from applications are ignored; there is no OS clipboard access
-  (`arboard` is not a dependency), no paste injection and no bracketed-paste wrapping.
+* **Clipboard paste / OSC 52**: bracketed paste is negotiated with the outer terminal and pasted
+  text is forwarded to the focused pane (wrapped in `ESC [ 200 ~` … `ESC [ 201 ~` when the inner
+  application enabled bracketed paste, otherwise as raw text). On Windows, an image-only clipboard
+  paste consumed by the outer terminal is detected from the unmatched key release and sent as an
+  empty bracketed-paste packet so the application can read the clipboard image itself. OSC 52 is
+  disabled (both store and load requests from applications are ignored); fram does not read
+  clipboard text.
 * **Focus events**: when the application enabled `DECSET 1004`, client focus gained/lost sends
   `ESC [ I` / `ESC [ O` to the focused pane (focus changes are not reported while a dialog is
-  open). Bracketed-paste mode (`DECSET 2004`) is still reported by the emulator in pane modes,
-  but fram does not paste.
+  open). Bracketed-paste mode (`DECSET 2004`) is tracked in pane modes to wrap forwarded pastes.
 
 ### Contextual hint bar
 
 The bottom screen row is a one-row hint bar (the layout reserves it: the workspace is three rows
 shorter than the screen — 2-row tab bar plus hint bar — and the sidebar one row shorter; toasts
-are drawn top-right over the screen). It shows localized key hints with the configured prefix
-for the active context:
+are drawn top-right over the screen). It shows localized keyboard shortcut hints with the
+configured prefix for the active context (mouse gestures are deliberately not advertised):
 
 * **Pane** when a pane is focused (new tab, splits, floating/tile back, close, focus, tab switch,
   detach, settings);
@@ -386,9 +430,12 @@ for the active context:
 
 While a dialog is open the bottom bar is empty (and dimmed as part of the modal backdrop); the
 dialog's own hints are drawn on the row directly below the dialog's bottom border with key
-chords in the base text color. That hint line switches to dropdown controls
-(choose / confirm / close) while a settings select list is open. Labels come from the
-English/Russian dictionaries, and the line truncates cleanly on narrow terminals.
+chords in the base text color, constrained to the dialog's inner width. That hint line switches
+to dropdown controls (choose / confirm / close) while a settings select list is open. Labels
+come from the English/Russian dictionaries. When the hints do not fit, the line shows an `…`
+indicator: clicking it (or using the wheel over the hint row) moves to the page with the hints
+that did not fit and back; the bottom desktop hint bar uses the same paging and truncates
+cleanly on narrow terminals. Settings hints are centered inside the dialog width.
 
 ### Dialogs and settings screen
 
@@ -414,8 +461,8 @@ placeholder, and saving empty input is a no-op that keeps the existing title and
 The settings dialog fits 80×24 (22 rows including borders, 23 with an inline error, plus the
 1-row hint below; on short screens group gaps and body padding collapse adaptively) and clamps
 cleanly on smaller screens;
-the hint line is drawn outside the dialog, directly below its bottom border (the bottom hint bar
-stays empty while a dialog is open).
+the settings hint line is centered and drawn outside the dialog, directly below its bottom
+border (the bottom hint bar stays empty while a dialog is open).
 Clipboard paste is not available in dialogs either.
 
 The **Set startup command…** dialog (from the tiled or floating pane menu) is titled
@@ -436,8 +483,18 @@ live pane. **Cancel** / `Esc` closes without changing the stored command or dela
 shell** from the pane menu has no dialog: it sends `RestartPane` immediately and starts a clean
 shell in the pane.
 
-The settings screen (`F2` / `Ctrl+,`) edits fields grouped into three sections (separated by a
-blank row on tall screens):
+The settings screen (`prefix s`, for example `Ctrl+b s`, or the **Settings** context-menu item)
+edits fields grouped into three sections (separated by a blank row on tall screens). Moving the
+mouse onto a setting row starts a 250 ms hover delay; once it elapses a tooltip popover describes
+that field. Leaving the row (or moving to another row, which starts a new delay) hides it.
+Keyboard navigation never opens the tooltip by itself: press `Shift+?` on the focused field to
+toggle its description (`Shift+?` works in text fields and select rows too). Hovering a
+different row discards the keyboard tooltip immediately; once the delayed hover tooltip appears,
+leaving the row hides it without restoring the old tooltip. Tooltips are always drawn last,
+above the dialog, its buttons, any open dropdown list and toasts. The hint line under the
+settings dialog fits the dialog's inner width, is horizontally centered, and includes
+`Shift+? Hint` / `Shift+? Подсказка`; when it does not fit, a clickable `…` at the edge advances
+to the hidden hint and back.
 
 | Group | Field | Default | Range / values |
 | --- | --- | --- | --- |
@@ -452,6 +509,7 @@ blank row on tall screens):
 | Layout | Floating height | *(unset / off)* | optional positive integer cells; empty or `0` disables |
 | Layout | Show workspace paths | Yes | Yes / No |
 | Layout | Auto-focus on hover | No | Yes / No |
+| Layout | Translate shortcuts RU to EN | No | Yes / No (`translate_hotkeys`) |
 | Appearance | Text color | `white` | palette list or custom `#rrggbb` |
 | Appearance | Border color | `gray` | palette list or custom `#rrggbb` |
 | Appearance | Accent color | `cyan` | palette list or custom `#rrggbb` |
@@ -462,7 +520,7 @@ Numeric fields accept only integers in their listed range: out-of-range or overf
 (for example `65536`, above the `u16` maximum) show a localized range error with the allowed
 bounds, while non-numeric, negative or fractional input shows a number error.
 
-Single-choice fields (language, on close, show paths, auto-focus, the three base colors, cursor style,
+Single-choice fields (language, on close, show paths, auto-focus, translate shortcuts, the three base colors, cursor style,
 border style) are rendered as a closed select box `[ value ▾ ]`. The three color fields
 additionally show a true-color square swatch (`■`) before the color name — `[ ■ Cyan ▾ ]` —
 matching the actual configured color for palette names and custom `#rrggbb` values alike. The
@@ -480,7 +538,9 @@ Non-preview select lists have no swatches or previews; popup width reserves the 
 for both color and cursor lists.
 
 Settings keys: `↑`/`↓` or `Tab`/`Shift+Tab` move between fields (wrapping) and close any open
-list without committing; on a closed select, `Space`/`Alt+Down` opens the list; inside an open
+list without committing; `Shift+?` toggles the focused field's description tooltip (even while a
+dropdown is open; navigating away or hovering another row discards it); on a closed select, `Space`/`Alt+Down` opens the
+list; inside an open
 list, `↑`/`↓` move the highlight (wrapping), `Enter` or `Space` confirms and closes it, and `Esc`
 closes only the list; typed characters are ignored while a list is open. In text fields,
 `←`/`→` move the cursor (they do not change select values), typing inserts text, and
@@ -842,9 +902,9 @@ in `src/platform/` differ:
   other keys use classic xterm encodings and modifyOtherKeys reporting is not used.
 * **Single client per server**: a second `fram attach` while a client is attached is rejected
   with a localized `Another client is already attached` error; detach first or run `fram ls`.
-* **Clipboard and paste are intentionally not part of fram**: there is no OS clipboard access,
-  no copy/paste commands or menus, no content menu, no `prefix y`, no clipboard dependency and no
-  OSC 52 handling (both store and load are ignored).
+* **Clipboard**: fram forwards bracketed paste and can send empty bracketed-paste packets for
+  image-only clipboard pastes on Windows; it has no copy commands or menus, no clipboard text
+  reader, and no OSC 52 handling (both store and load are ignored).
 * **OSC 7 shell integration is opt-in** (snippets above); without it cwd tracking only follows
   what programs report.
 * **macOS Option key**: Alt-click/drag is the mouse override; some terminal emulators use Option

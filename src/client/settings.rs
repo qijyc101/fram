@@ -4,11 +4,12 @@
 //! and mouse hit-testing:
 //! - General: 0 language, 1 default shell, 2 prefix, 3 on close
 //! - Layout: 4 min pane width, 5 min pane height, 6 sidebar width, 7 floating width,
-//!   8 floating height, 9 show paths, 10 auto-focus
-//! - Appearance: 11 text color, 12 border color, 13 accent color, 14 cursor style, 15 border
+//!   8 floating height, 9 show paths, 10 auto-focus, 11 translate hotkeys
+//! - Appearance: 12 text color, 13 border color, 14 accent color, 15 cursor style, 16 border
 //!   style
 
 use std::num::{IntErrorKind, ParseIntError};
+use std::time::{Duration, Instant};
 
 use crate::config::{
     BorderStyle, Config, CursorStyle, FLOATING_SIZE_RANGE, Lang, MIN_PANE_HEIGHT_RANGE,
@@ -21,7 +22,7 @@ use crate::theme::{COLOR_PALETTE, canonical_color_name, parse_color, rgb_color};
 use super::dialogs::TextInput;
 
 /// Number of fields on the settings screen.
-pub const FIELD_COUNT: usize = 16;
+pub const FIELD_COUNT: usize = 17;
 /// Field index of the interface language select.
 pub const FIELD_LANGUAGE: usize = 0;
 /// Field index of the default shell text input.
@@ -44,16 +45,18 @@ pub const FIELD_FLOATING_HEIGHT: usize = 8;
 pub const FIELD_SHOW_PATHS: usize = 9;
 /// Field index of the auto-focus select.
 pub const FIELD_AUTO_FOCUS: usize = 10;
+/// Field index of the shortcut-layout translation select.
+pub const FIELD_TRANSLATE_HOTKEYS: usize = 11;
 /// Field index of the text color select.
-pub const FIELD_TEXT_COLOR: usize = 11;
+pub const FIELD_TEXT_COLOR: usize = 12;
 /// Field index of the border color select.
-pub const FIELD_BORDER_COLOR: usize = 12;
+pub const FIELD_BORDER_COLOR: usize = 13;
 /// Field index of the accent color select.
-pub const FIELD_ACCENT_COLOR: usize = 13;
+pub const FIELD_ACCENT_COLOR: usize = 14;
 /// Field index of the cursor-style select.
-pub const FIELD_CURSOR_STYLE: usize = 14;
+pub const FIELD_CURSOR_STYLE: usize = 15;
 /// Field index of the border-style select.
-pub const FIELD_BORDER_STYLE: usize = 15;
+pub const FIELD_BORDER_STYLE: usize = 16;
 
 /// Field indices that start a new logical group (and get a blank separator row above them).
 pub const FIELD_GROUP_STARTS: &[usize] = &[FIELD_MIN_PANE_WIDTH, FIELD_TEXT_COLOR];
@@ -71,6 +74,7 @@ pub const FIELD_LABEL_KEYS: [&str; FIELD_COUNT] = [
     "settings.floating_height",
     "settings.show_paths",
     "settings.auto_focus",
+    "settings.translate_hotkeys",
     "settings.text_color",
     "settings.border_color",
     "settings.accent_color",
@@ -78,7 +82,31 @@ pub const FIELD_LABEL_KEYS: [&str; FIELD_COUNT] = [
     "settings.border_style",
 ];
 
-/// Label key of `field` or a safe fallback for out-of-range indices.
+/// Localization key of the tooltip description for a settings field.
+pub fn description_key(field: usize) -> &'static str {
+    match field {
+        FIELD_LANGUAGE => "settings.desc.language",
+        FIELD_DEFAULT_SHELL => "settings.desc.default_shell",
+        FIELD_PREFIX => "settings.desc.prefix",
+        FIELD_ON_CLOSE => "settings.desc.on_close",
+        FIELD_MIN_PANE_WIDTH => "settings.desc.min_pane_width",
+        FIELD_MIN_PANE_HEIGHT => "settings.desc.min_pane_height",
+        FIELD_SIDEBAR_WIDTH => "settings.desc.sidebar_width",
+        FIELD_FLOATING_WIDTH => "settings.desc.floating_width",
+        FIELD_FLOATING_HEIGHT => "settings.desc.floating_height",
+        FIELD_SHOW_PATHS => "settings.desc.show_paths",
+        FIELD_AUTO_FOCUS => "settings.desc.auto_focus",
+        FIELD_TRANSLATE_HOTKEYS => "settings.desc.translate_hotkeys",
+        FIELD_TEXT_COLOR => "settings.desc.text_color",
+        FIELD_BORDER_COLOR => "settings.desc.border_color",
+        FIELD_ACCENT_COLOR => "settings.desc.accent_color",
+        FIELD_CURSOR_STYLE => "settings.desc.cursor_style",
+        FIELD_BORDER_STYLE => "settings.desc.border_style",
+        _ => "settings.desc.unknown",
+    }
+}
+
+/// Localized label key of `field` or a safe fallback for out-of-range indices.
 pub fn label_key(field: usize) -> &'static str {
     FIELD_LABEL_KEYS
         .get(field)
@@ -438,8 +466,11 @@ pub fn error_message(lang: Lang, error: &SettingsError) -> String {
     text.to_string()
 }
 
+/// Delay before a hovered settings row shows its description tooltip.
+pub const TOOLTIP_HOVER_DELAY: Duration = Duration::from_millis(250);
+
 /// Editable settings screen state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SettingsForm {
     pub fields: Vec<SettingsValue>,
     pub active_field: usize,
@@ -449,6 +480,14 @@ pub struct SettingsForm {
     pub open_select: Option<usize>,
     /// Highlighted option inside the open dropdown.
     pub highlighted_option: usize,
+    /// Settings row currently under the mouse pointer.
+    pub hovered_field: Option<usize>,
+    /// Deadline at which the currently hovered row's tooltip becomes visible.
+    hover_ready_at: Option<Instant>,
+    /// Whether the delayed mouse-hover tooltip is currently visible.
+    hover_tooltip: bool,
+    /// Whether the keyboard-invoked (`?`) tooltip is visible for the active field.
+    keyboard_tooltip: bool,
 }
 
 impl SettingsForm {
@@ -466,6 +505,7 @@ impl SettingsForm {
             SettingsValue::Text(TextInput::new(optional_size_text(config.floating_height))),
             SettingsValue::Bool(config.show_paths),
             SettingsValue::Bool(config.auto_focus),
+            SettingsValue::Bool(config.translate_hotkeys),
             SettingsValue::Color(config.text_color.clone()),
             SettingsValue::Color(config.border_color.clone()),
             SettingsValue::Color(config.accent_color.clone()),
@@ -475,14 +515,105 @@ impl SettingsForm {
         SettingsForm {
             fields,
             active_field: FIELD_LANGUAGE,
-            error: None,
-            open_select: None,
-            highlighted_option: 0,
+            ..SettingsForm::default()
         }
+    }
+
+    /// Updates the row under the mouse pointer, starting the hover delay for a newly hovered
+    /// row and hiding any currently shown hover tooltip. Returns whether the visible tooltip
+    /// changed.
+    pub fn set_hovered_field(
+        &mut self,
+        field: Option<usize>,
+        field_count: usize,
+        now: Instant,
+    ) -> bool {
+        let field = field.filter(|index| *index < field_count);
+        if field == self.hovered_field {
+            return false;
+        }
+        self.hovered_field = field;
+        self.hover_ready_at = field.map(|_| now + TOOLTIP_HOVER_DELAY);
+        let mut changed = self.hover_tooltip;
+        self.hover_tooltip = false;
+        // Hovering a different row takes over from a keyboard-invoked tooltip: discard the old
+        // tooltip immediately so it neither lingers nor returns after the hover ends.
+        if field.is_some() && self.keyboard_tooltip && field != Some(self.active_field) {
+            self.keyboard_tooltip = false;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Promotes the pending hover tooltip once its delay elapsed. Returns whether the tooltip
+    /// became visible.
+    pub fn tick_tooltip(&mut self, now: Instant) -> bool {
+        if self.hover_tooltip {
+            return false;
+        }
+        let Some(ready_at) = self.hover_ready_at else {
+            return false;
+        };
+        if self.hovered_field.is_none() || now < ready_at {
+            return false;
+        }
+        self.hover_ready_at = None;
+        self.hover_tooltip = true;
+        self.keyboard_tooltip = false;
+        true
+    }
+
+    /// Deadline at which a pending hover tooltip should be shown, if any.
+    pub fn tooltip_deadline(&self) -> Option<Instant> {
+        if self.hover_tooltip {
+            None
+        } else {
+            self.hover_ready_at
+        }
+    }
+
+    /// Toggles the keyboard-invoked tooltip for the active field. Returns whether it changed.
+    pub fn toggle_keyboard_tooltip(&mut self) -> bool {
+        self.keyboard_tooltip = !self.keyboard_tooltip;
+        true
+    }
+
+    /// Hides the keyboard-invoked tooltip. Returns whether it changed.
+    pub fn hide_keyboard_tooltip(&mut self) -> bool {
+        let changed = self.keyboard_tooltip;
+        self.keyboard_tooltip = false;
+        changed
+    }
+
+    /// Field whose description tooltip should be shown: the shown mouse-hover row when present,
+    /// else the active field while the keyboard-invoked tooltip is enabled.
+    pub fn tooltip_field(&self) -> Option<usize> {
+        if self.hover_tooltip
+            && let Some(field) = self
+                .hovered_field
+                .filter(|field| *field < self.fields.len())
+        {
+            return Some(field);
+        }
+        if self.keyboard_tooltip && self.active_field < self.fields.len() {
+            return Some(self.active_field);
+        }
+        None
+    }
+
+    /// Clears any mouse hover state, hiding the hover tooltip and cancelling its pending delay.
+    pub fn clear_hover(&mut self) -> bool {
+        let had_hover =
+            self.hovered_field.is_some() || self.hover_ready_at.is_some() || self.hover_tooltip;
+        self.hovered_field = None;
+        self.hover_ready_at = None;
+        self.hover_tooltip = false;
+        had_hover
     }
 
     /// Moves the active field by `delta`, wrapping around the field count and closing any dropdown.
     pub fn move_field(&mut self, delta: isize) {
+        self.keyboard_tooltip = false;
         let count = self.fields.len().max(1) as isize;
         let current = (self.active_field as isize).rem_euclid(count);
         self.active_field = (current + delta).rem_euclid(count) as usize;
@@ -697,6 +828,10 @@ impl SettingsForm {
             Some(SettingsValue::Bool(value)) => *value,
             _ => false,
         };
+        let translate_hotkeys = match self.fields.get(FIELD_TRANSLATE_HOTKEYS) {
+            Some(SettingsValue::Bool(value)) => *value,
+            _ => false,
+        };
 
         let text_color = self.color(FIELD_TEXT_COLOR)?;
         let border_color = self.color(FIELD_BORDER_COLOR)?;
@@ -722,6 +857,7 @@ impl SettingsForm {
             floating_height,
             show_paths,
             auto_focus,
+            translate_hotkeys,
             text_color,
             border_color,
             accent_color,
@@ -769,6 +905,7 @@ mod tests {
             floating_height: Some(18),
             show_paths: false,
             auto_focus: true,
+            translate_hotkeys: true,
             text_color: "#ff8800".to_string(),
             border_color: "blue".to_string(),
             accent_color: "magenta".to_string(),
@@ -874,6 +1011,20 @@ mod tests {
         assert_ne!(cyan, "cyan");
         let labels = SettingsValue::Color("cyan".to_string()).option_labels(Lang::Ru);
         assert!(labels.iter().any(|label| label == cyan));
+    }
+
+    #[test]
+    fn every_field_has_a_localized_description() {
+        for field in 0..FIELD_COUNT {
+            let key = description_key(field);
+            let en = i18n::t(Lang::En, key);
+            let ru = i18n::t(Lang::Ru, key);
+            assert_ne!(en, key, "field {field} EN description missing");
+            assert_ne!(ru, key, "field {field} RU description missing");
+            assert_ne!(en, ru, "field {field} descriptions must be localized");
+            assert!(!en.trim().is_empty() && !ru.trim().is_empty());
+        }
+        assert_eq!(description_key(FIELD_COUNT), "settings.desc.unknown");
     }
 
     #[test]
@@ -1149,6 +1300,37 @@ mod tests {
         };
         let form = SettingsForm::from_config(&configured);
         assert_eq!(form.fields[FIELD_AUTO_FOCUS], SettingsValue::Bool(true));
+        assert_eq!(form.to_config(), Ok(configured));
+    }
+
+    #[test]
+    fn translate_hotkeys_field_defaults_off_and_roundtrips() {
+        let mut form = SettingsForm::from_config(&Config::default());
+        assert_eq!(
+            form.fields[FIELD_TRANSLATE_HOTKEYS],
+            SettingsValue::Bool(false)
+        );
+        assert!(!form.to_config().expect("default").translate_hotkeys);
+
+        form.active_field = FIELD_TRANSLATE_HOTKEYS;
+        assert!(form.open_active_select());
+        form.highlighted_option = 0;
+        assert!(form.commit_highlight());
+        assert_eq!(
+            form.fields[FIELD_TRANSLATE_HOTKEYS],
+            SettingsValue::Bool(true)
+        );
+        assert!(form.to_config().expect("enabled").translate_hotkeys);
+
+        let configured = Config {
+            translate_hotkeys: true,
+            ..Config::default()
+        };
+        let form = SettingsForm::from_config(&configured);
+        assert_eq!(
+            form.fields[FIELD_TRANSLATE_HOTKEYS],
+            SettingsValue::Bool(true)
+        );
         assert_eq!(form.to_config(), Ok(configured));
     }
 

@@ -59,6 +59,7 @@ pub enum Hit {
     Tab(TabId),
     TabClose(TabId),
     TabAdd,
+    HelpButton,
     TabBarEmpty,
     /// Bottom contextual key-hint bar.
     HintBar,
@@ -133,6 +134,11 @@ fn hit_test_impl(layout: &LayoutSnapshot, col: u16, row: u16, ignore_dividers: b
             && toggle.contains(col, row)
         {
             return Hit::SidebarToggle;
+        }
+        if let Some(help) = layout.help_button
+            && help.contains(col, row)
+        {
+            return Hit::HelpButton;
         }
         if let Some(add) = layout.add_tab_button
             && add.contains(col, row)
@@ -362,6 +368,15 @@ mod tests {
         // Cell after the add button is empty tab bar.
         assert_eq!(hit_test(&layout, add.right() + 1, 0), Hit::TabBarEmpty);
         assert_eq!(hit_test(&layout, add.right() + 1, 1), Hit::TabBarEmpty);
+        // The help button sits at the right end of the tab bar.
+        let help = layout.help_button.expect("help button");
+        assert_eq!(help, Rect::new(77, 0, 3, 2));
+        for row in 0..2 {
+            for col in help.x..help.right() {
+                assert_eq!(hit_test(&layout, col, row), Hit::HelpButton);
+            }
+        }
+        assert_eq!(hit_test(&layout, help.x - 1, 0), Hit::TabBarEmpty);
     }
 
     #[test]
@@ -473,6 +488,7 @@ mod tests {
             sidebar_items: Vec::new(),
             tab_items: Vec::new(),
             add_tab_button: None,
+            help_button: None,
             sidebar_toggle: None,
             dividers: Vec::new(),
             dock_preview: None,
@@ -524,6 +540,7 @@ mod tests {
             sidebar_items: Vec::new(),
             tab_items: Vec::new(),
             add_tab_button: None,
+            help_button: None,
             sidebar_toggle: None,
             dividers: Vec::new(),
             dock_preview: None,
@@ -604,6 +621,7 @@ mod tests {
             sidebar_items: Vec::new(),
             tab_items: Vec::new(),
             add_tab_button: None,
+            help_button: None,
             sidebar_toggle: None,
             panes,
             dividers: vec![super::super::DividerLayout {

@@ -492,7 +492,15 @@ pub enum MouseButtonDto {
 pub enum InputEvent {
     Key(KeyChord),
     Mouse(MouseInput),
-    Focus { focused: bool },
+    Focus {
+        focused: bool,
+    },
+    /// Text pasted from the client clipboard. An empty string is a paste request without text
+    /// (for example an image-only clipboard); bracketed-paste-aware applications use it to read
+    /// the clipboard themselves.
+    Paste {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
