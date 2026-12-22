@@ -615,7 +615,7 @@ mod tests {
             exit,
             MenuEntry::Item(item) if item.action == MenuAction::Exit
                 && item.label == i18n::t(Lang::En, "menu.exit")
-                && item.hint.as_deref() == Some("Control + Click")
+                && item.hint.as_deref() == Some("Ctrl+Click")
                 && item.enabled
         )
     }
@@ -658,11 +658,11 @@ mod tests {
                 None,
                 None,
                 None,
-                Some("Control + Click"),
+                Some("Ctrl+Click"),
                 Some("Ctrl+b x"),
                 None,
                 Some("Ctrl+b s"),
-                Some("Control + Click"),
+                Some("Ctrl+Click"),
             ]
         );
         assert!(has_trailing_app_items(&entries));
@@ -726,16 +726,16 @@ mod tests {
         );
         assert_eq!(items[6].label, i18n::t(Lang::En, "menu.pane.restart_shell"));
         assert_eq!(items[5].hint, None);
-        assert_eq!(items[6].hint.as_deref(), Some("Control + Click"));
+        assert_eq!(items[6].hint.as_deref(), Some("Ctrl+Click"));
         assert_eq!(items[9].label, "Exit");
-        assert_eq!(items[9].hint.as_deref(), Some("Control + Click"));
+        assert_eq!(items[9].hint.as_deref(), Some("Ctrl+Click"));
         let (_, ru_entries) = build_menu(&MenuKind::PaneBorder { pane: 7 }, Lang::Ru, &focused);
         let ru_items: Vec<&MenuItem> = ru_entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(ru_items[3].label, "Зумировать панель");
         assert_eq!(ru_items[5].label, "Задать команду запуска…");
         assert_eq!(ru_items[6].label, "Перезапустить оболочку");
         assert_eq!(ru_items[5].hint, None);
-        assert_eq!(ru_items[6].hint.as_deref(), Some("Control + Click"));
+        assert_eq!(ru_items[6].hint.as_deref(), Some("Ctrl+Click"));
         assert_eq!(ru_items[9].label, "Выйти");
         assert_eq!(ru_items[5].action, items[5].action);
         assert_eq!(ru_items[6].action, items[6].action);
@@ -765,9 +765,9 @@ mod tests {
         let held_items: Vec<&MenuItem> =
             held_entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(held_items[6].label, "Restart shell without command");
-        assert_eq!(held_items[6].hint.as_deref(), Some("Control + Click"));
+        assert_eq!(held_items[6].hint.as_deref(), Some("Ctrl+Click"));
         assert_eq!(held_items[9].label, "Exit and stop server");
-        assert_eq!(held_items[9].hint.as_deref(), Some("Control + Click"));
+        assert_eq!(held_items[9].hint.as_deref(), Some("Ctrl+Click"));
         assert_eq!(held_items[6].action, items[6].action);
         assert_eq!(held_items[9].action, MenuAction::Exit);
         let (_, held_ru) = build_menu(&MenuKind::PaneBorder { pane: 7 }, Lang::Ru, &held);
@@ -798,11 +798,11 @@ mod tests {
                 None,
                 None,
                 None,
-                Some("Control + Click"),
+                Some("Ctrl+Click"),
                 None,
                 None,
                 Some("Ctrl+b s"),
-                Some("Control + Click"),
+                Some("Ctrl+Click"),
             ]
         );
     }
@@ -839,11 +839,11 @@ mod tests {
                 None,
                 None,
                 None,
-                Some("Control + Click"),
+                Some("Ctrl+Click"),
                 Some("Ctrl+b x"),
                 None,
                 Some("Ctrl+b s"),
-                Some("Control + Click"),
+                Some("Ctrl+Click"),
             ]
         );
         assert!(has_trailing_app_items(&entries));
@@ -867,7 +867,7 @@ mod tests {
             })
         );
         assert_eq!(items[3].hint, None);
-        assert_eq!(items[4].hint.as_deref(), Some("Control + Click"));
+        assert_eq!(items[4].hint.as_deref(), Some("Ctrl+Click"));
         assert_eq!(items[7].label, "Exit");
 
         let (ru_title, ru) = build_menu(&MenuKind::FloatingPane { pane: 4 }, Lang::Ru, &focused);
@@ -900,7 +900,7 @@ mod tests {
         assert_eq!(restored_items[0].hint, None);
         assert_eq!(restored_items[5].hint, None);
         assert_eq!(restored_items[6].hint.as_deref(), Some("Ctrl+b s"));
-        assert_eq!(restored_items[7].hint.as_deref(), Some("Control + Click"));
+        assert_eq!(restored_items[7].hint.as_deref(), Some("Ctrl+Click"));
         assert_eq!(
             restored_items[1].action,
             MenuAction::Command(Command::SetFloatingMinimized {
@@ -934,11 +934,11 @@ mod tests {
             hints(&entries),
             vec![
                 None,
-                Some("Control + Click"),
+                Some("Ctrl+Click"),
                 None,
                 None,
                 Some("Ctrl+b s"),
-                Some("Control + Click"),
+                Some("Ctrl+Click"),
             ]
         );
         assert!(has_trailing_app_items(&entries));
@@ -979,7 +979,7 @@ mod tests {
                     None,
                     None,
                     Some("Ctrl+b s"),
-                    Some("Control + Click"),
+                    Some("Ctrl+Click"),
                 ]
             );
             assert!(has_trailing_app_items(&entries));
@@ -1037,7 +1037,7 @@ mod tests {
                 None,
                 None,
                 Some("Ctrl+b s"),
-                Some("Control + Click"),
+                Some("Ctrl+Click"),
             ]
         );
         assert!(has_trailing_app_items(&entries));
@@ -1103,12 +1103,7 @@ mod tests {
         );
         assert_eq!(
             hints(&entries),
-            vec![
-                Some("Ctrl+b w"),
-                None,
-                Some("Ctrl+b s"),
-                Some("Control + Click"),
-            ]
+            vec![Some("Ctrl+b w"), None, Some("Ctrl+b s"), Some("Ctrl+Click"),]
         );
         assert!(has_trailing_app_items(&entries));
         let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
@@ -1135,7 +1130,7 @@ mod tests {
         );
         assert_eq!(
             hints(&entries),
-            vec![None, None, None, Some("Ctrl+b s"), Some("Control + Click"),]
+            vec![None, None, None, Some("Ctrl+b s"), Some("Ctrl+Click"),]
         );
         assert!(has_trailing_app_items(&entries));
         let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();

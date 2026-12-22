@@ -8,6 +8,8 @@
 //! [`extract`].
 
 pub mod extract;
+#[cfg(any(windows, test))]
+pub(crate) mod grapheme;
 pub mod osc7;
 
 use std::io::{ErrorKind, Read, Write};
@@ -386,6 +388,9 @@ impl PaneRuntime {
     pub fn feed(&mut self, bytes: &[u8]) {
         #[cfg(windows)]
         let history_before = self.term.grid().history_size();
+        #[cfg(windows)]
+        grapheme::advance(&mut self.term, &mut self.parser, bytes);
+        #[cfg(not(windows))]
         self.parser.advance(&mut self.term, bytes);
         #[cfg(windows)]
         self.conpty_wheel.observe(
@@ -413,6 +418,9 @@ impl PaneRuntime {
     /// Ends a pending synchronized update, applying all buffered bytes.
     pub fn flush_sync(&mut self) {
         if self.parser.sync_bytes_count() > 0 {
+            #[cfg(windows)]
+            grapheme::stop_sync(&mut self.term, &mut self.parser);
+            #[cfg(not(windows))]
             self.parser.stop_sync(&mut self.term);
         }
         self.sync_deadline = None;

@@ -513,6 +513,10 @@ mod tests {
     const TEST_ROWS: u16 = 4;
 
     fn test_term() -> (Term<VoidListener>, Processor) {
+        test_term_sized(TEST_COLS, TEST_ROWS)
+    }
+
+    fn test_term_sized(cols: u16, rows: u16) -> (Term<VoidListener>, Processor) {
         let config = TermConfig {
             scrolling_history: 100,
             ..TermConfig::default()
@@ -520,8 +524,8 @@ mod tests {
         let term = Term::new(
             config,
             &PaneSize {
-                cols: TEST_COLS as usize,
-                rows: TEST_ROWS as usize,
+                cols: cols as usize,
+                rows: rows as usize,
             },
             VoidListener,
         );
@@ -530,6 +534,10 @@ mod tests {
 
     fn feed(term: &mut Term<VoidListener>, parser: &mut Processor, bytes: &[u8]) {
         parser.advance(term, bytes);
+    }
+
+    fn feed_graphemes(term: &mut Term<VoidListener>, parser: &mut Processor, bytes: &[u8]) {
+        crate::terminal::grapheme::advance(term, parser, bytes);
     }
 
     fn row_text(line: &LineView) -> String {
@@ -1042,27 +1050,210 @@ mod tests {
         assert_eq!(text.chars().count(), (TEST_COLS as usize) - 1);
     }
 
-    #[cfg(windows)]
     #[test]
-    fn windows_conpty_widths_keep_legacy_columns_aligned() {
+    fn supplementary_private_use_icon_is_one_cell() {
         let (mut term, mut parser) = test_term();
-        feed(&mut term, &mut parser, "🇷🇺e\u{0301}✅\u{FE0F}".as_bytes());
+        feed_graphemes(&mut term, &mut parser, "\u{F0001}\u{F1AF1}a".as_bytes());
+        let lines = full_lines(&term, TEST_COLS, TEST_ROWS, 0);
+        let cells: Vec<&str> = lines[0].cells.iter().map(|cell| cell.0.as_str()).collect();
+        assert_eq!(&cells[..3], ["\u{F0001}", "\u{F1AF1}", "a"]);
+        let (cursor, _) = cursor_and_modes(&term, TEST_COLS, TEST_ROWS, 0);
+        assert_eq!(cursor.col, 3);
+    }
+
+    #[test]
+    fn bmp_private_use_icon_is_one_cell() {
+        let (mut term, mut parser) = test_term();
+        feed_graphemes(&mut term, &mut parser, "\u{E0B0}a".as_bytes());
+        let lines = full_lines(&term, TEST_COLS, TEST_ROWS, 0);
+        let cells: Vec<&str> = lines[0].cells.iter().map(|cell| cell.0.as_str()).collect();
+        assert_eq!(&cells[..2], ["\u{E0B0}", "a"]);
+        let (cursor, _) = cursor_and_modes(&term, TEST_COLS, TEST_ROWS, 0);
+        assert_eq!(cursor.col, 2);
+    }
+
+    #[test]
+    fn combining_mark_joins_base_cell() {
+        let (mut term, mut parser) = test_term();
+        feed_graphemes(&mut term, &mut parser, "e\u{0301}a".as_bytes());
+        let lines = full_lines(&term, TEST_COLS, TEST_ROWS, 0);
+        let cells: Vec<&str> = lines[0].cells.iter().map(|cell| cell.0.as_str()).collect();
+        assert_eq!(&cells[..2], ["e\u{0301}", "a"]);
+        let (cursor, _) = cursor_and_modes(&term, TEST_COLS, TEST_ROWS, 0);
+        assert_eq!(cursor.col, 2);
+    }
+
+    #[test]
+    fn vs16_emoji_occupies_two_cells() {
+        let (mut term, mut parser) = test_term();
+        feed_graphemes(&mut term, &mut parser, "\u{2764}\u{FE0F}a".as_bytes());
+        let lines = full_lines(&term, TEST_COLS, TEST_ROWS, 0);
+        let cells: Vec<&str> = lines[0].cells.iter().map(|cell| cell.0.as_str()).collect();
+        assert_eq!(&cells[..3], ["\u{2764}\u{FE0F}", "", "a"]);
+        let (cursor, _) = cursor_and_modes(&term, TEST_COLS, TEST_ROWS, 0);
+        assert_eq!(cursor.col, 3);
+    }
+
+    #[test]
+    fn regional_indicator_flag_occupies_two_cells() {
+        let (mut term, mut parser) = test_term();
+        feed_graphemes(&mut term, &mut parser, "\u{1F1F7}\u{1F1FA}a".as_bytes());
+        let lines = full_lines(&term, TEST_COLS, TEST_ROWS, 0);
+        let cells: Vec<&str> = lines[0].cells.iter().map(|cell| cell.0.as_str()).collect();
+        assert_eq!(&cells[..3], ["\u{1F1F7}\u{1F1FA}", "", "a"]);
+        let (cursor, _) = cursor_and_modes(&term, TEST_COLS, TEST_ROWS, 0);
+        assert_eq!(cursor.col, 3);
+
+        let (mut term, mut parser) = test_term();
+        feed_graphemes(&mut term, &mut parser, "\u{1F1F7}a".as_bytes());
+        let lines = full_lines(&term, TEST_COLS, TEST_ROWS, 0);
+        let cells: Vec<&str> = lines[0].cells.iter().map(|cell| cell.0.as_str()).collect();
+        assert_eq!(&cells[..2], ["\u{1F1F7}", "a"]);
+        let (cursor, _) = cursor_and_modes(&term, TEST_COLS, TEST_ROWS, 0);
+        assert_eq!(cursor.col, 2);
+    }
+
+    #[test]
+    fn zwj_family_is_single_wide_cell() {
+        let (mut term, mut parser) = test_term();
+        feed_graphemes(
+            &mut term,
+            &mut parser,
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}a".as_bytes(),
+        );
         let lines = full_lines(&term, TEST_COLS, TEST_ROWS, 0);
         let cells: Vec<&str> = lines[0].cells.iter().map(|cell| cell.0.as_str()).collect();
         assert_eq!(
-            &cells[..9],
-            ["🇷", "", "🇺", "", "e", "\u{0301}", "✅", "", "\u{FE0F}"]
+            &cells[..3],
+            ["\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "", "a"]
+        );
+        let (cursor, _) = cursor_and_modes(&term, TEST_COLS, TEST_ROWS, 0);
+        assert_eq!(cursor.col, 3);
+    }
+
+    #[test]
+    fn skin_tone_and_keycap_clusters() {
+        for cluster in ["\u{1F44D}\u{1F3FD}", "1\u{FE0F}\u{20E3}"] {
+            let (mut term, mut parser) = test_term();
+            let input = format!("{cluster}a");
+            feed_graphemes(&mut term, &mut parser, input.as_bytes());
+            let lines = full_lines(&term, TEST_COLS, TEST_ROWS, 0);
+            let cells: Vec<&str> = lines[0].cells.iter().map(|cell| cell.0.as_str()).collect();
+            assert_eq!(&cells[..3], [cluster, "", "a"], "cluster {cluster:?}");
+            let (cursor, _) = cursor_and_modes(&term, TEST_COLS, TEST_ROWS, 0);
+            assert_eq!(cursor.col, 3, "cluster {cluster:?}");
+        }
+    }
+
+    #[test]
+    fn kana_combining_mark_is_one_wide_cluster() {
+        let (mut term, mut parser) = test_term();
+        feed_graphemes(&mut term, &mut parser, "\u{304B}\u{3099}a".as_bytes());
+        let lines = full_lines(&term, TEST_COLS, TEST_ROWS, 0);
+        let cells: Vec<&str> = lines[0].cells.iter().map(|cell| cell.0.as_str()).collect();
+        assert_eq!(&cells[..3], ["\u{304B}\u{3099}", "", "a"]);
+        let (cursor, _) = cursor_and_modes(&term, TEST_COLS, TEST_ROWS, 0);
+        assert_eq!(cursor.col, 3);
+    }
+
+    #[test]
+    fn wide_cluster_at_row_edge_wraps_like_wide_char() {
+        let (mut term, mut parser) = test_term();
+        let input = format!("{}\u{2764}\u{FE0F}", "a".repeat(TEST_COLS as usize - 1));
+        feed_graphemes(&mut term, &mut parser, input.as_bytes());
+        let lines = full_lines(&term, TEST_COLS, TEST_ROWS, 0);
+        let row0: Vec<&str> = lines[0].cells.iter().map(|cell| cell.0.as_str()).collect();
+        assert_eq!(&row0[..9], ["a", "a", "a", "a", "a", "a", "a", "a", "a"]);
+        assert_eq!(row0[9], "");
+        let row1: Vec<&str> = lines[1].cells.iter().map(|cell| cell.0.as_str()).collect();
+        assert_eq!(&row1[..2], ["\u{2764}\u{FE0F}", ""]);
+        let (cursor, _) = cursor_and_modes(&term, TEST_COLS, TEST_ROWS, 0);
+        assert_eq!((cursor.row, cursor.col), (1, 2));
+    }
+
+    #[test]
+    fn control_sequences_flush_pending_cluster() {
+        let (mut term, mut parser) = test_term();
+        feed_graphemes(&mut term, &mut parser, "\u{2764}\x1b[0m\u{FE0F}".as_bytes());
+        let lines = full_lines(&term, TEST_COLS, TEST_ROWS, 0);
+        let cells: Vec<&str> = lines[0].cells.iter().map(|cell| cell.0.as_str()).collect();
+        // The heart is flushed as a narrow cell before SGR; the later VS16 attaches to it.
+        assert_eq!(&cells[..2], ["\u{2764}\u{FE0F}", " "]);
+        let (cursor, _) = cursor_and_modes(&term, TEST_COLS, TEST_ROWS, 0);
+        assert_eq!((cursor.row, cursor.col), (0, 1));
+    }
+
+    fn fed_row_text_sized(cols: u16, input: &str) -> String {
+        let (mut term, mut parser) = test_term_sized(cols, TEST_ROWS);
+        feed_graphemes(&mut term, &mut parser, input.as_bytes());
+        let lines = full_lines(&term, cols, TEST_ROWS, 0);
+        row_text(&lines[0])
+    }
+
+    #[test]
+    fn ascii_brackets_and_cyrillic_interleave_preserved() {
+        let all_printable: String = (0x20u8..=0x7e).map(char::from).collect();
+        let mut cases = vec![
+            "[1]-Статус".to_string(),
+            "[Сводка коммита]".to_string(),
+            "[[[]]]".to_string(),
+            "a[b]c".to_string(),
+            "Статус[]".to_string(),
+            "[]".repeat(30),
+            all_printable,
+        ];
+        cases.push(format!(
+            "{}\u{2764}\u{FE0F}[x]\u{1F1F7}\u{1F1FA}[1]-Статус\u{1F44D}\u{1F3FD}[[[]]]",
+            "a".repeat(30)
+        ));
+
+        for input in cases {
+            let text = fed_row_text_sized(120, &input);
+            assert!(
+                text.starts_with(&input),
+                "input {input:?} was not preserved in {text:?}"
+            );
+        }
+
+        assert_eq!(
+            fed_row_text_sized(120, "[1]-Статус").trim_end(),
+            "[1]-Статус"
         );
     }
 
-    #[cfg(windows)]
     #[test]
-    fn windows_conpty_widths_handle_astral_and_wide_marks() {
-        let (mut term, mut parser) = test_term();
-        feed(&mut term, &mut parser, "𝐀aか\u{3099}".as_bytes());
-        let lines = full_lines(&term, TEST_COLS, TEST_ROWS, 0);
-        let cells: Vec<&str> = lines[0].cells.iter().map(|cell| cell.0.as_str()).collect();
-        assert_eq!(&cells[..7], ["𝐀", "", "a", "か", "", "\u{3099}", ""]);
+    fn sgr_interleaved_brackets_are_preserved() {
+        let (mut term, mut parser) = test_term_sized(120, TEST_ROWS);
+        feed_graphemes(
+            &mut term,
+            &mut parser,
+            "\x1b[31m[\x1b[0mСводка\x1b[36m]\x1b[0m[1]-Статус".as_bytes(),
+        );
+        let lines = full_lines(&term, 120, TEST_ROWS, 0);
+        let text = row_text(&lines[0]);
+        assert!(
+            text.starts_with("[Сводка][1]-Статус"),
+            "unexpected row: {text:?}"
+        );
+    }
+
+    #[test]
+    fn ascii_brackets_survive_chunk_splits() {
+        let input = "[1]-Статус[[[]]]a[b]c[]";
+        for split in 0..=input.len() {
+            if !input.is_char_boundary(split) {
+                continue;
+            }
+            let (mut term, mut parser) = test_term_sized(120, TEST_ROWS);
+            feed_graphemes(&mut term, &mut parser, &input.as_bytes()[..split]);
+            feed_graphemes(&mut term, &mut parser, &input.as_bytes()[split..]);
+            let lines = full_lines(&term, 120, TEST_ROWS, 0);
+            let text = row_text(&lines[0]);
+            assert!(
+                text.starts_with(input),
+                "split at {split} lost characters: {text:?}"
+            );
+        }
     }
 
     #[test]
@@ -1234,5 +1425,21 @@ mod tests {
         assert_ne!(row.cells[0].3 & ATTR_REVERSE, 0);
         assert_ne!(row.cells[1].3 & ATTR_REVERSE, 0);
         assert_eq!(row.cells[2].3 & ATTR_REVERSE, 0);
+    }
+
+    #[test]
+    fn selection_covers_grapheme_cluster_wide_cell() {
+        let (mut term, mut parser) = test_term();
+        feed_graphemes(&mut term, &mut parser, "a\u{2764}\u{FE0F}b".as_bytes());
+        select_cells(&mut term, (0, 1), (0, 1));
+
+        let row = extract_row(&term, 0, TEST_COLS, 0);
+        assert_eq!(row.cells[0].0, "a");
+        assert_eq!(row.cells[1].0, "\u{2764}\u{FE0F}");
+        assert_eq!(row.cells[2].0, "");
+        assert_eq!(row.cells[3].0, "b");
+        assert_ne!(row.cells[1].3 & ATTR_REVERSE, 0);
+        assert_ne!(row.cells[2].3 & ATTR_REVERSE, 0);
+        assert_eq!(row.cells[3].3 & ATTR_REVERSE, 0);
     }
 }

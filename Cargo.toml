@@ -51,7 +51,7 @@ strip = true
 lto = "thin"
 codegen-units = 1
 
-# Match the inbox Windows console host width model on Windows; see
-# vendor/alacritty_terminal/src/term/mod.rs (`input_width`).
+# Grapheme-cluster input widths via vendor/alacritty_terminal (`Term::input_cluster`);
+# Windows ConPTY output is parsed through src/terminal/grapheme.rs.
 [patch.crates-io]
 alacritty_terminal = { path = "vendor/alacritty_terminal" }

@@ -120,7 +120,7 @@ pub static EN: &[(&str, &str)] = &[
     ("hint.workspace.new_tab", "New tab"),
     ("hint.workspace.new_workspace", "New workspace"),
     ("hint.workspace.settings", "Settings"),
-    ("menu.control_click_hint", "Control + Click"),
+    ("menu.control_click_hint", "Ctrl+Click"),
     ("menu.empty.new_floating", "New floating pane"),
     ("menu.empty.new_split_down", "New pane: split down"),
     ("menu.empty.new_split_right", "New pane: split right"),
@@ -435,7 +435,7 @@ pub static RU: &[(&str, &str)] = &[
     ("hint.workspace.new_tab", "Новая вкладка"),
     ("hint.workspace.new_workspace", "Новый воркспейс"),
     ("hint.workspace.settings", "Настройки"),
-    ("menu.control_click_hint", "Control + Click"),
+    ("menu.control_click_hint", "Ctrl+Click"),
     ("menu.empty.new_floating", "Новая плавающая панель"),
     ("menu.empty.new_split_down", "Новая панель: разделить вниз"),
     (

@@ -4609,7 +4609,7 @@ mod tests {
             Some(MenuEntry::Item(item))
                 if item.action == MenuAction::Exit
                     && item.label == "Exit"
-                    && item.hint.as_deref() == Some("Control + Click")
+                    && item.hint.as_deref() == Some("Ctrl+Click")
         ));
         assert!(transport.sent.borrow().is_empty(), "menu is client-side");
     }
@@ -5331,7 +5331,7 @@ mod tests {
         assert_eq!(startup_item.hint, None);
         let restart_item = menu.entries[restart_index].as_item().expect("restart item");
         assert_eq!(restart_item.label, "Restart shell");
-        assert_eq!(restart_item.hint.as_deref(), Some("Control + Click"));
+        assert_eq!(restart_item.hint.as_deref(), Some("Ctrl+Click"));
 
         // Clicking "Set startup command…" opens the dialog prefilled from the pane metadata.
         let row = menu.item_rect(startup_index);
@@ -6193,7 +6193,7 @@ mod tests {
         app.handle_term(Event::FocusGained);
         app.sync_polled_control(false);
 
-        // Plain Exit detaches the client while keeping the server alive; Control+Click quits.
+        // Plain Exit detaches the client while keeping the server alive; Ctrl+Click quits.
         let row = app.menu.as_ref().expect("menu").item_rect(exit_index);
         send_mouse(
             &mut app,
@@ -6243,7 +6243,7 @@ mod tests {
         assert_eq!(app.should_quit, Some(ExitReason::Detached));
         assert!(app.menu.is_none());
 
-        // Control+Enter on the keyboard-selected Exit row also quits the server.
+        // Ctrl+Enter on the keyboard-selected Exit row also quits the server.
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
         app.open_menu(MenuKind::PaneBorder { pane: 3 }, Pos { x: 2, y: 2 });
@@ -6501,7 +6501,7 @@ mod tests {
         assert_eq!(hints[0], None);
         assert_eq!(hints[5], None);
         assert_eq!(hints[6], Some("Ctrl+b s"));
-        assert_eq!(hints[7], Some("Control + Click"));
+        assert_eq!(hints[7], Some("Ctrl+Click"));
         // First item is Tile back; Down selects Restore and Enter sends the command.
         app.handle_term(Event::Key(key_event(KeyCode::Down, KeyModifiers::NONE)));
         app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));

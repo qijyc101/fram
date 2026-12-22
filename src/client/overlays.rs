@@ -1741,7 +1741,7 @@ mod tests {
         assert!(settings_row.contains("Ctrl+b s"), "hint: {settings_row:?}");
         let exit_row = row_text_of(exit_y);
         assert!(exit_row.contains("Exit"), "row: {exit_row:?}");
-        assert!(exit_row.contains("Control + Click"), "hint: {exit_row:?}");
+        assert!(exit_row.contains("Ctrl+Click"), "hint: {exit_row:?}");
 
         // Everything outside the menu stays untouched.
         assert_eq!(buf[(0, 0)].symbol(), " ");
@@ -1760,7 +1760,15 @@ mod tests {
         let kind = MenuKind::Tab { tab: 1 };
         let (title, entries) = build_menu(&kind, Lang::Ru, &ctx);
         let mut menu = MenuState::new(kind, title, entries, Rect::new(0, 0, 60, 7));
-        for (width, hint) in [(60, Some("Control + Click")), (36, None), (24, None)] {
+        // "Перезапустить все" is 17 cells wide; with 2-cell padding, the 2-cell label/hint gap
+        // and 2 borders, the 10-cell "Ctrl+Click" hint fits from width 33 (17 + 4 + 2 + 10).
+        for (width, hint) in [
+            (60, Some("Ctrl+Click")),
+            (36, Some("Ctrl+Click")),
+            (33, Some("Ctrl+Click")),
+            (32, None),
+            (24, None),
+        ] {
             menu.rect.width = width;
             let mut buf = Buffer::empty(menu.rect);
             draw_menu(&mut buf, &menu, &theme());
@@ -1770,7 +1778,7 @@ mod tests {
             if let Some(hint) = hint {
                 assert!(row.contains(hint), "{row}");
             } else {
-                assert!(!row.contains("Control"), "{row}");
+                assert!(!row.contains("Ctrl"), "{row}");
             }
         }
     }

@@ -13,8 +13,15 @@
 - Pure layout/state transformations live in `src/model/` (`ops.rs` repair logic, `persist.rs`
   atomic persistence). OS-specific behavior is behind `cfg(unix)` / `cfg(windows)` adapters,
   mainly in `src/platform/`; Linux is not a supported release target.
-- `vendor/alacritty_terminal` is patched via `[patch.crates-io]` in `Cargo.toml` to match the
-  Windows console width model. Keep `Cargo.lock` committed and use `--locked` in verification.
+- `vendor/alacritty_terminal` is patched via `[patch.crates-io]` in `Cargo.toml` with
+  `Term::input_cluster` for grapheme-cluster input widths (a cluster's `unicode-width` clamped
+  to at most 2 cells). Windows ConPTY output is parsed through `src/terminal/grapheme.rs`
+  (pending grapheme buffer and `Handler` forwarding); stock per-character `Handler::input`
+  is kept for other callers and non-Windows targets.
+- `vendor/conpty/win-x64` bundles modern Windows Terminal ConPTY (`conpty.dll`,
+  `OpenConsole.exe`); `build.rs` copies them flat next to `fram.exe` for Windows x86_64 and
+  `tools/package.ps1` includes them plus `vendor/conpty/LICENSE` (as `CONPTY-LICENSE.txt`) in
+  the Windows release zip. Keep `Cargo.lock` committed and use `--locked` in verification.
 
 ## Checks
 

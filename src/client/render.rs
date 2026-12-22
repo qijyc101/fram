@@ -1557,7 +1557,7 @@ mod tests {
             })
             .collect();
         assert!(
-            exit_row.contains("Exit") && exit_row.contains("Control + Click"),
+            exit_row.contains("Exit") && exit_row.contains("Ctrl+Click"),
             "exit row: {exit_row:?}"
         );
         // Content is still rendered outside the menu (the right pane is past its right edge).

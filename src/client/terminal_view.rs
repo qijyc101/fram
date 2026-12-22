@@ -63,6 +63,8 @@ pub fn cell_style(cell: &CellWire) -> Style {
 ///
 /// The viewport is clipped to `area`. Cells with an empty symbol are the continuation halves of
 /// wide characters (or leading spacers): their style is applied without touching the symbol.
+/// Grapheme clusters are stored in a single base cell (with the cluster's trailing characters
+/// as zero-width data) and occupy one or two columns based on their display width.
 /// The displayed cursor shape follows [`CursorRender::style`] and is skipped while blinking off
 /// or when the app hides the cursor.
 pub fn render_viewport(
@@ -83,11 +85,6 @@ pub fn render_viewport(
         let Some(line) = vp.lines.get(r as usize) else {
             continue;
         };
-        // Last drawn base cell in this row as `(buffer_x, grid_col)`. Standalone zero-width
-        // cells (legacy Windows ConPTY stores combining marks, VS16 and ZWJ in their own
-        // one-column cells) are appended to it so their glyph still renders without
-        // changing the fixed grid columns.
-        let mut last_base: Option<(u16, u16)> = None;
         for c in 0..cols {
             let Some(cell) = line.get(c as usize) else {
                 continue;
@@ -105,35 +102,22 @@ pub fn render_viewport(
             }
 
             let width = UnicodeWidthStr::width(cell.0.as_str());
-            if width == 0 {
-                if let Some((base_x, base_c)) = last_base {
-                    let span = usize::from(c - base_c) + 1;
-                    let mut combined = buf[(base_x, y)].symbol().to_string();
-                    combined.push_str(cell.0.as_str());
-                    if UnicodeWidthStr::width(combined.as_str()) <= span {
-                        buf[(base_x, y)].set_symbol(&combined);
-                    }
-                }
-                if let Some(target) = buf.cell_mut((x, y)) {
-                    target.set_symbol(" ").set_style(style);
-                }
-                continue;
-            }
             if width >= 2 {
                 if c + 1 < cols {
                     buf.set_stringn(x, y, cell.0.as_str(), 2, style);
                     if let Some(continuation) = buf.cell_mut((x + 1, y)) {
                         continuation.set_style(style);
                     }
-                    last_base = Some((x, c));
                 } else {
                     // A wide character cannot be split at the right edge; draw a blank instead.
                     buf.set_stringn(x, y, " ", 1, style);
-                    last_base = None;
                 }
-            } else {
+            } else if width == 1 {
                 buf.set_stringn(x, y, cell.0.as_str(), 1, style);
-                last_base = Some((x, c));
+            } else {
+                // A zero-width-only cell should not occur for grapheme clusters; keep the
+                // column blank with the cell's style.
+                buf.set_stringn(x, y, " ", 1, style);
             }
         }
     }
@@ -259,13 +243,109 @@ mod tests {
     }
 
     #[test]
-    fn standalone_zero_width_cells_combine_with_their_base_cell() {
+    fn supplementary_private_use_icon_occupies_one_cell() {
         let area = Rect::new(0, 0, 4, 1);
         let mut buf = Buffer::empty(area);
         let row = vec![
-            cell("e", 0xD4D4D4, 0x1C1C1C, 0),
-            cell("\u{0301}", 0xD4D4D4, 0x1C1C1C, 0),
+            cell("\u{F0001}", 0xD4D4D4, 0x1C1C1C, 0),
             cell("a", 0xD4D4D4, 0x1C1C1C, 0),
+            blank_cell(),
+            blank_cell(),
+        ];
+        let vp = viewport(4, 1, vec![row]);
+
+        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
+
+        assert_eq!(buf[(0, 0)].symbol(), "\u{F0001}");
+        assert_eq!(buf[(1, 0)].symbol(), "a");
+    }
+
+    #[test]
+    fn wide_astral_cell_draws_two_columns_with_continuation() {
+        let area = Rect::new(0, 0, 4, 1);
+        let mut buf = Buffer::empty(area);
+        let row = vec![
+            cell("\u{1F600}", 0xFF0000, 0x1C1C1C, 0),
+            cell("", 0xFF0000, 0x1C1C1C, 0),
+            cell("a", 0xD4D4D4, 0x1C1C1C, 0),
+            blank_cell(),
+        ];
+        let vp = viewport(4, 1, vec![row]);
+
+        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
+
+        assert_eq!(buf[(0, 0)].symbol(), "\u{1F600}");
+        assert_eq!(buf[(1, 0)].symbol(), " ");
+        assert_eq!(buf[(1, 0)].fg, Color::Rgb(0xFF, 0, 0));
+        assert_eq!(buf[(2, 0)].symbol(), "a");
+    }
+
+    #[test]
+    fn bmp_private_use_icon_occupies_one_cell() {
+        let area = Rect::new(0, 0, 4, 1);
+        let mut buf = Buffer::empty(area);
+        let row = vec![
+            cell("\u{E0B0}", 0xD4D4D4, 0x1C1C1C, 0),
+            cell("a", 0xD4D4D4, 0x1C1C1C, 0),
+            blank_cell(),
+            blank_cell(),
+        ];
+        let vp = viewport(4, 1, vec![row]);
+
+        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
+
+        assert_eq!(buf[(0, 0)].symbol(), "\u{E0B0}");
+        assert_eq!(buf[(1, 0)].symbol(), "a");
+    }
+
+    #[test]
+    fn vs16_heart_cluster_occupies_two_columns() {
+        let area = Rect::new(0, 0, 4, 1);
+        let mut buf = Buffer::empty(area);
+        let row = vec![
+            cell("\u{2764}\u{FE0F}", 0xFF0000, 0x1C1C1C, 0),
+            cell("", 0xFF0000, 0x1C1C1C, 0),
+            cell("a", 0xD4D4D4, 0x1C1C1C, 0),
+            blank_cell(),
+        ];
+        let vp = viewport(4, 1, vec![row]);
+
+        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
+
+        assert_eq!(buf[(0, 0)].symbol(), "\u{2764}\u{FE0F}");
+        assert_eq!(buf[(1, 0)].symbol(), " ");
+        assert_eq!(buf[(1, 0)].fg, Color::Rgb(0xFF, 0, 0));
+        assert_eq!(buf[(2, 0)].symbol(), "a");
+    }
+
+    #[test]
+    fn zwj_family_cluster_occupies_two_columns() {
+        let area = Rect::new(0, 0, 4, 1);
+        let mut buf = Buffer::empty(area);
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let row = vec![
+            cell(family, 0xD4D4D4, 0x1C1C1C, 0),
+            cell("", 0xD4D4D4, 0x1C1C1C, 0),
+            cell("a", 0xD4D4D4, 0x1C1C1C, 0),
+            blank_cell(),
+        ];
+        let vp = viewport(4, 1, vec![row]);
+
+        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
+
+        assert_eq!(buf[(0, 0)].symbol(), family);
+        assert_eq!(buf[(1, 0)].symbol(), " ");
+        assert_eq!(buf[(2, 0)].symbol(), "a");
+    }
+
+    #[test]
+    fn combining_cluster_stays_in_one_cell() {
+        let area = Rect::new(0, 0, 4, 1);
+        let mut buf = Buffer::empty(area);
+        let row = vec![
+            cell("e\u{0301}", 0xD4D4D4, 0x1C1C1C, 0),
+            cell("a", 0xD4D4D4, 0x1C1C1C, 0),
+            blank_cell(),
             blank_cell(),
         ];
         let vp = viewport(4, 1, vec![row]);
@@ -273,47 +353,44 @@ mod tests {
         render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
 
         assert_eq!(buf[(0, 0)].symbol(), "e\u{0301}");
-        assert_eq!(buf[(1, 0)].symbol(), " ");
-        assert_eq!(buf[(2, 0)].symbol(), "a");
+        assert_eq!(buf[(1, 0)].symbol(), "a");
     }
 
     #[test]
-    fn standalone_vs16_widens_its_base_cell_without_moving_later_cells() {
-        let area = Rect::new(0, 0, 4, 1);
+    fn wide_cluster_at_right_edge_renders_blank() {
+        let area = Rect::new(0, 0, 3, 1);
         let mut buf = Buffer::empty(area);
         let row = vec![
-            cell("❤", 0xD4D4D4, 0x1C1C1C, 0),
-            cell("\u{FE0F}", 0xD4D4D4, 0x1C1C1C, 0),
+            cell("a", 0xD4D4D4, 0x1C1C1C, 0),
+            cell("b", 0xD4D4D4, 0x1C1C1C, 0),
+            cell("\u{2764}\u{FE0F}", 0xFF0000, 0x1C1C1C, 0),
+        ];
+        let vp = viewport(3, 1, vec![row]);
+
+        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
+
+        assert_eq!(buf[(0, 0)].symbol(), "a");
+        assert_eq!(buf[(1, 0)].symbol(), "b");
+        assert_eq!(buf[(2, 0)].symbol(), " ");
+        assert_eq!(buf[(2, 0)].fg, Color::Rgb(0xFF, 0, 0));
+    }
+
+    #[test]
+    fn zero_width_only_cell_renders_blank_with_style() {
+        let area = Rect::new(0, 0, 3, 1);
+        let mut buf = Buffer::empty(area);
+        let row = vec![
+            cell("\u{FE0F}", 0xABCDEF, 0x1C1C1C, 0),
             cell("a", 0xD4D4D4, 0x1C1C1C, 0),
             blank_cell(),
         ];
-        let vp = viewport(4, 1, vec![row]);
+        let vp = viewport(3, 1, vec![row]);
 
         render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
 
-        assert_eq!(buf[(0, 0)].symbol(), "❤\u{FE0F}");
-        assert_eq!(UnicodeWidthStr::width(buf[(0, 0)].symbol()), 2);
-        assert_eq!(buf[(1, 0)].symbol(), " ");
-        assert_eq!(buf[(2, 0)].symbol(), "a");
-    }
-
-    #[test]
-    fn standalone_zwj_after_a_wide_cell_keeps_columns_aligned() {
-        let area = Rect::new(0, 0, 4, 1);
-        let mut buf = Buffer::empty(area);
-        let row = vec![
-            cell("👨", 0xD4D4D4, 0x1C1C1C, 0),
-            cell("", 0xD4D4D4, 0x1C1C1C, 0),
-            cell("\u{200D}", 0xD4D4D4, 0x1C1C1C, 0),
-            cell("a", 0xD4D4D4, 0x1C1C1C, 0),
-        ];
-        let vp = viewport(4, 1, vec![row]);
-
-        render_viewport(&mut buf, area, &vp, false, cursor(CursorStyle::Block));
-
-        assert_eq!(buf[(0, 0)].symbol(), "👨\u{200D}");
-        assert_eq!(buf[(2, 0)].symbol(), " ");
-        assert_eq!(buf[(3, 0)].symbol(), "a");
+        assert_eq!(buf[(0, 0)].symbol(), " ");
+        assert_eq!(buf[(0, 0)].fg, Color::Rgb(0xAB, 0xCD, 0xEF));
+        assert_eq!(buf[(1, 0)].symbol(), "a");
     }
 
     #[test]

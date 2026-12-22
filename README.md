@@ -162,15 +162,15 @@ on every OS.
   **Restart shell**. Tiled pane menus also toggle **Zoom pane** / **Unzoom pane**, and floating
   pane menus toggle **Minimize** / **Restore**. Every
   menu has a localized title in its top border, semantic separators between item groups, a
-  **Settings** item (`prefix s`), an **Exit** item (`Control + Click`), and right-aligned shortcut
+  **Settings** item (`prefix s`), an **Exit** item (`Ctrl+Click`), and right-aligned shortcut
   hints in a slightly dimmer derived color (three-quarters of the base text color) for existing
   bindings; the hovered or keyboard-selected row is highlighted across its full transparent
   width in bold brighter-accent text. Menus open at the click point, flip/clamp at
   screen edges, and may overlap pane content. While a menu is open, pressing or releasing
-  Control live-updates its modifier-dependent labels and re-places it at the original anchor:
+  Ctrl live-updates its modifier-dependent labels and re-places it at the original anchor:
   **Restart shell** / **Restart all** gain a **without command** suffix and **Exit** becomes
   **Exit and stop server**. Plain **Exit** detaches only the client while the server and shells
-  keep running (even when `on_close = "quit"`); activating it with Control held sends
+  keep running (even when `on_close = "quit"`); activating it with Ctrl held sends
   `Command::Quit` and stops the server too, like `fram kill`.
 * **Per-pane startup commands & shell restart** — an optional explicit single-line
   `startup_command` per pane (max 4096 UTF-8 bytes, no control characters) plus a per-pane
@@ -182,9 +182,9 @@ on every OS.
   and floating panes together. Each shell runs its saved command after its own delay. An
   explicit `argv` takes precedence during restore when it starts successfully.
   **Restart shell** starts a fresh shell and runs the saved command again. **Restart all**
-  in a tab's context menu does the same for every pane in that tab. Hold `Control` (not
+  in a tab's context menu does the same for every pane in that tab. Hold `Ctrl` (not
   `Shift`) when selecting either action to skip commands once; the menu shows a
-  **Control + Click** hint when a targeted pane has a startup command, and while Control is held
+  **Ctrl+Click** hint when a targeted pane has a startup command, and while Ctrl is held
   the labels read **Restart shell without command** / **Restart all without command**.
   Automatic title updates keep an open menu and its highlighted row in place.
 * **Settings screen + TOML config** — fields grouped into General (language, default shell,
@@ -255,12 +255,15 @@ on every OS.
   macOS releases installed through Scoop or Homebrew do not require Rust.
 * **macOS** (primary development platform) — uses Unix domain sockets, `setsid`, `/bin/zsh` or
   `$SHELL`.
-* **Windows 10 1809+** with ConPTY — Windows Terminal is strongly recommended. Legacy `conhost`
-  may degrade (see [Platform differences and limitations](#platform-differences-and-limitations)).
+* **Windows 10/11** with ConPTY - the Windows x86_64 release bundles modern Windows Terminal
+  ConPTY (`conpty.dll` and `OpenConsole.exe`, version 1.25 preview, MIT) next to `fram.exe`;
+  Windows Terminal is strongly recommended as the outer terminal. If the bundled files are
+  absent, fram falls back to the inbox ConPTY. Legacy `conhost` may degrade (see
+  [Platform differences and limitations](#platform-differences-and-limitations)).
 * A modern terminal emulator with SGR mouse reporting and focus events
   (macOS Terminal/iTerm2/Ghostty/Kitty/WezTerm, Windows Terminal); kitty keyboard protocol
   support (Kitty/Ghostty/WezTerm/Alacritty/iTerm2) is needed to distinguish `Shift+Enter` and
-  to deliver lone Control press/release events for live context-menu labels.
+  to deliver lone Ctrl press/release events for live context-menu labels.
 
 ## Installation
 
@@ -289,7 +292,9 @@ scoop uninstall fram
 Scoop adds `fram.exe` to your `PATH`. Every release publishes
 `fram-v<version>-windows-amd64.zip` together with a matching `.sha256` checksum on the
 [Releases](https://github.com/qijyc101/fram/releases) page; the manifest in
-[`bucket/fram.json`](bucket/fram.json) is updated automatically by the release workflow.
+[`bucket/fram.json`](bucket/fram.json) is updated automatically by the release workflow. The
+archive contains `fram.exe` with the bundled `conpty.dll`, `OpenConsole.exe` and
+`CONPTY-LICENSE.txt` flat next to it.
 
 ### Homebrew (macOS)
 
@@ -327,9 +332,12 @@ cargo build --release --locked
 cargo run
 ```
 
-The build produces one binary (`target/release/fram`, `fram.exe` on Windows). `fram` with no
-subcommand (or `fram attach`) connects to the server for the current user, starting a detached
-server if none is running, and opens the TUI.
+The build produces one binary (`target/release/fram`, `fram.exe` on Windows). On Windows
+x86_64 `build.rs` also copies `vendor/conpty/win-x64/conpty.dll` and `OpenConsole.exe` flat next
+to `fram.exe` in the Cargo profile directory (a no-op on other targets); `portable-pty` loads the
+first `conpty.dll` it finds next to the executable and falls back to the inbox ConPTY if absent.
+`fram` with no subcommand (or `fram attach`) connects to the server for the current user,
+starting a detached server if none is running, and opens the TUI.
 
 ## CLI
 
@@ -442,7 +450,7 @@ overlap pane content. Every menu has a localized **title** embedded in its top b
 (`╭─ Pane ─────────╮` rounded or `┌─ Pane ─────────┐` square), **semantic separators** between groups (`├───────┤`, drawn with the same
 border color token, without dimming), a **Settings** item with hint `Ctrl+b s` (the configured
 prefix plus `s`) that opens the settings screen, and an **Exit** item with hint
-`Control + Click` that detaches only the client unless activated with Control held, in which case
+`Ctrl+Click` that detaches only the client unless activated with Ctrl held, in which case
 it sends `Command::Quit` and stops the server. Other items show right-aligned **shortcut hints**
 on item rows (`Ctrl+b %`, `Ctrl+b "`, `Ctrl+b f`, `Ctrl+b z`, `Ctrl+b x`, `Ctrl+b c`, `Ctrl+b w`,
 `Ctrl+b s`) reflecting the configured prefix, but only when the shortcut performs the same action
@@ -450,15 +458,15 @@ in that context: pane-target shortcuts appear only when the menu targets the cur
 pane (not on inactive pane menus or minimized-chip menus, since right click does not focus them),
 **New floating pane** shows `prefix f` only when no pane is focused, and **Zoom pane** hides its
 hint when the target pane cannot zoom (a single-pane tab or floating pane; the bottom hint bar
-likewise omits zoom when the focused pane cannot zoom). Restart items show `Control + Click` when
+likewise omits zoom when the focused pane cannot zoom). Restart items show `Ctrl+Click` when
 a targeted pane has a startup command. Prefix shortcuts also work while a menu is open: they
 close the menu and run their normal focused-pane action (a pending prefix can still be cancelled
-with `Esc` while the menu stays open). Holding Control while a menu is open (tracked from mouse
-and key modifier state, including lone Control press/release events under the kitty keyboard
+with `Esc` while the menu stays open). Holding Ctrl while a menu is open (tracked from mouse
+and key modifier state, including lone Ctrl press/release events under the kitty keyboard
 protocol) live-updates **Restart shell** / **Restart all** to **Restart shell without command** /
 **Restart all without command** and **Exit** to **Exit and stop server**, keeping the selection/hover row and re-placing
-the resized menu at its original anchor. Activating either restart with Control held (or
-Control+Click / Control+Enter) sets `skip_startup: true` once; Shift does not. Keyboard navigation
+the resized menu at its original anchor. Activating either restart with Ctrl held (or
+Ctrl+Click / Ctrl+Enter) sets `skip_startup: true` once; Shift does not. Keyboard navigation
 (`↑`/`↓`, `Enter`/`Space`, `Esc`) and mouse hover skip separators and disabled rows; clicking a
 separator, border or padding keeps the menu open, while clicking outside or right-clicking closes
 it.
@@ -612,9 +620,9 @@ localized inline delay error, and either error keeps the dialog open. The comman
 saved for the next restore or restart. Saving leaves the running shell alone.
 **Cancel** / `Esc` closes without changing the stored command or delay. **Restart shell**
 and **Restart all** take effect immediately. If any targeted pane has a startup command,
-the menu shows a **Control + Click** hint. Hold `Control` (not `Shift`) during activation—by
+the menu shows a **Ctrl+Click** hint. Hold `Ctrl` (not `Shift`) during activation—by
 clicking or pressing `Enter`—to skip all targeted startup commands for that restart once; while
-Control is held the menu labels read **Restart shell without command** / **Restart all without
+Ctrl is held the menu labels read **Restart shell without command** / **Restart all without
 command**.
 
 The settings screen (`prefix s`, for example `Ctrl+b s`, or the **Settings** context-menu item)
@@ -908,7 +916,7 @@ Two levels of survival:
    `Command::Quit`, `fram kill`, termination signals and the settings' `on_close` follow the same
    state-saving path. The context-menu **Exit** item sends `Command::Detach` to close only the
    attached client (the server and panes keep running regardless of `on_close`), or
-   `Command::Quit` when activated with Control held (`Control + Click` / `Control+Enter`).
+   `Command::Quit` when activated with Ctrl held (`Ctrl+Click` / `Ctrl+Enter`).
 2. **Server killed / computer restarted** — the server loads the saved layout. When a client
    attaches, only the active tab in the selected workspace starts its shells. Each other tab
    starts all its panes the first time it is displayed, even with no individual pane focused.
@@ -971,10 +979,10 @@ The pane keeps its id, layout, focus, saved `cwd`, title, command, delay and flo
 Manual restart preserves explicit `argv` for future restores. **Restart all**
 (`Command::RestartTab`) applies the same action to every tiled and floating pane of the
 right-clicked tab, including exited panes. This also starts an unopened tab immediately and
-keeps the current tab selected. Hold `Control` (not `Shift`) during activation—by clicking or
-pressing `Enter`, including `Control+Click` / `Control+Enter`—to skip all targeted startup
-commands for that restart (`skip_startup: true`). The menu hint is `Control + Click`, and while
-Control is held the item labels change to **Restart shell without command** / **Restart all
+keeps the current tab selected. Hold `Ctrl` (not `Shift`) during activation—by clicking or
+pressing `Enter`, including `Ctrl+Click` / `Ctrl+Enter`—to skip all targeted startup
+commands for that restart (`skip_startup: true`). The menu hint is `Ctrl+Click`, and while
+Ctrl is held the item labels change to **Restart shell without command** / **Restart all
 without command**.
 
 Because restart terminates the pane's session/process group, daemons that escaped into another
@@ -1030,7 +1038,7 @@ in `src/platform/` differ:
 | --- | --- | --- |
 | Spawn detached server | `fork` + `setsid` via `pre_exec`, then exec the current binary with `__server` | `CreateProcess` with `DETACHED_PROCESS \| CREATE_NEW_PROCESS_GROUP \| CREATE_NO_WINDOW` |
 | Local socket | Unix domain socket `~/.config/fram/fram.sock`, mode `0600`; exclusive `flock` on `fram.lock` as single-instance lock + stale user-owned socket probe/removal (non-sockets, symlinks and foreign sockets refused) | Named pipe `\\.\pipe\fram-<user>`; session-local mutex `Local\fram-server-<user>` as single-instance lock |
-| PTY and default shell | `portable-pty` fork/exec in a new session; shell from `$SHELL` or `/bin/zsh` | `portable-pty` ConPTY; `pwsh.exe` if found in `PATH`, else `powershell.exe` (both `-NoLogo`), else `cmd.exe` |
+| PTY and default shell | `portable-pty` fork/exec in a new session; shell from `$SHELL` or `/bin/zsh` | `portable-pty` ConPTY using the bundled `conpty.dll`/`OpenConsole.exe` next to `fram.exe` when present (falling back to inbox ConPTY); `pwsh.exe` if found in `PATH`, else `powershell.exe` (both `-NoLogo`), else `cmd.exe` |
 | Resize | PTY resize delivers SIGWINCH; emulator grid resized | ConPTY re-resize; emulator grid resized |
 | Terminate pane | `SIGHUP` to the pane's process group + child killer; wait for exit with timeout | child/ConPTY killer; wait for exit with timeout |
 | Home directory | `$HOME` | `%USERPROFILE%` |
@@ -1040,22 +1048,34 @@ in `src/platform/` differ:
 
 * **Legacy Windows console (`conhost`)**: full ANSI/VT and SGR mouse reporting need virtual
   terminal processing, which is reliable in **Windows Terminal** and modern consoles. In legacy
-  `conhost` rendering or mouse input may degrade; use Windows Terminal.
-* **Windows verification**: in this development environment the Windows target is verified by
-  cross-compilation (`cargo check` and `cargo clippy` for `x86_64-pc-windows-msvc`); the Windows
-  binary has not been executed on a Windows machine here. macOS is exercised natively, including
-  the real-binary smoke tests.
+  `conhost` rendering or mouse input may degrade; use Windows Terminal. The bundled modern
+  ConPTY fixes the inner pseudoconsole output; the outer terminal still needs to render the
+  resulting VT and mouse reports correctly.
+* **Windows character widths**: on Windows fram parses ConPTY output through a pending
+  Unicode-grapheme-cluster buffer (`unicode-segmentation`) and measures each cluster with
+  `unicode-width`, clamped to at most two cells. Combining marks, variation selectors (for
+  example VS16 emoji), ZWJ sequences, skin-tone modifiers, keycap sequences,
+  regional-indicator flags and kana combining marks stay attached to their base cell and take
+  that cluster's width (wide clusters occupy two cells with a continuation spacer);
+  supplementary and BMP private-use/Nerd Font icons occupy one cell. The bundled Windows
+  Terminal ConPTY emits clean row-positioned VT matching this model; the inbox ConPTY on older
+  Windows builds (for example Windows 11 21H2/build 22000) mis-measures supplementary
+  characters, so keep the bundled `conpty.dll` and `OpenConsole.exe` next to `fram.exe`.
+* **Windows verification**: the Windows x86_64 target is built and unit-tested on Windows;
+  grapheme-cluster width and forwarding tests run on every platform. `tests/server_smoke.rs`
+  and `tests/net_security.rs` are Unix-only. macOS is exercised natively, including the
+  real-binary smoke tests.
 * **Mouse protocol 1015** (urxvt) is not parsed by `alacritty_terminal` 0.26. Applications that
   request only 1015 without SGR (1006) or UTF-8 (1005) receive the legacy X10 encoding instead
   (1-based coordinates capped at 223, release code 3). SGR is preferred whenever 1006 is on;
   1005 is used only when 1006 is off.
 * **Kitty keyboard protocol**: the client requests disambiguation, event types, alternate keys
   and all-key reporting from the outer terminal on Unix so modified keys, shifted characters
-  (for example `Shift+=` arrives as `+` rather than `=`) and lone Control press/release events
+  (for example `Shift+=` arrives as `+` rather than `=`) and lone Ctrl press/release events
   are delivered (Unix terminals without support cannot distinguish `Shift+Enter` from `Enter`
-  and may not deliver lone Control events; live menu labels then update on mouse events that
+  and may not deliver lone Ctrl events; live menu labels then update on mouse events that
   carry modifier state or on the next key chord). On Windows, console input cannot deliver lone
-  modifier events either, so while a context menu is open the client polls the Control key state
+  modifier events either, so while a context menu is open the client polls the Ctrl key state
   at ~16 ms intervals. The inner emulator
   tracks applications' kitty keyboard push/pop flags, and modified Enter (`Shift+Enter`,
   `Alt+Enter`, `Ctrl+Enter`) is emitted as `CSI u` while the application enabled disambiguation;
@@ -1098,7 +1118,7 @@ Module map (roughly):
 | `src/layout/` | pure layout engine: sidebar, tabs, split tree, floating panes, hit-testing, menu placement |
 | `src/protocol/` | versioned NDJSON framing and wire types (snapshot, views, pane deltas, commands, input events) |
 | `src/input/` | key chords, xterm key encoding, prefix state machine, mouse conversion + mouse-report encoding, routing |
-| `src/terminal/` | PTY runtime, `alacritty_terminal` extraction (cells, cursor, modes, selection highlight, deltas), OSC 7 sniffer |
+| `src/terminal/` | PTY runtime, grapheme-cluster input for Windows ConPTY, `alacritty_terminal` extraction (cells, cursor, modes, selection highlight, deltas), OSC 7 sniffer |
 | `src/server/` | core actor: connections, commands, input routing, mouse/selection handling, persistence scheduler, status |
 | `src/client/` | TUI: app state, rendering, terminal view, dialogs, settings, menus, overlays, hint bar |
 | `src/platform/` | thin Unix/Windows adapters (see above) |
@@ -1137,11 +1157,12 @@ Tests:
   modifiers, coordinates, reporting-mode filtering, alternate-scroll arrows), kitty keyboard
   modified-Enter encoding and terminal kitty-mode tracking, input routing
   (including Alt override), terminal extraction (cursor, modes, scrollback, wide chars,
-  synchronized updates, selection highlight), auto-focus hover transitions, sidebar
+  grapheme clusters, synchronized updates, selection highlight), grapheme-cluster input width
+  and Handler forwarding for Windows ConPTY, auto-focus hover transitions, sidebar
   collapse/expand toggle layout and rendering, protocol framing/serde compatibility, i18n
   dictionary parity/sorting, keyboard-shortcuts help dialog rows (including zoom), client menu
   model/placement/rendering (including **Set startup command…**, **Restart shell**, **Exit** in
-  every menu, live Control label updates, context-aware shortcut hints that omit unavailable
+  every menu, live Ctrl label updates, context-aware shortcut hints that omit unavailable
   pane actions and zoom, prefix shortcuts from an open menu, zoom/minimize actions),
   dialog/settings/right-click routing, settings grouping, select dropdown state/geometry/rendering and color palette labels,
   true-color swatches for palette/custom colors, theme derivation from three bases (including
@@ -1209,6 +1230,11 @@ The same Windows archive and Scoop manifest can be produced locally from an alre
 ```powershell
 powershell -File tools/package.ps1 -Version 0.3.0 -UpdateManifest
 ```
+
+`tools/package.ps1` copies `fram.exe` plus `vendor/conpty/win-x64/conpty.dll`,
+`OpenConsole.exe` and `vendor/conpty/LICENSE` (as `CONPTY-LICENSE.txt`) into the archive root;
+it fails if the bundled ConPTY files are missing. Provenance and version details are in
+[`vendor/conpty/README.md`](vendor/conpty/README.md).
 
 On macOS, `bash tools/package-macos.sh 0.3.0` produces the matching architecture's `.tar.gz` and
 checksum. `pwsh -File tools/update-packages.ps1` regenerates the Scoop manifest and Homebrew

@@ -64,6 +64,19 @@ try {
             Copy-Item -LiteralPath $extraPath -Destination (Join-Path $stageDirectory $extraFile)
         }
     }
+    $conptyDirectory = Join-Path $repositoryRoot "vendor/conpty/win-x64"
+    foreach ($conptyFile in @("conpty.dll", "OpenConsole.exe")) {
+        $conptyPath = Join-Path $conptyDirectory $conptyFile
+        if (-not (Test-Path -LiteralPath $conptyPath -PathType Leaf)) {
+            throw "Bundled ConPTY file '$conptyFile' was not found at '$conptyPath'."
+        }
+        Copy-Item -LiteralPath $conptyPath -Destination (Join-Path $stageDirectory $conptyFile)
+    }
+    $conptyLicensePath = Join-Path $repositoryRoot "vendor/conpty/LICENSE"
+    if (-not (Test-Path -LiteralPath $conptyLicensePath -PathType Leaf)) {
+        throw "Bundled ConPTY license was not found at '$conptyLicensePath'."
+    }
+    Copy-Item -LiteralPath $conptyLicensePath -Destination (Join-Path $stageDirectory "CONPTY-LICENSE.txt")
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     if (Test-Path -LiteralPath $archivePath) {
         Remove-Item -LiteralPath $archivePath -Force

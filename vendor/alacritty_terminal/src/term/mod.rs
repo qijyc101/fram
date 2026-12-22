@@ -1039,68 +1039,28 @@ impl<T> Term<T> {
     }
 }
 
-impl<T> Dimensions for Term<T> {
-    #[inline]
-    fn columns(&self) -> usize {
-        self.grid.columns()
-    }
-
-    #[inline]
-    fn screen_lines(&self) -> usize {
-        self.grid.screen_lines()
-    }
-
-    #[inline]
-    fn total_lines(&self) -> usize {
-        self.grid.total_lines()
-    }
-}
-
-/// Returns the number of cells `c` occupies in this emulator's grid.
-///
-/// Windows ConPTY (the inbox console host) lays text out with a legacy per-codepoint
-/// width model: every astral codepoint is two cells wide, zero-width combining and
-/// format characters occupy one cell, and BMP wide/fullwidth characters are two cells.
-/// Parsing ConPTY output with `unicode-width`'s grapheme-aware widths makes rows drift
-/// whenever an application emits emoji, flags, combining marks or supplementary
-/// characters. Match the console host on Windows instead.
-#[cfg(windows)]
-#[inline]
-fn input_width(c: char) -> Option<usize> {
-    if c.is_control() {
-        return None;
-    }
-
-    let cp = c as u32;
-    if cp > 0xFFFF {
-        return Some(2);
-    }
-    if matches!(cp, 0x302A..=0x302F | 0x3099 | 0x309A) {
-        return Some(2);
-    }
-    if c.width() == Some(2) {
-        Some(2)
-    } else {
-        Some(1)
-    }
-}
-
-#[cfg(not(windows))]
-#[inline]
-fn input_width(c: char) -> Option<usize> {
-    c.width()
-}
-
-impl<T: EventListener> Handler for Term<T> {
-    /// A character to be displayed.
-    #[inline(never)]
-    fn input(&mut self, c: char) {
-        // Number of cells the char will occupy.
-        let width = match input_width(c) {
-            Some(width) => width,
-            None => return,
+impl<T: EventListener> Term<T> {
+    /// Writes a complete grapheme cluster with its display width in cells.
+    ///
+    /// A width of `0` attaches the cluster's characters as zero-width data to the previous
+    /// cell, a width of `1` writes the first character at the cursor and appends the remaining
+    /// cluster characters to that cell, and a width of `2` or more writes a wide glyph with a
+    /// trailing spacer and attaches the remaining characters to the wide cell. Control
+    /// characters are ignored like in [`Handler::input`].
+    pub fn input_cluster(&mut self, text: &str, width: usize) {
+        let mut chars = text.chars();
+        let Some(c) = chars.next() else {
+            return;
         };
+        if c.is_control() || c.width().is_none() {
+            return;
+        }
 
+        self.input_text(c, chars.as_str(), width.min(2));
+    }
+
+    /// Writes a base character with its trailing zero-width cluster characters.
+    fn input_text(&mut self, c: char, rest: &str, width: usize) {
         // Handle zero-width characters.
         if width == 0 {
             // Get previous column.
@@ -1115,7 +1075,11 @@ impl<T: EventListener> Handler for Term<T> {
                 column.0 = column.saturating_sub(1);
             }
 
-            self.grid[line][column].push_zerowidth(c);
+            let cell = &mut self.grid[line][column];
+            cell.push_zerowidth(c);
+            for ch in rest.chars().filter(|ch| !ch.is_control()) {
+                cell.push_zerowidth(ch);
+            }
             return;
         }
 
@@ -1138,6 +1102,7 @@ impl<T: EventListener> Handler for Term<T> {
 
         if width == 1 {
             self.write_at_cursor(c);
+            self.push_zerowidth_to_cursor(rest);
         } else {
             if self.grid.cursor.point.column + 1 >= columns {
                 if self.mode.contains(TermMode::LINE_WRAP) {
@@ -1156,6 +1121,7 @@ impl<T: EventListener> Handler for Term<T> {
             // Write full width glyph to current cursor cell.
             self.grid.cursor.template.flags.insert(Flags::WIDE_CHAR);
             self.write_at_cursor(c);
+            self.push_zerowidth_to_cursor(rest);
             self.grid.cursor.template.flags.remove(Flags::WIDE_CHAR);
 
             // Write spacer to cell following the wide glyph.
@@ -1170,6 +1136,49 @@ impl<T: EventListener> Handler for Term<T> {
         } else {
             self.grid.cursor.input_needs_wrap = true;
         }
+    }
+
+    /// Appends zero-width cluster characters to the cell at the cursor.
+    fn push_zerowidth_to_cursor(&mut self, rest: &str) {
+        if rest.is_empty() {
+            return;
+        }
+
+        let cell = self.grid.cursor_cell();
+        for ch in rest.chars().filter(|ch| !ch.is_control()) {
+            cell.push_zerowidth(ch);
+        }
+    }
+}
+
+impl<T> Dimensions for Term<T> {
+    #[inline]
+    fn columns(&self) -> usize {
+        self.grid.columns()
+    }
+
+    #[inline]
+    fn screen_lines(&self) -> usize {
+        self.grid.screen_lines()
+    }
+
+    #[inline]
+    fn total_lines(&self) -> usize {
+        self.grid.total_lines()
+    }
+}
+
+impl<T: EventListener> Handler for Term<T> {
+    /// A character to be displayed.
+    #[inline(never)]
+    fn input(&mut self, c: char) {
+        // Number of cells the char will occupy.
+        let width = match c.width() {
+            Some(width) => width,
+            None => return,
+        };
+
+        self.input_text(c, "", width);
     }
 
     #[inline]
