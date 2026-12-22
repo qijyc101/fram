@@ -1267,15 +1267,15 @@ Two GitHub Actions workflows keep the project tested and shipped automatically:
 To prepare a release, bump `version` in `Cargo.toml`, commit the change and push a matching tag:
 
 ```sh
-git tag v0.3.1
-git push origin v0.3.1
+git tag v0.3.2
+git push origin v0.3.2
 ```
 
 The same Windows archive and Scoop manifest can be produced locally from an already built
 `target/release/fram.exe`:
 
 ```powershell
-powershell -File tools/package.ps1 -Version 0.3.1 -UpdateManifest
+powershell -File tools/package.ps1 -Version 0.3.2 -UpdateManifest
 ```
 
 `tools/package.ps1` copies `fram.exe` plus `vendor/conpty/win-x64/conpty.dll`,
@@ -1283,7 +1283,7 @@ powershell -File tools/package.ps1 -Version 0.3.1 -UpdateManifest
 it fails if the bundled ConPTY files are missing. Provenance and version details are in
 [`vendor/conpty/README.md`](vendor/conpty/README.md).
 
-On macOS, `bash tools/package-macos.sh 0.3.1` produces the matching architecture's `.tar.gz` and
+On macOS, `bash tools/package-macos.sh 0.3.2` produces the matching architecture's `.tar.gz` and
 checksum. `pwsh -File tools/update-packages.ps1` regenerates the Scoop manifest and Homebrew
 formula from the three release archives.
 
