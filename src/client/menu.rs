@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use crate::config::Lang;
 use crate::i18n;
 use crate::layout::display_width;
-use crate::model::{Axis, PaneId, Pos, TabId, WorkspaceId};
+use crate::model::{Axis, Dir, PaneId, Pos, TabId, WorkspaceId};
 use crate::protocol::Command;
 
 /// Minimum horizontal gap between a label and its right-aligned shortcut hint.
@@ -96,6 +96,14 @@ pub struct MenuContext {
     pub floating_minimized: bool,
     /// Control is currently held, switching modifier actions to their alternative labels.
     pub control_held: bool,
+    /// The tab menu target has a tab to its left in the active workspace.
+    pub tab_can_move_left: bool,
+    /// The tab menu target has a tab to its right in the active workspace.
+    pub tab_can_move_right: bool,
+    /// The sidebar workspace menu target has a workspace above it.
+    pub workspace_can_move_up: bool,
+    /// The sidebar workspace menu target has a workspace below it.
+    pub workspace_can_move_down: bool,
 }
 
 impl Default for MenuContext {
@@ -109,6 +117,10 @@ impl Default for MenuContext {
             zoom_available: false,
             floating_minimized: false,
             control_held: false,
+            tab_can_move_left: false,
+            tab_can_move_right: false,
+            workspace_can_move_up: false,
+            workspace_can_move_down: false,
         }
     }
 }
@@ -131,6 +143,14 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             hint,
             action,
             enabled: true,
+        })
+    };
+    let movable_item = |key: &'static str, action: MenuAction, enabled: bool| {
+        MenuEntry::Item(MenuItem {
+            label: i18n::t(lang, key).to_string(),
+            hint: None,
+            action,
+            enabled,
         })
     };
     let settings = || {
@@ -308,6 +328,22 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
                 None,
                 MenuAction::OpenDialog(DialogKind::RenameTab(*tab)),
             ),
+            movable_item(
+                "menu.tab.move_left",
+                MenuAction::Command(Command::MoveTab {
+                    tab: *tab,
+                    dir: Dir::Left,
+                }),
+                ctx.tab_can_move_left,
+            ),
+            movable_item(
+                "menu.tab.move_right",
+                MenuAction::Command(Command::MoveTab {
+                    tab: *tab,
+                    dir: Dir::Right,
+                }),
+                ctx.tab_can_move_right,
+            ),
             item(
                 if ctx.control_held {
                     "menu.tab.restart_all_without_command"
@@ -399,6 +435,22 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
                 "menu.sidebar.rename",
                 None,
                 MenuAction::OpenDialog(DialogKind::RenameWorkspace(*workspace)),
+            ),
+            movable_item(
+                "menu.sidebar.move_up",
+                MenuAction::Command(Command::MoveWorkspace {
+                    workspace: *workspace,
+                    dir: Dir::Up,
+                }),
+                ctx.workspace_can_move_up,
+            ),
+            movable_item(
+                "menu.sidebar.move_down",
+                MenuAction::Command(Command::MoveWorkspace {
+                    workspace: *workspace,
+                    dir: Dir::Down,
+                }),
+                ctx.workspace_can_move_down,
             ),
             item(
                 "menu.sidebar.remove",
@@ -574,6 +626,10 @@ mod tests {
             zoom_available: true,
             floating_minimized: false,
             control_held: false,
+            tab_can_move_left: true,
+            tab_can_move_right: true,
+            workspace_can_move_up: true,
+            workspace_can_move_down: true,
             prefix_display: "Ctrl+b".to_string(),
         }
     }
@@ -923,6 +979,8 @@ mod tests {
             item_keys(&entries),
             vec![
                 Some("Rename tab…"),
+                Some("Move left"),
+                Some("Move right"),
                 Some("Restart all"),
                 Some("Close tab"),
                 None,
@@ -933,6 +991,8 @@ mod tests {
         assert_eq!(
             hints(&entries),
             vec![
+                None,
+                None,
                 None,
                 Some("Ctrl+Click"),
                 None,
@@ -949,13 +1009,28 @@ mod tests {
         );
         assert_eq!(
             items[1].action,
+            MenuAction::Command(Command::MoveTab {
+                tab: 9,
+                dir: Dir::Left
+            })
+        );
+        assert_eq!(
+            items[2].action,
+            MenuAction::Command(Command::MoveTab {
+                tab: 9,
+                dir: Dir::Right
+            })
+        );
+        assert!(items[1].enabled && items[2].enabled);
+        assert_eq!(
+            items[3].action,
             MenuAction::Command(Command::RestartTab {
                 tab: 9,
                 skip_startup: false
             })
         );
         assert_eq!(
-            items[2].action,
+            items[4].action,
             MenuAction::Command(Command::CloseTab { tab: 9 })
         );
 
@@ -997,16 +1072,103 @@ mod tests {
         let (ru_title, ru) = build_menu(&MenuKind::Tab { tab: 1 }, Lang::Ru, &ctx());
         assert_eq!(ru_title, "Вкладка");
         assert_eq!(i18n::t(Lang::Ru, "menu.tabs.new_tab"), "Новая вкладка");
-        assert_eq!(item_keys(&ru)[1], Some("Перезапустить все"));
-        assert_eq!(item_keys(&ru)[4], Some("Настройки"));
-        assert_eq!(item_keys(&ru)[5], Some("Выйти"));
+        assert_eq!(item_keys(&ru)[1], Some("Переместить влево"));
+        assert_eq!(item_keys(&ru)[2], Some("Переместить вправо"));
+        assert_eq!(item_keys(&ru)[3], Some("Перезапустить все"));
+        assert_eq!(item_keys(&ru)[6], Some("Настройки"));
+        assert_eq!(item_keys(&ru)[7], Some("Выйти"));
         let held = MenuContext {
             control_held: true,
             ..ctx()
         };
         let (_, held) = build_menu(&MenuKind::Tab { tab: 9 }, Lang::En, &held);
-        assert_eq!(item_keys(&held)[1], Some("Restart all without command"));
-        assert_eq!(item_keys(&held)[5], Some("Exit and stop server"));
+        assert_eq!(item_keys(&held)[3], Some("Restart all without command"));
+        assert_eq!(item_keys(&held)[7], Some("Exit and stop server"));
+    }
+
+    #[test]
+    fn move_items_disable_at_boundaries_without_changing_actions() {
+        let kind = MenuKind::Tab { tab: 9 };
+        let boundary = MenuContext {
+            tab_can_move_left: false,
+            tab_can_move_right: false,
+            ..ctx()
+        };
+        let (title, entries) = build_menu(&kind, Lang::En, &boundary);
+        let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
+        assert!(!items[1].enabled && !items[2].enabled);
+        assert_eq!(
+            items[1].action,
+            MenuAction::Command(Command::MoveTab {
+                tab: 9,
+                dir: Dir::Left
+            })
+        );
+        assert_eq!(
+            items[2].action,
+            MenuAction::Command(Command::MoveTab {
+                tab: 9,
+                dir: Dir::Right
+            })
+        );
+        let mut menu = MenuState::new(kind, title, entries, Rect::new(0, 0, 30, 10));
+        assert_eq!(menu.selected, 0);
+        assert!(menu.entry_action(1).is_none());
+        assert!(menu.entry_action(2).is_none());
+        menu.hover = Some(1);
+        assert!(menu.activate_selected().is_none());
+        menu.hover = None;
+        menu.move_selection(1);
+        assert_eq!(menu.selected, 3, "disabled move items are skipped");
+        menu.move_selection(-1);
+        assert_eq!(menu.selected, 0);
+
+        let first = MenuContext {
+            tab_can_move_left: false,
+            tab_can_move_right: true,
+            ..ctx()
+        };
+        let (_, entries) = build_menu(&kind, Lang::En, &first);
+        let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
+        assert!(!items[1].enabled && items[2].enabled);
+
+        let workspace_kind = MenuKind::SidebarWorkspace { workspace: 4 };
+        let boundary = MenuContext {
+            workspace_can_move_up: false,
+            workspace_can_move_down: false,
+            ..ctx()
+        };
+        let (title, entries) = build_menu(&workspace_kind, Lang::En, &boundary);
+        let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
+        assert!(!items[1].enabled && !items[2].enabled);
+        assert_eq!(
+            items[1].action,
+            MenuAction::Command(Command::MoveWorkspace {
+                workspace: 4,
+                dir: Dir::Up
+            })
+        );
+        assert_eq!(
+            items[2].action,
+            MenuAction::Command(Command::MoveWorkspace {
+                workspace: 4,
+                dir: Dir::Down
+            })
+        );
+        let mut menu = MenuState::new(workspace_kind, title, entries, Rect::new(0, 0, 30, 10));
+        assert!(menu.entry_action(1).is_none());
+        assert!(menu.entry_action(2).is_none());
+        menu.move_selection(1);
+        assert_eq!(menu.selected, 3, "disabled move items are skipped");
+
+        let last = MenuContext {
+            workspace_can_move_up: true,
+            workspace_can_move_down: false,
+            ..ctx()
+        };
+        let (_, entries) = build_menu(&workspace_kind, Lang::En, &last);
+        let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
+        assert!(items[1].enabled && !items[2].enabled);
     }
 
     #[test]
@@ -1122,6 +1284,8 @@ mod tests {
             item_keys(&entries),
             vec![
                 Some("Rename workspace…"),
+                Some("Move up"),
+                Some("Move down"),
                 Some("Remove workspace"),
                 None,
                 Some("Settings"),
@@ -1130,7 +1294,15 @@ mod tests {
         );
         assert_eq!(
             hints(&entries),
-            vec![None, None, None, Some("Ctrl+b s"), Some("Ctrl+Click"),]
+            vec![
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("Ctrl+b s"),
+                Some("Ctrl+Click"),
+            ]
         );
         assert!(has_trailing_app_items(&entries));
         let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
@@ -1140,8 +1312,33 @@ mod tests {
         );
         assert_eq!(
             items[1].action,
+            MenuAction::Command(Command::MoveWorkspace {
+                workspace: 4,
+                dir: Dir::Up
+            })
+        );
+        assert_eq!(
+            items[2].action,
+            MenuAction::Command(Command::MoveWorkspace {
+                workspace: 4,
+                dir: Dir::Down
+            })
+        );
+        assert!(items[1].enabled && items[2].enabled);
+        assert_eq!(
+            items[3].action,
             MenuAction::Command(Command::RemoveWorkspace { workspace: 4 })
         );
+
+        let (ru_title, ru) = build_menu(
+            &MenuKind::SidebarWorkspace { workspace: 4 },
+            Lang::Ru,
+            &ctx(),
+        );
+        assert_eq!(ru_title, "Воркспейс");
+        assert_eq!(item_keys(&ru)[1], Some("Переместить вверх"));
+        assert_eq!(item_keys(&ru)[2], Some("Переместить вниз"));
+        assert_eq!(item_keys(&ru)[3], Some("Удалить воркспейс"));
     }
 
     #[test]

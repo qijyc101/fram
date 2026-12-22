@@ -1696,6 +1696,374 @@ fn preview_pane(pane: PaneId, outer: Rect) -> PaneLayout {
 }
 
 #[test]
+fn m1_tab_and_workspace_reorder_commands_and_mouse_drag() {
+    let server = TestServer::start_with_config("sidebar_width = 20\n");
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+
+    // ---- Tabs: create three tabs in the initial workspace --------------------------------
+    let ws0 = client
+        .view
+        .state
+        .active_workspace()
+        .expect("initial workspace")
+        .id;
+    let tab0 = client.view.state.active_tab().expect("initial tab").id;
+    client.command(Command::NewTab {
+        workspace: None,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "second tab", |view| {
+        view.state
+            .active_workspace()
+            .is_some_and(|ws| ws.tabs.len() == 2 && ws.active_tab != Some(tab0))
+    });
+    let tab1 = client.view.state.active_tab().expect("tab1").id;
+    client.command(Command::NewTab {
+        workspace: None,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "third tab", |view| {
+        view.state.active_workspace().is_some_and(|ws| {
+            ws.tabs.len() == 3 && ws.active_tab != Some(tab0) && ws.active_tab != Some(tab1)
+        })
+    });
+    let tab2 = client.view.state.active_tab().expect("tab2").id;
+    let focused_before = client.view.focused.expect("new tab pane focused");
+    assert_eq!(client.view.layout.tab_items.len(), 3);
+
+    // Commands move tabs left/right while keeping the active tab and focus intact.
+    client.command(Command::MoveTab {
+        tab: tab0,
+        dir: Dir::Right,
+    });
+    client.wait_view(FRAME_TIMEOUT, "move first tab right", |view| {
+        view.state.active_workspace().is_some_and(|ws| {
+            ws.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() == vec![tab1, tab0, tab2]
+                && ws.active_tab == Some(tab2)
+        }) && view.focused == Some(focused_before)
+    });
+    client.command(Command::MoveTab {
+        tab: tab2,
+        dir: Dir::Left,
+    });
+    client.wait_view(FRAME_TIMEOUT, "move last tab left", |view| {
+        view.state.active_workspace().is_some_and(|ws| {
+            ws.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() == vec![tab1, tab2, tab0]
+                && ws.active_tab == Some(tab2)
+        }) && view.focused == Some(focused_before)
+    });
+
+    // Boundary and wrong-axis moves are no-ops; the rename is a barrier confirming that the
+    // no-op commands were processed with the order, active tab and focus unchanged.
+    client.command(Command::MoveTab {
+        tab: tab1,
+        dir: Dir::Left,
+    });
+    client.command(Command::MoveTab {
+        tab: tab0,
+        dir: Dir::Right,
+    });
+    client.command(Command::MoveTab {
+        tab: tab2,
+        dir: Dir::Up,
+    });
+    client.command(Command::RenameTab {
+        tab: tab0,
+        title: Some("marker".to_string()),
+    });
+    client.wait_view(FRAME_TIMEOUT, "tab move no-ops leave order", |view| {
+        view.state.active_workspace().is_some_and(|ws| {
+            ws.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() == vec![tab1, tab2, tab0]
+                && ws.active_tab == Some(tab2)
+                && ws
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.id == tab0 && tab.title.as_deref() == Some("marker"))
+        }) && view.focused == Some(focused_before)
+    });
+
+    // ---- Workspaces: add two more workspaces and reorder them ----------------------------
+    let dir_one = server.dir().join("ws-one");
+    let dir_two = server.dir().join("ws-two");
+    std::fs::create_dir_all(&dir_one).expect("create ws-one dir");
+    std::fs::create_dir_all(&dir_two).expect("create ws-two dir");
+    client.command(Command::AddWorkspace {
+        name: Some("one".to_string()),
+        path: dir_one.display().to_string(),
+    });
+    client.wait_view(FRAME_TIMEOUT, "add workspace one", |view| {
+        view.state.workspaces.len() == 2
+            && view
+                .state
+                .active_workspace()
+                .is_some_and(|ws| ws.name == "one")
+    });
+    let ws1 = client.view.state.active_workspace().expect("ws1").id;
+    client.command(Command::AddWorkspace {
+        name: Some("two".to_string()),
+        path: dir_two.display().to_string(),
+    });
+    client.wait_view(FRAME_TIMEOUT, "add workspace two", |view| {
+        view.state.workspaces.len() == 3
+            && view
+                .state
+                .active_workspace()
+                .is_some_and(|ws| ws.name == "two")
+    });
+    let ws2 = client.view.state.active_workspace().expect("ws2").id;
+    client.command(Command::SelectWorkspace { workspace: ws0 });
+    client.wait_view(FRAME_TIMEOUT, "select initial workspace", |view| {
+        view.state.active_workspace == Some(ws0) && view.focused.is_none()
+    });
+    assert_eq!(
+        client
+            .view
+            .state
+            .workspaces
+            .iter()
+            .map(|ws| ws.id)
+            .collect::<Vec<_>>(),
+        vec![ws0, ws1, ws2]
+    );
+    assert_eq!(client.view.layout.sidebar_items.len(), 3);
+
+    client.command(Command::MoveWorkspace {
+        workspace: ws1,
+        dir: Dir::Up,
+    });
+    client.wait_view(FRAME_TIMEOUT, "move workspace one up", |view| {
+        view.state
+            .workspaces
+            .iter()
+            .map(|ws| ws.id)
+            .collect::<Vec<_>>()
+            == vec![ws1, ws0, ws2]
+            && view.state.active_workspace == Some(ws0)
+            && view.focused.is_none()
+    });
+    client.command(Command::MoveWorkspace {
+        workspace: ws1,
+        dir: Dir::Down,
+    });
+    client.wait_view(FRAME_TIMEOUT, "move workspace one down", |view| {
+        view.state
+            .workspaces
+            .iter()
+            .map(|ws| ws.id)
+            .collect::<Vec<_>>()
+            == vec![ws0, ws1, ws2]
+            && view.state.active_workspace == Some(ws0)
+    });
+
+    // Boundary and wrong-axis moves are no-ops; the rename acts as a processing barrier.
+    client.command(Command::MoveWorkspace {
+        workspace: ws0,
+        dir: Dir::Up,
+    });
+    client.command(Command::MoveWorkspace {
+        workspace: ws2,
+        dir: Dir::Down,
+    });
+    client.command(Command::MoveWorkspace {
+        workspace: ws1,
+        dir: Dir::Left,
+    });
+    client.command(Command::RenameWorkspace {
+        workspace: ws1,
+        name: "uno".to_string(),
+    });
+    client.wait_view(FRAME_TIMEOUT, "workspace move no-ops leave order", |view| {
+        view.state
+            .workspaces
+            .iter()
+            .map(|ws| ws.id)
+            .collect::<Vec<_>>()
+            == vec![ws0, ws1, ws2]
+            && view
+                .state
+                .workspaces
+                .iter()
+                .any(|ws| ws.id == ws1 && ws.name == "uno")
+            && view.state.active_workspace == Some(ws0)
+    });
+
+    let sidebar_rect = |view: &SessionView, workspace: u64| {
+        view.layout
+            .sidebar_items
+            .iter()
+            .find(|item| item.workspace == workspace)
+            .expect("sidebar item")
+            .rect
+    };
+
+    // Dragging an inactive workspace onto the next one reorders it and selects it.
+    let ws1_rect = sidebar_rect(&client.view, ws1);
+    let ws2_rect = sidebar_rect(&client.view, ws2);
+    let sidebar_col = ws1_rect.x + 1;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        sidebar_col,
+        ws1_rect.y,
+    );
+    client.drain(Duration::from_millis(100));
+    assert_eq!(
+        client.view.state.active_workspace,
+        Some(ws0),
+        "sidebar press must not select before release or reorder"
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        sidebar_col,
+        ws2_rect.y,
+    );
+    client.wait_view(FRAME_TIMEOUT, "drag workspace down", |view| {
+        view.state
+            .workspaces
+            .iter()
+            .map(|ws| ws.id)
+            .collect::<Vec<_>>()
+            == vec![ws0, ws2, ws1]
+            && view.state.active_workspace == Some(ws1)
+            && view.focused.is_none()
+    });
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        sidebar_col,
+        ws2_rect.y,
+    );
+
+    // Dragging the now active workspace up keeps it active.
+    let ws1_rect = sidebar_rect(&client.view, ws1);
+    let ws2_rect = sidebar_rect(&client.view, ws2);
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        sidebar_col,
+        ws1_rect.y,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        sidebar_col,
+        ws2_rect.y,
+    );
+    client.wait_view(FRAME_TIMEOUT, "drag active workspace up", |view| {
+        view.state
+            .workspaces
+            .iter()
+            .map(|ws| ws.id)
+            .collect::<Vec<_>>()
+            == vec![ws0, ws1, ws2]
+            && view.state.active_workspace == Some(ws1)
+    });
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        sidebar_col,
+        ws2_rect.y,
+    );
+
+    // A plain sidebar click selects on release and clears focus.
+    let ws0_rect = sidebar_rect(&client.view, ws0);
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        ws0_rect.x + 1,
+        ws0_rect.y,
+    );
+    client.drain(Duration::from_millis(100));
+    assert_eq!(
+        client.view.state.active_workspace,
+        Some(ws1),
+        "sidebar press must not select before release"
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        ws0_rect.x + 1,
+        ws0_rect.y,
+    );
+    client.wait_view(FRAME_TIMEOUT, "sidebar click selects ws0", |view| {
+        view.state.active_workspace == Some(ws0)
+            && view.focused.is_none()
+            && view.layout.tab_items.len() == 3
+    });
+
+    let tab_rect = |view: &SessionView, tab: u64| {
+        view.layout
+            .tab_items
+            .iter()
+            .find(|item| item.tab == tab)
+            .expect("tab item")
+            .rect
+    };
+
+    // Dragging an inactive tab right onto its neighbor reorders and activates it.
+    let tab1_rect = tab_rect(&client.view, tab1);
+    let tab2_rect = tab_rect(&client.view, tab2);
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        tab1_rect.x + 1,
+        tab1_rect.y,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        tab2_rect.x + 1,
+        tab2_rect.y,
+    );
+    client.wait_view(FRAME_TIMEOUT, "drag tab right", |view| {
+        view.state.active_workspace().is_some_and(|ws| {
+            ws.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() == vec![tab2, tab1, tab0]
+                && ws.active_tab == Some(tab1)
+        }) && view.focused.is_none()
+    });
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        tab2_rect.x + 1,
+        tab2_rect.y,
+    );
+
+    // Dragging the active tab left onto its neighbor reorders it without changing selection.
+    let tab1_rect = tab_rect(&client.view, tab1);
+    let tab2_rect = tab_rect(&client.view, tab2);
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        tab1_rect.x + 1,
+        tab1_rect.y,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        tab2_rect.x + 1,
+        tab2_rect.y,
+    );
+    client.wait_view(FRAME_TIMEOUT, "drag active tab left", |view| {
+        view.state.active_workspace().is_some_and(|ws| {
+            ws.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() == vec![tab1, tab2, tab0]
+                && ws.active_tab == Some(tab1)
+        }) && view.focused.is_none()
+    });
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        tab2_rect.x + 1,
+        tab2_rect.y,
+    );
+    client.drain(Duration::from_millis(100));
+    assert_eq!(client.view.state.active_workspace, Some(ws0));
+    assert_eq!(client.view.state.active_tab().map(|tab| tab.id), Some(tab1));
+    assert!(client.view.focused.is_none());
+}
+
+#[test]
 fn m3_last_tab_and_last_tiled_pane_guards() {
     let server = TestServer::start_with_config("sidebar_width = 20\n");
     let paths = server.paths.clone();

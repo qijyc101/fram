@@ -95,6 +95,11 @@ pub enum DragState {
         moved: bool,
         start_col: u16,
     },
+    WorkspaceReorder {
+        workspace: WorkspaceId,
+        moved: bool,
+        start_row: u16,
+    },
     FloatMove {
         pane: PaneId,
         grab_dx: i32,
@@ -1910,8 +1915,32 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
             drag_divider(state, &path, axis, m.col, m.row);
             return;
         }
-        DragState::TabReorder { tab, .. } if left_drag => {
-            drag_tab(state, tab, m.col);
+        DragState::TabReorder { tab, start_col, .. } if left_drag => {
+            drag_tab(state, tab, start_col, m.col);
+            return;
+        }
+        DragState::TabReorder { tab, moved, .. } if left_up => {
+            reset_drags(state);
+            if !moved {
+                let _ = select_tab(state, tab);
+            }
+            return;
+        }
+        DragState::WorkspaceReorder {
+            workspace,
+            start_row,
+            ..
+        } if left_drag => {
+            drag_workspace(state, workspace, start_row, m.row);
+            return;
+        }
+        DragState::WorkspaceReorder {
+            workspace, moved, ..
+        } if left_up => {
+            reset_drags(state);
+            if !moved {
+                let _ = select_workspace(state, workspace);
+            }
             return;
         }
         DragState::FloatMove {
@@ -2372,8 +2401,12 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
             // The client opens the keyboard shortcuts help dialog locally.
         }
         Hit::SidebarItem(workspace) => {
-            if left_down {
-                let _ = select_workspace(state, *workspace);
+            if left_down && state.state.workspaces.iter().any(|ws| ws.id == *workspace) {
+                state.drag = DragState::WorkspaceReorder {
+                    workspace: *workspace,
+                    moved: false,
+                    start_row: m.row,
+                };
             }
         }
         Hit::SidebarResize => {
@@ -2676,8 +2709,14 @@ fn drag_divider(state: &mut ServerState, path: &SplitPath, axis: Axis, col: u16,
 
 fn handle_tab_mouse(state: &mut ServerState, tab: TabId, m: &MouseInput) {
     match (m.kind, m.button) {
+        // Selection happens on release (or on the first actual reorder) so pressing a tab in a
+        // truncated strip never recenters the tab window before the drag begins.
         (MouseKindDto::Down, Some(MouseButtonDto::Left)) => {
-            if select_tab(state, tab) {
+            let exists = state
+                .state
+                .active_workspace()
+                .is_some_and(|ws| ws.tabs.iter().any(|t| t.id == tab));
+            if exists {
                 state.drag = DragState::TabReorder {
                     tab,
                     moved: false,
@@ -2690,32 +2729,72 @@ fn handle_tab_mouse(state: &mut ServerState, tab: TabId, m: &MouseInput) {
     }
 }
 
-fn drag_tab(state: &mut ServerState, tab: TabId, col: u16) {
-    let Some(ws) = state.state.active_workspace() else {
-        return;
-    };
-    let Some(current_index) = ws.tabs.iter().position(|t| t.id == tab) else {
-        return;
-    };
-    let mut best: Option<(u32, usize)> = None;
-    for item in &state.layout.tab_items {
-        let x0 = item.rect.x;
-        let x1 = item.rect.right();
-        let distance = if col < x0 {
-            u32::from(x0 - col)
-        } else if col >= x1 {
-            u32::from(col - x1 + 1)
-        } else {
-            0
-        };
-        if let Some(index) = ws.tabs.iter().position(|t| t.id == item.tab)
-            && best.is_none_or(|(best_distance, _)| distance < best_distance)
-        {
-            best = Some((distance, index));
-        }
+/// Horizontal distance in cells from column `col` to `rect` (zero when inside `rect`).
+fn horizontal_distance(col: u16, rect: Rect) -> u32 {
+    if col < rect.x {
+        u32::from(rect.x - col)
+    } else if col >= rect.right() {
+        u32::from(col) - u32::from(rect.right()) + 1
+    } else {
+        0
     }
-    let Some((_, target_index)) = best else {
-        return;
+}
+
+/// Vertical distance in cells from row `row` to `rect` (zero when inside `rect`).
+fn vertical_distance(row: u16, rect: Rect) -> u32 {
+    if row < rect.y {
+        u32::from(rect.y - row)
+    } else if row >= rect.bottom() {
+        u32::from(row) - u32::from(rect.bottom()) + 1
+    } else {
+        0
+    }
+}
+
+fn drag_tab(state: &mut ServerState, tab: TabId, start_col: u16, col: u16) {
+    let (current_index, target_index, was_active) = {
+        let Some(ws) = state.state.active_workspace() else {
+            return;
+        };
+        let Some(current_index) = ws.tabs.iter().position(|t| t.id == tab) else {
+            return;
+        };
+        let dragged_rect = state
+            .layout
+            .tab_items
+            .iter()
+            .find(|item| item.tab == tab)
+            .map(|item| item.rect);
+        let mut best: Option<(u32, usize)> = None;
+        for item in &state.layout.tab_items {
+            let distance = horizontal_distance(col, item.rect);
+            if let Some(index) = ws.tabs.iter().position(|t| t.id == item.tab)
+                && best.is_none_or(|(best_distance, _)| distance < best_distance)
+            {
+                best = Some((distance, index));
+            }
+        }
+        let Some((_, nearest_index)) = best else {
+            return;
+        };
+        let target = if nearest_index != current_index {
+            nearest_index
+        } else {
+            let Some(rect) = dragged_rect else {
+                return;
+            };
+            if col < rect.x {
+                let Some(previous) = current_index.checked_sub(1) else {
+                    return;
+                };
+                previous
+            } else if col >= rect.right() {
+                current_index.saturating_add(1)
+            } else {
+                return;
+            }
+        };
+        (current_index, target, ws.active_tab == Some(tab))
     };
     if target_index == current_index {
         return;
@@ -2723,15 +2802,106 @@ fn drag_tab(state: &mut ServerState, tab: TabId, col: u16) {
     let Some(ws) = state.state.active_workspace_mut() else {
         return;
     };
-    let moved = ws.tabs.remove(current_index);
-    let insert_at = target_index.min(ws.tabs.len());
-    ws.tabs.insert(insert_at, moved);
-    if let DragState::TabReorder { moved, .. } = &mut state.drag {
-        *moved = true;
+    if !ops::move_tab_to(ws, tab, target_index) {
+        return;
     }
     state.layout_dirty = true;
     state.view_dirty = true;
     mark_state_dirty(state);
+    if was_active {
+        if let DragState::TabReorder { moved, .. } = &mut state.drag {
+            *moved = true;
+        }
+    } else {
+        // Dragging an inactive tab makes it active on the first real reorder; `select_tab`
+        // resets drags, so restore the reorder gesture afterwards.
+        let _ = select_tab(state, tab);
+        state.drag = DragState::TabReorder {
+            tab,
+            moved: true,
+            start_col,
+        };
+    }
+}
+
+fn drag_workspace(state: &mut ServerState, workspace: WorkspaceId, start_row: u16, row: u16) {
+    let (current_index, target_index, was_active) = {
+        let Some(current_index) = state
+            .state
+            .workspaces
+            .iter()
+            .position(|ws| ws.id == workspace)
+        else {
+            return;
+        };
+        let dragged_rect = state
+            .layout
+            .sidebar_items
+            .iter()
+            .find(|item| item.workspace == workspace)
+            .map(|item| item.rect);
+        let mut best: Option<(u32, usize)> = None;
+        for item in &state.layout.sidebar_items {
+            let distance = vertical_distance(row, item.rect);
+            if let Some(index) = state
+                .state
+                .workspaces
+                .iter()
+                .position(|ws| ws.id == item.workspace)
+                && best.is_none_or(|(best_distance, _)| distance < best_distance)
+            {
+                best = Some((distance, index));
+            }
+        }
+        let Some((_, nearest_index)) = best else {
+            return;
+        };
+        let target = if nearest_index != current_index {
+            nearest_index
+        } else {
+            let Some(rect) = dragged_rect else {
+                return;
+            };
+            if row < rect.y {
+                let Some(previous) = current_index.checked_sub(1) else {
+                    return;
+                };
+                previous
+            } else if row >= rect.bottom() {
+                current_index.saturating_add(1)
+            } else {
+                return;
+            }
+        };
+        (
+            current_index,
+            target,
+            state.state.active_workspace == Some(workspace),
+        )
+    };
+    if target_index == current_index {
+        return;
+    }
+    if !ops::move_workspace_to(&mut state.state, workspace, target_index) {
+        return;
+    }
+    state.layout_dirty = true;
+    state.view_dirty = true;
+    mark_state_dirty(state);
+    if was_active {
+        if let DragState::WorkspaceReorder { moved, .. } = &mut state.drag {
+            *moved = true;
+        }
+    } else {
+        // Dragging an inactive workspace selects it on the first real reorder; restore the
+        // reorder gesture after `select_workspace` resets drags.
+        let _ = select_workspace(state, workspace);
+        state.drag = DragState::WorkspaceReorder {
+            workspace,
+            moved: true,
+            start_row,
+        };
+    }
 }
 
 fn select_tab(state: &mut ServerState, tab: TabId) -> bool {
@@ -2801,10 +2971,12 @@ fn handle_command(state: &mut ServerState, cmd: Command) {
                 toast_key(state, ToastLevel::Error, "error.workspace_not_found");
             }
         }
+        Command::MoveWorkspace { workspace, dir } => cmd_move_workspace(state, workspace, dir),
         Command::NewTab { workspace, cwd } => cmd_new_tab(state, workspace, cwd),
         Command::CloseTab { tab } => cmd_close_tab(state, tab),
         Command::SelectTab { tab } => cmd_select_tab(state, tab),
         Command::RenameTab { tab, title } => cmd_rename_tab(state, tab, title),
+        Command::MoveTab { tab, dir } => cmd_move_tab(state, tab, dir),
         Command::SplitPane { pane, axis, cwd } => cmd_split_pane(state, pane, axis, cwd),
         Command::ClosePane { pane } => cmd_close_pane(state, pane),
         Command::FocusPane { pane } => cmd_focus_pane(state, pane),
@@ -2934,9 +3106,36 @@ fn cmd_rename_workspace(state: &mut ServerState, workspace: WorkspaceId, name: S
         return;
     }
     if changed {
+        state.layout_dirty = true;
         state.view_dirty = true;
         mark_state_dirty(state);
     }
+}
+
+fn cmd_move_workspace(state: &mut ServerState, workspace: WorkspaceId, dir: Dir) {
+    let Some(index) = state
+        .state
+        .workspaces
+        .iter()
+        .position(|ws| ws.id == workspace)
+    else {
+        toast_key(state, ToastLevel::Error, "error.workspace_not_found");
+        return;
+    };
+    let target = match dir {
+        Dir::Up => index.checked_sub(1),
+        Dir::Down => index.checked_add(1),
+        Dir::Left | Dir::Right => return,
+    };
+    let Some(target) = target else {
+        return;
+    };
+    if !ops::move_workspace_to(&mut state.state, workspace, target) {
+        return;
+    }
+    state.layout_dirty = true;
+    state.view_dirty = true;
+    mark_state_dirty(state);
 }
 
 fn cmd_new_tab(state: &mut ServerState, workspace: Option<WorkspaceId>, cwd: Option<String>) {
@@ -3053,6 +3252,34 @@ fn cmd_rename_tab(state: &mut ServerState, tab: TabId, title: Option<String>) {
         state.view_dirty = true;
         mark_state_dirty(state);
     }
+}
+
+fn cmd_move_tab(state: &mut ServerState, tab: TabId, dir: Dir) {
+    let Some(ws) = state.state.active_workspace() else {
+        toast_key(state, ToastLevel::Error, "error.tab_not_found");
+        return;
+    };
+    let Some(index) = ws.tabs.iter().position(|t| t.id == tab) else {
+        toast_key(state, ToastLevel::Error, "error.tab_not_found");
+        return;
+    };
+    let target = match dir {
+        Dir::Left => index.checked_sub(1),
+        Dir::Right => index.checked_add(1),
+        Dir::Up | Dir::Down => return,
+    };
+    let Some(target) = target else {
+        return;
+    };
+    let Some(ws) = state.state.active_workspace_mut() else {
+        return;
+    };
+    if !ops::move_tab_to(ws, tab, target) {
+        return;
+    }
+    state.layout_dirty = true;
+    state.view_dirty = true;
+    mark_state_dirty(state);
 }
 
 fn cmd_split_pane(state: &mut ServerState, pane: Option<PaneId>, axis: Axis, cwd: Option<String>) {
@@ -4079,6 +4306,697 @@ mod tests {
             Ok(ServerMsg::Toast(toast)) => toast,
             other => panic!("expected toast, got {other:?}"),
         }
+    }
+
+    fn add_test_tab(state: &mut ServerState, title: Option<&str>) -> TabId {
+        let pane = ops::alloc_id(&mut state.state);
+        let tab = ops::alloc_id(&mut state.state);
+        let ws = state
+            .state
+            .active_workspace_mut()
+            .expect("active workspace");
+        ops::new_tab(ws, tab, title.map(str::to_string), pane)
+    }
+
+    fn add_test_workspace(state: &mut ServerState, name: &str) -> WorkspaceId {
+        let pane = ops::alloc_id(&mut state.state);
+        let path = PathBuf::from("/tmp").join(name);
+        ops::new_workspace(&mut state.state, name.to_string(), path, pane)
+    }
+
+    fn clear_pending_updates(state: &mut ServerState) {
+        state.layout_dirty = false;
+        state.view_dirty = false;
+        state.persist.mark_clean();
+    }
+
+    fn tab_order(state: &ServerState) -> Vec<TabId> {
+        state
+            .state
+            .active_workspace()
+            .map(|ws| ws.tabs.iter().map(|tab| tab.id).collect())
+            .unwrap_or_default()
+    }
+
+    fn workspace_order(state: &ServerState) -> Vec<WorkspaceId> {
+        state.state.workspaces.iter().map(|ws| ws.id).collect()
+    }
+
+    fn tab_rect(state: &ServerState, tab: TabId) -> Rect {
+        state
+            .layout
+            .tab_items
+            .iter()
+            .find(|item| item.tab == tab)
+            .expect("tab layout item")
+            .rect
+    }
+
+    fn sidebar_rect(state: &ServerState, workspace: WorkspaceId) -> Rect {
+        state
+            .layout
+            .sidebar_items
+            .iter()
+            .find(|item| item.workspace == workspace)
+            .expect("sidebar layout item")
+            .rect
+    }
+
+    fn tab_first_pane(state: &ServerState, tab: TabId) -> PaneId {
+        state
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|ws| ws.tabs.iter())
+            .find(|candidate| candidate.id == tab)
+            .and_then(|found| found.panes.keys().next().copied())
+            .expect("tab pane")
+    }
+
+    fn set_active_tab(state: &mut ServerState, tab: TabId) {
+        if let Some(ws) = state.state.active_workspace_mut() {
+            ws.active_tab = Some(tab);
+        }
+        state.layout_dirty = true;
+        sync_layout(state);
+    }
+
+    fn set_active_workspace(state: &mut ServerState, workspace: WorkspaceId) {
+        state.state.active_workspace = Some(workspace);
+        state.layout_dirty = true;
+        sync_layout(state);
+    }
+
+    fn set_tab_active_pane(state: &mut ServerState, tab: TabId, pane: Option<PaneId>) {
+        for ws in &mut state.state.workspaces {
+            if let Some(found) = ws.tabs.iter_mut().find(|candidate| candidate.id == tab) {
+                found.active_pane = pane;
+            }
+        }
+    }
+
+    fn mouse_left(state: &mut ServerState, kind: MouseKindDto, col: u16, row: u16) {
+        handle_mouse(
+            state,
+            MouseInput {
+                kind,
+                button: Some(MouseButtonDto::Left),
+                col,
+                row,
+                mods: Default::default(),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn move_tab_command_reorders_preserves_active_focus_and_validates() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let mut rx = attach_test_client(&mut state, 8);
+        let tab1 = state.state.active_tab().expect("tab1").id;
+        let pane1 = single_pane_id(&state);
+        let tab2 = add_test_tab(&mut state, Some("two"));
+        let tab3 = add_test_tab(&mut state, Some("three"));
+        set_active_tab(&mut state, tab1);
+        set_tab_active_pane(&mut state, tab1, Some(pane1));
+        clear_pending_updates(&mut state);
+
+        // Wrong-axis and boundary moves are silent no-ops without dirtying state.
+        cmd_move_tab(&mut state, tab1, Dir::Up);
+        cmd_move_tab(&mut state, tab1, Dir::Down);
+        cmd_move_tab(&mut state, tab1, Dir::Left);
+        assert_eq!(tab_order(&state), vec![tab1, tab2, tab3]);
+        assert!(!state.layout_dirty);
+        assert!(!state.view_dirty);
+        assert!(!state.persist.is_dirty());
+        assert!(rx.try_recv().is_err());
+
+        // Moving an inactive tab right keeps the active tab and its focus.
+        let drag_before = DragState::SidebarResize {
+            start_width: 20,
+            moved: false,
+        };
+        state.drag = drag_before.clone();
+        cmd_move_tab(&mut state, tab2, Dir::Right);
+        assert_eq!(tab_order(&state), vec![tab1, tab3, tab2]);
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(tab1));
+        assert_eq!(active_pane(&state), Some(pane1));
+        assert_eq!(state.drag, drag_before, "move commands do not reset drags");
+        assert!(state.layout_dirty);
+        assert!(state.view_dirty);
+        assert!(state.persist.is_dirty());
+        assert!(rx.try_recv().is_err());
+        state.drag = DragState::None;
+        clear_pending_updates(&mut state);
+
+        // Moving left reverses it and moving the active tab preserves focus.
+        cmd_move_tab(&mut state, tab2, Dir::Left);
+        assert_eq!(tab_order(&state), vec![tab1, tab2, tab3]);
+        clear_pending_updates(&mut state);
+        cmd_move_tab(&mut state, tab1, Dir::Right);
+        assert_eq!(tab_order(&state), vec![tab2, tab1, tab3]);
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(tab1));
+        assert_eq!(active_pane(&state), Some(pane1));
+        assert!(state.layout_dirty && state.view_dirty && state.persist.is_dirty());
+
+        // Moving right past the end and wrong-axis moves on existing tabs are no-ops.
+        clear_pending_updates(&mut state);
+        let before = state.state.clone();
+        cmd_move_tab(&mut state, tab3, Dir::Right);
+        cmd_move_tab(&mut state, tab3, Dir::Up);
+        assert_eq!(state.state, before);
+        assert!(!state.layout_dirty && !state.view_dirty && !state.persist.is_dirty());
+        assert!(rx.try_recv().is_err());
+
+        // A missing tab (including one from another workspace) toasts and changes nothing.
+        cmd_move_tab(&mut state, 9999, Dir::Left);
+        let toast = next_toast(&mut rx);
+        assert_eq!(toast.level, ToastLevel::Error);
+        assert_eq!(
+            toast.message,
+            i18n::t(state.config.language, "error.tab_not_found")
+        );
+        assert_eq!(state.state, before);
+        assert!(!state.layout_dirty && !state.view_dirty && !state.persist.is_dirty());
+    }
+
+    #[tokio::test]
+    async fn move_workspace_command_reorders_preserves_active_focus_and_validates() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let mut rx = attach_test_client(&mut state, 8);
+        let ws0 = state.state.active_workspace.expect("ws0");
+        let pane0 = single_pane_id(&state);
+        let ws0_tab = state.state.active_tab().expect("tab").id;
+        set_tab_active_pane(&mut state, ws0_tab, Some(pane0));
+        let ws1 = add_test_workspace(&mut state, "one");
+        let ws2 = add_test_workspace(&mut state, "two");
+        set_active_workspace(&mut state, ws0);
+        set_tab_active_pane(&mut state, ws0_tab, Some(pane0));
+        clear_pending_updates(&mut state);
+
+        // Wrong-axis and boundary moves are silent no-ops.
+        cmd_move_workspace(&mut state, ws0, Dir::Left);
+        cmd_move_workspace(&mut state, ws0, Dir::Right);
+        cmd_move_workspace(&mut state, ws0, Dir::Up);
+        assert_eq!(workspace_order(&state), vec![ws0, ws1, ws2]);
+        assert!(!state.layout_dirty && !state.view_dirty && !state.persist.is_dirty());
+        assert!(rx.try_recv().is_err());
+
+        // Moving an inactive workspace up keeps the active workspace and focus.
+        cmd_move_workspace(&mut state, ws1, Dir::Up);
+        assert_eq!(workspace_order(&state), vec![ws1, ws0, ws2]);
+        assert_eq!(state.state.active_workspace, Some(ws0));
+        assert_eq!(active_pane(&state), Some(pane0));
+        assert!(state.layout_dirty && state.view_dirty && state.persist.is_dirty());
+        assert!(rx.try_recv().is_err());
+        clear_pending_updates(&mut state);
+
+        cmd_move_workspace(&mut state, ws1, Dir::Down);
+        assert_eq!(workspace_order(&state), vec![ws0, ws1, ws2]);
+        clear_pending_updates(&mut state);
+
+        // Moving the active workspace keeps it active with its focus intact.
+        cmd_move_workspace(&mut state, ws0, Dir::Down);
+        assert_eq!(workspace_order(&state), vec![ws1, ws0, ws2]);
+        assert_eq!(state.state.active_workspace, Some(ws0));
+        assert_eq!(active_pane(&state), Some(pane0));
+
+        // Moving down past the end is a silent no-op.
+        clear_pending_updates(&mut state);
+        let before = state.state.clone();
+        cmd_move_workspace(&mut state, ws2, Dir::Down);
+        assert_eq!(state.state, before);
+        assert!(!state.layout_dirty && !state.view_dirty && !state.persist.is_dirty());
+        assert!(rx.try_recv().is_err());
+
+        // An unknown workspace toasts without mutation.
+        cmd_move_workspace(&mut state, 9999, Dir::Up);
+        let toast = next_toast(&mut rx);
+        assert_eq!(toast.level, ToastLevel::Error);
+        assert_eq!(
+            toast.message,
+            i18n::t(state.config.language, "error.workspace_not_found")
+        );
+        assert_eq!(state.state, before);
+        assert!(!state.layout_dirty && !state.view_dirty && !state.persist.is_dirty());
+    }
+
+    #[tokio::test]
+    async fn tab_drag_reorders_activates_inactive_tab_and_resets_on_release() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let _rx = attach_test_client(&mut state, 8);
+        let tab1 = state.state.active_tab().expect("tab1").id;
+        let tab2 = add_test_tab(&mut state, None);
+        let tab3 = add_test_tab(&mut state, None);
+        let pane2 = tab_first_pane(&state, tab2);
+        set_active_tab(&mut state, tab2);
+        set_tab_active_pane(&mut state, tab2, Some(pane2));
+        assert_eq!(state.layout.tab_items.len(), 3);
+
+        // Pressing an inactive tab does not select it or recenter the strip before dragging.
+        let rect1 = tab_rect(&state, tab1);
+        let rect2 = tab_rect(&state, tab2);
+        let start_col = rect1.x + 1;
+        let row = rect1.y;
+        mouse_left(&mut state, MouseKindDto::Down, start_col, row);
+        assert_eq!(
+            state.drag,
+            DragState::TabReorder {
+                tab: tab1,
+                moved: false,
+                start_col,
+            }
+        );
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(tab2));
+        assert_eq!(active_pane(&state), Some(pane2));
+        assert_eq!(tab_order(&state), vec![tab1, tab2, tab3]);
+
+        // Dragging over tab2 swaps tab1 into tab2's slot and activates tab1 on the first reorder.
+        let drag_col = rect2.x + 2;
+        mouse_left(&mut state, MouseKindDto::Drag, drag_col, row);
+        assert_eq!(tab_order(&state), vec![tab2, tab1, tab3]);
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(tab1));
+        assert_eq!(active_pane(&state), None, "switching tabs clears focus");
+        assert_eq!(
+            state.drag,
+            DragState::TabReorder {
+                tab: tab1,
+                moved: true,
+                start_col,
+            }
+        );
+        assert!(state.view_dirty && state.persist.is_dirty());
+
+        // Dragging back to the press column still follows the nearest tab after the reorder.
+        mouse_left(&mut state, MouseKindDto::Drag, start_col, row);
+        assert_eq!(tab_order(&state), vec![tab1, tab2, tab3]);
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(tab1));
+        mouse_left(&mut state, MouseKindDto::Drag, drag_col, row);
+        assert_eq!(tab_order(&state), vec![tab2, tab1, tab3]);
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(tab1));
+
+        // Release ends the drag without selecting again or changing the order.
+        mouse_left(&mut state, MouseKindDto::Up, drag_col, row);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(tab1));
+        assert_eq!(active_pane(&state), None);
+        assert_eq!(tab_order(&state), vec![tab2, tab1, tab3]);
+
+        // Dragging the already active tab keeps its focus and does not re-select it.
+        let pane1 = tab_first_pane(&state, tab1);
+        set_tab_active_pane(&mut state, tab1, Some(pane1));
+        sync_layout(&mut state);
+        let rect1 = tab_rect(&state, tab1);
+        let rect2 = tab_rect(&state, tab2);
+        let start_col = rect1.x + 1;
+        mouse_left(&mut state, MouseKindDto::Down, start_col, row);
+        mouse_left(&mut state, MouseKindDto::Drag, rect2.x + 2, row);
+        assert_eq!(tab_order(&state), vec![tab1, tab2, tab3]);
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(tab1));
+        assert_eq!(active_pane(&state), Some(pane1));
+        assert!(matches!(
+            state.drag,
+            DragState::TabReorder {
+                tab,
+                moved: true,
+                ..
+            } if tab == tab1
+        ));
+        mouse_left(&mut state, MouseKindDto::Up, rect2.x + 2, row);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(active_pane(&state), Some(pane1));
+    }
+
+    #[tokio::test]
+    async fn tab_click_selects_on_release_and_middle_click_still_closes() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let _rx = attach_test_client(&mut state, 8);
+        let tab1 = state.state.active_tab().expect("tab1").id;
+        let pane1 = single_pane_id(&state);
+        let tab2 = add_test_tab(&mut state, None);
+        let pane2 = tab_first_pane(&state, tab2);
+        set_active_tab(&mut state, tab1);
+        set_tab_active_pane(&mut state, tab1, Some(pane1));
+        sync_layout(&mut state);
+        let rect2 = tab_rect(&state, tab2);
+        let col = rect2.x + 1;
+        let row = rect2.y;
+
+        // Down only arms the gesture; release selects the tab and clears pane focus.
+        mouse_left(&mut state, MouseKindDto::Down, col, row);
+        assert_eq!(
+            state.drag,
+            DragState::TabReorder {
+                tab: tab2,
+                moved: false,
+                start_col: col,
+            }
+        );
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(tab1));
+        assert_eq!(active_pane(&state), Some(pane1));
+        mouse_left(&mut state, MouseKindDto::Up, col, row);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(tab2));
+        assert_eq!(active_pane(&state), None);
+        assert_eq!(tab1_active_pane(&state, tab1), None);
+
+        // Clicking the already active tab also clears its focus.
+        set_tab_active_pane(&mut state, tab2, Some(pane2));
+        assert_eq!(active_pane(&state), Some(pane2));
+        sync_layout(&mut state);
+        let rect2 = tab_rect(&state, tab2);
+        mouse_left(&mut state, MouseKindDto::Down, rect2.x + 1, rect2.y);
+        mouse_left(&mut state, MouseKindDto::Up, rect2.x + 1, rect2.y);
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(tab2));
+        assert_eq!(active_pane(&state), None);
+        assert_eq!(state.drag, DragState::None);
+
+        // Middle click on an inactive tab closes it immediately without starting a drag.
+        sync_layout(&mut state);
+        let rect1 = tab_rect(&state, tab1);
+        handle_mouse(
+            &mut state,
+            MouseInput {
+                kind: MouseKindDto::Down,
+                button: Some(MouseButtonDto::Middle),
+                col: rect1.x + 1,
+                row: rect1.y,
+                mods: Default::default(),
+            },
+        );
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(tab_order(&state), vec![tab2]);
+    }
+
+    fn tab1_active_pane(state: &ServerState, tab: TabId) -> Option<PaneId> {
+        state
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|ws| ws.tabs.iter())
+            .find(|candidate| candidate.id == tab)
+            .and_then(|found| found.active_pane)
+    }
+
+    #[tokio::test]
+    async fn truncated_tab_strip_drag_steps_one_slot_instead_of_jumping() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let _rx = attach_test_client(&mut state, 8);
+        let mut tabs = vec![state.state.active_tab().expect("tab0").id];
+        for _ in 0..7 {
+            tabs.push(add_test_tab(&mut state, None));
+        }
+        let active = tabs[4];
+        let dragged = tabs[5];
+        set_active_tab(&mut state, active);
+        assert!(state.layout.tab_items.len() < tabs.len());
+        assert_eq!(
+            state.layout.tab_items.first().map(|item| item.tab),
+            Some(active)
+        );
+        assert_eq!(
+            state.layout.tab_items.get(1).map(|item| item.tab),
+            Some(dragged)
+        );
+
+        let active_rect = tab_rect(&state, active);
+        let dragged_rect = tab_rect(&state, dragged);
+        let start_col = dragged_rect.x + 2;
+        let row = dragged_rect.y;
+        mouse_left(&mut state, MouseKindDto::Down, start_col, row);
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(active));
+
+        // Dragging left onto the active tab swaps with the immediate predecessor only.
+        mouse_left(&mut state, MouseKindDto::Drag, active_rect.x + 2, row);
+        let mut expected = tabs.clone();
+        expected.swap(4, 5);
+        assert_eq!(tab_order(&state), expected);
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(dragged));
+        assert!(matches!(
+            state.drag,
+            DragState::TabReorder { tab, moved: true, .. } if tab == dragged
+        ));
+
+        // Dragging one cell left of the dragged tab steps past the visible window edge by one.
+        sync_layout(&mut state);
+        let dragged_rect = tab_rect(&state, dragged);
+        assert_eq!(dragged_rect.x, active_rect.x);
+        let edge_col = dragged_rect.x.saturating_sub(1);
+        mouse_left(&mut state, MouseKindDto::Drag, edge_col, row);
+        let moved = expected.remove(4);
+        expected.insert(3, moved);
+        assert_eq!(tab_order(&state), expected);
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(dragged));
+
+        // Release resets the gesture without selecting or reordering again.
+        mouse_left(&mut state, MouseKindDto::Up, edge_col, row);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(tab_order(&state), expected);
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(dragged));
+    }
+
+    #[tokio::test]
+    async fn tab_drag_edges_and_unknown_targets_are_noops() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let _rx = attach_test_client(&mut state, 8);
+        let tab1 = state.state.active_tab().expect("tab1").id;
+        let pane1 = single_pane_id(&state);
+        let tab2 = add_test_tab(&mut state, None);
+        set_active_tab(&mut state, tab2);
+        let pane2 = tab_first_pane(&state, tab2);
+        set_tab_active_pane(&mut state, tab2, Some(pane2));
+        clear_pending_updates(&mut state);
+
+        // Active last tab dragged right past the end: clamped no-op, focus kept until release.
+        let rect2 = tab_rect(&state, tab2);
+        let start_col = rect2.x + 1;
+        let row = rect2.y;
+        mouse_left(&mut state, MouseKindDto::Down, start_col, row);
+        mouse_left(&mut state, MouseKindDto::Drag, rect2.right() + 3, row);
+        assert_eq!(tab_order(&state), vec![tab1, tab2]);
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(tab2));
+        assert_eq!(active_pane(&state), Some(pane2));
+        assert_eq!(
+            state.drag,
+            DragState::TabReorder {
+                tab: tab2,
+                moved: false,
+                start_col,
+            }
+        );
+        assert!(!state.layout_dirty && !state.view_dirty && !state.persist.is_dirty());
+
+        // First active tab dragged left past the start is also a no-op.
+        mouse_left(&mut state, MouseKindDto::Up, start_col, row);
+        set_active_tab(&mut state, tab1);
+        set_tab_active_pane(&mut state, tab1, Some(pane1));
+        clear_pending_updates(&mut state);
+        let rect1 = tab_rect(&state, tab1);
+        let start_col = rect1.x + 1;
+        mouse_left(&mut state, MouseKindDto::Down, start_col, row);
+        mouse_left(
+            &mut state,
+            MouseKindDto::Drag,
+            rect1.x.saturating_sub(2),
+            row,
+        );
+        assert_eq!(tab_order(&state), vec![tab1, tab2]);
+        assert_eq!(active_pane(&state), Some(pane1));
+        assert!(!state.layout_dirty && !state.view_dirty && !state.persist.is_dirty());
+        mouse_left(&mut state, MouseKindDto::Up, start_col, row);
+        assert_eq!(state.drag, DragState::None);
+
+        // Unknown tab ids in drags and stale releases are ignored safely.
+        let before = state.state.clone();
+        drag_tab(&mut state, 9999, 0, 10);
+        state.drag = DragState::TabReorder {
+            tab: 9999,
+            moved: false,
+            start_col: 0,
+        };
+        mouse_left(&mut state, MouseKindDto::Up, 0, 0);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.state, before);
+    }
+
+    #[tokio::test]
+    async fn workspace_drag_reorders_activates_and_preserves_focus() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let _rx = attach_test_client(&mut state, 8);
+        let ws0 = state.state.active_workspace.expect("ws0");
+        let pane0 = single_pane_id(&state);
+        let ws0_tab = state.state.active_tab().expect("tab").id;
+        set_tab_active_pane(&mut state, ws0_tab, Some(pane0));
+        let ws1 = add_test_workspace(&mut state, "one");
+        let ws2 = add_test_workspace(&mut state, "two");
+        let ws3 = add_test_workspace(&mut state, "three");
+        set_active_workspace(&mut state, ws0);
+        set_tab_active_pane(&mut state, ws0_tab, Some(pane0));
+
+        let rect1 = sidebar_rect(&state, ws1);
+        let rect2 = sidebar_rect(&state, ws2);
+        let col = rect1.x + 1;
+        let start_row = rect1.y;
+        mouse_left(&mut state, MouseKindDto::Down, col, start_row);
+        assert_eq!(
+            state.drag,
+            DragState::WorkspaceReorder {
+                workspace: ws1,
+                moved: false,
+                start_row,
+            }
+        );
+        assert_eq!(state.state.active_workspace, Some(ws0));
+        assert_eq!(active_pane(&state), Some(pane0));
+
+        // Dragging onto ws2 moves ws1 down one slot and selects it on the first reorder.
+        mouse_left(&mut state, MouseKindDto::Drag, col, rect2.y);
+        assert_eq!(workspace_order(&state), vec![ws0, ws2, ws1, ws3]);
+        assert_eq!(state.state.active_workspace, Some(ws1));
+        assert_eq!(
+            active_pane(&state),
+            None,
+            "switching workspaces clears focus"
+        );
+        assert_eq!(
+            state.drag,
+            DragState::WorkspaceReorder {
+                workspace: ws1,
+                moved: true,
+                start_row,
+            }
+        );
+        assert!(state.view_dirty && state.persist.is_dirty());
+
+        // Dragging back to the press row still follows the nearest workspace after the reorder.
+        mouse_left(&mut state, MouseKindDto::Drag, col, start_row);
+        assert_eq!(workspace_order(&state), vec![ws0, ws1, ws2, ws3]);
+        assert_eq!(state.state.active_workspace, Some(ws1));
+        mouse_left(&mut state, MouseKindDto::Drag, col, rect2.y);
+        assert_eq!(workspace_order(&state), vec![ws0, ws2, ws1, ws3]);
+        assert_eq!(state.state.active_workspace, Some(ws1));
+
+        // Release ends the drag without selecting again.
+        mouse_left(&mut state, MouseKindDto::Up, col, rect2.y);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.state.active_workspace, Some(ws1));
+        assert_eq!(workspace_order(&state), vec![ws0, ws2, ws1, ws3]);
+
+        // Dragging the already active workspace up keeps its focus.
+        let active_tab = state.state.active_tab().expect("active tab").id;
+        let ws1_pane = tab_first_pane(&state, active_tab);
+        set_tab_active_pane(&mut state, active_tab, Some(ws1_pane));
+        sync_layout(&mut state);
+        let rect1 = sidebar_rect(&state, ws1);
+        let rect2 = sidebar_rect(&state, ws2);
+        let start_row = rect1.y;
+        mouse_left(&mut state, MouseKindDto::Down, col, start_row);
+        mouse_left(&mut state, MouseKindDto::Drag, col, rect2.y);
+        assert_eq!(workspace_order(&state), vec![ws0, ws1, ws2, ws3]);
+        assert_eq!(state.state.active_workspace, Some(ws1));
+        assert_eq!(active_pane(&state), Some(ws1_pane));
+        assert!(matches!(
+            state.drag,
+            DragState::WorkspaceReorder {
+                workspace,
+                moved: true,
+                ..
+            } if workspace == ws1
+        ));
+        mouse_left(&mut state, MouseKindDto::Up, col, rect2.y);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(active_pane(&state), Some(ws1_pane));
+
+        // Active last workspace dragged past the bottom edge is a clamped no-op.
+        set_active_workspace(&mut state, ws3);
+        let ws3_tab = state.state.active_tab().expect("ws3 tab").id;
+        let ws3_pane = tab_first_pane(&state, ws3_tab);
+        set_tab_active_pane(&mut state, ws3_tab, Some(ws3_pane));
+        clear_pending_updates(&mut state);
+        let rect3 = sidebar_rect(&state, ws3);
+        let start_row = rect3.y;
+        let bottom_row = state.layout.sidebar.bottom().saturating_sub(1);
+        mouse_left(&mut state, MouseKindDto::Down, col, start_row);
+        mouse_left(&mut state, MouseKindDto::Drag, col, bottom_row);
+        assert_eq!(workspace_order(&state), vec![ws0, ws1, ws2, ws3]);
+        assert_eq!(state.state.active_workspace, Some(ws3));
+        assert_eq!(active_pane(&state), Some(ws3_pane));
+        assert_eq!(
+            state.drag,
+            DragState::WorkspaceReorder {
+                workspace: ws3,
+                moved: false,
+                start_row,
+            }
+        );
+        assert!(!state.layout_dirty && !state.view_dirty && !state.persist.is_dirty());
+        mouse_left(&mut state, MouseKindDto::Up, col, bottom_row);
+        assert_eq!(state.drag, DragState::None);
+    }
+
+    #[tokio::test]
+    async fn workspace_click_selects_on_release_and_sidebar_edge_resizes() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let _rx = attach_test_client(&mut state, 8);
+        let ws0 = state.state.active_workspace.expect("ws0");
+        let pane0 = single_pane_id(&state);
+        let ws0_tab = state.state.active_tab().expect("tab").id;
+        let ws1 = add_test_workspace(&mut state, "one");
+        set_active_workspace(&mut state, ws0);
+        set_tab_active_pane(&mut state, ws0_tab, Some(pane0));
+
+        let rect1 = sidebar_rect(&state, ws1);
+        let col = rect1.x + 1;
+        let row = rect1.y;
+        mouse_left(&mut state, MouseKindDto::Down, col, row);
+        assert_eq!(
+            state.drag,
+            DragState::WorkspaceReorder {
+                workspace: ws1,
+                moved: false,
+                start_row: row,
+            }
+        );
+        assert_eq!(state.state.active_workspace, Some(ws0));
+        assert_eq!(active_pane(&state), Some(pane0));
+        mouse_left(&mut state, MouseKindDto::Up, col, row);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.state.active_workspace, Some(ws1));
+        assert_eq!(active_pane(&state), None);
+        assert_eq!(
+            tab1_active_pane(&state, state.state.active_tab().expect("tab").id),
+            None
+        );
+
+        // The rightmost sidebar column still starts a sidebar resize, not a workspace drag.
+        sync_layout(&mut state);
+        let resize_col = state.layout.sidebar.right().saturating_sub(1);
+        mouse_left(&mut state, MouseKindDto::Down, resize_col, row);
+        assert!(matches!(
+            state.drag,
+            DragState::SidebarResize { moved: false, .. }
+        ));
+        mouse_left(&mut state, MouseKindDto::Up, resize_col, row);
+        assert_eq!(state.drag, DragState::None);
+
+        // Unknown workspaces in direct drag calls and stale releases are ignored safely.
+        let before = state.state.clone();
+        drag_workspace(&mut state, 9999, 0, 5);
+        state.drag = DragState::WorkspaceReorder {
+            workspace: 9999,
+            moved: false,
+            start_row: 0,
+        };
+        mouse_left(&mut state, MouseKindDto::Up, col, row);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.state, before);
     }
 
     #[test]

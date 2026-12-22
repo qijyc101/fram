@@ -604,6 +604,10 @@ pub enum Command {
     SelectWorkspace {
         workspace: WorkspaceId,
     },
+    MoveWorkspace {
+        workspace: WorkspaceId,
+        dir: Dir,
+    },
     NewTab {
         workspace: Option<WorkspaceId>,
         cwd: Option<String>,
@@ -617,6 +621,10 @@ pub enum Command {
     RenameTab {
         tab: TabId,
         title: Option<String>,
+    },
+    MoveTab {
+        tab: TabId,
+        dir: Dir,
     },
     SplitPane {
         pane: Option<PaneId>,

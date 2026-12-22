@@ -1759,9 +1759,21 @@ mod tests {
         };
         let kind = MenuKind::Tab { tab: 1 };
         let (title, entries) = build_menu(&kind, Lang::Ru, &ctx);
-        let mut menu = MenuState::new(kind, title, entries, Rect::new(0, 0, 60, 7));
+        let restart_index = entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry.as_item().map(|item| &item.action),
+                    Some(crate::client::menu::MenuAction::Command(
+                        crate::protocol::Command::RestartTab { .. }
+                    ))
+                )
+            })
+            .expect("restart item");
+        let mut menu = MenuState::new(kind, title, entries, Rect::new(0, 0, 60, 12));
         // "Перезапустить все" is 17 cells wide; with 2-cell padding, the 2-cell label/hint gap
         // and 2 borders, the 10-cell "Ctrl+Click" hint fits from width 33 (17 + 4 + 2 + 10).
+        let row_y = 1 + restart_index as u16;
         for (width, hint) in [
             (60, Some("Ctrl+Click")),
             (36, Some("Ctrl+Click")),
@@ -1772,7 +1784,7 @@ mod tests {
             menu.rect.width = width;
             let mut buf = Buffer::empty(menu.rect);
             draw_menu(&mut buf, &menu, &theme());
-            let row: String = (0..width).map(|x| buf[(x, 2)].symbol()).collect();
+            let row: String = (0..width).map(|x| buf[(x, row_y)].symbol()).collect();
             assert!(row.contains("Перезапустить все"), "{row}");
             assert!(row.ends_with('│'), "{row}");
             if let Some(hint) = hint {

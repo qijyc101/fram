@@ -1301,6 +1301,45 @@ impl ClientApp {
             MenuKind::PaneBorder { pane } => pane_can_zoom(&self.view, *pane),
             _ => false,
         };
+        let (tab_can_move_left, tab_can_move_right) = match kind {
+            MenuKind::Tab { tab } => self
+                .view
+                .state
+                .active_workspace()
+                .and_then(|ws| {
+                    ws.tabs
+                        .iter()
+                        .position(|candidate| candidate.id == *tab)
+                        .map(|index| {
+                            (
+                                index > 0,
+                                index
+                                    .checked_add(1)
+                                    .is_some_and(|next| next < ws.tabs.len()),
+                            )
+                        })
+                })
+                .unwrap_or((false, false)),
+            _ => (false, false),
+        };
+        let (workspace_can_move_up, workspace_can_move_down) = match kind {
+            MenuKind::SidebarWorkspace { workspace } => {
+                let len = self.view.state.workspaces.len();
+                self.view
+                    .state
+                    .workspaces
+                    .iter()
+                    .position(|ws| ws.id == *workspace)
+                    .map(|index| {
+                        (
+                            index > 0,
+                            index.checked_add(1).is_some_and(|next| next < len),
+                        )
+                    })
+                    .unwrap_or((false, false))
+            }
+            _ => (false, false),
+        };
         MenuContext {
             focused_pane,
             focused_tiled,
@@ -1309,6 +1348,10 @@ impl ClientApp {
             zoom_available,
             floating_minimized,
             control_held: self.control_held,
+            tab_can_move_left,
+            tab_can_move_right,
+            workspace_can_move_up,
+            workspace_can_move_down,
             prefix_display: crate::input::prefix_display(&self.view.config.prefix),
         }
     }
@@ -2625,7 +2668,7 @@ mod tests {
     use crate::config::Config;
     use crate::layout::{PaneLayout, compute_layout};
     use crate::model::ops;
-    use crate::model::{PersistedState, TabId};
+    use crate::model::{Dir, PersistedState, TabId, WorkspaceId};
     use crate::protocol::{CursorShapeView, KeyCodeDto, LineUpdate, PaneRuntimeView, SessionView};
     use ratatui::style::Color;
     use std::cell::RefCell;
@@ -2846,6 +2889,58 @@ mod tests {
         let mut input = mouse(kind, button, col, row);
         input.mods.ctrl = ctrl;
         send_mouse(app, input);
+    }
+
+    fn app_with_reorder_targets(
+        transport: &RecordingTransport,
+    ) -> (ClientApp, Vec<TabId>, Vec<WorkspaceId>) {
+        let mut view = session_view("C-b", TEST_SIZE);
+        let ws0 = view.state.active_workspace.expect("ws0");
+        let mut tabs = vec![view.state.active_tab().expect("tab0").id];
+        for title in ["second", "third"] {
+            let pane = ops::alloc_id(&mut view.state);
+            let tab = ops::alloc_id(&mut view.state);
+            let ws = view.state.active_workspace_mut().expect("active workspace");
+            tabs.push(ops::new_tab(ws, tab, Some(title.to_string()), pane));
+        }
+        let mut workspaces = vec![ws0];
+        for name in ["two", "three"] {
+            let pane = ops::alloc_id(&mut view.state);
+            let path = Path::new("/tmp").join(name);
+            workspaces.push(ops::new_workspace(
+                &mut view.state,
+                name.to_string(),
+                path,
+                pane,
+            ));
+        }
+        view.state.active_workspace = Some(ws0);
+        if let Some(ws) = view.state.active_workspace_mut() {
+            ws.active_tab = Some(tabs[1]);
+        }
+        view.layout = compute_layout(&view.state, &view.config, TEST_SIZE.0, TEST_SIZE.1);
+        let app = ClientApp::new(view, Vec::new(), Box::new(transport.clone()), TEST_SIZE);
+        (app, tabs, workspaces)
+    }
+
+    fn menu_index_of(menu: &MenuState, action: &MenuAction) -> usize {
+        menu.entries
+            .iter()
+            .position(|entry| entry.as_item().is_some_and(|item| &item.action == action))
+            .expect("menu item")
+    }
+
+    fn click_menu_item(app: &mut ClientApp, index: usize) {
+        let row = app.menu.as_ref().expect("menu").item_rect(index);
+        send_mouse(
+            app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                row.x + 1,
+                row.y,
+            ),
+        );
     }
 
     fn crossterm_button(button: MouseButtonDto) -> crossterm::event::MouseButton {
@@ -5073,6 +5168,167 @@ mod tests {
             mouse(MouseKindDto::Down, Some(MouseButtonDto::Right), 0, 0),
         );
         assert!(app.menu.is_none());
+    }
+
+    #[test]
+    fn menu_context_computes_move_availability_for_tabs_and_workspaces() {
+        let transport = RecordingTransport::default();
+        let (app, tabs, workspaces) = app_with_reorder_targets(&transport);
+        let tab_flags = |tab: TabId| {
+            let ctx = app.menu_context(&MenuKind::Tab { tab });
+            (ctx.tab_can_move_left, ctx.tab_can_move_right)
+        };
+        assert_eq!(tab_flags(tabs[0]), (false, true));
+        assert_eq!(tab_flags(tabs[1]), (true, true));
+        assert_eq!(tab_flags(tabs[2]), (true, false));
+        assert_eq!(tab_flags(9999), (false, false));
+
+        let workspace_flags = |workspace: WorkspaceId| {
+            let ctx = app.menu_context(&MenuKind::SidebarWorkspace { workspace });
+            (ctx.workspace_can_move_up, ctx.workspace_can_move_down)
+        };
+        assert_eq!(workspace_flags(workspaces[0]), (false, true));
+        assert_eq!(workspace_flags(workspaces[1]), (true, true));
+        assert_eq!(workspace_flags(workspaces[2]), (true, false));
+        assert_eq!(workspace_flags(9999), (false, false));
+
+        let tab_ctx = app.menu_context(&MenuKind::Tab { tab: tabs[1] });
+        assert!(!tab_ctx.workspace_can_move_up && !tab_ctx.workspace_can_move_down);
+        let workspace_ctx = app.menu_context(&MenuKind::SidebarWorkspace {
+            workspace: workspaces[1],
+        });
+        assert!(!workspace_ctx.tab_can_move_left && !workspace_ctx.tab_can_move_right);
+    }
+
+    #[test]
+    fn move_menu_items_send_commands_and_disabled_items_keep_menu_open() {
+        let transport = RecordingTransport::default();
+        let (mut app, tabs, workspaces) = app_with_reorder_targets(&transport);
+
+        // First tab: Move left is disabled, Move right sends the exact command.
+        app.open_menu(MenuKind::Tab { tab: tabs[0] }, Pos { x: 1, y: 1 });
+        let left = MenuAction::Command(Command::MoveTab {
+            tab: tabs[0],
+            dir: Dir::Left,
+        });
+        let right = MenuAction::Command(Command::MoveTab {
+            tab: tabs[0],
+            dir: Dir::Right,
+        });
+        let menu = app.menu.as_ref().expect("menu");
+        let left_index = menu_index_of(menu, &left);
+        let right_index = menu_index_of(menu, &right);
+        assert!(!menu.entries[left_index].as_item().expect("item").enabled);
+        assert!(menu.entries[right_index].as_item().expect("item").enabled);
+        click_menu_item(&mut app, left_index);
+        assert!(app.menu.is_some(), "disabled move keeps menu open");
+        assert!(transport.sent.borrow().is_empty());
+        click_menu_item(&mut app, right_index);
+        assert!(app.menu.is_none());
+        assert_eq!(
+            transport.sent.borrow().as_slice(),
+            &[ClientMsg::Command(Command::MoveTab {
+                tab: tabs[0],
+                dir: Dir::Right,
+            })]
+        );
+
+        // Last tab: Move right is disabled, Move left sends the exact command.
+        transport.sent.borrow_mut().clear();
+        app.open_menu(MenuKind::Tab { tab: tabs[2] }, Pos { x: 1, y: 1 });
+        let right = MenuAction::Command(Command::MoveTab {
+            tab: tabs[2],
+            dir: Dir::Right,
+        });
+        let left = MenuAction::Command(Command::MoveTab {
+            tab: tabs[2],
+            dir: Dir::Left,
+        });
+        let menu = app.menu.as_ref().expect("menu");
+        let right_index = menu_index_of(menu, &right);
+        let left_index = menu_index_of(menu, &left);
+        assert!(!menu.entries[right_index].as_item().expect("item").enabled);
+        assert!(menu.entries[left_index].as_item().expect("item").enabled);
+        click_menu_item(&mut app, right_index);
+        assert!(app.menu.is_some());
+        assert!(transport.sent.borrow().is_empty());
+        click_menu_item(&mut app, left_index);
+        assert!(app.menu.is_none());
+        assert_eq!(
+            transport.sent.borrow().as_slice(),
+            &[ClientMsg::Command(Command::MoveTab {
+                tab: tabs[2],
+                dir: Dir::Left,
+            })]
+        );
+
+        // First workspace: Move up is disabled, Move down sends the exact command.
+        transport.sent.borrow_mut().clear();
+        app.open_menu(
+            MenuKind::SidebarWorkspace {
+                workspace: workspaces[0],
+            },
+            Pos { x: 1, y: 1 },
+        );
+        let up = MenuAction::Command(Command::MoveWorkspace {
+            workspace: workspaces[0],
+            dir: Dir::Up,
+        });
+        let down = MenuAction::Command(Command::MoveWorkspace {
+            workspace: workspaces[0],
+            dir: Dir::Down,
+        });
+        let menu = app.menu.as_ref().expect("menu");
+        let up_index = menu_index_of(menu, &up);
+        let down_index = menu_index_of(menu, &down);
+        assert!(!menu.entries[up_index].as_item().expect("item").enabled);
+        assert!(menu.entries[down_index].as_item().expect("item").enabled);
+        click_menu_item(&mut app, up_index);
+        assert!(app.menu.is_some());
+        assert!(transport.sent.borrow().is_empty());
+        click_menu_item(&mut app, down_index);
+        assert!(app.menu.is_none());
+        assert_eq!(
+            transport.sent.borrow().as_slice(),
+            &[ClientMsg::Command(Command::MoveWorkspace {
+                workspace: workspaces[0],
+                dir: Dir::Down,
+            })]
+        );
+
+        // Last workspace: Move down is disabled, Move up sends the exact command.
+        transport.sent.borrow_mut().clear();
+        app.open_menu(
+            MenuKind::SidebarWorkspace {
+                workspace: workspaces[2],
+            },
+            Pos { x: 1, y: 1 },
+        );
+        let down = MenuAction::Command(Command::MoveWorkspace {
+            workspace: workspaces[2],
+            dir: Dir::Down,
+        });
+        let up = MenuAction::Command(Command::MoveWorkspace {
+            workspace: workspaces[2],
+            dir: Dir::Up,
+        });
+        let menu = app.menu.as_ref().expect("menu");
+        let down_index = menu_index_of(menu, &down);
+        let up_index = menu_index_of(menu, &up);
+        assert!(!menu.entries[down_index].as_item().expect("item").enabled);
+        assert!(menu.entries[up_index].as_item().expect("item").enabled);
+        click_menu_item(&mut app, down_index);
+        assert!(app.menu.is_some());
+        assert!(transport.sent.borrow().is_empty());
+        click_menu_item(&mut app, up_index);
+        assert!(app.menu.is_none());
+        assert_eq!(
+            transport.sent.borrow().as_slice(),
+            &[ClientMsg::Command(Command::MoveWorkspace {
+                workspace: workspaces[2],
+                dir: Dir::Up,
+            })]
+        );
     }
 
     #[test]

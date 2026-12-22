@@ -29,13 +29,16 @@ on every OS.
 
 ## Features
 
-* **Workspaces** — one per project folder, with sidebar add/rename/remove/select. The sidebar is
-  borderless with full-width workspace items: drag its rightmost column to resize it live, drag it
-  to the far left to collapse it completely, or click the `‹` collapse button at the left of the
-  tab bar; click the mirrored `›` expand button to bring it back to the standard width (`24`
-  columns, saved to `config.toml`).
+* **Workspaces** — one per project folder, with sidebar add/rename/remove/select and reordering up
+  or down from the sidebar item menu (**Move up** / **Move down**) or by dragging an item. The
+  sidebar is borderless with full-width workspace items: drag its rightmost column to resize it
+  live, drag it to the far left to collapse it completely, or click the `‹` collapse button at the
+  left of the tab bar; click the mirrored `›` expand button to bring it back to the standard
+  width (`24` columns, saved to `config.toml`).
 * **Tabs** — per workspace, renameable, close button (`✕`, bold, 3-cell clickable area) / middle
-  click, drag to reorder, `+` menu. Tabs are wider 2-row bordered widgets (`╭─ title ─ ✕ ─╮` /
+  click, reorderable within the active workspace by dragging or from the tab menu (**Move left** /
+  **Move right**; tabs never move between workspaces), `+` menu. Tabs are wider 2-row bordered
+  widgets (`╭─ title ─ ✕ ─╮` /
   `╰───╯` for rounded corners, `┌ … ┐` / `└ … ┘` for square): 3-cell left prefix, title slot 8–28
   cells, then a mandatory space, border dash `─`, space, close glyph, space and right border
   piece (10 cells of overhead) sized from their displayed title with transparent backgrounds.
@@ -163,7 +166,10 @@ on every OS.
 * **Context menus everywhere** — panes, floating panes, minimized-pane chips, tabs, sidebar and
   empty workspace; the tiled and floating pane menus include **Set startup command…** and
   **Restart shell**. Tiled pane menus also toggle **Zoom pane** / **Unzoom pane**, and floating
-  pane menus toggle **Minimize** / **Restore**. Every
+  pane menus toggle **Minimize** / **Restore**. Tab menus place **Move left** / **Move right**
+  after **Rename tab…**, and workspace item menus place **Move up** / **Move down** after
+  **Rename workspace…**; the move items are shown but disabled at the corresponding boundary
+  (first/last tab or workspace). Every
   menu has a localized title in its top border, semantic separators between item groups, a
   **Settings** item (`prefix s`), an **Exit** item (`Ctrl+Click`), and right-aligned shortcut
   hints in a slightly dimmer derived color (three-quarters of the base text color) for existing
@@ -436,18 +442,20 @@ Clipboard text is never logged.
 | right click a minimized `[title]` chip | open that floating pane's context menu with **Restore** (without focusing it first) |
 | left drag floating title bar | move the pane (clamped to the workspace); when the pane is pushed toward a workspace edge and its outer side is within 2 cells of that boundary, a live destination preview appears: the existing tiled panes reflow to their post-dock geometry and an empty dashed frame marks the incoming pane's slot; a 1-cell perpendicular jitter buffer keeps the current docking axis and preview through small cross-axis movement, while moving 2 or more net cells perpendicular switches axis; release tiles it at the previewed edge, otherwise it stays floating |
 | left drag floating border / corner | resize within `min_pane_width` / `min_pane_height` and workspace bounds |
-| left click tab / sidebar workspace | select it and clear pane focus |
+| left click tab / sidebar workspace | select it on release and clear pane focus (the press alone does not select, so dragging from a truncated strip or sidebar list starts without recentering it; dragging an inactive item makes it active on the first actual reorder) |
 | left click empty workspace, tab bar or sidebar | clear pane focus |
-| left drag the sidebar's rightmost column | resize the sidebar live (saved to `config.toml` on release); drag to the far left (4 columns or fewer) to collapse it |
+| left drag the sidebar's rightmost column | resize the sidebar live (saved to `config.toml` on release); drag to the far left (4 columns or fewer) to collapse it; this edge keeps priority over workspace item drags |
 | left click the `›` / `‹` arrow at the left of the tab bar | expand a collapsed sidebar to the standard width `24` and save it to `config.toml`, or collapse the visible sidebar without changing its saved width |
-| left drag a tab | reorder tabs in the active workspace |
+| left drag a tab | reorder tabs live within the active workspace (no cross-workspace moves); the target follows the nearest visible tab, dragging one cell past the dragged tab's left/right edge steps one slot at a time across truncated tab strips, and dragging the first/last tab past its outer edge is a no-op; release ends the drag; the dragged tab becomes active (and pane focus clears) on the first real reorder if it was inactive, while dragging the already active tab preserves its focus |
+| left drag a sidebar workspace | reorder workspaces live up/down in the sidebar; the target follows the nearest visible item, dragging past the dragged item's top/bottom edge steps one slot at a time in a truncated sidebar, and dragging the first/last workspace past its outer edge is a no-op; the dragged workspace becomes active (and pane focus clears) on the first real reorder if it was inactive, while dragging the already active workspace preserves its focus |
 | middle click tab | close that tab (closing the last tab of a workspace shows an error toast) |
 | left click `+` on the tab bar | menu: new tab, new floating pane |
 | left click `?` at the right of the tab bar | open the keyboard-shortcuts help dialog (all prefix commands, dialog/menu keys; `↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End`, the wheel and its scrollbar—click the track or drag the thumb—scroll the list; a scrollbar appears on the right while it overflows; `Esc`/`Enter`, **Close** at the bottom right, or clicking it closes it) |
 | right click tiled pane border (including a lower pane's title text in a vertical split) | pane menu: split right, split down / make floating / zoom pane (or unzoom pane while zoomed) / rename…, set startup command…, restart shell, close pane / settings, exit |
 | right click floating header, border or minimized chip | floating pane menu: tile back / minimize (or restore when minimized) / rename…, set startup command…, restart shell, close pane / settings, exit |
-| right click tab | rename tab, restart all, close tab / settings, exit |
-| right click sidebar workspace/empty area, empty workspace | context menu for that region (including settings and exit); the empty-workspace menu creates a split pane or a floating pane at the click point |
+| right click tab | tab menu: rename tab…, move left, move right, restart all, close tab / settings, exit (move left/right are disabled on the first/last tab respectively and never move a tab to another workspace) |
+| right click sidebar workspace | workspace item menu: rename workspace…, move up, move down, remove workspace / settings, exit (move up/down are disabled on the first/last workspace) |
+| right click sidebar empty area, empty workspace | context menu for that region (including settings and exit); the empty-workspace menu creates a split pane or a floating pane at the click point |
 | right click focused pane content | forwarded to the application inside the pane when mouse reporting is enabled and Alt is not held; otherwise nothing happens (no fram menu, not forwarded) |
 | right click inactive pane content | opens that pane's context menu (pane or floating pane) without focusing it and without forwarding |
 | click a toast (top-right box) | dismiss it |
@@ -474,11 +482,14 @@ with `Esc` while the menu stays open). Holding Ctrl while a menu is open (tracke
 and key modifier state, including lone Ctrl press/release events under the kitty keyboard
 protocol) live-updates **Restart shell** / **Restart all** to **Restart shell without command** /
 **Restart all without command** and **Exit** to **Exit and stop server**, keeping the selection/hover row and re-placing
-the resized menu at its original anchor. Activating either restart with Ctrl held (or
+the resized menu at its original anchor. Move items (**Move left** / **Move right** in the tab
+menu, **Move up** / **Move down** in the workspace item menu) sit directly after the rename item,
+carry no shortcut hint, keep their actions while disabled at the first/last boundary, and never
+add extra separators; both menus still fit 80×24. Activating either restart with Ctrl held (or
 Ctrl+Click / Ctrl+Enter) sets `skip_startup: true` once; Shift does not. Keyboard navigation
 (`↑`/`↓`, `Enter`/`Space`, `Esc`) and mouse hover skip separators and disabled rows; clicking a
-separator, border or padding keeps the menu open, while clicking outside or right-clicking closes
-it.
+separator, border or padding (or a disabled move item) keeps the menu open, while clicking
+outside or right-clicking closes it.
 
 #### Mouse routing inside pane content
 
@@ -714,13 +725,23 @@ and settings rows share the brighter-accent bold row highlight.
 ### Workspaces, tabs, panes and floating panes
 
 * **Workspaces** are added from the sidebar empty-area menu (**Add workspace…**) or `Ctrl+b w`,
-  renamed/removed from the sidebar item menu. Removing the last workspace creates a default one
+  renamed/removed from the sidebar item menu, and reordered up/down with **Move up** / **Move down**
+  or by dragging the sidebar item (the move items are disabled at the first/last workspace).
+  Removing the last workspace creates a default one
   in the home directory.
 * **Tabs** are created with `+` → **New tab** or `Ctrl+b c`, renamed/closed from their context
-  menu or close glyph, reordered by dragging, selected with `Ctrl+b [`/`]` or `Ctrl+b 1..9`.
+  menu or close glyph, reordered within the active workspace with **Move left** / **Move right**
+  or by dragging (disabled at the first/last tab; tabs never move between workspaces), selected
+  with `Ctrl+b [`/`]` or `Ctrl+b 1..9`.
   Closing the last tab of a workspace is rejected with a localized error toast, and the last
   tiled pane of a tab cannot be closed either — closing a non-last tab or pane works normally,
   and closing a floating pane is always allowed (the tab keeps its tiled pane).
+  Over the protocol, reordering uses the additive `Command::MoveTab { tab, dir }` (left/right)
+  and `Command::MoveWorkspace { workspace, dir }` (up/down) commands; wrong-axis directions,
+  boundary moves and same-slot moves are silent no-ops, while missing ids show the localized
+  not-found toast. Reordering changes only the array order in `state.json` and never changes
+  the active workspace/tab/pane focus (dragging an inactive item selects it on the first actual
+  reorder).
 * **Splits** are created from the pane border menu (**Split right** / **Split down**), the
   empty-workspace menu, or `Ctrl+b %` / `"`; dividers resize by drag.
 * **Floating panes** can be created three ways: from a tiled pane's menu or `Ctrl+b f`
@@ -915,7 +936,9 @@ tab and active pane. The optional pane `startup_command` is omitted from `state.
 unset and `startup_command_delay_ms` is omitted when `0`; older schema-v1 files without either
 key load cleanly as `None` / `0` without warnings. The transient pane zoom is never written to
 `state.json` (and is omitted from layout snapshots while off); it resets on server restart and
-on tab/workspace switches or structural changes.
+on tab/workspace switches or structural changes. Workspace and tab order is persisted as the
+array order of `workspaces` and their `tabs`; reordering only moves those entries, so the schema
+version stays `1` with unchanged fields and backward compatibility.
 Every mutation marks the state dirty and schedules an atomic write (temp file in the same
 directory, sync, rename) after a ~500 ms debounce. Detach and shutdown flush pending state
 immediately; a clean shutdown writes it before terminating the shells. A failed debounced write
@@ -1165,7 +1188,10 @@ Tests:
   context actions, model ops and state
   persistence/migration/repair (including optional `startup_command` validation, omission and
   text-free repair warnings, and per-pane `startup_command_delay_ms` validation, zero-delay
-  omission, clamping and legacy decoding), config parsing/sanitizing/comment-preserving saves,
+  omission, clamping and legacy decoding), tab/workspace reorder ops and
+  `Command::MoveTab`/`Command::MoveWorkspace` validation/wire shapes, tab/workspace click-on-release
+  and live drag reordering (including truncated strip/window edge stepping, boundary no-ops and
+  stale/unknown drag releases), config parsing/sanitizing/comment-preserving saves,
   OSC 7 parsing,
   keyboard/focus encoding, prefix machine (including `prefix z` zoom) and prefix display formatting,
   kitty enhancement flags (alternate keys + all keys), mouse encoding matrix
@@ -1179,7 +1205,9 @@ Tests:
   dictionary parity/sorting, keyboard-shortcuts help dialog rows (including zoom), client menu
   model/placement/rendering (including **Set startup command…**, **Restart shell**, **Exit** in
   every menu, live Ctrl label updates, context-aware shortcut hints that omit unavailable
-  pane actions and zoom, prefix shortcuts from an open menu, zoom/minimize actions),
+  pane actions and zoom, prefix shortcuts from an open menu, zoom/minimize actions, and the
+  localized **Move left**/**Move right**/**Move up**/**Move down** items with boundary-disabled
+  states),
   dialog/settings/right-click routing, settings grouping, select dropdown state/geometry/rendering and color palette labels,
   true-color swatches for palette/custom colors, theme derivation from three bases (including
   dimmer menu shortcut hints and brighter highlighted rows), backdrop dimming behind dialogs,
@@ -1193,7 +1221,9 @@ Tests:
   and title-text-only dragging vs. adjacent divider dragging.
 * **Integration smoke tests** (`tests/server_smoke.rs`, Unix only) spawn the real `fram __server`
   binary with an isolated config directory, a real PTY and a real socket, and drive the protocol
-  directly: attach/I/O/resize/detach/reattach/status/kill, layout/tabs/workspaces/mouse, state
+  directly: attach/I/O/resize/detach/reattach/status/kill, layout/tabs/workspaces/mouse, tab and
+  workspace reordering via `Command::MoveTab`/`Command::MoveWorkspace` and real mouse drags
+  (order, active/focus semantics and boundary no-ops), state
   persistence with OSC 7 restore after `SIGKILL`, settings/config saves, `on_close`, corrupt/old
   state recovery, floating panes (creation, drag, resize, z-order, smart edge docking with live
   dashed destination preview, persistence),

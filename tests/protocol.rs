@@ -186,6 +186,10 @@ fn sample_client_messages() -> Vec<ClientMsg> {
             name: "renamed".to_string(),
         }),
         ClientMsg::Command(Command::SelectWorkspace { workspace: 1 }),
+        ClientMsg::Command(Command::MoveWorkspace {
+            workspace: 1,
+            dir: Dir::Up,
+        }),
         ClientMsg::Command(Command::NewTab {
             workspace: None,
             cwd: Some("/tmp".to_string()),
@@ -195,6 +199,10 @@ fn sample_client_messages() -> Vec<ClientMsg> {
         ClientMsg::Command(Command::RenameTab {
             tab: 2,
             title: Some("logs".to_string()),
+        }),
+        ClientMsg::Command(Command::MoveTab {
+            tab: 2,
+            dir: Dir::Left,
         }),
         ClientMsg::Command(Command::SplitPane {
             pane: Some(3),
@@ -510,6 +518,47 @@ fn frame_error_display_is_descriptive() {
     let io_error = FrameError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe"));
     assert!(io_error.to_string().contains("pipe"));
     let _: &dyn std::error::Error = &io_error;
+}
+
+#[test]
+fn move_tab_and_workspace_commands_have_stable_wire_shape() {
+    let move_tab = ClientMsg::Command(Command::MoveTab {
+        tab: 2,
+        dir: Dir::Left,
+    });
+    assert_eq!(
+        serde_json::to_string(&move_tab).expect("json"),
+        r#"{"t":"command","c":"move_tab","tab":2,"dir":"left"}"#
+    );
+    let decoded: ClientMsg =
+        serde_json::from_str(r#"{"t":"command","c":"move_tab","tab":2,"dir":"right"}"#)
+            .expect("decode move_tab");
+    assert_eq!(
+        decoded,
+        ClientMsg::Command(Command::MoveTab {
+            tab: 2,
+            dir: Dir::Right,
+        })
+    );
+
+    let move_workspace = ClientMsg::Command(Command::MoveWorkspace {
+        workspace: 1,
+        dir: Dir::Up,
+    });
+    assert_eq!(
+        serde_json::to_string(&move_workspace).expect("json"),
+        r#"{"t":"command","c":"move_workspace","workspace":1,"dir":"up"}"#
+    );
+    let decoded: ClientMsg =
+        serde_json::from_str(r#"{"t":"command","c":"move_workspace","workspace":1,"dir":"down"}"#)
+            .expect("decode move_workspace");
+    assert_eq!(
+        decoded,
+        ClientMsg::Command(Command::MoveWorkspace {
+            workspace: 1,
+            dir: Dir::Down,
+        })
+    );
 }
 
 #[test]

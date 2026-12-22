@@ -144,6 +144,41 @@ pub fn close_workspace(state: &mut PersistedState, id: WorkspaceId) -> Vec<PaneI
     panes
 }
 
+/// Moves tab `tab` to the final index `to` inside `ws`, clamping `to` to the last slot.
+///
+/// The active tab, active panes, pane metadata and split geometry are preserved because only
+/// the `Vec` order changes. Returns `false` when `tab` is absent or already at the clamped index.
+pub fn move_tab_to(ws: &mut Workspace, tab: TabId, to: usize) -> bool {
+    let Some(from) = ws.tabs.iter().position(|t| t.id == tab) else {
+        return false;
+    };
+    let target = to.min(ws.tabs.len().saturating_sub(1));
+    if target == from {
+        return false;
+    }
+    let moved = ws.tabs.remove(from);
+    ws.tabs.insert(target, moved);
+    true
+}
+
+/// Moves workspace `workspace` to the final index `to` in the sidebar order, clamping `to` to
+/// the last slot.
+///
+/// The active workspace, tabs, panes and focus are preserved. Returns `false` when the workspace
+/// is absent or already at the clamped index.
+pub fn move_workspace_to(state: &mut PersistedState, workspace: WorkspaceId, to: usize) -> bool {
+    let Some(from) = state.workspaces.iter().position(|ws| ws.id == workspace) else {
+        return false;
+    };
+    let target = to.min(state.workspaces.len().saturating_sub(1));
+    if target == from {
+        return false;
+    }
+    let moved = state.workspaces.remove(from);
+    state.workspaces.insert(target, moved);
+    true
+}
+
 /// Splits the leaf holding `target` into a new split with `new_pane` as the second child.
 pub fn split_leaf(
     root: &mut SplitNode,
@@ -1032,6 +1067,146 @@ mod tests {
         let panes = close_workspace(&mut state, w1);
         assert_eq!(panes, vec![p1]);
         assert_eq!(state.active_workspace, Some(w2));
+    }
+
+    #[test]
+    fn move_tab_to_reorders_and_preserves_active_state() {
+        let (mut state, first, ws_id) = single_workspace();
+        let pane2 = alloc_id(&mut state);
+        let pane3 = alloc_id(&mut state);
+        let tab2_id = alloc_id(&mut state);
+        let tab3_id = alloc_id(&mut state);
+        let (tab1, tab2, tab3) = {
+            let ws = state
+                .workspaces
+                .iter_mut()
+                .find(|w| w.id == ws_id)
+                .expect("ws");
+            let tab2 = new_tab(ws, tab2_id, Some("two".to_string()), pane2);
+            let tab3 = new_tab(ws, tab3_id, Some("three".to_string()), pane3);
+            (ws.tabs[0].id, tab2, tab3)
+        };
+
+        let ws = state
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == ws_id)
+            .expect("ws");
+        ws.active_tab = Some(tab2);
+        let original_tabs = ws.tabs.clone();
+        let original_active = ws.active_tab;
+        let original_active_panes: Vec<(TabId, Option<PaneId>)> = ws
+            .tabs
+            .iter()
+            .map(|tab| (tab.id, tab.active_pane))
+            .collect();
+
+        // Move the first tab to the end; the active tab and every tab's active pane survive.
+        assert!(move_tab_to(ws, tab1, 2));
+        assert_eq!(
+            ws.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            vec![tab2, tab3, tab1]
+        );
+        assert_eq!(ws.active_tab, original_active);
+        for tab in &ws.tabs {
+            let before = original_tabs
+                .iter()
+                .find(|candidate| candidate.id == tab.id)
+                .expect("original tab");
+            assert_eq!(tab, before);
+            assert_eq!(
+                tab.active_pane,
+                original_active_panes
+                    .iter()
+                    .find(|(id, _)| *id == tab.id)
+                    .map(|(_, active)| *active)
+                    .expect("original active pane")
+            );
+        }
+
+        // Move the last tab to the front (left move) and clamp a far-right target.
+        assert!(move_tab_to(ws, tab3, 0));
+        assert_eq!(
+            ws.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            vec![tab3, tab2, tab1]
+        );
+        assert!(move_tab_to(ws, tab3, 99));
+        assert_eq!(
+            ws.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            vec![tab2, tab1, tab3]
+        );
+        assert_eq!(ws.active_tab, original_active);
+        let first_tab = ws
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab1)
+            .expect("first tab");
+        assert_eq!(first_tab.active_pane, Some(first));
+
+        // Same-index, already-clamped and unknown tabs are no-ops.
+        let before = ws.tabs.clone();
+        assert!(!move_tab_to(ws, tab2, 0));
+        assert!(!move_tab_to(ws, tab3, 99));
+        assert!(!move_tab_to(ws, 12345, 0));
+        assert_eq!(ws.tabs, before);
+    }
+
+    #[test]
+    fn move_workspace_to_reorders_and_preserves_active_state() {
+        let mut state = empty_state();
+        let p1 = alloc_id(&mut state);
+        let w1 = new_workspace(&mut state, "one".to_string(), PathBuf::from("/one"), p1);
+        let p2 = alloc_id(&mut state);
+        let w2 = new_workspace(&mut state, "two".to_string(), PathBuf::from("/two"), p2);
+        let p3 = alloc_id(&mut state);
+        let w3 = new_workspace(&mut state, "three".to_string(), PathBuf::from("/three"), p3);
+        state.active_workspace = Some(w2);
+        let original_workspaces = state.workspaces.clone();
+
+        // Move the first workspace down to the end; active workspace and contents survive.
+        assert!(move_workspace_to(&mut state, w1, 2));
+        assert_eq!(
+            state.workspaces.iter().map(|ws| ws.id).collect::<Vec<_>>(),
+            vec![w2, w3, w1]
+        );
+        assert_eq!(state.active_workspace, Some(w2));
+        for ws in &state.workspaces {
+            let before = original_workspaces
+                .iter()
+                .find(|candidate| candidate.id == ws.id)
+                .expect("original workspace");
+            assert_eq!(ws, before);
+        }
+
+        // Move the last workspace up to the front and clamp a far-down target.
+        assert!(move_workspace_to(&mut state, w3, 0));
+        assert_eq!(
+            state.workspaces.iter().map(|ws| ws.id).collect::<Vec<_>>(),
+            vec![w3, w2, w1]
+        );
+        assert!(move_workspace_to(&mut state, w3, 99));
+        assert_eq!(
+            state.workspaces.iter().map(|ws| ws.id).collect::<Vec<_>>(),
+            vec![w2, w1, w3]
+        );
+        assert_eq!(state.active_workspace, Some(w2));
+
+        // Same-index, already-clamped and unknown workspaces are no-ops.
+        let before = state.workspaces.clone();
+        assert!(!move_workspace_to(&mut state, w2, 0));
+        assert!(!move_workspace_to(&mut state, w3, 99));
+        assert!(!move_workspace_to(&mut state, 12345, 0));
+        assert_eq!(state.workspaces, before);
+    }
+
+    #[test]
+    fn move_workspace_to_handles_a_single_workspace() {
+        let (mut state, _pane, ws_id) = single_workspace();
+        let before = state.workspaces.clone();
+        assert!(!move_workspace_to(&mut state, ws_id, 0));
+        assert!(!move_workspace_to(&mut state, ws_id, 5));
+        assert_eq!(state.workspaces, before);
+        assert!(!move_workspace_to(&mut state, 999, 0));
     }
 
     #[test]
