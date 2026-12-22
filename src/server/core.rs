@@ -3677,6 +3677,18 @@ fn handle_pane_event(state: &mut ServerState, event: PaneEvent) {
             }
             rt.write_input(&bytes);
         }
+        PaneEvent::ClipboardStore {
+            pane,
+            generation,
+            text,
+        } => {
+            if !generation_matches(state, pane, generation) {
+                return;
+            }
+            if !crate::platform::clipboard_set_text(&text) {
+                tracing::debug!(pane, "pane OSC 52 clipboard store failed");
+            }
+        }
     }
 }
 

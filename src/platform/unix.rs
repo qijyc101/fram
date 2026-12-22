@@ -240,6 +240,14 @@ pub fn secure_dir(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(CONFIG_DIR_MODE))
 }
 
+pub fn clipboard_get_text() -> Option<String> {
+    None
+}
+
+pub fn clipboard_set_text(_text: &str) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

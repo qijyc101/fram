@@ -151,12 +151,15 @@ on every OS.
   it and consumes the rest of that gesture, and terminal mouse events (including pointer motion)
   only reach the focused pane. An opt-in `auto_focus` setting focuses panes when the pointer
   hovers over them.
-* **Clipboard paste and titles** — bracketed paste is negotiated with the outer terminal and
-  forwarded to the focused pane, including empty bracketed-paste packets (image-only clipboard
-  pastes: opencode in a pane reads the clipboard image itself on `Ctrl+V`). OSC 52 stays
-  disabled; fram does not read clipboard text. The outer terminal tab/window title follows the
-  active workspace name, and `translate_hotkeys` maps Russian-layout shortcut chords to their
-  Latin equivalents (`Ctrl+ч` → `Ctrl+x`).
+* **Clipboard paste, copy and titles** — bracketed paste is negotiated with the outer terminal
+  and forwarded to the focused pane, including empty bracketed-paste packets (image-only
+  clipboard pastes: opencode in a pane reads the clipboard image itself on `Ctrl+V`). On
+  Windows, pane applications copy through OSC 52 stores, which the server writes to the system
+  clipboard (OSC 52 load stays disabled), and `Ctrl+V` / `Ctrl+Shift+V` arriving as a key chord
+  in a legacy console is forwarded as clipboard text for bracketed-paste panes. Clipboard text
+  is never logged; Unix keeps OSC 52 disabled and never reads clipboard text. The outer terminal
+  tab/window title follows the active workspace name, and `translate_hotkeys` maps
+  Russian-layout shortcut chords to their Latin equivalents (`Ctrl+ч` → `Ctrl+x`).
 * **Context menus everywhere** — panes, floating panes, minimized-pane chips, tabs, sidebar and
   empty workspace; the tiled and floating pane menus include **Set startup command…** and
   **Restart shell**. Tiled pane menus also toggle **Zoom pane** / **Unzoom pane**, and floating
@@ -406,7 +409,13 @@ Bracketed paste is enabled on the outer terminal. Pasted text is forwarded to th
 otherwise as raw text). On Windows, where the outer terminal consumes `Ctrl+V` for an image-only
 clipboard, the client detects the unmatched key release and sends an empty bracketed-paste
 packet so bracketed-paste-aware applications (such as opencode) can read the image from the
-system clipboard themselves. OSC 52 remains disabled.
+system clipboard themselves. In a legacy Windows console (raw input mode, where the terminal
+does not send a paste event), `Ctrl+V` or `Ctrl+Shift+V` arrives as a key chord: when the focused
+pane enabled bracketed paste and the clipboard holds non-empty text, the client forwards that
+text as a paste instead of the key chord; otherwise the chord is forwarded unchanged. Pane
+applications copy text through OSC 52 stores on Windows, which the server writes to the system
+clipboard; OSC 52 load stays disabled on every platform, and Unix keeps OSC 52 fully disabled.
+Clipboard text is never logged.
 
 ### Mouse
 
@@ -533,7 +542,8 @@ only when that pane is focused:
   and selection changes force a full repaint. A **plain click without dragging only clears the
   selection**. Selecting while scrolled back keeps the selection attached to the history lines.
   Typing into the pane clears its selection. Text selection is visual only (nothing is copied);
-  fram has no copy shortcuts, while clipboard paste is forwarded as described below.
+  fram has no copy shortcuts of its own (applications copy through OSC 52 on Windows), while
+  clipboard paste is forwarded as described below.
 * **Right click in focused pane content**: when mouse reporting is enabled and Alt is **not**
   held, the click (and release) is encoded and forwarded to the inner application. In every other
   case (reporting off, or Alt held) right click does nothing — it neither opens a fram menu nor
@@ -544,9 +554,12 @@ only when that pane is focused:
   text is forwarded to the focused pane (wrapped in `ESC [ 200 ~` … `ESC [ 201 ~` when the inner
   application enabled bracketed paste, otherwise as raw text). On Windows, an image-only clipboard
   paste consumed by the outer terminal is detected from the unmatched key release and sent as an
-  empty bracketed-paste packet so the application can read the clipboard image itself. OSC 52 is
-  disabled (both store and load requests from applications are ignored); fram does not read
-  clipboard text.
+  empty bracketed-paste packet so the application can read the clipboard image itself. Also on
+  Windows, `Ctrl+V` / `Ctrl+Shift+V` received as a key chord (legacy console raw mode) for a
+  bracketed-paste pane reads the system clipboard text and forwards it as a paste when non-empty;
+  otherwise the chord is forwarded unchanged. Pane applications copy through OSC 52 stores on
+  Windows and the server writes the text to the system clipboard; OSC 52 load is ignored on every
+  platform, and Unix keeps OSC 52 stores ignored too. Clipboard text is never logged.
 * **Focus events**: when the application enabled `DECSET 1004`, client focus gained/lost sends
   `ESC [ I` / `ESC [ O` to the focused pane (focus changes are not reported while a dialog is
   open). Bracketed-paste mode (`DECSET 2004`) is tracked in pane modes to wrap forwarded pastes.
@@ -1083,8 +1096,11 @@ in `src/platform/` differ:
 * **Single client per server**: a second `fram attach` while a client is attached is rejected
   with a localized `Another client is already attached` error; detach first or run `fram ls`.
 * **Clipboard**: fram forwards bracketed paste and can send empty bracketed-paste packets for
-  image-only clipboard pastes on Windows; it has no copy commands or menus, no clipboard text
-  reader, and no OSC 52 handling (both store and load are ignored).
+  image-only clipboard pastes on Windows. On Windows, pane OSC 52 stores write the system
+  clipboard (load remains ignored), and the client reads the system clipboard only when a
+  `Ctrl+V` / `Ctrl+Shift+V` key chord reaches a bracketed-paste pane (legacy console raw mode)
+  and forwards it as a paste; clipboard text is never logged. Unix ignores OSC 52 stores/loads
+  and never reads clipboard text. fram has no copy commands or menus of its own.
 * **OSC 7 shell integration is opt-in** (snippets above); without it cwd tracking only follows
   what programs report.
 * **macOS Option key**: Alt-click/drag is the mouse override; some terminal emulators use Option
@@ -1194,8 +1210,9 @@ Tests:
   `0` (JSON omission and delayed restore ordering), **Restart shell** (fresh grid, pid
   replacement, preserved metadata/focus/cwd and one-time startup command skip), explicit `argv`
   precedence over startup commands, sidebar collapse/expand toggle clicks,
-  kitty-aware `Shift+Enter` forwarding, and ignored OSC 52 stores. Clipboard/paste
-  features are intentionally absent.
+  kitty-aware `Shift+Enter` forwarding, and ignored OSC 52 stores. Automated tests cover
+  paste-key detection and terminal OSC 52 event forwarding, but do not access the real system
+  clipboard.
 * **Socket and filesystem security tests** (`tests/net_security.rs`, Unix only) cover the
   `fram.lock` instance lock, stale-socket cleanup, refusing to remove non-socket, symlink or
   foreign paths, and `0700`/`0600` directory/file permissions.

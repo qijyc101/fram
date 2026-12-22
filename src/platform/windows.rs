@@ -31,6 +31,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTR
 use super::{BindError, SERVER_ARG, ShellSpec};
 use crate::paths::Paths;
 
+pub mod clipboard;
+
 const PIPE_PREFIX: &str = r"\\.\pipe\fram-";
 const PIPE_NAME_PREFIX: &str = "fram-";
 const MUTEX_NAME_PREFIX: &str = r"Local\fram-server-";
@@ -231,4 +233,12 @@ pub fn pane_uses_vt_input(pid: Option<u32>) -> bool {
 pub fn secure_dir(_path: &Path) -> io::Result<()> {
     // Windows named pipes and per-user profile directories are already user-scoped.
     Ok(())
+}
+
+pub fn clipboard_get_text() -> Option<String> {
+    clipboard::get_text()
+}
+
+pub fn clipboard_set_text(text: &str) -> bool {
+    clipboard::set_text(text)
 }

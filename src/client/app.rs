@@ -38,7 +38,7 @@ use super::menu::{
 };
 use super::overlays::{rect_contains, toast_layout};
 #[cfg(windows)]
-use super::paste::clipboard_has_image_without_text;
+use super::paste::{clipboard_has_image_without_text, paste_text_for_key};
 use super::scrollbar::{scrollbar_drag_offset, scrollbar_drag_update, scrollbar_thumb};
 use super::settings::{self, SettingsForm, SettingsValue};
 
@@ -927,9 +927,30 @@ impl ClientApp {
                 self.dirty = true;
             }
             PrefixOutcome::ForwardToTerminal => {
-                if self.view.focused.is_some() {
-                    self.send(ClientMsg::Input(InputEvent::Key(chord)));
+                let Some(pane) = self.view.focused else {
+                    return;
+                };
+                #[cfg(not(windows))]
+                let _ = pane;
+                // Legacy Windows consoles (conhost raw mode) deliver `Ctrl+V` as a key chord.
+                // For bracketed-paste panes forward the system clipboard text as a paste;
+                // otherwise keep forwarding the chord unchanged.
+                #[cfg(windows)]
+                {
+                    let bracketed = self
+                        .viewports
+                        .get(&pane)
+                        .is_some_and(|viewport| viewport.modes.bracketed_paste);
+                    if let Some(text) =
+                        paste_text_for_key(&key, bracketed, crate::platform::clipboard_get_text)
+                    {
+                        self.reset_blink();
+                        tracing::debug!(pane, "forwarding clipboard text as paste for Ctrl+V");
+                        self.send(ClientMsg::Input(InputEvent::Paste { text }));
+                        return;
+                    }
                 }
+                self.send(ClientMsg::Input(InputEvent::Key(chord)));
             }
             PrefixOutcome::Literal => {
                 if self.view.focused.is_some() {
@@ -4289,6 +4310,25 @@ mod tests {
             Some(&ClientMsg::Input(InputEvent::Paste {
                 text: String::new()
             }))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ctrl_v_without_bracketed_paste_still_forwards_the_key() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        // The test viewport has bracketed paste disabled, so the clipboard is not consulted.
+        press_key(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Input(InputEvent::Key(KeyChord {
+                code: KeyCodeDto::Char('v'),
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            })))
         );
     }
 

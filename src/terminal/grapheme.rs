@@ -219,6 +219,7 @@ mod tests {
                 Event::Title(title) => format!("title:{title}"),
                 Event::ResetTitle => "reset-title".to_string(),
                 Event::PtyWrite(text) => format!("pty:{text}"),
+                Event::ClipboardStore(kind, text) => format!("clipboard:{kind:?}:{text}"),
                 _ => return,
             };
             if let Ok(mut events) = self.events.lock() {
@@ -417,6 +418,22 @@ mod tests {
             "keyboard mode report was not forwarded"
         );
         assert!(term.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
+    }
+
+    #[test]
+    fn forwards_osc52_clipboard_store() {
+        let (mut term, mut parser, events) = test_term();
+
+        // "hi" in base64 is "aGk=".
+        advance(&mut term, &mut parser, b"\x1b]52;c;aGk=\x07");
+
+        assert!(
+            events_snapshot(&events)
+                .iter()
+                .any(|event| event == "clipboard:Clipboard:hi"),
+            "missing clipboard store event in {:?}",
+            events_snapshot(&events)
+        );
     }
 
     #[test]

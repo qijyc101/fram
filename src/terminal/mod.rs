@@ -128,6 +128,13 @@ pub enum PaneEvent {
         generation: u64,
         bytes: Vec<u8>,
     },
+    /// OSC 52 clipboard store requested by the pane application. On Windows the server writes
+    /// this text to the system clipboard; the text is never logged.
+    ClipboardStore {
+        pane: PaneId,
+        generation: u64,
+        text: String,
+    },
 }
 
 /// alacritty event listener that forwards terminal events into the pane event channel.
@@ -212,8 +219,15 @@ impl EventListener for TermListener {
                     bytes: reply.into_bytes(),
                 });
             }
-            // Bell, Wakeup, cursor blinking, mouse cursor, clipboard (disabled), exit: nothing
-            // to do.
+            TermEvent::ClipboardStore(_kind, text) => {
+                self.emit(PaneEvent::ClipboardStore {
+                    pane: self.pane,
+                    generation: self.generation,
+                    text,
+                });
+            }
+            // Bell, Wakeup, cursor blinking, mouse cursor, clipboard load (disabled), exit:
+            // nothing to do.
             _ => {}
         }
     }
@@ -778,11 +792,28 @@ pub fn spawn_pane(
 fn default_term_config() -> TermConfig {
     TermConfig {
         scrolling_history: SCROLLBACK_LINES,
-        osc52: Osc52::Disabled,
+        osc52: default_osc52(),
         // Let inner applications enable the kitty keyboard protocol so keys such as
         // Shift+Enter can be forwarded unambiguously (alacritty tracks the push/pop stack).
         kitty_keyboard: true,
         ..TermConfig::default()
+    }
+}
+
+/// OSC 52 policy for pane terminals.
+///
+/// On Windows, pane applications without their own clipboard integration (for example ttt) copy
+/// through OSC 52 stores, which the server forwards to the system clipboard. OSC 52 load stays
+/// disabled on every platform, and Unix keeps both store and load disabled (the outer terminal
+/// handles clipboard integration there).
+fn default_osc52() -> Osc52 {
+    #[cfg(windows)]
+    {
+        Osc52::OnlyCopy
+    }
+    #[cfg(not(windows))]
+    {
+        Osc52::Disabled
     }
 }
 
@@ -1000,6 +1031,80 @@ mod tests {
         assert!(mode(&term).contains(TermMode::DISAMBIGUATE_ESC_CODES));
         parser.advance(&mut term, b"\x1b[<1u");
         assert!(!mode(&term).contains(TermMode::KITTY_KEYBOARD_PROTOCOL));
+    }
+
+    #[test]
+    fn terminal_listener_forwards_clipboard_store() {
+        let (tx, mut rx) = mpsc::channel(PANE_EVENT_QUEUE_CAPACITY);
+        let listener = TermListener {
+            pane: 7,
+            generation: 2,
+            tx,
+            size_shared: Arc::new(Mutex::new((80, 24))),
+        };
+
+        listener.send_event(TermEvent::ClipboardStore(
+            alacritty_terminal::term::ClipboardType::Clipboard,
+            "copied text".to_string(),
+        ));
+
+        assert_eq!(
+            rx.try_recv(),
+            Ok(PaneEvent::ClipboardStore {
+                pane: 7,
+                generation: 2,
+                text: "copied text".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn default_term_config_osc52_policy() {
+        #[cfg(windows)]
+        assert_eq!(default_term_config().osc52, Osc52::OnlyCopy);
+        #[cfg(not(windows))]
+        assert_eq!(default_term_config().osc52, Osc52::Disabled);
+    }
+
+    #[test]
+    fn default_config_term_emits_clipboard_store_for_osc52() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+
+        #[derive(Clone)]
+        struct RecordingListener(Arc<Mutex<Vec<TermEvent>>>);
+
+        impl EventListener for RecordingListener {
+            fn send_event(&self, event: TermEvent) {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.push(event);
+                }
+            }
+        }
+
+        let mut term = Term::new(
+            default_term_config(),
+            &PaneSize { cols: 80, rows: 24 },
+            RecordingListener(Arc::clone(&events)),
+        );
+        let mut parser: Processor = Processor::new();
+        // "hi" in base64 is "aGk=".
+        parser.advance(&mut term, b"\x1b]52;c;aGk=\x07");
+
+        let stored = events
+            .lock()
+            .map(|guard| {
+                guard.iter().any(|event| {
+                    matches!(
+                        event,
+                        TermEvent::ClipboardStore(_, text) if text == "hi"
+                    )
+                })
+            })
+            .expect("events lock");
+        #[cfg(windows)]
+        assert!(stored);
+        #[cfg(not(windows))]
+        assert!(!stored);
     }
 
     #[test]

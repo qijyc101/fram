@@ -171,6 +171,22 @@ pub fn secure_dir(path: &Path) -> io::Result<()> {
     imp::secure_dir(path)
 }
 
+/// Reads non-empty Unicode text from the system clipboard. Returns `None` on non-Windows
+/// platforms, when the clipboard cannot be opened, or when it holds no text.
+///
+/// The text is never logged.
+pub fn clipboard_get_text() -> Option<String> {
+    imp::clipboard_get_text()
+}
+
+/// Writes Unicode text to the system clipboard. Returns `false` on non-Windows platforms or when
+/// the clipboard cannot be updated.
+///
+/// The text is never logged.
+pub fn clipboard_set_text(text: &str) -> bool {
+    imp::clipboard_set_text(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
