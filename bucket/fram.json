@@ -1,12 +1,12 @@
 {
-    "version": "0.3.1",
+    "version": "0.3.2",
     "description": "Cross-platform terminal multiplexer with a background server and TUI client",
     "homepage": "https://github.com/qijyc101/fram",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/qijyc101/fram/releases/download/v0.3.1/fram-v0.3.1-windows-amd64.zip",
-            "hash": "44395599a7c7590c09cd92f5f624997c5136b1b3cddd56e78aa0ee2d23c99640",
+            "url": "https://github.com/qijyc101/fram/releases/download/v0.3.2/fram-v0.3.2-windows-amd64.zip",
+            "hash": "cb73cbb0ab7d6dcbd61ccd5c8bf9acc31c0b03474002b2cb9c62b141c1b7d1ca",
             "bin": "fram.exe"
         }
     },
