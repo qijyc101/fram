@@ -197,6 +197,21 @@ on every OS.
   **Ctrl+Click** hint when a targeted pane has a startup command, and while Ctrl is held
   the labels read **Restart shell without command** / **Restart all without command**.
   Automatic title updates keep an open menu and its highlighted row in place.
+* **Close and remove confirmations** — irreversible closes are guarded by a modal
+  **Confirmation** / **Подтверждение** dialog with plain-text **Yes** / **No** buttons (the left
+  slot holds **Yes**, the right slot holds **No**, and **No** is selected and primary-styled by
+  default). It asks before closing a pane that has a configured startup command, a non-zero
+  startup delay, explicit `argv` or a custom title, before closing a tab with a custom title,
+  more than one pane or configured pane metadata, and before removing any existing workspace
+  (even the last one). A default single unconfigured pane and a single-pane tab with the default
+  title close directly; closing the last tiled pane or last tab still goes straight to the
+  server's error guard. The same confirmation applies from the prefix shortcut, pane/tab
+  context menus, clicking a tab's close button, middle-clicking a tab and clicking the focused
+  floating pane's close button (an inactive floating pane's first click only focuses/raises it
+  without prompting). `←`/`→`, `Tab`/`Shift+Tab` and `↑`/`↓` switch the choice, `Enter`
+  activates it, `Esc` cancels, and clicking **Yes** / **No** accepts / cancels; clicks outside
+  are ignored. The raw protocol commands remain immediate; confirmation is client-side.
+  `cwd` updated from OSC 7 and pane identity are not treated as configuration.
 * **Settings screen + TOML config** — fields grouped into General (language, default shell,
   prefix key, close behavior), Layout (minimum pane size, sidebar width, optional floating pane
   width and height, path visibility, auto-focus on hover, shortcut translation) and Appearance (text, border and accent base colors, six
@@ -381,7 +396,7 @@ ignored); click again to act in the now-focused pane.
 | `Ctrl+b` `"` | split the focused pane downward |
 | `Ctrl+b` `f` | make the focused tiled pane floating; tile the focused floating pane back; create a new floating pane when no pane is focused |
 | `Ctrl+b` `z` | toggle transient zoom for the focused tiled or floating pane (same as **Zoom pane** / **Unzoom pane** in its context menu) |
-| `Ctrl+b` `x` | close the focused pane |
+| `Ctrl+b` `x` | close the focused pane (asks for confirmation when the pane is configured; the last tiled pane is rejected by the server) |
 | `Ctrl+b` `←` `→` `↑` `↓` | focus the pane in that direction |
 | `Ctrl+b` `[` / `]` | previous / next tab (wraps around) |
 | `Ctrl+b` `1`…`9` | select a tab of the active workspace by index |
@@ -435,7 +450,7 @@ Clipboard text is never logged.
 | hover a pane with `auto_focus = true` | moving the pointer into a different pane focuses it (when disabled, the default, hover never changes focus) |
 | hover an enabled context-menu item | highlights the full row with brighter accent bold text on a transparent background; right-aligned shortcut hints use a slightly dimmer derived color |
 | hover a settings row | immediately highlights the full row with the same brighter-accent bold style as a highlighted context-menu item; the field description tooltip still appears only after the 250 ms hover delay |
-| left click floating `[×]` button | close the floating pane (the tab keeps its tiled pane); tile back from the floating menu, `Ctrl+b f` or dragging the header to an edge |
+| left click floating `[×]` button | close the floating pane (the tab keeps its tiled pane); asks for confirmation when the pane is configured (or closes directly when default); an inactive pane's first click only focuses/raises it; tile back from the floating menu, `Ctrl+b f` or dragging the header to an edge |
 | click the floating `[−]` button or choose **Minimize** in its context menu | minimize the pane to a compact `[title]` chip at the right side of the bottom bar; its shell keeps running |
 | double-click a tiled or floating pane title (or choose **Zoom pane** / **Unzoom pane** in its context menu) | toggle a transient zoom: the pane fills the workspace with a localized ` ZOOM ` / ` ЗУМ ` badge (at the top-right of a tiled border, or left of the floating title-bar buttons while keeping those controls); all other panes/dividers/minimized chips are hidden; toggling again or any tab/workspace switch or structural layout change restores the prior layout; single-pane tabs and minimized floating chips cannot zoom |
 | double-click floating title bar | toggle zoom for the floating pane (it never minimizes); while zoomed, dragging/resizing its border leaves the saved floating geometry untouched; double-clicking a minimized chip is absorbed to avoid opening two panes as the bar reflows |
@@ -449,18 +464,19 @@ Clipboard text is never logged.
 | left click the `›` / `‹` arrow at the left of the tab bar | expand a collapsed sidebar to the standard width `24` and save it to `config.toml`, or collapse the visible sidebar without changing its saved width |
 | left drag a tab | reorder tabs live within the active workspace (no cross-workspace moves); the target follows the nearest visible tab, dragging one cell past the dragged tab's left/right edge steps one slot at a time across truncated tab strips, and dragging the first/last tab past its outer edge is a no-op; release ends the drag; the dragged tab becomes active (and pane focus clears) on the first real reorder if it was inactive, while dragging the already active tab preserves its focus |
 | left drag a sidebar workspace | reorder workspaces live up/down in the sidebar; the target follows the nearest visible item, dragging past the dragged item's top/bottom edge steps one slot at a time in a truncated sidebar, and dragging the first/last workspace past its outer edge is a no-op; the dragged workspace becomes active (and pane focus clears) on the first real reorder if it was inactive, while dragging the already active workspace preserves its focus |
-| middle click tab | close that tab (closing the last tab of a workspace shows an error toast) |
+| middle click tab | close that tab (asks for confirmation when the tab has a custom title, more than one pane or configured pane metadata; closing the last tab of a workspace shows an error toast) |
+| left click a tab's close button `✕` | close that tab with the same confirmation rules as middle click (the press is handled locally and not forwarded) |
 | left click `+` on the tab bar | menu: new tab, new floating pane |
 | left click `?` at the right of the tab bar | open the keyboard-shortcuts help dialog (all prefix commands, dialog/menu keys; `↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End`, the wheel and its scrollbar—click the track or drag the thumb—scroll the list; a scrollbar appears on the right while it overflows; `Esc`/`Enter`, **Close** at the bottom right, or clicking it closes it) |
-| right click tiled pane border (including a lower pane's title text in a vertical split) | pane menu: split right, split down / make floating / zoom pane (or unzoom pane while zoomed) / rename…, set startup command…, restart shell, close pane / settings, exit |
-| right click floating header, border or minimized chip | floating pane menu: tile back / minimize (or restore when minimized) / zoom pane (or unzoom pane while zoomed) / rename…, set startup command…, restart shell, close pane / settings, exit |
-| right click tab | tab menu: rename tab…, move left, move right, restart all, close tab / settings, exit (move left/right are disabled on the first/last tab respectively and never move a tab to another workspace) |
-| right click sidebar workspace | workspace item menu: rename workspace…, move up, move down, remove workspace / settings, exit (move up/down are disabled on the first/last workspace) |
+| right click tiled pane border (including a lower pane's title text in a vertical split) | pane menu: split right, split down / make floating / zoom pane (or unzoom pane while zoomed) / rename…, set startup command…, restart shell, close pane (asks for confirmation when configured) / settings, exit |
+| right click floating header, border or minimized chip | floating pane menu: tile back / minimize (or restore when minimized) / zoom pane (or unzoom pane while zoomed) / rename…, set startup command…, restart shell, close pane (asks for confirmation when configured) / settings, exit |
+| right click tab | tab menu: rename tab…, move left, move right, restart all, close tab (asks for confirmation when needed) / settings, exit (move left/right are disabled on the first/last tab respectively and never move a tab to another workspace) |
+| right click sidebar workspace | workspace item menu: rename workspace…, move up, move down, remove workspace / settings, exit (move up/down are disabled on the first/last workspace; remove workspace always asks for confirmation) |
 | right click sidebar empty area, empty workspace | context menu for that region (including settings and exit); the empty-workspace menu creates a split pane or a floating pane at the click point |
 | right click focused pane content | forwarded to the application inside the pane when mouse reporting is enabled and Alt is not held; otherwise nothing happens (no fram menu, not forwarded) |
 | right click inactive pane content | opens that pane's context menu (pane or floating pane) without focusing it and without forwarding |
 | click a toast (top-right box) | dismiss it |
-| left click a settings row / dialog button | focus the row, open its dropdown (clicking an option commits it) or activate the button; any click outside an open list closes it and is consumed |
+| left click a settings row / dialog button | focus the row, open its dropdown (clicking an option commits it) or activate the button (confirmation dialogs: **Yes** accepts, **No** cancels); any click outside an open list closes it and is consumed |
 
 Context menus open with their **top-left corner at the click point**; near the right or bottom
 screen edge the menu flips left/up and is always clamped fully inside the screen. Menus may
@@ -628,6 +644,27 @@ cleanly on smaller screens;
 the settings hint line is centered and drawn outside the dialog, directly below its bottom
 border (the bottom hint bar stays empty while a dialog is open).
 Clipboard paste is not available in dialogs either.
+
+A confirmation dialog titled **Confirmation** / **Подтверждение** guards the irreversible
+actions: closing a pane with configured metadata (non-empty startup command, non-zero startup
+delay, explicit `argv` or custom title), closing a tab with a custom title, more than one pane
+or configured pane metadata, and removing any existing workspace. It has one body message row
+and the footer buttons **Yes** / **No** (`Да` / `Нет`) — **Yes** in the left slot,
+**No** in the right slot. **No** is selected by default and styled as the primary button; the
+selected answer carries the primary style so keyboard selection is visible, while hovering
+either button uses the shared hover foreground. The question text is **Are you sure you want to
+close this pane?** / **Are you sure you want to close this tab?** / **Are you sure you want to
+remove this workspace?** (Russian: **Вы действительно хотите удалить панель?** / **Вы
+действительно хотите удалить вкладку?** / **Вы действительно хотите удалить воркспейс?**).
+`←`/`→`, `Tab`/`Shift+Tab` and `↑`/`↓` switch the selection, `Enter` activates it (the default
+**No** cancels without sending), `Esc` cancels, clicking **Yes** accepts and clicking **No**
+cancels; clicks outside the dialog are ignored. The hint line under the dialog shows
+`←/→ Choose · Enter Confirm · Esc Cancel` (localized; **Choose**/**Confirm** use
+`hint.confirm.choose`/`hint.confirm.confirm`). A default single unconfigured pane or a
+single-pane tab with the default title closes directly, and closing the last tiled pane of a
+tab or the last tab of a workspace always goes straight to the server's guard (error toast);
+the client never sends a confirmation-gated command until **Yes** is chosen. Raw protocol
+`ClosePane`, `CloseTab` and `RemoveWorkspace` commands stay immediate for compatibility.
 
 The **Set startup command…** dialog (from the tiled or floating pane menu) is titled
 **Startup command** / **Команда запуска**. It contains a prefilled command input under the
@@ -1211,7 +1248,10 @@ Tests:
   pane actions and zoom, prefix shortcuts from an open menu, zoom/minimize actions, and the
   localized **Move left**/**Move right**/**Move up**/**Move down** items with boundary-disabled
   states),
-  dialog/settings/right-click routing, settings grouping, select dropdown state/geometry/rendering and color palette labels,
+  dialog/settings/right-click routing, configured-pane/tab/workspace confirmation predicates,
+  modal Yes/No confirmation dialog layout/rendering/hints, client-side close/remove routing
+  (prefix, menus and mouse tab-close/middle-click/floating-close interception with inactive
+  floating click forwarding) and stale-target closing, settings grouping, select dropdown state/geometry/rendering and color palette labels,
   true-color swatches for palette/custom colors, theme derivation from three bases (including
   dimmer menu shortcut hints and brighter highlighted rows), backdrop dimming behind dialogs,
   focus-area/hint contexts, focus-aware border hover rendering, context-menu and

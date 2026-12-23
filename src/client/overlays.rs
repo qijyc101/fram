@@ -16,7 +16,7 @@ use super::app::{MAX_TOASTS, ToastEntry};
 use super::borders::glyphs;
 use super::cursor::{CursorRender, paint_cursor, paint_cursor_preview};
 use super::dialogs::{
-    DialogLayout, DialogState, HelpDialog, SETTINGS_LABEL_WIDTH, SelectPopupLayout,
+    ConfirmChoice, DialogLayout, DialogState, HelpDialog, SETTINGS_LABEL_WIDTH, SelectPopupLayout,
     TOOLTIP_PADDING_X, TextInput, TooltipLayout, dialog_layout, select_popup_layout,
     settings_tooltip_layout,
 };
@@ -603,6 +603,14 @@ pub fn draw_dialog_with_hint_page(
                 );
             }
         }
+        DialogState::Confirm(confirm) => {
+            if let Some(message) = layout.message {
+                let text = i18n::t(lang, confirm.action.message_key());
+                let max_width = usize::from(message.width);
+                let clipped = truncate_to_width(text, max_width);
+                draw_text(buf, message.x, message.y, &clipped, max_width, base);
+            }
+        }
         DialogState::Settings(form) => {
             draw_settings(buf, &layout, form, lang, theme, active_label, dim, cursor);
         }
@@ -660,6 +668,26 @@ pub fn draw_dialog_with_hint_page(
                 theme,
             );
         }
+    } else if let DialogState::Confirm(confirm) = dialog {
+        // The selected answer uses the primary button styling so keyboard selection is visible;
+        // hovering either button still applies the shared hover foreground.
+        let yes_selected = confirm.choice == ConfirmChoice::Yes;
+        draw_button(
+            buf,
+            layout.save,
+            i18n::t(lang, "dialog.button.yes"),
+            yes_selected,
+            hovered(layout.save),
+            theme,
+        );
+        draw_button(
+            buf,
+            layout.cancel,
+            i18n::t(lang, "dialog.button.no"),
+            !yes_selected,
+            hovered(layout.cancel),
+            theme,
+        );
     } else {
         draw_button(
             buf,
@@ -684,6 +712,7 @@ pub fn draw_dialog_with_hint_page(
         DialogState::Settings(form) if form.open_select.is_some() => HintContext::SettingsDropdown,
         DialogState::Settings(_) => HintContext::Settings,
         DialogState::Help(_) => HintContext::Help,
+        DialogState::Confirm(_) => HintContext::Confirm,
         _ => HintContext::Dialog,
     };
     let hints = hints_for(hint_context, lang, "");
@@ -1930,6 +1959,126 @@ mod tests {
         // The inactive field has a transparent background.
         let name_field = layout.field_name.expect("field");
         assert_eq!(buf[(name_field.x + 1, name_field.y)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn confirm_dialog_renders_message_buttons_hints_and_default_no_primary() {
+        use crate::client::dialogs::{ConfirmAction, ConfirmDialog};
+
+        let screen = (80, 24);
+        let theme = theme();
+        for (lang, title, message, yes_label, no_label, choose, confirm, cancel) in [
+            (
+                Lang::En,
+                "Confirmation",
+                "Are you sure you want to close this pane?",
+                "Yes",
+                "No",
+                "Choose",
+                "Confirm",
+                "Cancel",
+            ),
+            (
+                Lang::Ru,
+                "Подтверждение",
+                "Вы действительно хотите удалить панель?",
+                "Да",
+                "Нет",
+                "Выбрать",
+                "Подтвердить",
+                "Отмена",
+            ),
+        ] {
+            let dialog = DialogState::Confirm(ConfirmDialog::new(ConfirmAction::ClosePane(3)));
+            let layout = dialog_layout(&dialog, lang, screen);
+            let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+            draw_dialog(
+                &mut buf,
+                &dialog,
+                lang,
+                screen,
+                &theme,
+                None,
+                block_cursor(),
+            );
+            let title_row = row_text(&buf, layout.rect.y, 80);
+            assert!(title_row.contains(title), "title ({lang:?}): {title_row:?}");
+            let message_row = row_text(&buf, layout.message.expect("message").y, 80);
+            assert!(
+                message_row.contains(message),
+                "message ({lang:?}): {message_row:?}"
+            );
+            let buttons_row = row_text(&buf, layout.save.y, 80);
+            assert!(
+                buttons_row.contains(yes_label) && buttons_row.contains(no_label),
+                "buttons ({lang:?}): {buttons_row:?}"
+            );
+            assert_eq!(
+                buf[(layout.save.x, layout.save.y)].symbol(),
+                yes_label.chars().next().expect("yes label").to_string()
+            );
+            // Default choice is No, which uses the primary button style; Yes is secondary.
+            let yes_cell = &buf[(layout.save.x, layout.save.y)];
+            let no_cell = &buf[(layout.cancel.x, layout.cancel.y)];
+            assert_eq!(yes_cell.fg, theme.dialog_button_fg);
+            assert!(!yes_cell.modifier.contains(Modifier::BOLD));
+            assert_eq!(no_cell.fg, theme.dialog_button_primary_fg);
+            assert!(no_cell.modifier.contains(Modifier::BOLD));
+            // Hints are drawn outside the dialog below its bottom border.
+            let hint_row = row_text(&buf, layout.hint.y, 80);
+            assert!(
+                hint_row.contains(choose)
+                    && hint_row.contains(confirm)
+                    && hint_row.contains(cancel),
+                "hints ({lang:?}): {hint_row:?}"
+            );
+
+            // Selecting Yes moves the primary style to Yes.
+            let mut accepted = dialog.clone();
+            if let DialogState::Confirm(confirm_dialog) = &mut accepted {
+                confirm_dialog.choice = ConfirmChoice::Yes;
+            }
+            let mut accepted_buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+            draw_dialog(
+                &mut accepted_buf,
+                &accepted,
+                lang,
+                screen,
+                &theme,
+                Some((layout.save.x, layout.save.y)),
+                block_cursor(),
+            );
+            let yes_cell = &accepted_buf[(layout.save.x, layout.save.y)];
+            let no_cell = &accepted_buf[(layout.cancel.x, layout.cancel.y)];
+            assert_eq!(yes_cell.fg, theme.dialog_button_hover_fg);
+            assert!(yes_cell.modifier.contains(Modifier::BOLD));
+            assert_eq!(no_cell.fg, theme.dialog_button_fg);
+            assert!(!no_cell.modifier.contains(Modifier::BOLD));
+
+            // Narrow screens clamp the layout and keep all rows visible.
+            let narrow = (30, 10);
+            let layout = dialog_layout(&dialog, lang, narrow);
+            let mut buf = Buffer::empty(Rect::new(0, 0, narrow.0, narrow.1));
+            draw_dialog(
+                &mut buf,
+                &dialog,
+                lang,
+                narrow,
+                &theme,
+                None,
+                block_cursor(),
+            );
+            assert!(layout.rect.x + layout.rect.width <= narrow.0);
+            assert!(layout.rect.y + layout.rect.height <= narrow.1);
+            assert_eq!(layout.hint.y, layout.rect.bottom());
+            let buttons_row = row_text(&buf, layout.save.y, narrow.0);
+            assert!(
+                buttons_row.contains(yes_label) && buttons_row.contains(no_label),
+                "narrow buttons ({lang:?}): {buttons_row:?}"
+            );
+            let message = layout.message.expect("narrow message");
+            assert!(message.y >= layout.rect.y && message.y < layout.rect.bottom());
+        }
     }
 
     #[test]

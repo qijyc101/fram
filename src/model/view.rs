@@ -18,6 +18,31 @@ pub fn pane_title_custom(pane: &Pane) -> Option<&str> {
         .filter(|title| !title.is_empty())
 }
 
+/// Returns `true` if `pane` has user-configured metadata that closing it would discard.
+///
+/// `cwd` is excluded because it is updated automatically from OSC 7; `id` is identity only.
+pub fn pane_is_configured(pane: &Pane) -> bool {
+    let has_startup_command = pane
+        .startup_command
+        .as_deref()
+        .is_some_and(|command| !command.trim().is_empty());
+    has_startup_command
+        || pane.startup_command_delay_ms != 0
+        || !pane.argv.is_empty()
+        || pane_title_custom(pane).is_some()
+}
+
+/// Returns `true` if closing `tab` would discard configured content, layout or a custom title.
+///
+/// A single default pane with the default tab title and no configured pane metadata closes
+/// without confirmation; any custom tab title, more than one pane or configured pane metadata
+/// requires confirmation.
+pub fn tab_needs_close_confirmation(tab: &Tab) -> bool {
+    tab_custom_title(tab).is_some()
+        || tab.pane_ids().len() > 1
+        || tab.panes.values().any(pane_is_configured)
+}
+
 /// The custom title of a tab, if one is set and non-empty.
 pub fn tab_custom_title(tab: &Tab) -> Option<&str> {
     tab.title
@@ -224,6 +249,114 @@ mod tests {
         assert_eq!(pane_owner(&moved, floating), Some(ws2_tab));
         assert_eq!(pane_owner(&moved, tiled), Some(ws2_tab));
         assert_eq!(pane_owner(&moved, 999), None);
+    }
+
+    #[test]
+    fn pane_is_configured_checks_every_metadata_field() {
+        let base = Pane {
+            id: 3,
+            cwd: PathBuf::from("/tmp/work"),
+            argv: Vec::new(),
+            startup_command: None,
+            startup_command_delay_ms: 0,
+            title: None,
+        };
+        assert!(!pane_is_configured(&base));
+
+        // cwd alone (updated automatically from OSC 7) is not configuration.
+        let moved = Pane {
+            cwd: PathBuf::from("/tmp/elsewhere"),
+            ..base.clone()
+        };
+        assert!(!pane_is_configured(&moved));
+
+        let blank_title = Pane {
+            title: Some("   ".to_string()),
+            ..base.clone()
+        };
+        assert!(!pane_is_configured(&blank_title));
+        let titled = Pane {
+            title: Some(" editor ".to_string()),
+            ..base.clone()
+        };
+        assert!(pane_is_configured(&titled));
+
+        let with_argv = Pane {
+            argv: vec!["zsh".to_string(), "-l".to_string()],
+            ..base.clone()
+        };
+        assert!(pane_is_configured(&with_argv));
+
+        let delayed = Pane {
+            startup_command_delay_ms: 10,
+            ..base.clone()
+        };
+        assert!(pane_is_configured(&delayed));
+
+        let blank_command = Pane {
+            startup_command: Some("   ".to_string()),
+            ..base.clone()
+        };
+        assert!(!pane_is_configured(&blank_command));
+        let command = Pane {
+            startup_command: Some(" cargo test ".to_string()),
+            ..base
+        };
+        assert!(pane_is_configured(&command));
+    }
+
+    #[test]
+    fn tab_close_confirmation_checks_title_pane_count_and_metadata() {
+        let mut state = PersistedState {
+            schema_version: crate::model::STATE_SCHEMA_VERSION,
+            next_id: 1,
+            workspaces: Vec::new(),
+            active_workspace: None,
+            sidebar_collapsed: false,
+        };
+        let pane_id = ops::alloc_id(&mut state);
+        let ws_id =
+            ops::new_workspace(&mut state, "proj".to_string(), PathBuf::from("/p"), pane_id);
+        let ws = find_workspace(&state, ws_id).expect("workspace");
+        let tab = ws.tabs.first().expect("tab");
+        assert!(!tab_needs_close_confirmation(tab));
+        assert!(!pane_is_configured(tab.panes.get(&pane_id).expect("pane")));
+
+        // A custom tab title requires confirmation; a blank one does not.
+        let ws = find_workspace_mut(&mut state, ws_id).expect("workspace");
+        let tab = ws.tabs.first_mut().expect("tab");
+        tab.title = Some("  ".to_string());
+        assert!(!tab_needs_close_confirmation(tab));
+        tab.title = Some(" logs ".to_string());
+        assert!(tab_needs_close_confirmation(tab));
+        tab.title = None;
+
+        // Any configured pane metadata inside the single-pane tab requires confirmation.
+        tab.panes.get_mut(&pane_id).expect("pane").startup_command = Some("cargo test".to_string());
+        assert!(tab_needs_close_confirmation(tab));
+        tab.panes.get_mut(&pane_id).expect("pane").startup_command = None;
+        assert!(!tab_needs_close_confirmation(tab));
+
+        // More than one pane in the tab requires confirmation even when both are default.
+        let second = ops::alloc_id(&mut state);
+        {
+            let ws = find_workspace_mut(&mut state, ws_id).expect("workspace");
+            let tab = ws.tabs.first_mut().expect("tab");
+            assert!(ops::split_leaf(
+                &mut tab.root,
+                pane_id,
+                crate::model::Axis::Horizontal,
+                second,
+                500
+            ));
+            let panes = &mut tab.panes;
+            let mut second_pane = panes.get(&pane_id).expect("pane").clone();
+            second_pane.id = second;
+            panes.insert(second, second_pane);
+        }
+        let ws = find_workspace(&state, ws_id).expect("workspace");
+        let tab = ws.tabs.first().expect("tab");
+        assert!(tab_needs_close_confirmation(tab));
     }
 
     #[test]

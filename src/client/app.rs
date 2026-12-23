@@ -13,10 +13,13 @@ use crate::input::{
     PrefixAction, PrefixMachine, PrefixOutcome, key_event_to_chord, mouse_event_to_input,
     parse_chord,
 };
-use crate::layout::{self, Hit};
-use crate::model::view::pane_title_custom;
+use crate::layout::{self, FloatingButton, Hit};
+use crate::model::view::{
+    pane_is_configured, pane_owner, pane_title_custom, tab_needs_close_confirmation,
+};
 use crate::model::{
-    Axis, PaneId, Pos, STARTUP_COMMAND_DELAY_MAX_MS, StartupCommandError, normalize_startup_command,
+    Axis, PaneId, Pos, STARTUP_COMMAND_DELAY_MAX_MS, StartupCommandError, TabId, WorkspaceId,
+    normalize_startup_command,
 };
 use crate::protocol::{
     CellWire, ClientMsg, Command, CursorShapeView, CursorView, DEFAULT_COLOR, DeltaBody, ErrorCode,
@@ -28,9 +31,10 @@ use crate::theme::Theme;
 
 use super::connect::Conn;
 use super::dialogs::{
-    DialogLayout, DialogState, HelpDialog, NewWorkspaceDialog, RenameDialog, RenameTarget,
-    STARTUP_COMMAND_FIELD, STARTUP_DELAY_FIELD, StartupCommandDialog, TextInput, dialog_layout,
-    help_scroll_limits, help_scrollbar_track, select_popup_layout,
+    ConfirmAction, ConfirmChoice, ConfirmDialog, DialogLayout, DialogState, HelpDialog,
+    NewWorkspaceDialog, RenameDialog, RenameTarget, STARTUP_COMMAND_FIELD, STARTUP_DELAY_FIELD,
+    StartupCommandDialog, TextInput, dialog_layout, help_scroll_limits, help_scrollbar_track,
+    select_popup_layout,
 };
 use super::hints::{FocusArea, Hint, HintContext, HintNav, hint_nav_at, hint_pages, hints_for};
 use super::menu::{
@@ -402,7 +406,7 @@ impl ClientApp {
                         form.open_select == Some(settings::FIELD_CURSOR_STYLE);
                     closed_preview_blinks || open_cursor_preview
                 }
-                DialogState::Help(_) => false,
+                DialogState::Help(_) | DialogState::Confirm(_) => false,
                 DialogState::NewWorkspace(_)
                 | DialogState::Rename(_)
                 | DialogState::StartupCommand(_) => false,
@@ -455,6 +459,7 @@ impl ClientApp {
                 }
                 DialogState::Settings(_) => HintContext::Settings,
                 DialogState::Help(_) => HintContext::Help,
+                DialogState::Confirm(_) => HintContext::Confirm,
                 _ => HintContext::Dialog,
             };
         }
@@ -965,6 +970,69 @@ impl ClientApp {
         }
     }
 
+    /// Routes user-initiated commands that can discard configuration through confirmation.
+    fn request_command(&mut self, command: Command) {
+        match command {
+            Command::ClosePane { pane } => self.request_close_pane(pane),
+            Command::CloseTab { tab } => self.request_close_tab(tab),
+            Command::RemoveWorkspace { workspace } => self.request_remove_workspace(workspace),
+            other => self.send(ClientMsg::Command(other)),
+        }
+    }
+
+    /// Closes `pane` directly when it is default or cannot be removed; otherwise confirms.
+    fn request_close_pane(&mut self, pane: PaneId) {
+        let needs_confirm = pane_owner(&self.view.state, pane)
+            .and_then(|(_, tab_id)| {
+                self.view
+                    .state
+                    .workspaces
+                    .iter()
+                    .flat_map(|ws| ws.tabs.iter())
+                    .find(|tab| tab.id == tab_id)
+            })
+            .is_some_and(|tab| {
+                tab.panes.get(&pane).is_some_and(pane_is_configured)
+                    && crate::model::ops::can_remove_pane(tab, pane)
+            });
+        if needs_confirm {
+            self.open_confirm(ConfirmAction::ClosePane(pane));
+        } else {
+            self.send(ClientMsg::Command(Command::ClosePane { pane }));
+        }
+    }
+
+    /// Closes `tab` directly when it is the last/default/unconfigured tab; otherwise confirms.
+    fn request_close_tab(&mut self, tab_id: TabId) {
+        let needs_confirm = self
+            .view
+            .state
+            .active_workspace()
+            .filter(|ws| ws.tabs.len() > 1)
+            .and_then(|ws| ws.tabs.iter().find(|tab| tab.id == tab_id))
+            .is_some_and(tab_needs_close_confirmation);
+        if needs_confirm {
+            self.open_confirm(ConfirmAction::CloseTab(tab_id));
+        } else {
+            self.send(ClientMsg::Command(Command::CloseTab { tab: tab_id }));
+        }
+    }
+
+    /// Always confirms removal of an existing workspace; missing ids take the server error path.
+    fn request_remove_workspace(&mut self, workspace: WorkspaceId) {
+        if self
+            .view
+            .state
+            .workspaces
+            .iter()
+            .any(|ws| ws.id == workspace)
+        {
+            self.open_confirm(ConfirmAction::RemoveWorkspace(workspace));
+        } else {
+            self.send(ClientMsg::Command(Command::RemoveWorkspace { workspace }));
+        }
+    }
+
     fn execute_prefix_action(&mut self, action: PrefixAction) {
         match action {
             PrefixAction::NewTab => {
@@ -1017,7 +1085,7 @@ impl ClientApp {
             }
             PrefixAction::ClosePane => {
                 if let Some(pane) = self.view.focused {
-                    self.send(ClientMsg::Command(Command::ClosePane { pane }));
+                    self.request_command(Command::ClosePane { pane });
                 }
             }
             PrefixAction::FocusDir(dir) => {
@@ -1108,17 +1176,41 @@ impl ClientApp {
                 }
                 let hit = layout::hit_test(&self.view.layout, m.col, m.row);
                 self.update_focus_area(&hit);
-                if matches!(hit, Hit::TabAdd) {
-                    self.open_menu(MenuKind::TabsAdd, Pos { x: m.col, y: m.row });
-                    return;
-                }
-                if matches!(hit, Hit::HelpButton) {
-                    self.open_help();
-                    return;
+                match hit {
+                    Hit::TabAdd => {
+                        self.open_menu(MenuKind::TabsAdd, Pos { x: m.col, y: m.row });
+                        return;
+                    }
+                    Hit::HelpButton => {
+                        self.open_help();
+                        return;
+                    }
+                    Hit::TabClose(tab) => {
+                        self.request_close_tab(tab);
+                        return;
+                    }
+                    Hit::FloatingButton {
+                        pane,
+                        button: FloatingButton::Close,
+                    } if self.view.focused == Some(pane) => {
+                        self.request_close_pane(pane);
+                        return;
+                    }
+                    _ => {}
                 }
                 self.send(ClientMsg::Input(InputEvent::Mouse(m)));
             }
             _ => {
+                // Middle click on a tab closes it (with confirmation when needed) without
+                // forwarding the press.
+                if m.kind == MouseKindDto::Down && m.button == Some(MouseButtonDto::Middle) {
+                    let hit = layout::hit_test(&self.view.layout, m.col, m.row);
+                    if let Hit::Tab(tab) = &hit {
+                        self.update_focus_area(&hit);
+                        self.request_close_tab(*tab);
+                        return;
+                    }
+                }
                 // Local right-button events inside pane content are ignored entirely (no fram
                 // menu and no forwarding to the server/inner application).
                 if m.button == Some(MouseButtonDto::Right)
@@ -1427,7 +1519,7 @@ impl ClientApp {
                 {
                     *skip_startup = modified;
                 }
-                self.send(ClientMsg::Command(command));
+                self.request_command(command);
             }
             MenuAction::OpenDialog(kind) => self.open_dialog(kind),
             MenuAction::OpenSettings => self.open_settings(),
@@ -1646,6 +1738,15 @@ impl ClientApp {
         self.dirty = true;
     }
 
+    /// Opens a confirmation dialog defaulting to the safe **No** choice.
+    fn open_confirm(&mut self, action: ConfirmAction) {
+        self.prefix.cancel();
+        self.menu = None;
+        self.scroll_drag = None;
+        self.dialog = Some(DialogState::Confirm(ConfirmDialog::new(action)));
+        self.dirty = true;
+    }
+
     /// Opens the modal settings screen from the current configuration (closing any menu).
     pub fn open_settings(&mut self) {
         self.prefix.cancel();
@@ -1674,6 +1775,28 @@ impl ClientApp {
         self.dirty = true;
     }
 
+    fn handle_confirm_key(&mut self, key: &KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.close_dialog(),
+            KeyCode::Enter => self.submit_dialog(),
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Up
+            | KeyCode::Down => {
+                if let Some(DialogState::Confirm(confirm)) = self.dialog.as_mut() {
+                    confirm.choice = match confirm.choice {
+                        ConfirmChoice::No => ConfirmChoice::Yes,
+                        ConfirmChoice::Yes => ConfirmChoice::No,
+                    };
+                    self.dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn handle_dialog_key(&mut self, key: &KeyEvent) {
         if matches!(self.dialog, Some(DialogState::Settings(_))) {
             self.handle_settings_key(key);
@@ -1681,6 +1804,10 @@ impl ClientApp {
         }
         if matches!(self.dialog, Some(DialogState::Help(_))) {
             self.handle_help_key(key);
+            return;
+        }
+        if matches!(self.dialog, Some(DialogState::Confirm(_))) {
+            self.handle_confirm_key(key);
             return;
         }
         match key.code {
@@ -2114,6 +2241,7 @@ impl ClientApp {
             }
             DialogState::Settings(_) => HintContext::Settings,
             DialogState::Help(_) => HintContext::Help,
+            DialogState::Confirm(_) => HintContext::Confirm,
             _ => HintContext::Dialog,
         };
         let centered = matches!(dialog, DialogState::Settings(_));
@@ -2437,6 +2565,10 @@ impl ClientApp {
         }
 
         if rect_contains(layout.save, m.col, m.row) {
+            // Clicking Yes on a confirmation dialog accepts even while No is selected.
+            if let Some(DialogState::Confirm(confirm)) = self.dialog.as_mut() {
+                confirm.choice = ConfirmChoice::Yes;
+            }
             self.submit_dialog();
             return;
         }
@@ -2600,6 +2732,21 @@ impl ClientApp {
                     delay_ms,
                 }));
             }
+            DialogState::Confirm(confirm) => {
+                if confirm.choice == ConfirmChoice::Yes {
+                    match confirm.action {
+                        ConfirmAction::ClosePane(pane) => {
+                            self.send(ClientMsg::Command(Command::ClosePane { pane }));
+                        }
+                        ConfirmAction::CloseTab(tab) => {
+                            self.send(ClientMsg::Command(Command::CloseTab { tab }));
+                        }
+                        ConfirmAction::RemoveWorkspace(workspace) => {
+                            self.send(ClientMsg::Command(Command::RemoveWorkspace { workspace }));
+                        }
+                    }
+                }
+            }
             DialogState::Settings(_) => {}
             DialogState::Help(_) => {}
         }
@@ -2659,6 +2806,17 @@ fn dialog_target_exists(dialog: &DialogState, view: &SessionView) -> bool {
                 .any(|ws| ws.tabs.iter().any(|tab| tab.panes.contains_key(&id))),
         },
         DialogState::StartupCommand(startup) => find_pane(view, startup.pane).is_some(),
+        DialogState::Confirm(confirm) => match confirm.action {
+            ConfirmAction::ClosePane(pane) => find_pane(view, pane).is_some(),
+            ConfirmAction::CloseTab(tab) => view
+                .state
+                .workspaces
+                .iter()
+                .any(|ws| ws.tabs.iter().any(|candidate| candidate.id == tab)),
+            ConfirmAction::RemoveWorkspace(workspace) => {
+                view.state.workspaces.iter().any(|ws| ws.id == workspace)
+            }
+        },
         DialogState::NewWorkspace(_) | DialogState::Settings(_) | DialogState::Help(_) => true,
     }
 }
@@ -2950,6 +3108,23 @@ mod tests {
             MouseButtonDto::Left => crossterm::event::MouseButton::Left,
             MouseButtonDto::Right => crossterm::event::MouseButton::Right,
             MouseButtonDto::Middle => crossterm::event::MouseButton::Middle,
+        }
+    }
+
+    fn add_default_tab(app: &mut ClientApp, title: Option<&str>) -> TabId {
+        let pane = ops::alloc_id(&mut app.view.state);
+        let tab = ops::alloc_id(&mut app.view.state);
+        let ws = app.view.state.active_workspace_mut().expect("workspace");
+        let id = ops::new_tab(ws, tab, title.map(str::to_string), pane);
+        app.view.layout =
+            compute_layout(&app.view.state, &app.view.config, TEST_SIZE.0, TEST_SIZE.1);
+        id
+    }
+
+    fn confirm_state(app: &ClientApp) -> (ConfirmAction, ConfirmChoice) {
+        match app.dialog.as_ref() {
+            Some(DialogState::Confirm(confirm)) => (confirm.action, confirm.choice),
+            other => panic!("expected confirmation dialog, got {other:?}"),
         }
     }
 
@@ -8099,5 +8274,636 @@ mod tests {
         assert_eq!(settings_form(&app).tooltip_field(), None);
         app.tick(hover_deadline + Duration::from_secs(1));
         assert_eq!(settings_form(&app).tooltip_field(), None);
+    }
+
+    #[test]
+    fn default_pane_closes_directly_and_configured_panes_confirm() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        press_prefix(&mut app);
+        press_char(&mut app, 'x');
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::ClosePane { pane: 3 }))
+        );
+
+        // The last remaining pane of a single-pane tab is rejected by the server, so it goes
+        // directly to the server guard even when configured.
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        set_startup_command(&mut app, 3, Some("cargo test"));
+        press_prefix(&mut app);
+        press_char(&mut app, 'x');
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::ClosePane { pane: 3 }))
+        );
+
+        let configure: [fn(&mut crate::model::Pane); 4] = [
+            |pane| pane.startup_command = Some("cargo test".to_string()),
+            |pane| pane.startup_command_delay_ms = 250,
+            |pane| pane.title = Some("editor".to_string()),
+            |pane| pane.argv = vec!["zsh".to_string()],
+        ];
+        for configure_pane in configure {
+            let transport = RecordingTransport::default();
+            let mut app = app_with_vertical_split(&transport);
+            for workspace in &mut app.view.state.workspaces {
+                for tab in &mut workspace.tabs {
+                    if let Some(pane) = tab.panes.get_mut(&3) {
+                        configure_pane(pane);
+                    }
+                }
+            }
+            press_prefix(&mut app);
+            press_char(&mut app, 'x');
+            assert!(transport.sent.borrow().is_empty());
+            assert_eq!(
+                confirm_state(&app),
+                (ConfirmAction::ClosePane(3), ConfirmChoice::No)
+            );
+        }
+    }
+
+    #[test]
+    fn confirm_dialog_keyboard_mouse_and_escape_route_yes_no() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with_vertical_split(&transport);
+        set_startup_command(&mut app, 3, Some("cargo test"));
+        let open = |app: &mut ClientApp| {
+            press_prefix(app);
+            press_char(app, 'x');
+            assert_eq!(
+                confirm_state(app),
+                (ConfirmAction::ClosePane(3), ConfirmChoice::No)
+            );
+        };
+
+        // Esc cancels even after selecting Yes.
+        open(&mut app);
+        press_key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(
+            confirm_state(&app),
+            (ConfirmAction::ClosePane(3), ConfirmChoice::Yes)
+        );
+        press_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert!(transport.sent.borrow().is_empty());
+
+        // Enter activates the default No (cancels without sending).
+        open(&mut app);
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert!(transport.sent.borrow().is_empty());
+
+        // Every switch key toggles the selection; Yes + Enter sends the close command.
+        open(&mut app);
+        for key in [
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::Up,
+            KeyCode::Down,
+        ] {
+            let before = confirm_state(&app).1;
+            press_key(&mut app, key, KeyModifiers::NONE);
+            let after = confirm_state(&app).1;
+            assert_ne!(before, after, "{key:?} must switch selection");
+            press_key(&mut app, key, KeyModifiers::NONE);
+            assert_eq!(confirm_state(&app).1, before, "{key:?} toggles back");
+        }
+        press_key(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::ClosePane { pane: 3 }))
+        );
+
+        // Mouse: outside click keeps the dialog open, No cancels, Yes accepts.
+        let sent_before = transport.sent.borrow().len();
+        open(&mut app);
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 0, 0),
+        );
+        assert!(matches!(app.dialog, Some(DialogState::Confirm(_))));
+        let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                layout.cancel.x,
+                layout.cancel.y,
+            ),
+        );
+        assert!(app.dialog.is_none());
+        assert_eq!(transport.sent.borrow().len(), sent_before);
+
+        open(&mut app);
+        let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                layout.save.x,
+                layout.save.y,
+            ),
+        );
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::ClosePane { pane: 3 }))
+        );
+    }
+
+    #[test]
+    fn menu_and_prefix_close_pane_prompt_for_configured_panes() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with_vertical_split(&transport);
+        set_startup_command(&mut app, 3, Some("cargo test"));
+        let outer = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == 3)
+            .expect("pane 3 layout")
+            .outer;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                outer.x,
+                outer.y,
+            ),
+        );
+        let menu = app.menu.as_ref().expect("menu").clone();
+        let close_index =
+            menu_index_of(&menu, &MenuAction::Command(Command::ClosePane { pane: 3 }));
+        click_menu_item(&mut app, close_index);
+        assert!(app.menu.is_none());
+        assert!(transport.sent.borrow().is_empty());
+        assert_eq!(
+            confirm_state(&app),
+            (ConfirmAction::ClosePane(3), ConfirmChoice::No)
+        );
+        press_key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::ClosePane { pane: 3 }))
+        );
+
+        // A prefix close while a menu is open closes the menu and opens confirmation.
+        let transport = RecordingTransport::default();
+        let mut app = app_with_vertical_split(&transport);
+        set_startup_command(&mut app, 3, Some("cargo test"));
+        app.open_menu(MenuKind::PaneBorder { pane: 3 }, Pos { x: 2, y: 2 });
+        press_prefix(&mut app);
+        press_char(&mut app, 'x');
+        assert!(app.menu.is_none());
+        assert_eq!(
+            confirm_state(&app),
+            (ConfirmAction::ClosePane(3), ConfirmChoice::No)
+        );
+        assert!(transport.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn floating_close_intercepts_only_when_focused() {
+        // Inactive floating pane: the click is forwarded to preserve focus/raise behavior.
+        let transport = RecordingTransport::default();
+        let mut app = app_with_floating(&transport);
+        let floating = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .clone();
+        let floating_id = floating.pane;
+        let close = floating.buttons.expect("buttons").close;
+        assert_ne!(app.view.focused, Some(floating_id));
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                close.x,
+                close.y,
+            ),
+        );
+        assert!(app.dialog.is_none());
+        let sent = transport.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(
+            &sent[0],
+            ClientMsg::Input(InputEvent::Mouse(m))
+                if m.kind == MouseKindDto::Down
+                    && m.button == Some(MouseButtonDto::Left)
+                    && m.col == close.x
+                    && m.row == close.y
+        ));
+        drop(sent);
+
+        // Focused default floating pane closes directly.
+        let transport = RecordingTransport::default();
+        let mut app = app_with_floating(&transport);
+        let floating_layout = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .clone();
+        let floating_id = floating_layout.pane;
+        app.view.focused = Some(floating_id);
+        let close = floating_layout.buttons.expect("buttons").close;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                close.x,
+                close.y,
+            ),
+        );
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::ClosePane {
+                pane: floating_id
+            }))
+        );
+
+        // Focused configured floating pane asks for confirmation.
+        let transport = RecordingTransport::default();
+        let mut app = app_with_floating(&transport);
+        let floating_layout = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .clone();
+        let floating_id = floating_layout.pane;
+        set_startup_command(&mut app, floating_id, Some("cargo test"));
+        app.view.focused = Some(floating_id);
+        let close = floating_layout.buttons.expect("buttons").close;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                close.x,
+                close.y,
+            ),
+        );
+        assert!(transport.sent.borrow().is_empty());
+        assert_eq!(
+            confirm_state(&app),
+            (ConfirmAction::ClosePane(floating_id), ConfirmChoice::No)
+        );
+    }
+
+    #[test]
+    fn tab_close_confirmation_rules_and_mouse_interception() {
+        // Last tab of a workspace sends directly even when it is configured.
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        set_startup_command(&mut app, 3, Some("cargo test"));
+        let last_tab = app.view.state.active_workspace().expect("workspace").tabs[0].id;
+        let item = app
+            .view
+            .layout
+            .tab_items
+            .iter()
+            .find(|item| item.tab == last_tab)
+            .expect("tab item")
+            .clone();
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                item.close.x,
+                item.close.y,
+            ),
+        );
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::CloseTab { tab: last_tab }))
+        );
+
+        // Two default tabs: closing an unconfigured single-pane tab sends directly.
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let first_tab = app.view.state.active_workspace().expect("ws").tabs[0].id;
+        let _second_tab = add_default_tab(&mut app, None);
+        let item = app
+            .view
+            .layout
+            .tab_items
+            .iter()
+            .find(|item| item.tab == first_tab)
+            .expect("first tab item")
+            .clone();
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                item.close.x,
+                item.close.y,
+            ),
+        );
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::CloseTab { tab: first_tab }))
+        );
+
+        // Configured single pane, custom tab title, and a multi-pane tab all confirm.
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let target = app.view.state.active_workspace().expect("ws").tabs[0].id;
+        set_startup_command(&mut app, 3, Some("cargo test"));
+        let _second = add_default_tab(&mut app, None);
+        let item = app
+            .view
+            .layout
+            .tab_items
+            .iter()
+            .find(|item| item.tab == target)
+            .expect("item")
+            .clone();
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                item.close.x,
+                item.close.y,
+            ),
+        );
+        assert!(transport.sent.borrow().is_empty());
+        assert_eq!(
+            confirm_state(&app),
+            (ConfirmAction::CloseTab(target), ConfirmChoice::No)
+        );
+
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let target = app.view.state.active_workspace().expect("ws").tabs[0].id;
+        {
+            let ws = app.view.state.active_workspace_mut().expect("ws");
+            ws.tabs[0].title = Some("logs".to_string());
+        }
+        let _second = add_default_tab(&mut app, None);
+        let item = app
+            .view
+            .layout
+            .tab_items
+            .iter()
+            .find(|item| item.tab == target)
+            .expect("item")
+            .clone();
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                item.close.x,
+                item.close.y,
+            ),
+        );
+        assert!(transport.sent.borrow().is_empty());
+        assert_eq!(
+            confirm_state(&app),
+            (ConfirmAction::CloseTab(target), ConfirmChoice::No)
+        );
+
+        let transport = RecordingTransport::default();
+        let mut app = app_with_vertical_split(&transport);
+        let target = app.view.state.active_workspace().expect("ws").tabs[0].id;
+        let _second = add_default_tab(&mut app, None);
+        let item = app
+            .view
+            .layout
+            .tab_items
+            .iter()
+            .find(|item| item.tab == target)
+            .expect("item")
+            .clone();
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                item.close.x,
+                item.close.y,
+            ),
+        );
+        assert!(transport.sent.borrow().is_empty());
+        assert_eq!(
+            confirm_state(&app),
+            (ConfirmAction::CloseTab(target), ConfirmChoice::No)
+        );
+
+        // Middle click on a tab closes through the same routing without forwarding.
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let first_tab = app.view.state.active_workspace().expect("ws").tabs[0].id;
+        let _second = add_default_tab(&mut app, None);
+        let item = app
+            .view
+            .layout
+            .tab_items
+            .iter()
+            .find(|item| item.tab == first_tab)
+            .expect("item")
+            .clone();
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Middle),
+                item.rect.x,
+                item.rect.y + 1,
+            ),
+        );
+        assert!(app.dialog.is_none());
+        let sent = transport.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0],
+            ClientMsg::Command(Command::CloseTab { tab: first_tab })
+        );
+        drop(sent);
+
+        // A configured tab still confirms on middle click.
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        set_startup_command(&mut app, 3, Some("cargo test"));
+        let first_tab = app.view.state.active_workspace().expect("ws").tabs[0].id;
+        let _second = add_default_tab(&mut app, None);
+        let item = app
+            .view
+            .layout
+            .tab_items
+            .iter()
+            .find(|item| item.tab == first_tab)
+            .expect("item")
+            .clone();
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Middle),
+                item.rect.x,
+                item.rect.y + 1,
+            ),
+        );
+        assert!(transport.sent.borrow().is_empty());
+        assert_eq!(
+            confirm_state(&app),
+            (ConfirmAction::CloseTab(first_tab), ConfirmChoice::No)
+        );
+    }
+
+    #[test]
+    fn workspace_removal_always_confirms_and_missing_ids_send_directly() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let ws_id = app.view.state.active_workspace().expect("ws").id;
+        let sidebar_item = app.view.layout.sidebar_items[0].rect;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                sidebar_item.x,
+                sidebar_item.y,
+            ),
+        );
+        let menu = app.menu.as_ref().expect("menu").clone();
+        let remove_index = menu_index_of(
+            &menu,
+            &MenuAction::Command(Command::RemoveWorkspace { workspace: ws_id }),
+        );
+        click_menu_item(&mut app, remove_index);
+        assert!(app.menu.is_none());
+        assert!(transport.sent.borrow().is_empty());
+        assert_eq!(
+            confirm_state(&app),
+            (ConfirmAction::RemoveWorkspace(ws_id), ConfirmChoice::No)
+        );
+
+        // Default No + Enter cancels.
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert!(transport.sent.borrow().is_empty());
+
+        // Reopen, select Yes and confirm.
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                sidebar_item.x,
+                sidebar_item.y,
+            ),
+        );
+        let menu = app.menu.as_ref().expect("menu").clone();
+        let remove_index = menu_index_of(
+            &menu,
+            &MenuAction::Command(Command::RemoveWorkspace { workspace: ws_id }),
+        );
+        click_menu_item(&mut app, remove_index);
+        press_key(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::RemoveWorkspace {
+                workspace: ws_id
+            }))
+        );
+
+        // Missing targets take the existing server error path directly.
+        let sent_before = transport.sent.borrow().len();
+        app.request_command(Command::RemoveWorkspace { workspace: 999 });
+        app.request_command(Command::CloseTab { tab: 999 });
+        app.request_command(Command::ClosePane { pane: 999 });
+        assert!(app.dialog.is_none());
+        let sent = transport.sent.borrow();
+        assert_eq!(sent.len(), sent_before + 3);
+        assert_eq!(
+            sent[sent_before],
+            ClientMsg::Command(Command::RemoveWorkspace { workspace: 999 })
+        );
+        assert_eq!(
+            sent[sent_before + 1],
+            ClientMsg::Command(Command::CloseTab { tab: 999 })
+        );
+        assert_eq!(
+            sent[sent_before + 2],
+            ClientMsg::Command(Command::ClosePane { pane: 999 })
+        );
+    }
+
+    #[test]
+    fn apply_view_closes_confirm_dialog_when_target_disappears() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+
+        app.open_confirm(ConfirmAction::ClosePane(3));
+        let mut view = session_view("C-b", TEST_SIZE);
+        if let Some(tab) = view
+            .state
+            .workspaces
+            .first_mut()
+            .and_then(|workspace| workspace.tabs.first_mut())
+        {
+            tab.panes.remove(&3);
+        }
+        app.handle_server(ServerMsg::View(Box::new(view)));
+        assert!(app.dialog.is_none());
+
+        app.open_confirm(ConfirmAction::CloseTab(999));
+        app.handle_server(ServerMsg::View(Box::new(session_view("C-b", TEST_SIZE))));
+        assert!(app.dialog.is_none());
+
+        app.open_confirm(ConfirmAction::RemoveWorkspace(999));
+        app.handle_server(ServerMsg::View(Box::new(session_view("C-b", TEST_SIZE))));
+        assert!(app.dialog.is_none());
+
+        let ws = app.view.state.active_workspace().expect("ws");
+        let tab_id = ws.tabs[0].id;
+        let ws_id = ws.id;
+        for action in [
+            ConfirmAction::ClosePane(3),
+            ConfirmAction::CloseTab(tab_id),
+            ConfirmAction::RemoveWorkspace(ws_id),
+        ] {
+            app.open_confirm(action);
+            app.handle_server(ServerMsg::View(Box::new(session_view("C-b", TEST_SIZE))));
+            assert_eq!(
+                confirm_state(&app),
+                (action, ConfirmChoice::No),
+                "existing target must keep the dialog open"
+            );
+        }
     }
 }

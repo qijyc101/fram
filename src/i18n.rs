@@ -16,7 +16,22 @@ pub static EN: &[(&str, &str)] = &[
     ("client.detached", "Detached from server"),
     ("dialog.button.cancel", "Cancel"),
     ("dialog.button.close", "Close"),
+    ("dialog.button.no", "No"),
     ("dialog.button.save", "Save"),
+    ("dialog.button.yes", "Yes"),
+    (
+        "dialog.confirm.close_pane",
+        "Are you sure you want to close this pane?",
+    ),
+    (
+        "dialog.confirm.close_tab",
+        "Are you sure you want to close this tab?",
+    ),
+    (
+        "dialog.confirm.remove_workspace",
+        "Are you sure you want to remove this workspace?",
+    ),
+    ("dialog.confirm.title", "Confirmation"),
     ("dialog.field.name_optional", "Name (optional)"),
     ("dialog.field.path", "Path"),
     ("dialog.field.startup_command", "Runs on restore or restart"),
@@ -81,6 +96,8 @@ pub static EN: &[(&str, &str)] = &[
     ("help.section.tabs", "Tabs"),
     ("help.section.workspaces", "Workspaces"),
     ("help.title", "Keyboard shortcuts"),
+    ("hint.confirm.choose", "Choose"),
+    ("hint.confirm.confirm", "Confirm"),
     ("hint.dialog.cancel", "Cancel"),
     ("hint.dialog.description", "Show description"),
     ("hint.dialog.field", "Field"),
@@ -326,7 +343,22 @@ pub static RU: &[(&str, &str)] = &[
     ("client.detached", "Отсоединено от сервера"),
     ("dialog.button.cancel", "Отмена"),
     ("dialog.button.close", "Закрыть"),
+    ("dialog.button.no", "Нет"),
     ("dialog.button.save", "Сохранить"),
+    ("dialog.button.yes", "Да"),
+    (
+        "dialog.confirm.close_pane",
+        "Вы действительно хотите удалить панель?",
+    ),
+    (
+        "dialog.confirm.close_tab",
+        "Вы действительно хотите удалить вкладку?",
+    ),
+    (
+        "dialog.confirm.remove_workspace",
+        "Вы действительно хотите удалить воркспейс?",
+    ),
+    ("dialog.confirm.title", "Подтверждение"),
     ("dialog.field.name_optional", "Имя (необязательно)"),
     ("dialog.field.path", "Путь"),
     (
@@ -400,6 +432,8 @@ pub static RU: &[(&str, &str)] = &[
     ("help.section.tabs", "Вкладки"),
     ("help.section.workspaces", "Воркспейсы"),
     ("help.title", "Сочетания клавиш"),
+    ("hint.confirm.choose", "Выбрать"),
+    ("hint.confirm.confirm", "Подтвердить"),
     ("hint.dialog.cancel", "Отмена"),
     ("hint.dialog.description", "Показать описание"),
     ("hint.dialog.field", "Поле"),
@@ -787,6 +821,36 @@ mod tests {
                 "Set startup command…",
                 "Задать команду запуска…",
             ),
+        ];
+        for (key, en, ru) in keys {
+            assert_eq!(t(Lang::En, key), en, "{key}");
+            assert_eq!(t(Lang::Ru, key), ru, "{key}");
+        }
+    }
+
+    #[test]
+    fn confirmation_keys_are_translated() {
+        let keys = [
+            ("dialog.button.no", "No", "Нет"),
+            ("dialog.button.yes", "Yes", "Да"),
+            ("dialog.confirm.title", "Confirmation", "Подтверждение"),
+            (
+                "dialog.confirm.close_pane",
+                "Are you sure you want to close this pane?",
+                "Вы действительно хотите удалить панель?",
+            ),
+            (
+                "dialog.confirm.close_tab",
+                "Are you sure you want to close this tab?",
+                "Вы действительно хотите удалить вкладку?",
+            ),
+            (
+                "dialog.confirm.remove_workspace",
+                "Are you sure you want to remove this workspace?",
+                "Вы действительно хотите удалить воркспейс?",
+            ),
+            ("hint.confirm.choose", "Choose", "Выбрать"),
+            ("hint.confirm.confirm", "Confirm", "Подтвердить"),
         ];
         for (key, en, ru) in keys {
             assert_eq!(t(Lang::En, key), en, "{key}");

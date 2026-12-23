@@ -24,8 +24,10 @@ pub enum FocusArea {
 /// Context that selects the shortcut list shown in the bottom hint bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HintContext {
-    /// Plain modal dialog (new workspace / rename).
+    /// Plain modal dialog (new workspace / rename / startup command).
     Dialog,
+    /// Confirmation dialog asking before an irreversible close/remove.
+    Confirm,
     /// Settings screen with no dropdown open.
     Settings,
     /// Settings screen with a select dropdown open.
@@ -186,6 +188,11 @@ pub fn hints_for(ctx: HintContext, lang: Lang, prefix_display: &str) -> Vec<Hint
         HintContext::Dialog => vec![
             hint("Tab/↑↓", "hint.dialog.field", lang),
             hint("Enter", "hint.dialog.save", lang),
+            hint("Esc", "hint.dialog.cancel", lang),
+        ],
+        HintContext::Confirm => vec![
+            hint("←/→", "hint.confirm.choose", lang),
+            hint("Enter", "hint.confirm.confirm", lang),
             hint("Esc", "hint.dialog.cancel", lang),
         ],
         HintContext::Settings => vec![
@@ -381,6 +388,7 @@ mod tests {
     fn every_context_is_localized_and_uses_the_prefix() {
         let contexts = [
             HintContext::Dialog,
+            HintContext::Confirm,
             HintContext::Settings,
             HintContext::SettingsDropdown,
             HintContext::Help,
@@ -442,6 +450,16 @@ mod tests {
 
         let plain = hints_for(HintContext::Dialog, Lang::En, "Ctrl+b");
         assert_eq!(keys(&plain), vec!["Tab/↑↓", "Enter", "Esc"]);
+
+        for (lang, labels) in [
+            (Lang::En, vec!["Choose", "Confirm", "Cancel"]),
+            (Lang::Ru, vec!["Выбрать", "Подтвердить", "Отмена"]),
+        ] {
+            let confirm = hints_for(HintContext::Confirm, lang, "Ctrl+b");
+            assert_eq!(keys(&confirm), vec!["←/→", "Enter", "Esc"]);
+            let confirm_labels: Vec<&str> = confirm.iter().map(|hint| hint.text.as_str()).collect();
+            assert_eq!(confirm_labels, labels);
+        }
     }
 
     #[test]

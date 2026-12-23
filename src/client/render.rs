@@ -72,6 +72,7 @@ pub fn draw(frame: &mut Frame, app: &ClientApp) {
             }
             DialogState::Settings(_) => HintContext::Settings,
             DialogState::Help(_) => HintContext::Help,
+            DialogState::Confirm(_) => HintContext::Confirm,
             _ => HintContext::Dialog,
         };
         let hint_width =

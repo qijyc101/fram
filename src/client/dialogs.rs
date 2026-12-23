@@ -159,6 +159,50 @@ pub enum RenameTarget {
     Pane(PaneId),
 }
 
+/// Which irreversible action a confirmation dialog guards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmAction {
+    ClosePane(PaneId),
+    CloseTab(TabId),
+    RemoveWorkspace(WorkspaceId),
+}
+
+impl ConfirmAction {
+    /// i18n key of the question shown for this action.
+    pub fn message_key(self) -> &'static str {
+        match self {
+            ConfirmAction::ClosePane(_) => "dialog.confirm.close_pane",
+            ConfirmAction::CloseTab(_) => "dialog.confirm.close_tab",
+            ConfirmAction::RemoveWorkspace(_) => "dialog.confirm.remove_workspace",
+        }
+    }
+}
+
+/// Choice selected in a confirmation dialog; the safe choice is the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfirmChoice {
+    #[default]
+    No,
+    Yes,
+}
+
+/// State of a confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmDialog {
+    pub action: ConfirmAction,
+    pub choice: ConfirmChoice,
+}
+
+impl ConfirmDialog {
+    /// Creates a confirmation dialog defaulting to **No**.
+    pub fn new(action: ConfirmAction) -> ConfirmDialog {
+        ConfirmDialog {
+            action,
+            choice: ConfirmChoice::No,
+        }
+    }
+}
+
 /// Fields of the "New workspace" dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewWorkspaceDialog {
@@ -220,6 +264,7 @@ pub enum DialogState {
     NewWorkspace(NewWorkspaceDialog),
     Rename(RenameDialog),
     StartupCommand(StartupCommandDialog),
+    Confirm(ConfirmDialog),
     Settings(SettingsForm),
     Help(HelpDialog),
 }
@@ -235,6 +280,7 @@ impl DialogState {
                 RenameTarget::Pane(_) => "dialog.rename_pane.title",
             },
             DialogState::StartupCommand(_) => "dialog.startup_command.title",
+            DialogState::Confirm(_) => "dialog.confirm.title",
             DialogState::Settings(_) => "settings.title",
             DialogState::Help(_) => "help.title",
         }
@@ -258,7 +304,7 @@ impl DialogState {
                 _ => &mut dialog.input,
             }),
             DialogState::Settings(form) => form.active_text_mut(),
-            DialogState::Help(_) => None,
+            DialogState::Confirm(_) | DialogState::Help(_) => None,
         }
     }
 
@@ -270,7 +316,7 @@ impl DialogState {
             | DialogState::Rename(_)
             | DialogState::StartupCommand(_) => true,
             DialogState::Settings(form) => form.active_is_text(),
-            DialogState::Help(_) => false,
+            DialogState::Confirm(_) | DialogState::Help(_) => false,
         }
     }
 
@@ -280,7 +326,7 @@ impl DialogState {
             DialogState::Rename(dialog) => dialog.error = None,
             DialogState::StartupCommand(dialog) => dialog.error = None,
             DialogState::Settings(form) => form.clear_error(),
-            DialogState::Help(_) => {}
+            DialogState::Confirm(_) | DialogState::Help(_) => {}
         }
     }
 
@@ -290,7 +336,7 @@ impl DialogState {
             DialogState::Rename(dialog) => dialog.error.as_deref(),
             DialogState::StartupCommand(dialog) => dialog.error.as_deref(),
             DialogState::Settings(form) => form.error.as_ref().map(|(_, text)| text.as_str()),
-            DialogState::Help(_) => None,
+            DialogState::Confirm(_) | DialogState::Help(_) => None,
         }
     }
 }
@@ -318,6 +364,8 @@ pub struct DialogLayout {
     pub field_title: Option<Rect>,
     pub label_startup_delay: Option<Rect>,
     pub field_startup_delay: Option<Rect>,
+    /// Single question body row of a confirmation dialog.
+    pub message: Option<Rect>,
     pub error: Option<Rect>,
     /// Footer separator row (`├───┤`) between the content and the buttons.
     pub separator: Option<Rect>,
@@ -576,6 +624,7 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
         DialogState::NewWorkspace(_) => (DIALOG_MAX_WIDTH, 4u16, 1u16),
         DialogState::Rename(_) => (DIALOG_MAX_WIDTH, 1, 0),
         DialogState::StartupCommand(_) => (DIALOG_MAX_WIDTH, 4, 1),
+        DialogState::Confirm(_) => (DIALOG_MAX_WIDTH, 1, 0),
         DialogState::Settings(_) => (
             SETTINGS_MAX_WIDTH,
             FIELD_COUNT as u16,
@@ -650,9 +699,19 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
         .min(rect.right().saturating_sub(1).max(rect.x));
     let content_w = width.saturating_sub(2 + 2 * hpad);
 
-    // Buttons are plain localized labels (no brackets).
-    let save_label = i18n::t(lang, "dialog.button.save");
-    let cancel_label = i18n::t(lang, "dialog.button.cancel");
+    // Buttons are plain localized labels (no brackets). Confirmation dialogs place Yes in the
+    // left (primary) slot and No in the right (cancel) slot.
+    let (save_label, cancel_label) = if matches!(dialog, DialogState::Confirm(_)) {
+        (
+            i18n::t(lang, "dialog.button.yes"),
+            i18n::t(lang, "dialog.button.no"),
+        )
+    } else {
+        (
+            i18n::t(lang, "dialog.button.save"),
+            i18n::t(lang, "dialog.button.cancel"),
+        )
+    };
     let mut save_w = u16::try_from(display_width(save_label))
         .unwrap_or(u16::MAX)
         .min(content_w);
@@ -755,6 +814,9 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
             offset = offset.saturating_add(1);
             layout.field_startup_delay = Some(row_rect_at(offset));
             offset = offset.saturating_add(1);
+        }
+        DialogState::Confirm(_) => {
+            layout.message = Some(row_rect_at(offset));
         }
         DialogState::Settings(_) => {
             let mut settings = SettingsLayout::default();
@@ -1008,6 +1070,10 @@ mod tests {
         })
     }
 
+    fn confirm_dialog(action: ConfirmAction) -> DialogState {
+        DialogState::Confirm(ConfirmDialog::new(action))
+    }
+
     #[test]
     fn text_input_edits_at_the_cursor() {
         let mut input = TextInput::new("hello");
@@ -1148,6 +1214,69 @@ mod tests {
                 "right padding: {rect:?}"
             );
             assert!(rect.y > layout.rect.y && rect.bottom() < layout.rect.bottom());
+        }
+    }
+
+    #[test]
+    fn confirm_dialog_defaults_to_no_and_lays_out_message_and_buttons() {
+        for (action, key) in [
+            (ConfirmAction::ClosePane(3), "dialog.confirm.close_pane"),
+            (ConfirmAction::CloseTab(2), "dialog.confirm.close_tab"),
+            (
+                ConfirmAction::RemoveWorkspace(1),
+                "dialog.confirm.remove_workspace",
+            ),
+        ] {
+            assert_eq!(action.message_key(), key);
+            let dialog = confirm_dialog(action);
+            assert_eq!(dialog.title_key(), "dialog.confirm.title");
+            assert_eq!(dialog.error(), None);
+            assert!(!dialog.has_text_cursor());
+            match &dialog {
+                DialogState::Confirm(confirm) => assert_eq!(confirm.choice, ConfirmChoice::No),
+                _ => panic!("expected confirmation dialog"),
+            }
+            let mut cleared = dialog.clone();
+            cleared.clear_error();
+            assert!(cleared.active_input_mut().is_none());
+        }
+
+        // On 80x24 the pair of dialog (7 rows) and outside hint row is centered at y = 8.
+        for (lang, yes_w, no_w) in [(Lang::En, 3, 2), (Lang::Ru, 2, 3)] {
+            let dialog = confirm_dialog(ConfirmAction::ClosePane(3));
+            let layout = dialog_layout(&dialog, lang, (80, 24));
+            assert_eq!(layout.rect, Rect::new(10, 8, 60, 7));
+            assert_eq!(layout.message, Some(Rect::new(12, 10, 56, 1)));
+            assert_eq!(layout.error, None);
+            assert_eq!(layout.hint.y, layout.rect.bottom());
+            let separator = layout.separator.expect("separator");
+            assert_eq!(separator, Rect::new(11, 12, 58, 1));
+            assert_eq!(layout.save.y, 13);
+            assert_eq!(layout.cancel.y, 13);
+            assert_eq!(layout.save.width, yes_w);
+            assert_eq!(layout.cancel.width, no_w);
+            assert!(layout.save.x > layout.rect.x + 2);
+            assert!(layout.cancel.x >= layout.save.x + layout.save.width + 2);
+            assert!(layout.cancel.x + layout.cancel.width < layout.rect.x + layout.rect.width);
+            assert_eq!(
+                layout.message.expect("message").y,
+                layout.rect.y + 1 + DIALOG_VPAD
+            );
+            assert_eq!(
+                layout.message.expect("message").y + 1 + DIALOG_VPAD,
+                separator.y
+            );
+            // Narrow and short screens stay inside the screen.
+            for size in [(40, 12), (20, 8), (12, 3), (1, 1), (0, 0)] {
+                let layout = dialog_layout(&dialog, lang, size);
+                assert!(layout.rect.x + layout.rect.width <= size.0);
+                assert!(layout.rect.y + layout.rect.height <= size.1);
+                if layout.rect.height > 0
+                    && let Some(message) = layout.message
+                {
+                    assert!(message.y >= layout.rect.y && message.y < layout.rect.bottom());
+                }
+            }
         }
     }
 
