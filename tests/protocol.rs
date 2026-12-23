@@ -53,6 +53,7 @@ fn sample_snapshot() -> Snapshot {
                 signal: None,
             }),
         }],
+        running_workspaces: Vec::new(),
         focused: Some(pane_id),
         layout,
     };
@@ -190,6 +191,7 @@ fn sample_client_messages() -> Vec<ClientMsg> {
             workspace: 1,
             dir: Dir::Up,
         }),
+        ClientMsg::Command(Command::StopWorkspaceSessions { workspace: 1 }),
         ClientMsg::Command(Command::NewTab {
             workspace: None,
             cwd: Some("/tmp".to_string()),
@@ -559,6 +561,58 @@ fn move_tab_and_workspace_commands_have_stable_wire_shape() {
             dir: Dir::Down,
         })
     );
+}
+
+#[test]
+fn stop_workspace_sessions_wire_shape_roundtrips() {
+    let message = ClientMsg::Command(Command::StopWorkspaceSessions { workspace: 1 });
+    assert_eq!(
+        serde_json::to_string(&message).expect("json"),
+        r#"{"t":"command","c":"stop_workspace_sessions","workspace":1}"#
+    );
+    let decoded: ClientMsg =
+        serde_json::from_str(r#"{"t":"command","c":"stop_workspace_sessions","workspace":1}"#)
+            .expect("decode stop_workspace_sessions");
+    assert_eq!(
+        decoded,
+        ClientMsg::Command(Command::StopWorkspaceSessions { workspace: 1 })
+    );
+    let frame_roundtrip: ClientMsg =
+        decode_frame(&encode_frame(&message).expect("encode")).expect("decode");
+    assert_eq!(frame_roundtrip, message);
+}
+
+#[test]
+fn running_workspaces_defaults_and_serializes_additively() {
+    // Legacy peers omit `running_workspaces`; it decodes as an empty list.
+    let mut view_value = serde_json::to_value(sample_snapshot().view).expect("view json");
+    view_value
+        .as_object_mut()
+        .expect("view object")
+        .remove("running_workspaces");
+    let legacy: SessionView = serde_json::from_value(view_value.clone()).expect("legacy view");
+    assert!(legacy.running_workspaces.is_empty());
+
+    // Empty values are omitted from the wire shape.
+    assert!(
+        serde_json::to_value(&legacy)
+            .expect("legacy json")
+            .get("running_workspaces")
+            .is_none()
+    );
+
+    // Present ids roundtrip in workspace order.
+    let mut with_running = legacy;
+    with_running.running_workspaces = vec![1, 4];
+    let value = serde_json::to_value(&with_running).expect("view with running");
+    assert_eq!(
+        value["running_workspaces"],
+        serde_json::json!([1, 4]),
+        "workspace ids serialize as a list"
+    );
+    let decoded: SessionView = serde_json::from_value(value).expect("decode running");
+    assert_eq!(decoded.running_workspaces, vec![1, 4]);
+    assert_eq!(decoded, with_running);
 }
 
 #[test]

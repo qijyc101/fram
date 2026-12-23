@@ -56,6 +56,12 @@ pub const TOAST_TTL: Duration = Duration::from_secs(4);
 pub const TOAST_ERROR_TTL: Duration = Duration::from_secs(8);
 /// Cursor blink half-period (visible and hidden phases).
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
+/// Duration of each brightness step of the sidebar running-workspace indicator pulse.
+pub const WORKSPACE_PULSE_STEP: Duration = Duration::from_millis(400);
+/// Number of brightness steps in one full sidebar indicator pulse cycle.
+pub const WORKSPACE_PULSE_CYCLE_STEPS: usize = 6;
+/// Brightness levels (indices into the theme pulse ramp) for each step of the pulse cycle.
+pub const WORKSPACE_PULSE_LEVELS: [u8; WORKSPACE_PULSE_CYCLE_STEPS] = [3, 2, 1, 0, 1, 2];
 /// Number of help rows scrolled by one mouse wheel notch.
 pub const HELP_WHEEL_SCROLL_ROWS: usize = 3;
 /// Number of dropdown options moved by one mouse wheel notch.
@@ -94,6 +100,21 @@ pub fn toast_ttl(level: ToastLevel) -> Duration {
         ToastLevel::Info | ToastLevel::Warn => TOAST_TTL,
         ToastLevel::Error => TOAST_ERROR_TTL,
     }
+}
+
+/// Maps elapsed time since the pulse start to the current brightness level in the cycle.
+pub fn workspace_pulse_level_for_elapsed(elapsed: Duration) -> u8 {
+    let step_millis = WORKSPACE_PULSE_STEP.as_millis();
+    if step_millis == 0 {
+        return WORKSPACE_PULSE_LEVELS[0];
+    }
+    let cycle_steps = u128::try_from(WORKSPACE_PULSE_CYCLE_STEPS).unwrap_or(1);
+    let step = (elapsed.as_millis() / step_millis) % cycle_steps;
+    let index = usize::try_from(step).unwrap_or(0);
+    WORKSPACE_PULSE_LEVELS
+        .get(index)
+        .copied()
+        .unwrap_or(WORKSPACE_PULSE_LEVELS[0])
 }
 
 /// Client-side mirror of one pane's screen.
@@ -296,6 +317,10 @@ pub struct ClientApp {
     pub blink_visible: bool,
     /// When the blink phase last toggled (or was reset by input).
     blink_last_toggle: Instant,
+    /// Current brightness level of the sidebar running-workspace indicator pulse.
+    pub workspace_pulse_level: u8,
+    /// When the sidebar running-workspace indicator pulse cycle started.
+    workspace_pulse_started: Instant,
     /// Character keys whose press was seen but whose release has not arrived yet. Used on
     /// Windows to detect a `Ctrl+V` press consumed by the outer terminal paste action: only
     /// the matching key release reaches the client, with no preceding press.
@@ -353,6 +378,8 @@ impl ClientApp {
             pending_config: None,
             blink_visible: true,
             blink_last_toggle: Instant::now(),
+            workspace_pulse_level: WORKSPACE_PULSE_LEVELS[0],
+            workspace_pulse_started: Instant::now(),
             #[cfg(windows)]
             pressed_chars: BTreeSet::new(),
             last_config_warning: None,
@@ -374,6 +401,14 @@ impl ClientApp {
         {
             self.dirty = true;
         }
+        let elapsed = now.saturating_duration_since(self.workspace_pulse_started);
+        let pulse_level = workspace_pulse_level_for_elapsed(elapsed);
+        if pulse_level != self.workspace_pulse_level {
+            self.workspace_pulse_level = pulse_level;
+            if self.has_visible_running_workspace() {
+                self.dirty = true;
+            }
+        }
         if now.saturating_duration_since(self.blink_last_toggle) < CURSOR_BLINK_INTERVAL {
             return;
         }
@@ -390,6 +425,19 @@ impl ClientApp {
             Some(DialogState::Settings(form)) => form.tooltip_deadline(),
             _ => None,
         }
+    }
+
+    fn has_visible_running_workspace(&self) -> bool {
+        if self.view.running_workspaces.is_empty()
+            || self.view.state.sidebar_collapsed
+            || self.view.layout.sidebar.is_empty()
+            || self.view.layout.sidebar_items.is_empty()
+        {
+            return false;
+        }
+        self.view.layout.sidebar_items.iter().any(|item| {
+            !item.rect.is_empty() && self.view.running_workspaces.contains(&item.workspace)
+        })
     }
 
     fn has_blinking_cursor(&self) -> bool {
@@ -583,7 +631,16 @@ impl ClientApp {
     }
 
     fn apply_view(&mut self, view: SessionView) {
-        let live = active_tab_panes(&view);
+        let active_panes = active_tab_panes(&view);
+        // Only panes still present in the runtime view keep their cached terminal content.
+        // Stopped workspaces omit their runtimes, so stale active-tab viewports are dropped
+        // while exited-but-present runtimes keep their display.
+        let live: BTreeSet<PaneId> = view
+            .runtime
+            .iter()
+            .map(|runtime| runtime.pane)
+            .filter(|pane| active_panes.contains(pane))
+            .collect();
         let pending_applied = self.pending_config.as_ref() == Some(&view.config);
         // A title can also resize the tab label. Pane menus only depend on the target
         // pane's geometry, so keep their selection and hover across those updates.
@@ -976,6 +1033,9 @@ impl ClientApp {
             Command::ClosePane { pane } => self.request_close_pane(pane),
             Command::CloseTab { tab } => self.request_close_tab(tab),
             Command::RemoveWorkspace { workspace } => self.request_remove_workspace(workspace),
+            Command::StopWorkspaceSessions { workspace } => {
+                self.request_stop_workspace_sessions(workspace)
+            }
             other => self.send(ClientMsg::Command(other)),
         }
     }
@@ -1030,6 +1090,24 @@ impl ClientApp {
             self.open_confirm(ConfirmAction::RemoveWorkspace(workspace));
         } else {
             self.send(ClientMsg::Command(Command::RemoveWorkspace { workspace }));
+        }
+    }
+
+    /// Confirms stopping all sessions of an existing workspace; missing ids take the server
+    /// error path directly.
+    fn request_stop_workspace_sessions(&mut self, workspace: WorkspaceId) {
+        if self
+            .view
+            .state
+            .workspaces
+            .iter()
+            .any(|ws| ws.id == workspace)
+        {
+            self.open_confirm(ConfirmAction::StopWorkspaceSessions(workspace));
+        } else {
+            self.send(ClientMsg::Command(Command::StopWorkspaceSessions {
+                workspace,
+            }));
         }
     }
 
@@ -1434,6 +1512,12 @@ impl ClientApp {
             }
             _ => (false, false),
         };
+        let workspace_has_running_sessions = match kind {
+            MenuKind::SidebarWorkspace { workspace } => {
+                self.view.running_workspaces.contains(workspace)
+            }
+            _ => false,
+        };
         MenuContext {
             focused_pane,
             focused_tiled,
@@ -1446,6 +1530,7 @@ impl ClientApp {
             tab_can_move_right,
             workspace_can_move_up,
             workspace_can_move_down,
+            workspace_has_running_sessions,
             prefix_display: crate::input::prefix_display(&self.view.config.prefix),
         }
     }
@@ -2744,6 +2829,11 @@ impl ClientApp {
                         ConfirmAction::RemoveWorkspace(workspace) => {
                             self.send(ClientMsg::Command(Command::RemoveWorkspace { workspace }));
                         }
+                        ConfirmAction::StopWorkspaceSessions(workspace) => {
+                            self.send(ClientMsg::Command(Command::StopWorkspaceSessions {
+                                workspace,
+                            }));
+                        }
                     }
                 }
             }
@@ -2816,6 +2906,9 @@ fn dialog_target_exists(dialog: &DialogState, view: &SessionView) -> bool {
             ConfirmAction::RemoveWorkspace(workspace) => {
                 view.state.workspaces.iter().any(|ws| ws.id == workspace)
             }
+            ConfirmAction::StopWorkspaceSessions(workspace) => {
+                view.state.workspaces.iter().any(|ws| ws.id == workspace)
+            }
         },
         DialogState::NewWorkspace(_) | DialogState::Settings(_) | DialogState::Help(_) => true,
     }
@@ -2873,6 +2966,7 @@ mod tests {
                 osc_title: None,
                 exited: None,
             }],
+            running_workspaces: Vec::new(),
             focused: Some(3),
             layout,
         }
@@ -3290,6 +3384,46 @@ mod tests {
     }
 
     #[test]
+    fn apply_view_drops_stopped_viewports_but_keeps_exited_runtime_viewports() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with_vertical_split(&transport);
+        let mut panes: Vec<PaneId> = app.viewports.keys().copied().collect();
+        assert_eq!(panes.len(), 2);
+        let exited = panes.pop().expect("exited pane");
+        let stopped = panes.pop().expect("stopped pane");
+        assert_ne!(exited, stopped);
+
+        // The stopped pane vanished from the active-tab runtime list; the exited shell is
+        // still present in the runtime view and keeps its cached display.
+        let mut view = app.view.clone();
+        view.runtime = vec![PaneRuntimeView {
+            pane: exited,
+            osc_title: None,
+            exited: Some(crate::protocol::ExitInfo {
+                code: Some(0),
+                signal: None,
+            }),
+        }];
+        view.running_workspaces.clear();
+        app.pending_resync.insert(exited);
+        app.pending_resync.insert(stopped);
+        app.handle_server(ServerMsg::View(Box::new(view)));
+        assert!(app.viewports.contains_key(&exited));
+        assert!(!app.viewports.contains_key(&stopped));
+        assert!(app.pending_resync.contains(&exited));
+        assert!(!app.pending_resync.contains(&stopped));
+
+        // After stopping the whole workspace the active tab runtime list is empty, so every
+        // active-tab viewport is dropped and panes render blank frames.
+        let mut stopped_view = app.view.clone();
+        stopped_view.runtime.clear();
+        stopped_view.running_workspaces.clear();
+        app.handle_server(ServerMsg::View(Box::new(stopped_view)));
+        assert!(app.viewports.is_empty());
+        assert!(app.pending_resync.is_empty());
+    }
+
+    #[test]
     fn config_warning_is_surfaced_once_per_distinct_warning() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
@@ -3696,6 +3830,7 @@ mod tests {
                 osc_title: None,
                 exited: None,
             }],
+            running_workspaces: Vec::new(),
             focused: Some(3),
             layout,
         }
@@ -4826,6 +4961,205 @@ mod tests {
     }
 
     #[test]
+    fn workspace_pulse_maps_elapsed_to_six_step_breathing_cycle() {
+        let cases = [
+            (0u64, 3u8),
+            (399, 3),
+            (400, 2),
+            (799, 2),
+            (800, 1),
+            (1199, 1),
+            (1200, 0),
+            (1599, 0),
+            (1600, 1),
+            (1999, 1),
+            (2000, 2),
+            (2399, 2),
+            (2400, 3),
+            (2800, 2),
+        ];
+        for (millis, level) in cases {
+            assert_eq!(
+                workspace_pulse_level_for_elapsed(Duration::from_millis(millis)),
+                level,
+                "{millis} ms"
+            );
+        }
+        let cycle_steps = u32::try_from(WORKSPACE_PULSE_CYCLE_STEPS).expect("cycle steps");
+        assert_eq!(WORKSPACE_PULSE_LEVELS.len(), WORKSPACE_PULSE_CYCLE_STEPS);
+        assert_eq!(
+            WORKSPACE_PULSE_STEP * cycle_steps,
+            Duration::from_millis(2400)
+        );
+        let long = Duration::from_secs(3600) + WORKSPACE_PULSE_STEP;
+        assert_eq!(
+            workspace_pulse_level_for_elapsed(long),
+            WORKSPACE_PULSE_LEVELS[1]
+        );
+    }
+
+    fn pulse_test_app(transport: &RecordingTransport) -> (ClientApp, Instant) {
+        let mut app = app_with(transport);
+        let ws_id = app.view.state.active_workspace().expect("ws").id;
+        app.view.running_workspaces = vec![ws_id];
+        let start = Instant::now();
+        app.workspace_pulse_started = start;
+        app.workspace_pulse_level = WORKSPACE_PULSE_LEVELS[0];
+        app.dirty = false;
+        (app, start)
+    }
+
+    #[test]
+    fn workspace_pulse_tick_dirties_only_on_visible_brightness_steps() {
+        let transport = RecordingTransport::default();
+        let (mut app, start) = pulse_test_app(&transport);
+        assert!(app.has_visible_running_workspace());
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[0]);
+
+        app.tick(start + WORKSPACE_PULSE_STEP - Duration::from_millis(1));
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[0]);
+        assert!(!app.dirty, "level unchanged before the first step");
+
+        app.tick(start + WORKSPACE_PULSE_STEP);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
+        assert!(app.dirty, "visible brightness step requests a redraw");
+
+        app.dirty = false;
+        app.tick(start + WORKSPACE_PULSE_STEP + Duration::from_millis(99));
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
+        assert!(!app.dirty, "same brightness step does not redraw");
+
+        // Without a visible running workspace the phase still advances without redraws.
+        app.view.running_workspaces.clear();
+        app.dirty = false;
+        app.tick(start + WORKSPACE_PULSE_STEP * 2);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[2]);
+        assert!(
+            !app.dirty,
+            "no running workspace -> phase stored without redraw"
+        );
+
+        // The phase kept up while hidden; showing a running workspace resumes redraws on steps.
+        let ws_id = app.view.state.workspaces[0].id;
+        app.view.running_workspaces = vec![ws_id];
+        app.dirty = false;
+        app.tick(start + WORKSPACE_PULSE_STEP * 3);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[3]);
+        assert!(app.dirty);
+    }
+
+    #[test]
+    fn workspace_pulse_is_suppressed_when_sidebar_or_indicator_is_hidden() {
+        let transport = RecordingTransport::default();
+        let (mut app, start) = pulse_test_app(&transport);
+
+        // Collapsed sidebar flag suppresses redraws even before the layout updates.
+        app.view.state.sidebar_collapsed = true;
+        assert!(!app.has_visible_running_workspace());
+        app.dirty = false;
+        app.tick(start + WORKSPACE_PULSE_STEP);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
+        assert!(!app.dirty, "collapsed sidebar suppresses pulse redraws");
+
+        // Narrow layout hides the sidebar entirely.
+        app.view.state.sidebar_collapsed = false;
+        app.view.layout = compute_layout(&app.view.state, &app.view.config, 30, 10);
+        assert!(app.view.layout.sidebar_items.is_empty());
+        assert!(!app.has_visible_running_workspace());
+        app.workspace_pulse_level = WORKSPACE_PULSE_LEVELS[0];
+        app.dirty = false;
+        app.tick(start + WORKSPACE_PULSE_STEP);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
+        assert!(!app.dirty, "hidden sidebar suppresses pulse redraws");
+
+        // A running workspace scrolled out of the visible sidebar window does not dirty.
+        let mut app = app_with(&transport);
+        for index in 0..8 {
+            let pane = ops::alloc_id(&mut app.view.state);
+            ops::new_workspace(
+                &mut app.view.state,
+                format!("extra-{index}"),
+                Path::new("/tmp").join(format!("extra-{index}")),
+                pane,
+            );
+        }
+        let visible = app.view.state.workspaces[0].id;
+        let hidden = app.view.state.workspaces.last().expect("last workspace").id;
+        app.view.state.active_workspace = Some(visible);
+        app.view.layout =
+            compute_layout(&app.view.state, &app.view.config, TEST_SIZE.0, TEST_SIZE.1);
+        assert!(
+            app.view
+                .layout
+                .sidebar_items
+                .iter()
+                .all(|item| item.workspace != hidden)
+        );
+        app.view.running_workspaces = vec![hidden];
+        let hidden_start = Instant::now();
+        app.workspace_pulse_started = hidden_start;
+        app.workspace_pulse_level = WORKSPACE_PULSE_LEVELS[0];
+        app.dirty = false;
+        assert!(!app.has_visible_running_workspace());
+        app.tick(hidden_start + WORKSPACE_PULSE_STEP);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
+        assert!(
+            !app.dirty,
+            "offscreen running workspace suppresses pulse redraws"
+        );
+    }
+
+    #[test]
+    fn workspace_pulse_steps_keep_cursor_blink_schedule() {
+        let transport = RecordingTransport::default();
+        let (mut app, start) = pulse_test_app(&transport);
+        app.view.config.cursor_style = crate::config::CursorStyle::BlockBlink;
+        app.blink_visible = true;
+        app.blink_last_toggle = start;
+        app.dirty = false;
+
+        app.tick(start + WORKSPACE_PULSE_STEP);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
+        assert!(app.blink_visible, "blink interval has not elapsed yet");
+        assert!(app.dirty, "visible pulse step dirties");
+
+        app.dirty = false;
+        app.tick(start + CURSOR_BLINK_INTERVAL);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
+        assert!(!app.blink_visible);
+        assert!(app.dirty);
+
+        app.dirty = false;
+        app.tick(start + WORKSPACE_PULSE_STEP * 2);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[2]);
+        assert!(!app.blink_visible, "pulse step must not reset blink");
+        assert!(app.dirty);
+
+        app.dirty = false;
+        app.tick(start + WORKSPACE_PULSE_STEP * 2 + Duration::from_millis(99));
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[2]);
+        assert!(!app.blink_visible);
+        assert!(!app.dirty, "between pulse steps and before blink deadline");
+
+        app.dirty = false;
+        app.tick(start + CURSOR_BLINK_INTERVAL * 2);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[2]);
+        assert!(app.blink_visible, "blink keeps its own 500 ms schedule");
+        assert!(app.dirty);
+
+        app.dirty = false;
+        app.tick(start + WORKSPACE_PULSE_STEP * 3);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[3]);
+        assert!(app.blink_visible);
+        assert!(app.dirty);
+
+        app.dirty = false;
+        app.tick(start + CURSOR_BLINK_INTERVAL * 3);
+        assert!(!app.blink_visible);
+        assert!(app.dirty);
+    }
+
+    #[test]
     fn detached_and_fatal_messages_stop_the_app() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
@@ -5375,6 +5709,46 @@ mod tests {
             workspace: workspaces[1],
         });
         assert!(!workspace_ctx.tab_can_move_left && !workspace_ctx.tab_can_move_right);
+    }
+
+    #[test]
+    fn menu_context_marks_running_sessions_only_for_sidebar_workspace_menus() {
+        let transport = RecordingTransport::default();
+        let (mut app, tabs, workspaces) = app_with_reorder_targets(&transport);
+        app.view.running_workspaces = vec![workspaces[1]];
+        assert!(
+            !app.menu_context(&MenuKind::SidebarWorkspace {
+                workspace: workspaces[0]
+            })
+            .workspace_has_running_sessions
+        );
+        assert!(
+            app.menu_context(&MenuKind::SidebarWorkspace {
+                workspace: workspaces[1]
+            })
+            .workspace_has_running_sessions
+        );
+        assert!(
+            !app.menu_context(&MenuKind::SidebarWorkspace {
+                workspace: workspaces[2]
+            })
+            .workspace_has_running_sessions
+        );
+        assert!(
+            !app.menu_context(&MenuKind::SidebarWorkspace { workspace: 9999 })
+                .workspace_has_running_sessions
+        );
+        for kind in [
+            MenuKind::Tab { tab: tabs[0] },
+            MenuKind::PaneBorder { pane: 3 },
+            MenuKind::SidebarEmpty,
+            MenuKind::TabsAdd,
+        ] {
+            assert!(
+                !app.menu_context(&kind).workspace_has_running_sessions,
+                "only workspace item menus expose the running-session flag: {kind:?}"
+            );
+        }
     }
 
     #[test]
@@ -8864,6 +9238,104 @@ mod tests {
     }
 
     #[test]
+    fn workspace_stop_sessions_menu_confirms_and_routes_commands() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let ws_id = app.view.state.active_workspace().expect("ws").id;
+        let sidebar_item = app.view.layout.sidebar_items[0].rect;
+        let open_workspace_menu = |app: &mut ClientApp| {
+            send_mouse(
+                app,
+                mouse(
+                    MouseKindDto::Down,
+                    Some(MouseButtonDto::Right),
+                    sidebar_item.x,
+                    sidebar_item.y,
+                ),
+            );
+        };
+        let stop_action = MenuAction::Command(Command::StopWorkspaceSessions { workspace: ws_id });
+
+        // Disabled while the workspace has no running sessions: clicking keeps the menu open.
+        open_workspace_menu(&mut app);
+        let menu = app.menu.as_ref().expect("menu").clone();
+        let stop_index = menu_index_of(&menu, &stop_action);
+        let stop_item = menu.entries[stop_index].as_item().expect("stop item");
+        assert_eq!(
+            stop_item.label,
+            i18n::t(Lang::En, "menu.sidebar.stop_sessions")
+        );
+        assert_eq!(stop_item.hint, None);
+        assert!(!stop_item.enabled);
+        click_menu_item(&mut app, stop_index);
+        assert!(app.menu.is_some(), "disabled stop item keeps menu open");
+        assert!(app.dialog.is_none());
+        assert!(transport.sent.borrow().is_empty());
+        press_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.menu.is_none());
+
+        // Running workspace: item is enabled and opens the confirmation defaulting to No.
+        app.view.running_workspaces = vec![ws_id];
+        open_workspace_menu(&mut app);
+        let menu = app.menu.as_ref().expect("menu").clone();
+        let stop_index = menu_index_of(&menu, &stop_action);
+        assert!(
+            menu.entries[stop_index]
+                .as_item()
+                .expect("stop item")
+                .enabled
+        );
+        click_menu_item(&mut app, stop_index);
+        assert!(app.menu.is_none());
+        assert!(transport.sent.borrow().is_empty());
+        assert_eq!(
+            confirm_state(&app),
+            (
+                ConfirmAction::StopWorkspaceSessions(ws_id),
+                ConfirmChoice::No
+            )
+        );
+
+        // Default No + Enter cancels without sending.
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert!(transport.sent.borrow().is_empty());
+
+        // Reopen, switch to Yes and confirm: sends the stop command.
+        open_workspace_menu(&mut app);
+        let menu = app.menu.as_ref().expect("menu").clone();
+        let stop_index = menu_index_of(&menu, &stop_action);
+        click_menu_item(&mut app, stop_index);
+        press_key(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(
+            confirm_state(&app),
+            (
+                ConfirmAction::StopWorkspaceSessions(ws_id),
+                ConfirmChoice::Yes
+            )
+        );
+        press_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.dialog.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::StopWorkspaceSessions {
+                workspace: ws_id
+            }))
+        );
+
+        // Missing workspace ids take the existing server error path directly.
+        let sent_before = transport.sent.borrow().len();
+        app.request_command(Command::StopWorkspaceSessions { workspace: 999 });
+        assert!(app.dialog.is_none());
+        let sent = transport.sent.borrow();
+        assert_eq!(sent.len(), sent_before + 1);
+        assert_eq!(
+            sent[sent_before],
+            ClientMsg::Command(Command::StopWorkspaceSessions { workspace: 999 })
+        );
+    }
+
+    #[test]
     fn apply_view_closes_confirm_dialog_when_target_disappears() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
@@ -8889,6 +9361,10 @@ mod tests {
         app.handle_server(ServerMsg::View(Box::new(session_view("C-b", TEST_SIZE))));
         assert!(app.dialog.is_none());
 
+        app.open_confirm(ConfirmAction::StopWorkspaceSessions(999));
+        app.handle_server(ServerMsg::View(Box::new(session_view("C-b", TEST_SIZE))));
+        assert!(app.dialog.is_none());
+
         let ws = app.view.state.active_workspace().expect("ws");
         let tab_id = ws.tabs[0].id;
         let ws_id = ws.id;
@@ -8896,6 +9372,7 @@ mod tests {
             ConfirmAction::ClosePane(3),
             ConfirmAction::CloseTab(tab_id),
             ConfirmAction::RemoveWorkspace(ws_id),
+            ConfirmAction::StopWorkspaceSessions(ws_id),
         ] {
             app.open_confirm(action);
             app.handle_server(ServerMsg::View(Box::new(session_view("C-b", TEST_SIZE))));
@@ -8905,5 +9382,12 @@ mod tests {
                 "existing target must keep the dialog open"
             );
         }
+
+        // An open stop confirmation closes (cancels) when its workspace disappears.
+        let mut removed = session_view("C-b", TEST_SIZE);
+        removed.state.workspaces.clear();
+        app.open_confirm(ConfirmAction::StopWorkspaceSessions(ws_id));
+        app.handle_server(ServerMsg::View(Box::new(removed)));
+        assert!(app.dialog.is_none());
     }
 }

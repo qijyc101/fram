@@ -165,6 +165,7 @@ pub enum ConfirmAction {
     ClosePane(PaneId),
     CloseTab(TabId),
     RemoveWorkspace(WorkspaceId),
+    StopWorkspaceSessions(WorkspaceId),
 }
 
 impl ConfirmAction {
@@ -174,6 +175,7 @@ impl ConfirmAction {
             ConfirmAction::ClosePane(_) => "dialog.confirm.close_pane",
             ConfirmAction::CloseTab(_) => "dialog.confirm.close_tab",
             ConfirmAction::RemoveWorkspace(_) => "dialog.confirm.remove_workspace",
+            ConfirmAction::StopWorkspaceSessions(_) => "dialog.confirm.stop_workspace_sessions",
         }
     }
 }
@@ -364,7 +366,7 @@ pub struct DialogLayout {
     pub field_title: Option<Rect>,
     pub label_startup_delay: Option<Rect>,
     pub field_startup_delay: Option<Rect>,
-    /// Single question body row of a confirmation dialog.
+    /// Wrapped question body rows of a confirmation dialog (height equals the line count).
     pub message: Option<Rect>,
     pub error: Option<Rect>,
     /// Footer separator row (`├───┤`) between the content and the buttons.
@@ -391,8 +393,10 @@ pub struct TooltipLayout {
     pub lines: Vec<String>,
 }
 
-/// Wraps `text` into lines of at most `max_width` display cells.
-fn wrap_tooltip_text(text: &str, max_width: usize) -> Vec<String> {
+/// Greedily wraps `text` into lines of at most `max_width` display cells.
+///
+/// Wide characters count as two cells; spaces at wrapped line starts are dropped.
+pub(crate) fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     if max_width == 0 {
         return Vec::new();
     }
@@ -425,6 +429,59 @@ fn wrap_tooltip_text(text: &str, max_width: usize) -> Vec<String> {
     lines
 }
 
+/// Greedily wraps `text` into lines of at most `max_width` display cells, preferring word
+/// boundaries and splitting an over-long word only when it cannot fit on its own line.
+///
+/// Wide characters count as two cells; spaces at wrapped line starts are dropped.
+pub(crate) fn wrap_words(text: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        let mut line_width = 0usize;
+        for word in paragraph.split_whitespace() {
+            let word_width = display_width(word);
+            let gap = usize::from(!line.is_empty());
+            if line_width.saturating_add(gap).saturating_add(word_width) <= max_width {
+                if gap > 0 {
+                    line.push(' ');
+                    line_width = line_width.saturating_add(1);
+                }
+                line.push_str(word);
+                line_width = line_width.saturating_add(word_width);
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+                line_width = 0;
+            }
+            if word_width <= max_width {
+                line.push_str(word);
+                line_width = word_width;
+                continue;
+            }
+            for ch in word.chars() {
+                let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+                if line_width.saturating_add(width) > max_width && !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                    line_width = 0;
+                }
+                line.push(ch);
+                line_width = line_width.saturating_add(width);
+            }
+        }
+        if !line.is_empty() || lines.is_empty() {
+            lines.push(line);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
 /// Computes the tooltip popover for the hovered/focused settings row.
 ///
 /// The hovered row wins while the mouse stays over the list; keyboard navigation clears hover
@@ -449,7 +506,7 @@ pub fn settings_tooltip_layout(
     let max_width = TOOLTIP_MAX_WIDTH.min(cols).max(1);
     let chrome = 2u16.saturating_add(2 * TOOLTIP_PADDING_X);
     let max_text_width = usize::from(max_width.saturating_sub(chrome).max(1));
-    let mut lines = wrap_tooltip_text(text, max_text_width);
+    let mut lines = wrap_text(text, max_text_width);
     if lines.is_empty() {
         return None;
     }
@@ -620,17 +677,16 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
     }
     let (cols, rows) = size;
     let has_error = dialog.error().is_some();
-    let (max_dialog_width, field_rows, group_breaks) = match dialog {
-        DialogState::NewWorkspace(_) => (DIALOG_MAX_WIDTH, 4u16, 1u16),
-        DialogState::Rename(_) => (DIALOG_MAX_WIDTH, 1, 0),
-        DialogState::StartupCommand(_) => (DIALOG_MAX_WIDTH, 4, 1),
-        DialogState::Confirm(_) => (DIALOG_MAX_WIDTH, 1, 0),
+    let (max_dialog_width, group_breaks) = match dialog {
+        DialogState::NewWorkspace(_) => (DIALOG_MAX_WIDTH, 1u16),
+        DialogState::Rename(_) => (DIALOG_MAX_WIDTH, 0),
+        DialogState::StartupCommand(_) => (DIALOG_MAX_WIDTH, 1),
+        DialogState::Confirm(_) => (DIALOG_MAX_WIDTH, 0),
         DialogState::Settings(_) => (
             SETTINGS_MAX_WIDTH,
-            FIELD_COUNT as u16,
             super::settings::FIELD_GROUP_STARTS.len() as u16,
         ),
-        DialogState::Help(_) => (HELP_MAX_WIDTH, 0, 0),
+        DialogState::Help(_) => (HELP_MAX_WIDTH, 0),
     };
     let max_width = if cols > 2 {
         max_dialog_width.min(cols - 2)
@@ -641,6 +697,25 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
         0
     } else {
         max_width.max(1).min(cols)
+    };
+    let hpad = if width >= 4 {
+        DIALOG_HPAD.min(width.saturating_sub(2) / 2)
+    } else {
+        0
+    };
+    let content_w = width.saturating_sub(2 + 2 * hpad);
+    // Confirmation prompts wrap onto continuation rows so long questions stay fully readable.
+    let field_rows = match dialog {
+        DialogState::NewWorkspace(_) => 4u16,
+        DialogState::Rename(_) => 1,
+        DialogState::StartupCommand(_) => 4,
+        DialogState::Confirm(confirm) => {
+            let text = i18n::t(lang, confirm.action.message_key());
+            let lines = wrap_words(text, usize::from(content_w));
+            u16::try_from(lines.len().max(1)).unwrap_or(u16::MAX)
+        }
+        DialogState::Settings(_) => FIELD_COUNT as u16,
+        DialogState::Help(_) => 0,
     };
 
     // Interior rows: body top/bottom padding, content, group gaps, optional error row, footer
@@ -687,17 +762,11 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
     };
     let rect = Rect::new(x, y, width, height);
 
-    let hpad = if width >= 4 {
-        DIALOG_HPAD.min(width.saturating_sub(2) / 2)
-    } else {
-        0
-    };
     let content_x = rect
         .x
         .saturating_add(1)
         .saturating_add(hpad)
         .min(rect.right().saturating_sub(1).max(rect.x));
-    let content_w = width.saturating_sub(2 + 2 * hpad);
 
     // Buttons are plain localized labels (no brackets). Confirmation dialogs place Yes in the
     // left (primary) slot and No in the right (cancel) slot.
@@ -816,7 +885,19 @@ pub fn dialog_layout(dialog: &DialogState, lang: Lang, size: (u16, u16)) -> Dial
             offset = offset.saturating_add(1);
         }
         DialogState::Confirm(_) => {
-            layout.message = Some(row_rect_at(offset));
+            let top = row_rect_at(offset);
+            let max_y = max_row_y.min(rect.bottom().saturating_sub(1)).max(rect.y);
+            let available = if row_h == 0 {
+                0
+            } else {
+                max_y.saturating_sub(top.y).saturating_add(1)
+            };
+            layout.message = Some(Rect::new(
+                top.x,
+                top.y,
+                top.width,
+                field_rows.min(available),
+            ));
         }
         DialogState::Settings(_) => {
             let mut settings = SettingsLayout::default();
@@ -1226,6 +1307,10 @@ mod tests {
                 ConfirmAction::RemoveWorkspace(1),
                 "dialog.confirm.remove_workspace",
             ),
+            (
+                ConfirmAction::StopWorkspaceSessions(1),
+                "dialog.confirm.stop_workspace_sessions",
+            ),
         ] {
             assert_eq!(action.message_key(), key);
             let dialog = confirm_dialog(action);
@@ -1275,6 +1360,70 @@ mod tests {
                     && let Some(message) = layout.message
                 {
                     assert!(message.y >= layout.rect.y && message.y < layout.rect.bottom());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stop_workspace_sessions_confirmation_defaults_to_no_and_fits_80x24() {
+        let action = ConfirmAction::StopWorkspaceSessions(7);
+        let dialog = confirm_dialog(action);
+        match &dialog {
+            DialogState::Confirm(confirm) => {
+                assert_eq!(confirm.action, action);
+                assert_eq!(confirm.choice, ConfirmChoice::No);
+                assert_eq!(
+                    confirm.action.message_key(),
+                    "dialog.confirm.stop_workspace_sessions"
+                );
+            }
+            _ => panic!("expected confirmation dialog"),
+        }
+        for (lang, expected) in [
+            (
+                Lang::En,
+                "Are you sure you want to stop all sessions in this workspace?",
+            ),
+            (
+                Lang::Ru,
+                "Вы действительно хотите остановить все сессии в этом воркспейсе?",
+            ),
+        ] {
+            let layout = dialog_layout(&dialog, lang, (80, 24));
+            assert!(layout.rect.x + layout.rect.width <= 80);
+            assert!(layout.rect.y + layout.rect.height <= 24);
+            assert!(layout.hint.y < 24);
+            let message = layout.message.expect("message block");
+            assert!(message.x >= layout.rect.x);
+            assert!(message.right() <= layout.rect.right());
+            assert!(message.y > layout.rect.y && message.bottom() < layout.rect.bottom());
+            assert!(
+                message.height >= 2,
+                "the long prompt wraps onto continuation rows ({lang:?})"
+            );
+            let lines = wrap_words(expected, usize::from(message.width));
+            assert_eq!(usize::from(message.height), lines.len());
+            assert_eq!(
+                lines.join(" "),
+                expected,
+                "wrapping must preserve the entire sentence ({lang:?})"
+            );
+            for line in &lines {
+                assert!(display_width(line) <= usize::from(message.width));
+            }
+
+            // Narrow and tiny screens keep the dialog clamped inside the screen.
+            for size in [(40, 12), (30, 10), (20, 8), (12, 3), (1, 1), (0, 0)] {
+                let layout = dialog_layout(&dialog, lang, size);
+                assert!(layout.rect.x + layout.rect.width <= size.0);
+                assert!(layout.rect.y + layout.rect.height <= size.1);
+                assert!(layout.hint.y <= size.1);
+                if layout.rect.height > 0
+                    && let Some(message) = layout.message
+                {
+                    assert!(message.y >= layout.rect.y);
+                    assert!(message.bottom() <= layout.rect.bottom());
                 }
             }
         }

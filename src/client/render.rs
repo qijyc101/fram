@@ -129,6 +129,15 @@ fn to_ui(rect: layout::Rect) -> Rect {
     Rect::new(rect.x, rect.y, rect.w, rect.h)
 }
 
+/// One-cell workspace session indicator glyph drawn left of the workspace name.
+const SIDEBAR_INDICATOR_GLYPH: &str = "●";
+/// Display width of the sidebar workspace indicator glyph in cells.
+const SIDEBAR_INDICATOR_WIDTH: u16 = 1;
+/// Gap cell between the sidebar indicator and the workspace name/path.
+const SIDEBAR_INDICATOR_GAP: u16 = 1;
+/// Cells reserved at the start of a workspace item for the indicator and gap.
+const SIDEBAR_INDICATOR_RESERVED: u16 = SIDEBAR_INDICATOR_WIDTH + SIDEBAR_INDICATOR_GAP;
+
 fn draw_sidebar(buf: &mut Buffer, area: Rect, app: &ClientApp) {
     let sidebar = to_ui(app.view.layout.sidebar);
     let Some(sidebar) = clamp_rect_to(sidebar, area) else {
@@ -161,26 +170,42 @@ fn draw_sidebar(buf: &mut Buffer, area: Rect, app: &ClientApp) {
                 .fg(app.theme.sidebar_fg)
                 .bg(app.theme.background)
         };
-        let text_x = rect.x.saturating_add(1);
         let available = usize::from(rect.width.saturating_sub(2));
         if available == 0 {
             continue;
         }
-        let name = layout::truncate_to_width(&ws.name, available);
-        draw_text(buf, text_x, rect.y, &name, available, name_style);
+        let indicator_x = rect.x.saturating_add(1);
+        let running = app.view.running_workspaces.contains(&ws.id);
+        let indicator_style = base_style().fg(app
+            .theme
+            .workspace_indicator(running, app.workspace_pulse_level));
+        draw_text(
+            buf,
+            indicator_x,
+            rect.y,
+            SIDEBAR_INDICATOR_GLYPH,
+            usize::from(SIDEBAR_INDICATOR_WIDTH),
+            indicator_style,
+        );
+        let text_x = indicator_x.saturating_add(SIDEBAR_INDICATOR_RESERVED);
+        let text_width = available.saturating_sub(usize::from(SIDEBAR_INDICATOR_RESERVED));
+        if text_width > 0 {
+            let name = layout::truncate_to_width(&ws.name, text_width);
+            draw_text(buf, text_x, rect.y, &name, text_width, name_style);
 
-        if item.show_path && rect.height > 1 {
-            let path_text = ws.path.display().to_string();
-            let path = layout::truncate_to_width(&path_text, available);
-            let path_style = base_style().fg(app.theme.sidebar_dim);
-            draw_text(
-                buf,
-                text_x,
-                rect.y.saturating_add(1),
-                &path,
-                available,
-                path_style,
-            );
+            if item.show_path && rect.height > 1 {
+                let path_text = ws.path.display().to_string();
+                let path = layout::truncate_to_width(&path_text, text_width);
+                let path_style = base_style().fg(app.theme.sidebar_dim);
+                draw_text(
+                    buf,
+                    text_x,
+                    rect.y.saturating_add(1),
+                    &path,
+                    text_width,
+                    path_style,
+                );
+            }
         }
     }
 }
@@ -1151,6 +1176,7 @@ mod tests {
                     exited: None,
                 },
             ],
+            running_workspaces: Vec::new(),
             focused: Some(p_split),
             layout,
         };
@@ -1189,13 +1215,24 @@ mod tests {
         let path_row = row_string(&buf, first_item.y + 1, sidebar.w);
         assert!(path_row.contains("/work/proj"), "path row: {path_row:?}");
         // Active workspace name uses the accent token; inactive uses the sidebar foreground.
-        let active_fg = buf[(first_item.x + 1, first_item.y)].fg;
-        assert_eq!(active_fg, app.theme.sidebar_active_fg);
-        assert_eq!(buf[(first_item.x + 1, first_item.y)].bg, Color::Reset);
+        // The first cell after the left padding is the session dot; the name starts two cells
+        // further right, after the single-cell dot and its gap.
+        let active_name_fg = buf[(first_item.x + 3, first_item.y)].fg;
+        assert_eq!(active_name_fg, app.theme.sidebar_active_fg);
+        assert_eq!(buf[(first_item.x + 3, first_item.y)].bg, Color::Reset);
+        assert_eq!(
+            buf[(first_item.x + 1, first_item.y)].fg,
+            app.theme.sidebar_indicator_idle
+        );
+        assert_eq!(
+            buf[(first_item.x + 3, first_item.y + 1)].symbol(),
+            "/",
+            "path row aligns with the name after the reserved indicator cells"
+        );
         let second_item = layout.sidebar_items[1].rect;
         let other_row = row_string(&buf, second_item.y, sidebar.w);
         assert!(other_row.contains("other"), "sidebar row: {other_row:?}");
-        assert_ne!(buf[(second_item.x + 1, second_item.y)].fg, active_fg);
+        assert_ne!(buf[(second_item.x + 3, second_item.y)].fg, active_name_fg);
 
         // Tab bar: 2-row bordered tabs with a close glyph in the top border and the "+" button
         // immediately after the last tab. All tab cells stay transparent.
@@ -1463,6 +1500,7 @@ mod tests {
             config_warning: None,
             state,
             runtime: Vec::new(),
+            running_workspaces: Vec::new(),
             focused: None,
             layout: layout.clone(),
         };
@@ -1665,6 +1703,7 @@ mod tests {
                 osc_title: None,
                 exited: None,
             }],
+            running_workspaces: Vec::new(),
             focused: Some(3),
             layout,
         }
@@ -1689,6 +1728,7 @@ mod tests {
                 osc_title: None,
                 exited: None,
             }],
+            running_workspaces: Vec::new(),
             focused: Some(3),
             layout: layout.clone(),
         };
@@ -2082,6 +2122,202 @@ mod tests {
         assert_eq!(buf[(pane.outer.x, pane.outer.y)].symbol(), "╭");
         let tabs = row_string(&buf, 0, size.0);
         assert!(tabs.contains('+') && tabs.contains(layout::TAB_CLOSE_GLYPH));
+    }
+
+    fn single_workspace_indicator_view(
+        size: (u16, u16),
+        name: &str,
+        path: &str,
+        config: Config,
+    ) -> SessionView {
+        let (state, _) = PersistedState::single_pane(
+            name,
+            std::path::Path::new(path),
+            std::path::Path::new(path),
+        );
+        let workspace = state.workspaces.first().map(|ws| ws.id).unwrap_or(0);
+        let layout = compute_layout(&state, &config, size.0, size.1);
+        SessionView {
+            config,
+            config_warning: None,
+            state,
+            runtime: vec![PaneRuntimeView {
+                pane: 3,
+                osc_title: None,
+                exited: None,
+            }],
+            running_workspaces: vec![workspace],
+            focused: Some(3),
+            layout,
+        }
+    }
+
+    fn render_sidebar_only(app: &ClientApp, size: (u16, u16)) -> Buffer {
+        let area = Rect::new(0, 0, size.0, size.1);
+        let mut buf = Buffer::empty(area);
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_symbol("X");
+                }
+            }
+        }
+        draw_sidebar(&mut buf, area, app);
+        buf
+    }
+
+    #[test]
+    fn sidebar_session_dot_marks_idle_and_running_workspaces() {
+        assert_eq!(layout::display_width(SIDEBAR_INDICATOR_GLYPH), 1);
+        let size = (80, 24);
+        let (mut view, panes) = sample_view(size);
+        let ws0 = view.state.workspaces[0].id;
+        let ws1 = view.state.workspaces[1].id;
+        view.running_workspaces.clear();
+        let layout = view.layout.clone();
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+
+        // Idle dots sit left of every workspace name: one cell of padding, one dot cell, one
+        // gap cell, then the name/path at x + 3. Hit targets still cover the whole item.
+        let buf = render(&app, size);
+        assert_eq!(layout.sidebar_items.len(), 2);
+        for item in &layout.sidebar_items {
+            let rect = item.rect;
+            let dot = &buf[(rect.x + 1, rect.y)];
+            assert_eq!(dot.symbol(), SIDEBAR_INDICATOR_GLYPH);
+            assert_eq!(dot.fg, app.theme.sidebar_indicator_idle);
+            assert!(!dot.modifier.contains(Modifier::BOLD));
+            assert_eq!(buf[(rect.x + 2, rect.y)].symbol(), " ");
+            let ws = app
+                .view
+                .state
+                .workspaces
+                .iter()
+                .find(|ws| ws.id == item.workspace)
+                .expect("workspace");
+            let first_name = ws.name.chars().next().expect("name char").to_string();
+            assert_eq!(buf[(rect.x + 3, rect.y)].symbol(), first_name);
+            assert_eq!(buf[(rect.x + 3, rect.y + 1)].symbol(), "/");
+            assert_eq!(
+                layout::hit_test(&layout, rect.x + 1, rect.y),
+                Hit::SidebarItem(item.workspace)
+            );
+            assert_eq!(
+                layout::hit_test(&layout, rect.x + 3, rect.y),
+                Hit::SidebarItem(item.workspace)
+            );
+        }
+
+        // A running active workspace uses the theme pulse ramp at the current level.
+        app.view.running_workspaces = vec![ws0];
+        app.workspace_pulse_level = 0;
+        let buf = render(&app, size);
+        let item0 = layout
+            .sidebar_items
+            .iter()
+            .find(|item| item.workspace == ws0)
+            .expect("active item")
+            .rect;
+        let item1 = layout
+            .sidebar_items
+            .iter()
+            .find(|item| item.workspace == ws1)
+            .expect("inactive item")
+            .rect;
+        let dot_level0 = buf[(item0.x + 1, item0.y)].fg;
+        assert_eq!(dot_level0, app.theme.sidebar_indicator_pulse[0]);
+        assert_eq!(dot_level0, app.theme.workspace_indicator(true, 0));
+        assert_eq!(
+            buf[(item1.x + 1, item1.y)].fg,
+            app.theme.sidebar_indicator_idle
+        );
+
+        app.workspace_pulse_level = 3;
+        let buf = render(&app, size);
+        let dot_level3 = buf[(item0.x + 1, item0.y)].fg;
+        assert_eq!(dot_level3, app.theme.sidebar_indicator_pulse[3]);
+        assert_eq!(dot_level3, app.theme.workspace_indicator(true, 3));
+        assert_ne!(dot_level3, dot_level0);
+
+        // An inactive visited workspace with a running shell also pulses.
+        app.view.running_workspaces = vec![ws1];
+        app.workspace_pulse_level = 2;
+        let buf = render(&app, size);
+        assert_eq!(
+            buf[(item0.x + 1, item0.y)].fg,
+            app.theme.sidebar_indicator_idle
+        );
+        assert_eq!(
+            buf[(item1.x + 1, item1.y)].fg,
+            app.theme.sidebar_indicator_pulse[2]
+        );
+    }
+
+    #[test]
+    fn sidebar_indicator_reserves_slot_and_truncates_at_min_width() {
+        let name = "a-very-long-workspace-name";
+        let path = "/very/long/path/for/truncation";
+        let config = Config {
+            sidebar_width: 8,
+            show_paths: true,
+            ..Config::default()
+        };
+        let expected_name_row = " ● a-v… ";
+        let expected_path_row = "   /ve… ";
+        for size in [(80, 24), (40, 24)] {
+            let view = single_workspace_indicator_view(size, name, path, config.clone());
+            assert_eq!(view.layout.sidebar.w, 8);
+            assert_eq!(view.layout.sidebar_items.len(), 1);
+            let item = view.layout.sidebar_items[0].clone();
+            assert!(item.show_path);
+            assert_eq!(item.rect, layout::Rect::new(0, 0, 8, 2));
+            let sidebar = view.layout.sidebar;
+            let mut app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+            app.workspace_pulse_level = 2;
+            let buf = render_sidebar_only(&app, size);
+            assert_eq!(row_string(&buf, item.rect.y, sidebar.w), expected_name_row);
+            assert_eq!(
+                row_string(&buf, item.rect.y + 1, sidebar.w),
+                expected_path_row
+            );
+            for y in 0..size.1 {
+                for x in sidebar.right()..size.0 {
+                    assert_eq!(
+                        buf[(x, y)].symbol(),
+                        "X",
+                        "sidebar drawing must not overflow past {:?} at ({x},{y})",
+                        sidebar
+                    );
+                }
+            }
+        }
+
+        // With paths hidden the item is one row high; only the indicator and name are drawn.
+        let no_paths = Config {
+            sidebar_width: 8,
+            show_paths: false,
+            ..Config::default()
+        };
+        let size = (80, 24);
+        let view = single_workspace_indicator_view(size, name, path, no_paths);
+        assert_eq!(view.layout.sidebar_items.len(), 1);
+        let item = view.layout.sidebar_items[0].clone();
+        assert!(!item.show_path);
+        assert_eq!(item.rect, layout::Rect::new(0, 0, 8, 1));
+        let sidebar = view.layout.sidebar;
+        let mut app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        app.workspace_pulse_level = 3;
+        let buf = render_sidebar_only(&app, size);
+        assert_eq!(row_string(&buf, item.rect.y, sidebar.w), expected_name_row);
+        assert!(
+            row_string(&buf, item.rect.y + 1, sidebar.w)
+                .trim()
+                .is_empty()
+        );
+        assert_eq!(buf[(3, item.rect.y + 1)].symbol(), " ");
+        for x in sidebar.right()..size.0 {
+            assert_eq!(buf[(x, 0)].symbol(), "X");
+        }
     }
 
     fn floating_sample(size: (u16, u16)) -> (SessionView, Vec<PaneDelta>) {
@@ -3079,6 +3315,7 @@ mod tests {
             config_warning: None,
             state,
             runtime: Vec::new(),
+            running_workspaces: Vec::new(),
             focused: None,
             layout: layout.clone(),
         };
@@ -3285,7 +3522,7 @@ mod tests {
         // Background cells: sidebar active workspace (row 0, outside every dialog) and the
         // focused right pane's top-right border (outside the settings dialog on the right).
         let sidebar_at = (
-            layout.sidebar_items[0].rect.x + 1,
+            layout.sidebar_items[0].rect.x + 3,
             layout.sidebar_items[0].rect.y,
         );
         let right_pane = &layout.panes[1];

@@ -104,6 +104,8 @@ pub struct MenuContext {
     pub workspace_can_move_up: bool,
     /// The sidebar workspace menu target has a workspace below it.
     pub workspace_can_move_down: bool,
+    /// The sidebar workspace menu target currently has at least one running session.
+    pub workspace_has_running_sessions: bool,
 }
 
 impl Default for MenuContext {
@@ -121,6 +123,7 @@ impl Default for MenuContext {
             tab_can_move_right: false,
             workspace_can_move_up: false,
             workspace_can_move_down: false,
+            workspace_has_running_sessions: false,
         }
     }
 }
@@ -145,7 +148,7 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
             enabled: true,
         })
     };
-    let movable_item = |key: &'static str, action: MenuAction, enabled: bool| {
+    let enabled_item = |key: &'static str, action: MenuAction, enabled: bool| {
         MenuEntry::Item(MenuItem {
             label: i18n::t(lang, key).to_string(),
             hint: None,
@@ -341,7 +344,7 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
                 None,
                 MenuAction::OpenDialog(DialogKind::RenameTab(*tab)),
             ),
-            movable_item(
+            enabled_item(
                 "menu.tab.move_left",
                 MenuAction::Command(Command::MoveTab {
                     tab: *tab,
@@ -349,7 +352,7 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
                 }),
                 ctx.tab_can_move_left,
             ),
-            movable_item(
+            enabled_item(
                 "menu.tab.move_right",
                 MenuAction::Command(Command::MoveTab {
                     tab: *tab,
@@ -449,7 +452,7 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
                 None,
                 MenuAction::OpenDialog(DialogKind::RenameWorkspace(*workspace)),
             ),
-            movable_item(
+            enabled_item(
                 "menu.sidebar.move_up",
                 MenuAction::Command(Command::MoveWorkspace {
                     workspace: *workspace,
@@ -457,13 +460,20 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
                 }),
                 ctx.workspace_can_move_up,
             ),
-            movable_item(
+            enabled_item(
                 "menu.sidebar.move_down",
                 MenuAction::Command(Command::MoveWorkspace {
                     workspace: *workspace,
                     dir: Dir::Down,
                 }),
                 ctx.workspace_can_move_down,
+            ),
+            enabled_item(
+                "menu.sidebar.stop_sessions",
+                MenuAction::Command(Command::StopWorkspaceSessions {
+                    workspace: *workspace,
+                }),
+                ctx.workspace_has_running_sessions,
             ),
             item(
                 "menu.sidebar.remove",
@@ -643,6 +653,7 @@ mod tests {
             tab_can_move_right: true,
             workspace_can_move_up: true,
             workspace_can_move_down: true,
+            workspace_has_running_sessions: true,
             prefix_display: "Ctrl+b".to_string(),
         }
     }
@@ -1335,6 +1346,7 @@ mod tests {
                 Some("Rename workspace…"),
                 Some("Move up"),
                 Some("Move down"),
+                Some("Stop all sessions"),
                 Some("Remove workspace"),
                 None,
                 Some("Settings"),
@@ -1349,10 +1361,13 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Some("Ctrl+b s"),
                 Some("Ctrl+Click"),
             ]
         );
+        let (menu_w, menu_h) = menu_size(&title, &entries);
+        assert!(menu_w <= 80 && menu_h <= 24, "menu must fit 80x24");
         assert!(has_trailing_app_items(&entries));
         let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(
@@ -1376,6 +1391,11 @@ mod tests {
         assert!(items[1].enabled && items[2].enabled);
         assert_eq!(
             items[3].action,
+            MenuAction::Command(Command::StopWorkspaceSessions { workspace: 4 })
+        );
+        assert!(items[3].enabled);
+        assert_eq!(
+            items[4].action,
             MenuAction::Command(Command::RemoveWorkspace { workspace: 4 })
         );
 
@@ -1387,7 +1407,75 @@ mod tests {
         assert_eq!(ru_title, "Воркспейс");
         assert_eq!(item_keys(&ru)[1], Some("Переместить вверх"));
         assert_eq!(item_keys(&ru)[2], Some("Переместить вниз"));
-        assert_eq!(item_keys(&ru)[3], Some("Удалить воркспейс"));
+        assert_eq!(item_keys(&ru)[3], Some("Остановить все сессии"));
+        assert_eq!(item_keys(&ru)[4], Some("Удалить воркспейс"));
+    }
+
+    #[test]
+    fn workspace_menu_stop_sessions_item_tracks_running_state() {
+        let kind = MenuKind::SidebarWorkspace { workspace: 4 };
+        let idle = MenuContext {
+            workspace_has_running_sessions: false,
+            ..ctx()
+        };
+        let (title, entries) = build_menu(&kind, Lang::En, &idle);
+        let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
+        let stop_index = items
+            .iter()
+            .position(|item| {
+                item.action == MenuAction::Command(Command::StopWorkspaceSessions { workspace: 4 })
+            })
+            .expect("stop sessions item");
+        assert_eq!(stop_index, 3);
+        let stop = items[stop_index];
+        assert_eq!(stop.label, "Stop all sessions");
+        assert_eq!(stop.hint, None);
+        assert!(!stop.enabled);
+        let mut menu = MenuState::new(kind, title, entries, Rect::new(0, 0, 30, 12));
+        assert!(menu.entry_action(stop_index).is_none());
+        menu.move_selection(1);
+        menu.move_selection(1);
+        assert_eq!(menu.selected, 2);
+        menu.move_selection(1);
+        assert_eq!(
+            menu.selected, 4,
+            "disabled stop item is skipped like disabled move items"
+        );
+
+        let running = MenuContext {
+            workspace_has_running_sessions: true,
+            ..ctx()
+        };
+        let (title, entries) = build_menu(&kind, Lang::En, &running);
+        let items: Vec<&MenuItem> = entries.iter().filter_map(MenuEntry::as_item).collect();
+        let stop_index = items
+            .iter()
+            .position(|item| {
+                item.action == MenuAction::Command(Command::StopWorkspaceSessions { workspace: 4 })
+            })
+            .expect("stop sessions item");
+        let stop = items[stop_index];
+        assert_eq!(stop.label, "Stop all sessions");
+        assert_eq!(stop.hint, None);
+        assert!(stop.enabled);
+        let menu = MenuState::new(kind, title, entries, Rect::new(0, 0, 30, 12));
+        assert_eq!(
+            menu.entry_action(stop_index),
+            Some(MenuAction::Command(Command::StopWorkspaceSessions {
+                workspace: 4
+            }))
+        );
+
+        let (_, ru_entries) = build_menu(&kind, Lang::Ru, &running);
+        let ru_items: Vec<&MenuItem> = ru_entries.iter().filter_map(MenuEntry::as_item).collect();
+        let ru_stop = ru_items[stop_index];
+        assert_eq!(ru_stop.label, "Остановить все сессии");
+        assert_eq!(ru_stop.hint, None);
+        assert_eq!(
+            ru_stop.action,
+            MenuAction::Command(Command::StopWorkspaceSessions { workspace: 4 })
+        );
+        assert!(ru_stop.enabled);
     }
 
     #[test]

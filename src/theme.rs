@@ -178,6 +178,41 @@ const LIGHTEN_TARGET_RGB: RgbColor = RgbColor {
 const HOVER_FALLBACK_MIX_NUM: i32 = 1;
 const HOVER_FALLBACK_MIX_DEN: i32 = 4;
 
+/// Number of brightness steps in the running-workspace sidebar indicator pulse.
+pub const WORKSPACE_INDICATOR_PULSE_LEVELS: usize = 4;
+/// Channel-sum threshold at or below which an accent counts as dark and is lightened toward white.
+const INDICATOR_DARK_ACCENT_MAX_SUM: u32 = (0xFF + 0xFF + 0xFF) / 2;
+/// Denominator of the pulse brightness fractions (`1/4`, `2/4`, `3/4`).
+const INDICATOR_PULSE_STEP_DEN: i32 = 4;
+/// Target mixed into bright accents to build darker indicator pulse steps.
+const INDICATOR_DARKEN_TARGET: RgbColor = RgbColor { r: 0, g: 0, b: 0 };
+
+const fn rgb_channel_sum(color: RgbColor) -> u32 {
+    color.r as u32 + color.g as u32 + color.b as u32
+}
+
+/// Builds the indicator pulse steps from the accent base, strictly increasing in brightness.
+///
+/// Dark accents are mixed toward white and bright accents toward black so the ramp stays monotonic
+/// for every base color.
+const fn indicator_pulse_steps(accent: RgbColor) -> [RgbColor; WORKSPACE_INDICATOR_PULSE_LEVELS] {
+    if rgb_channel_sum(accent) <= INDICATOR_DARK_ACCENT_MAX_SUM {
+        [
+            accent,
+            accent.mix(LIGHTEN_TARGET_RGB, 1, INDICATOR_PULSE_STEP_DEN),
+            accent.mix(LIGHTEN_TARGET_RGB, 2, INDICATOR_PULSE_STEP_DEN),
+            accent.mix(LIGHTEN_TARGET_RGB, 3, INDICATOR_PULSE_STEP_DEN),
+        ]
+    } else {
+        [
+            accent.mix(INDICATOR_DARKEN_TARGET, 3, INDICATOR_PULSE_STEP_DEN),
+            accent.mix(INDICATOR_DARKEN_TARGET, 2, INDICATOR_PULSE_STEP_DEN),
+            accent.mix(INDICATOR_DARKEN_TARGET, 1, INDICATOR_PULSE_STEP_DEN),
+            accent,
+        ]
+    }
+}
+
 /// Lightens a color for a hover state by a small brightness step, preserving its hue.
 ///
 /// If scaling would clamp every channel back to the same value (for example pure `#00ff00` or
@@ -330,6 +365,10 @@ pub struct Theme {
     pub sidebar_toggle_fg: Color,
     /// Hovered sidebar expand/collapse arrow.
     pub sidebar_toggle_hover_fg: Color,
+    /// Static dim gray dot for a workspace with no live sessions.
+    pub sidebar_indicator_idle: Color,
+    /// Four brightness steps for a running workspace; index 0 dimmest, 3 brightest.
+    pub sidebar_indicator_pulse: [Color; WORKSPACE_INDICATOR_PULSE_LEVELS],
 
     /// Active tab title.
     pub tab_active_fg: Color,
@@ -457,6 +496,14 @@ impl Theme {
         let border_focused_hover = rgb_color(lighten_for_hover(accent_rgb));
         let border_hover = rgb_color(lighten_for_hover(border_rgb));
         let border_subtle = rgb_color(border_rgb.mix(accent_rgb, 1, 2));
+        // Sidebar workspace indicator: neutral dim idle dot and an accent brightness ramp.
+        let indicator_pulse_rgb = indicator_pulse_steps(accent_rgb);
+        let sidebar_indicator_pulse = [
+            rgb_color(indicator_pulse_rgb[0]),
+            rgb_color(indicator_pulse_rgb[1]),
+            rgb_color(indicator_pulse_rgb[2]),
+            rgb_color(indicator_pulse_rgb[3]),
+        ];
         let transparent = Color::Reset;
         Theme {
             background: transparent,
@@ -481,6 +528,8 @@ impl Theme {
             sidebar_border: border,
             sidebar_toggle_fg: accent,
             sidebar_toggle_hover_fg: accent_bright,
+            sidebar_indicator_idle: text_disabled,
+            sidebar_indicator_pulse,
             tab_active_fg: accent,
             tab_active_border: accent,
             tab_inactive_fg: text_dim,
@@ -529,6 +578,19 @@ impl Theme {
             toast_error_fg: accent_bright,
             toast_bg: transparent,
         }
+    }
+
+    /// Returns the sidebar workspace indicator color.
+    ///
+    /// Idle workspaces use the static dim gray dot; running workspaces use the pulse brightness
+    /// step with `pulse_level` clamped into `0..=WORKSPACE_INDICATOR_PULSE_LEVELS - 1`.
+    pub fn workspace_indicator(&self, running: bool, pulse_level: u8) -> Color {
+        if !running {
+            return self.sidebar_indicator_idle;
+        }
+        let max_level = WORKSPACE_INDICATOR_PULSE_LEVELS.saturating_sub(1);
+        let index = usize::from(pulse_level).min(max_level);
+        self.sidebar_indicator_pulse[index]
     }
 
     /// Builds the live theme from the three configured base colors.
@@ -822,6 +884,88 @@ mod tests {
         assert_ne!(
             changed_accent.border_hover, changed_accent.accent,
             "inactive hover never follows the accent"
+        );
+    }
+
+    #[test]
+    fn workspace_indicator_tokens_follow_theme_bases() {
+        let brightness = |color: Color| match color {
+            Color::Rgb(r, g, b) => u32::from(r) + u32::from(g) + u32::from(b),
+            _ => 0,
+        };
+
+        // Idle dot matches the dim neutral text-disabled token.
+        let default_theme = DEFAULT_THEME;
+        assert_eq!(
+            default_theme.sidebar_indicator_idle,
+            default_theme.text_disabled
+        );
+        assert_eq!(
+            default_theme.sidebar_indicator_idle,
+            Color::Rgb(89, 89, 89),
+            "idle dot is a neutral gray derived from the text base"
+        );
+
+        // Pulse steps are strictly increasing in brightness for the default accent and for
+        // arbitrary custom accents (including extremes).
+        for accent in [
+            "#00cdcd", "#ff8800", "#00ff00", "#112233", "#ffffff", "#000000",
+        ] {
+            let theme = Theme::from_colors(colors("white", "gray", accent));
+            let pulse = theme.sidebar_indicator_pulse;
+            assert_eq!(pulse.len(), WORKSPACE_INDICATOR_PULSE_LEVELS);
+            for pair in pulse.windows(2) {
+                assert!(
+                    brightness(pair[0]) < brightness(pair[1]),
+                    "pulse steps for {accent} must strictly increase: {pulse:?}"
+                );
+            }
+        }
+
+        // Changing the accent changes the pulse ramp but not the neutral idle dot.
+        let changed_accent = Theme::from_colors(colors("white", "gray", "#ff8800"));
+        assert_ne!(
+            changed_accent.sidebar_indicator_pulse,
+            default_theme.sidebar_indicator_pulse
+        );
+        assert_eq!(
+            changed_accent.sidebar_indicator_idle,
+            default_theme.sidebar_indicator_idle
+        );
+        assert_eq!(
+            changed_accent.sidebar_indicator_idle,
+            changed_accent.text_disabled
+        );
+
+        // Changing the text base changes the idle dot.
+        let changed_text = Theme::from_colors(colors("#ff0000", "gray", "cyan"));
+        assert_ne!(
+            changed_text.sidebar_indicator_idle,
+            default_theme.sidebar_indicator_idle
+        );
+
+        // Runtime selection: idle when not running, clamped pulse level when running.
+        assert_eq!(
+            default_theme.workspace_indicator(false, 0),
+            default_theme.sidebar_indicator_idle
+        );
+        assert_eq!(
+            default_theme.workspace_indicator(false, 3),
+            default_theme.sidebar_indicator_idle
+        );
+        for (level, expected) in default_theme.sidebar_indicator_pulse.iter().enumerate() {
+            assert_eq!(
+                default_theme.workspace_indicator(true, level as u8),
+                *expected
+            );
+        }
+        assert_eq!(
+            default_theme.workspace_indicator(true, WORKSPACE_INDICATOR_PULSE_LEVELS as u8),
+            default_theme.sidebar_indicator_pulse[WORKSPACE_INDICATOR_PULSE_LEVELS - 1]
+        );
+        assert_eq!(
+            default_theme.workspace_indicator(true, u8::MAX),
+            default_theme.sidebar_indicator_pulse[WORKSPACE_INDICATOR_PULSE_LEVELS - 1]
         );
     }
 

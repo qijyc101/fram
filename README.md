@@ -34,7 +34,15 @@ on every OS.
   sidebar is borderless with full-width workspace items: drag its rightmost column to resize it
   live, drag it to the far left to collapse it completely, or click the `‹` collapse button at the
   left of the tab bar; click the mirrored `›` expand button to bring it back to the standard
-  width (`24` columns, saved to `config.toml`).
+  width (`24` columns, saved to `config.toml`). A one-cell session dot sits immediately left of
+  every workspace name (the name/path shifts 2 cells right, truncation reserves the slot and hit
+  targets stay unchanged): workspaces with at least one running shell show a slow pulsing dot
+  cycling four theme-derived accent brightness levels (400 ms per level, six steps per 2.4 s
+  breathing cycle, including the first-launch active workspace and inactive visited workspaces),
+  while unloaded or unvisited workspaces show a static dim gray dot. Shells that have exited do
+  not keep the dot lit. The pulse redraws only when a visible brightness step changes and a
+  running indicator is actually shown (not while the sidebar is collapsed, hidden or narrow),
+  leaving cursor blinking unaffected.
 * **Tabs** — per workspace, renameable, close button (`✕`, bold, 3-cell clickable area) / middle
   click, reorderable within the active workspace by dragging or from the tab menu (**Move left** /
   **Move right**; tabs never move between workspaces), `+` menu. Tabs are wider 2-row bordered
@@ -132,6 +140,27 @@ on every OS.
   toward the full bar width and later chips are deferred on narrow terminals. Clicking a chip
   restores and raises its pane without replacing the runtime; right-clicking a chip opens that
   floating pane's menu with **Restore**.
+* **Stopping a workspace (dormant workspaces)** — the workspace item menu offers **Stop all
+  sessions** (disabled when that workspace has no running sessions). It asks for the standard
+  **Yes** / **No** confirmation and then terminates every session across all tabs and panes
+  (tiled and floating) of that workspace, removing PTYs, terminal emulators and transient
+  dirty/timers/selection state from memory, clearing a transient zoom if the zoomed pane was in
+  that workspace, and turning the workspace's dot static gray. The saved workspace/tab/pane
+  layout and metadata stay unchanged (no `state.json` write or schema change). A stopped
+  workspace becomes dormant and transiently stays unloaded: if it was the active workspace its
+  panes stay unloaded and do not auto-respawn while displayed; on a later real visit (selecting
+  the workspace, selecting/clicking one of its tabs, closing the active tab or removing the
+  active workspace to fall back to it, or reattaching the client) its active tab restores fresh
+  shells through the normal saved-restore path using saved cwd, argv, startup command and delay,
+  and its other tabs restore when first displayed. Creating a new tab, split or floating pane in
+  a dormant workspace starts the new pane immediately without reviving the others. Dormant state
+  is transient and resets on server restart. Over the protocol,
+  `SessionView.running_workspaces` lists workspaces with at least one live pane runtime
+  (`exited` shells excluded; the additive field is omitted when empty and defaults to empty for
+  legacy frames) and drives both the indicator and the disabled state; raw
+  `Command::StopWorkspaceSessions { workspace }` (`stop_workspace_sessions`) executes
+  immediately server-side without confirmation, unloads all runtimes including exited ones,
+  is idempotent and reports a missing workspace with the localized not-found toast.
 * **Full terminal emulation** — `alacritty_terminal` 0.26 grid per pane: alternate screen,
   10,000 lines of scrollback, wide characters and six configurable cursor styles: `block`
   (reversed cell), `underline` (underlined cell) and `beam` (a `▏` bar in the theme cursor
@@ -169,7 +198,9 @@ on every OS.
   **Restart shell**. Both tiled and floating pane menus toggle **Zoom pane** / **Unzoom pane**;
   floating pane menus also toggle **Minimize** / **Restore**. Tab menus place **Move left** / **Move right**
   after **Rename tab…**, and workspace item menus place **Move up** / **Move down** after
-  **Rename workspace…**; the move items are shown but disabled at the corresponding boundary
+  **Rename workspace…**, followed by **Stop all sessions** (shown disabled while that workspace
+  has no running sessions) and **Remove workspace**; the move items are shown but disabled at
+  the corresponding boundary
   (first/last tab or workspace). Every
   menu has a localized title in its top border, semantic separators between item groups, a
   **Settings** item (`prefix s`), an **Exit** item (`Ctrl+Click`), and right-aligned shortcut
@@ -211,7 +242,12 @@ on every OS.
   without prompting). `←`/`→`, `Tab`/`Shift+Tab` and `↑`/`↓` switch the choice, `Enter`
   activates it, `Esc` cancels, and clicking **Yes** / **No** accepts / cancels; clicks outside
   are ignored. The raw protocol commands remain immediate; confirmation is client-side.
-  `cwd` updated from OSC 7 and pane identity are not treated as configuration.
+  `cwd` updated from OSC 7 and pane identity are not treated as configuration. The same
+  confirmation guards **Stop all sessions** in the workspace item menu with the message **Are
+  you sure you want to stop all sessions in this workspace?** / **Вы действительно хотите
+  остановить все сессии в этом воркспейсе?** (default **No**; the menu item is disabled when
+  the workspace has no running sessions, while raw `Command::StopWorkspaceSessions` stays
+  immediate).
 * **Settings screen + TOML config** — fields grouped into General (language, default shell,
   prefix key, close behavior), Layout (minimum pane size, sidebar width, optional floating pane
   width and height, path visibility, auto-focus on hover, shortcut translation) and Appearance (text, border and accent base colors, six
@@ -458,7 +494,7 @@ Clipboard text is never logged.
 | right click a minimized `[title]` chip | open that floating pane's context menu with **Restore** (without focusing it first) |
 | left drag floating title bar | move the pane (clamped to the workspace); when the pane is pushed toward a workspace edge and its outer side is within 2 cells of that boundary, a live destination preview appears: the existing tiled panes reflow to their post-dock geometry and an empty dashed frame marks the incoming pane's slot; a 1-cell perpendicular jitter buffer keeps the current docking axis and preview through small cross-axis movement, while moving 2 or more net cells perpendicular switches axis; release tiles it at the previewed edge, otherwise it stays floating |
 | left drag floating border / corner | resize within `min_pane_width` / `min_pane_height` and workspace bounds |
-| left click tab / sidebar workspace | select it on release and clear pane focus (the press alone does not select, so dragging from a truncated strip or sidebar list starts without recentering it; dragging an inactive item makes it active on the first actual reorder) |
+| left click tab / sidebar workspace | select it on release and clear pane focus (the press alone does not select, so dragging from a truncated strip or sidebar list starts without recentering it; dragging an inactive item makes it active on the first actual reorder; the sidebar session dot is part of the unchanged workspace hit target) |
 | left click empty workspace, tab bar or sidebar | clear pane focus |
 | left drag the sidebar's rightmost column | resize the sidebar live (saved to `config.toml` on release); drag to the far left (4 columns or fewer) to collapse it; this edge keeps priority over workspace item drags |
 | left click the `›` / `‹` arrow at the left of the tab bar | expand a collapsed sidebar to the standard width `24` and save it to `config.toml`, or collapse the visible sidebar without changing its saved width |
@@ -471,7 +507,7 @@ Clipboard text is never logged.
 | right click tiled pane border (including a lower pane's title text in a vertical split) | pane menu: split right, split down / make floating / zoom pane (or unzoom pane while zoomed) / rename…, set startup command…, restart shell, close pane (asks for confirmation when configured) / settings, exit |
 | right click floating header, border or minimized chip | floating pane menu: tile back / minimize (or restore when minimized) / zoom pane (or unzoom pane while zoomed) / rename…, set startup command…, restart shell, close pane (asks for confirmation when configured) / settings, exit |
 | right click tab | tab menu: rename tab…, move left, move right, restart all, close tab (asks for confirmation when needed) / settings, exit (move left/right are disabled on the first/last tab respectively and never move a tab to another workspace) |
-| right click sidebar workspace | workspace item menu: rename workspace…, move up, move down, remove workspace / settings, exit (move up/down are disabled on the first/last workspace; remove workspace always asks for confirmation) |
+| right click sidebar workspace | workspace item menu: rename workspace…, move up, move down, stop all sessions, remove workspace / settings, exit (move up/down are disabled on the first/last workspace; stop all sessions is disabled while the workspace has no running sessions; stop all sessions and remove workspace always ask for confirmation) |
 | right click sidebar empty area, empty workspace | context menu for that region (including settings and exit); the empty-workspace menu creates a split pane or a floating pane at the click point |
 | right click focused pane content | forwarded to the application inside the pane when mouse reporting is enabled and Alt is not held; otherwise nothing happens (no fram menu, not forwarded) |
 | right click inactive pane content | opens that pane's context menu (pane or floating pane) without focusing it and without forwarding |
@@ -502,7 +538,9 @@ protocol) live-updates **Restart shell** / **Restart all** to **Restart shell wi
 the resized menu at its original anchor. Move items (**Move left** / **Move right** in the tab
 menu, **Move up** / **Move down** in the workspace item menu) sit directly after the rename item,
 carry no shortcut hint, keep their actions while disabled at the first/last boundary, and never
-add extra separators; both menus still fit 80×24. Activating either restart with Ctrl held (or
+add extra separators; both menus still fit 80×24. **Stop all sessions** in the workspace item
+menu carries no shortcut hint and is disabled while the workspace has no running sessions
+(`running_workspaces`). Activating either restart with Ctrl held (or
 Ctrl+Click / Ctrl+Enter) sets `skip_startup: true` once; Shift does not. Keyboard navigation
 (`↑`/`↓`, `Enter`/`Space`, `Esc`) and mouse hover skip separators and disabled rows; clicking a
 separator, border or padding (or a disabled move item) keeps the menu open, while clicking
@@ -648,14 +686,18 @@ Clipboard paste is not available in dialogs either.
 A confirmation dialog titled **Confirmation** / **Подтверждение** guards the irreversible
 actions: closing a pane with configured metadata (non-empty startup command, non-zero startup
 delay, explicit `argv` or custom title), closing a tab with a custom title, more than one pane
-or configured pane metadata, and removing any existing workspace. It has one body message row
-and the footer buttons **Yes** / **No** (`Да` / `Нет`) — **Yes** in the left slot,
+or configured pane metadata, removing any existing workspace, and stopping all sessions of a
+workspace. Its question wraps onto continuation body rows when needed (the long **Stop all
+sessions** prompt spans two rows so the full sentence stays readable in 80×24), and it has the
+footer buttons **Yes** / **No** (`Да` / `Нет`) — **Yes** in the left slot,
 **No** in the right slot. **No** is selected by default and styled as the primary button; the
 selected answer carries the primary style so keyboard selection is visible, while hovering
 either button uses the shared hover foreground. The question text is **Are you sure you want to
 close this pane?** / **Are you sure you want to close this tab?** / **Are you sure you want to
-remove this workspace?** (Russian: **Вы действительно хотите удалить панель?** / **Вы
-действительно хотите удалить вкладку?** / **Вы действительно хотите удалить воркспейс?**).
+remove this workspace?** / **Are you sure you want to stop all sessions in this workspace?**
+(Russian: **Вы действительно хотите удалить панель?** / **Вы
+действительно хотите удалить вкладку?** / **Вы действительно хотите удалить воркспейс?** /
+**Вы действительно хотите остановить все сессии в этом воркспейсе?**).
 `←`/`→`, `Tab`/`Shift+Tab` and `↑`/`↓` switch the selection, `Enter` activates it (the default
 **No** cancels without sending), `Esc` cancels, clicking **Yes** accepts and clicking **No**
 cancels; clicks outside the dialog are ignored. The hint line under the dialog shows
@@ -663,8 +705,10 @@ cancels; clicks outside the dialog are ignored. The hint line under the dialog s
 `hint.confirm.choose`/`hint.confirm.confirm`). A default single unconfigured pane or a
 single-pane tab with the default title closes directly, and closing the last tiled pane of a
 tab or the last tab of a workspace always goes straight to the server's guard (error toast);
-the client never sends a confirmation-gated command until **Yes** is chosen. Raw protocol
-`ClosePane`, `CloseTab` and `RemoveWorkspace` commands stay immediate for compatibility.
+the client never sends a confirmation-gated command until **Yes** is chosen. The **Stop all
+sessions** workspace-menu item is disabled while the workspace has no running sessions
+(`running_workspaces`), and the raw protocol `ClosePane`, `CloseTab`, `RemoveWorkspace` and
+`StopWorkspaceSessions` commands stay immediate for compatibility.
 
 The **Set startup command…** dialog (from the tiled or floating pane menu) is titled
 **Startup command** / **Команда запуска**. It contains a prefilled command input under the
@@ -766,7 +810,37 @@ and settings rows share the brighter-accent bold row highlight.
   renamed/removed from the sidebar item menu, and reordered up/down with **Move up** / **Move down**
   or by dragging the sidebar item (the move items are disabled at the first/last workspace).
   Removing the last workspace creates a default one
-  in the home directory.
+  in the home directory. Each workspace item starts with a one-cell dot directly left of its
+  name (the name/path starts 2 cells in, truncation reserves the dot cell and the item's hit
+  target is unchanged). The dot pulses slowly through four theme-derived accent brightness
+  levels (400 ms per level, a six-step 2.4 s breathing cycle) when the workspace has at least
+  one runtime whose shell has not exited — including the first-launch active workspace and
+  inactive visited workspaces — and is a static dim gray dot when the workspace is unloaded or
+  never visited; exited shells do not keep it lit. Pulse redraws occur only on visible
+  brightness steps while a running indicator is actually visible (not collapsed, hidden or
+  narrow), never affecting cursor blinking.
+  The workspace item menu's **Stop all sessions** (disabled while the workspace has no running
+  sessions) asks for the standard confirmation and then terminates every session across all
+  tabs and panes (tiled and floating) of that workspace, removing PTYs, terminal emulators and
+  transient dirty/timers/selection state from memory, clearing transient zoom if the zoomed pane
+  belonged to that workspace, and turning the dot static gray; layout and workspace/tab/pane
+  metadata are persisted unchanged (no `state.json` write or schema change). The stopped
+  workspace is dormant: if active, its panes stay unloaded and do not auto-respawn while
+  displayed; on a later real visit (selecting the workspace, selecting/clicking its tab, closing
+  the active tab or removing the active workspace to fall back to it, or reattaching the client)
+  its active tab restores fresh shells through the normal saved-restore path with saved cwd,
+  argv, startup command and delay, while other tabs restore when first displayed. A new
+  tab/split/floating pane created in a dormant workspace starts immediately without reviving
+  other panes. Dormant state is transient and resets on server restart. The client drops cached
+  pane viewports for stopped active-tab panes when the runtime view list no longer includes them
+  so those panes render blank/unstarted instead of a stale terminal image, while an exited
+  runtime still present in the list keeps its display. Over the wire,
+  `SessionView.running_workspaces` is the server-computed list of workspaces with at least one
+  live pane runtime (`exited` shells excluded): the additive field is omitted when empty and
+  defaults to empty for legacy frames, and it drives both the pulse predicate and the disabled
+  menu item. Raw `Command::StopWorkspaceSessions { workspace }` (`stop_workspace_sessions`)
+  bypasses confirmation, unloads all runtimes including exited ones, is idempotent and reports
+  a missing workspace with the existing localized not-found toast.
 * **Tabs** are created with `+` → **New tab** or `Ctrl+b c`, renamed/closed from their context
   menu or close glyph, reordered within the active workspace with **Move left** / **Move right**
   or by dragging (disabled at the first/last tab; tabs never move between workspaces), selected
@@ -977,7 +1051,9 @@ key load cleanly as `None` / `0` without warnings. The transient pane zoom is ne
 `state.json` (and is omitted from layout snapshots while off); it resets on server restart and
 on tab/workspace switches or structural changes. Workspace and tab order is persisted as the
 array order of `workspaces` and their `tabs`; reordering only moves those entries, so the schema
-version stays `1` with unchanged fields and backward compatibility.
+version stays `1` with unchanged fields and backward compatibility. Stopping all sessions of a
+workspace writes nothing to `state.json` and adds no persisted fields: the dormant (stopped)
+workspace state and the sidebar running/idle predicate are transient and reset on server restart.
 Every mutation marks the state dirty and schedules an atomic write (temp file in the same
 directory, sync, rename) after a ~500 ms debounce. Detach and shutdown flush pending state
 immediately; a clean shutdown writes it before terminating the shells. A failed debounced write
@@ -999,6 +1075,11 @@ Two levels of survival:
    Each pane starts in its saved `cwd`, falling back to the workspace directory and then home.
    Workspaces, tabs, split trees, floating panes (geometry and z-order), titles, active
    workspace/tab/pane and ids match the saved state; the old processes are naturally gone.
+   A dormant workspace (stopped via **Stop all sessions** / `Command::StopWorkspaceSessions`)
+   stays unloaded without spawning while it is displayed as the active workspace, including
+   after a client reattach; its active tab restores fresh shells through this same normal
+   restore path on a later real visit, while newly created tabs/splits/floating panes in it
+   start immediately. Dormant state itself is not persisted and is forgotten on server restart.
 
 Corrupt, unreadable or outdated state never crashes the server: invalid JSON, a read error or an
 unsupported `schema_version` moves the file aside to `state.json.bak` (atomic rename where
@@ -1033,8 +1114,8 @@ config directory. Hand-edited invalid command values in `state.json` are cleared
 repair with text-free warnings, and delays above `60000` are clamped to `60000` with a text-free
 warning; the command text is never echoed in those warnings or logs.
 
-A startup command runs when the pane is first displayed after a server restart and on manual
-restart unless skipped. The delay starts when the shell starts. After spawning
+A startup command runs when the pane is first displayed after a server restart, when a dormant
+workspace's pane is restored on a real visit, and on manual restart unless skipped. The delay starts when the shell starts. After spawning
 the fresh interactive shell, the server waits that pane's saved `startup_command_delay_ms` (or
 injects immediately when `0`), then queues the command plus a carriage return into the pane's
 PTY input; when the command finishes, the shell remains interactive at its prompt. This
@@ -1051,7 +1132,11 @@ exited, so choose such commands knowingly.
 **Restart shell** (`Command::RestartPane`) replaces the process with a fresh configured or
 default shell, clears the screen and scrollback, then runs the saved command after its delay.
 The pane keeps its id, layout, focus, saved `cwd`, title, command, delay and floating geometry.
-Manual restart preserves explicit `argv` for future restores. **Restart all**
+Manual restart preserves explicit `argv` for future restores. **Stop all sessions** in the
+workspace item menu is different: it unloads every session in all tabs/panes of that workspace
+(including exited runtimes) and leaves the workspace dormant so panes restore fresh only on a
+later real visit; `Command::StopWorkspaceSessions` performs the same server-side stop
+immediately without confirmation. **Restart all**
 (`Command::RestartTab`) applies the same action to every tiled and floating pane of the
 right-clicked tab, including exited panes. This also starts an unopened tab immediately and
 keeps the current tab selected. Hold `Ctrl` (not `Shift`) during activation—by clicking or
@@ -1241,17 +1326,28 @@ Tests:
   (including Alt override), terminal extraction (cursor, modes, scrollback, wide chars,
   grapheme clusters, synchronized updates, selection highlight), grapheme-cluster input width
   and Handler forwarding for Windows ConPTY, auto-focus hover transitions, sidebar
-  collapse/expand toggle layout and rendering, protocol framing/serde compatibility, i18n
+  collapse/expand toggle layout and rendering, sidebar session indicator dot placement/truncation
+  and hit-target independence, running pulse brightness cycle/step redraw gating and
+  hidden/collapsed/narrow suppression, `SessionView.running_workspaces` encoding/omission/legacy
+  default and running predicate (`exited.is_none()`), server-side stop-all-sessions/dormant
+  lifecycle (all tabs/panes including floating and metadata-only, no state write, sleep/wake on
+  selection/tab/fallback/attach, new panes starting without reviving stopped ones, saved
+  cwd/argv/startup delay restore, old-generation event dropping, missing-workspace toast),
+  protocol framing/serde compatibility, i18n
   dictionary parity/sorting, keyboard-shortcuts help dialog rows (including zoom), client menu
-  model/placement/rendering (including **Set startup command…**, **Restart shell**, **Exit** in
+  model/placement/rendering (including **Set startup command…**, **Restart shell**, **Stop all
+  sessions** disabled state, **Exit** in
   every menu, live Ctrl label updates, context-aware shortcut hints that omit unavailable
   pane actions and zoom, prefix shortcuts from an open menu, zoom/minimize actions, and the
   localized **Move left**/**Move right**/**Move up**/**Move down** items with boundary-disabled
   states),
   dialog/settings/right-click routing, configured-pane/tab/workspace confirmation predicates,
-  modal Yes/No confirmation dialog layout/rendering/hints, client-side close/remove routing
+  modal Yes/No confirmation dialog layout/rendering/hints (including the stop-all-sessions
+  message and default **No**), client-side close/remove/stop routing
   (prefix, menus and mouse tab-close/middle-click/floating-close interception with inactive
-  floating click forwarding) and stale-target closing, settings grouping, select dropdown state/geometry/rendering and color palette labels,
+  floating click forwarding) and stale-target closing, cached viewport dropping for stopped
+  active-tab panes missing from the runtime view list (while exited runtimes still listed keep
+  their display), settings grouping, select dropdown state/geometry/rendering and color palette labels,
   true-color swatches for palette/custom colors, theme derivation from three bases (including
   dimmer menu shortcut hints and brighter highlighted rows), backdrop dimming behind dialogs,
   focus-area/hint contexts, focus-aware border hover rendering, context-menu and

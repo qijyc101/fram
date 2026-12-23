@@ -18,7 +18,7 @@ use super::cursor::{CursorRender, paint_cursor, paint_cursor_preview};
 use super::dialogs::{
     ConfirmChoice, DialogLayout, DialogState, HelpDialog, SETTINGS_LABEL_WIDTH, SelectPopupLayout,
     TOOLTIP_PADDING_X, TextInput, TooltipLayout, dialog_layout, select_popup_layout,
-    settings_tooltip_layout,
+    settings_tooltip_layout, wrap_text, wrap_words,
 };
 use super::hints::{
     HelpRow, Hint, HintContext, help_rows, help_sections, hint_page_span, hint_pages, hints_for,
@@ -156,42 +156,6 @@ pub const TOAST_PADDING_X: u16 = 1;
 pub struct ToastHit {
     pub index: usize,
     pub rect: Rect,
-}
-
-/// Greedily wraps `text` into lines of at most `max_width` display cells.
-///
-/// Wide characters count as two cells; spaces at wrapped line starts are dropped.
-fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
-    if max_width == 0 {
-        return Vec::new();
-    }
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    let mut line_width = 0usize;
-    for ch in text.chars() {
-        if ch == '\n' {
-            lines.push(std::mem::take(&mut line));
-            line_width = 0;
-            continue;
-        }
-        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if line_width.saturating_add(width) > max_width && !line.is_empty() {
-            lines.push(std::mem::take(&mut line));
-            line_width = 0;
-            if ch == ' ' {
-                continue;
-            }
-        }
-        if line.is_empty() && ch == ' ' && !lines.is_empty() {
-            continue;
-        }
-        line.push(ch);
-        line_width = line_width.saturating_add(width);
-    }
-    if !line.is_empty() || lines.is_empty() {
-        lines.push(line);
-    }
-    lines
 }
 
 /// Computes the top-right rectangles of the newest toasts (newest at the top).
@@ -607,8 +571,16 @@ pub fn draw_dialog_with_hint_page(
             if let Some(message) = layout.message {
                 let text = i18n::t(lang, confirm.action.message_key());
                 let max_width = usize::from(message.width);
-                let clipped = truncate_to_width(text, max_width);
-                draw_text(buf, message.x, message.y, &clipped, max_width, base);
+                for (index, line) in wrap_words(text, max_width).iter().enumerate() {
+                    let Ok(offset) = u16::try_from(index) else {
+                        break;
+                    };
+                    let y = message.y.saturating_add(offset);
+                    if y >= message.bottom() {
+                        break;
+                    }
+                    draw_text(buf, message.x, y, line, max_width, base);
+                }
             }
         }
         DialogState::Settings(form) => {
@@ -2078,6 +2050,78 @@ mod tests {
             );
             let message = layout.message.expect("narrow message");
             assert!(message.y >= layout.rect.y && message.y < layout.rect.bottom());
+        }
+    }
+
+    #[test]
+    fn stop_workspace_confirmation_renders_full_wrapped_message_and_fits_narrow_screens() {
+        use crate::client::dialogs::{ConfirmAction, ConfirmDialog};
+
+        let screen = (80, 24);
+        let theme = theme();
+        for (lang, expected) in [
+            (
+                Lang::En,
+                "Are you sure you want to stop all sessions in this workspace?",
+            ),
+            (
+                Lang::Ru,
+                "Вы действительно хотите остановить все сессии в этом воркспейсе?",
+            ),
+        ] {
+            let dialog =
+                DialogState::Confirm(ConfirmDialog::new(ConfirmAction::StopWorkspaceSessions(7)));
+            let layout = dialog_layout(&dialog, lang, screen);
+            let message = layout.message.expect("message block");
+            assert!(
+                message.height >= 2,
+                "long prompt uses continuation rows ({lang:?})"
+            );
+            let mut buf = Buffer::empty(Rect::new(0, 0, screen.0, screen.1));
+            draw_dialog(
+                &mut buf,
+                &dialog,
+                lang,
+                screen,
+                &theme,
+                None,
+                block_cursor(),
+            );
+            let mut rendered = Vec::new();
+            for y in message.y..message.bottom() {
+                let row: String = (message.x..message.right())
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect();
+                rendered.push(row.trim_end().to_string());
+            }
+            assert_eq!(
+                rendered.join(" "),
+                expected,
+                "the full prompt is visible without clipping ({lang:?})"
+            );
+            assert!(layout.save.y >= message.bottom());
+            assert!(layout.hint.y < screen.1);
+
+            // Narrow and tiny screens draw without panicking and stay clamped.
+            for narrow in [(30, 10), (20, 8), (12, 3)] {
+                let layout = dialog_layout(&dialog, lang, narrow);
+                let mut buf = Buffer::empty(Rect::new(0, 0, narrow.0, narrow.1));
+                draw_dialog(
+                    &mut buf,
+                    &dialog,
+                    lang,
+                    narrow,
+                    &theme,
+                    None,
+                    block_cursor(),
+                );
+                assert!(layout.rect.x + layout.rect.width <= narrow.0);
+                assert!(layout.rect.y + layout.rect.height <= narrow.1);
+                if let Some(message) = layout.message {
+                    assert!(message.y >= layout.rect.y);
+                    assert!(message.bottom() <= layout.rect.bottom());
+                }
+            }
         }
     }
 

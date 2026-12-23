@@ -31,6 +31,10 @@ pub static EN: &[(&str, &str)] = &[
         "dialog.confirm.remove_workspace",
         "Are you sure you want to remove this workspace?",
     ),
+    (
+        "dialog.confirm.stop_workspace_sessions",
+        "Are you sure you want to stop all sessions in this workspace?",
+    ),
     ("dialog.confirm.title", "Confirmation"),
     ("dialog.field.name_optional", "Name (optional)"),
     ("dialog.field.path", "Path"),
@@ -165,6 +169,7 @@ pub static EN: &[(&str, &str)] = &[
     ("menu.sidebar.move_up", "Move up"),
     ("menu.sidebar.remove", "Remove workspace"),
     ("menu.sidebar.rename", "Rename workspace…"),
+    ("menu.sidebar.stop_sessions", "Stop all sessions"),
     ("menu.tab.close", "Close tab"),
     ("menu.tab.move_left", "Move left"),
     ("menu.tab.move_right", "Move right"),
@@ -358,6 +363,10 @@ pub static RU: &[(&str, &str)] = &[
         "dialog.confirm.remove_workspace",
         "Вы действительно хотите удалить воркспейс?",
     ),
+    (
+        "dialog.confirm.stop_workspace_sessions",
+        "Вы действительно хотите остановить все сессии в этом воркспейсе?",
+    ),
     ("dialog.confirm.title", "Подтверждение"),
     ("dialog.field.name_optional", "Имя (необязательно)"),
     ("dialog.field.path", "Путь"),
@@ -504,6 +513,7 @@ pub static RU: &[(&str, &str)] = &[
     ("menu.sidebar.move_up", "Переместить вверх"),
     ("menu.sidebar.remove", "Удалить воркспейс"),
     ("menu.sidebar.rename", "Переименовать воркспейс…"),
+    ("menu.sidebar.stop_sessions", "Остановить все сессии"),
     ("menu.tab.close", "Закрыть вкладку"),
     ("menu.tab.move_left", "Переместить влево"),
     ("menu.tab.move_right", "Переместить вправо"),
@@ -849,6 +859,11 @@ mod tests {
                 "Are you sure you want to remove this workspace?",
                 "Вы действительно хотите удалить воркспейс?",
             ),
+            (
+                "dialog.confirm.stop_workspace_sessions",
+                "Are you sure you want to stop all sessions in this workspace?",
+                "Вы действительно хотите остановить все сессии в этом воркспейсе?",
+            ),
             ("hint.confirm.choose", "Choose", "Выбрать"),
             ("hint.confirm.confirm", "Confirm", "Подтвердить"),
         ];
@@ -856,6 +871,26 @@ mod tests {
             assert_eq!(t(Lang::En, key), en, "{key}");
             assert_eq!(t(Lang::Ru, key), ru, "{key}");
         }
+    }
+
+    #[test]
+    fn workspace_session_keys_are_translated() {
+        assert_eq!(
+            t(Lang::En, "menu.sidebar.stop_sessions"),
+            "Stop all sessions"
+        );
+        assert_eq!(
+            t(Lang::Ru, "menu.sidebar.stop_sessions"),
+            "Остановить все сессии"
+        );
+        assert_eq!(
+            t(Lang::En, "dialog.confirm.stop_workspace_sessions"),
+            "Are you sure you want to stop all sessions in this workspace?"
+        );
+        assert_eq!(
+            t(Lang::Ru, "dialog.confirm.stop_workspace_sessions"),
+            "Вы действительно хотите остановить все сессии в этом воркспейсе?"
+        );
     }
 
     #[test]

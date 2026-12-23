@@ -237,6 +237,11 @@ pub struct ServerState {
     pub layout: LayoutSnapshot,
     /// Set whenever the model, config or client size changed since the last layout pass.
     pub layout_dirty: bool,
+    /// Workspaces whose sessions were stopped but whose persisted layout is kept. Panes stay
+    /// dormant (no runtime, listed in `pending_restore`) until the workspace is visited again:
+    /// selecting it or one of its tabs, closing a tab that falls back to it, removing the active
+    /// workspace to reveal it, or reattaching a client. Transient; not persisted.
+    dormant_workspaces: BTreeSet<WorkspaceId>,
     pub dirty_panes: BTreeSet<PaneId>,
     pub force_full: BTreeSet<PaneId>,
     pub view_dirty: bool,
@@ -295,6 +300,7 @@ impl ServerState {
             attached: None,
             layout: LayoutSnapshot::default(),
             layout_dirty: true,
+            dormant_workspaces: BTreeSet::new(),
             dirty_panes: BTreeSet::new(),
             force_full: BTreeSet::new(),
             view_dirty: false,
@@ -691,9 +697,29 @@ fn build_session_view(state: &ServerState) -> SessionView {
         config_warning: state.config_warning.clone(),
         state: state.state.clone(),
         runtime,
+        running_workspaces: running_workspaces(state),
         focused,
         layout: state.layout.clone(),
     }
+}
+
+/// Workspaces that currently have at least one pane runtime whose shell has not exited,
+/// in persisted workspace order.
+fn running_workspaces(state: &ServerState) -> Vec<WorkspaceId> {
+    let running: BTreeSet<WorkspaceId> = state
+        .runtime
+        .iter()
+        .filter(|(_, rt)| rt.exited.is_none())
+        .filter_map(|(pane, _)| pane_owner(&state.state, *pane))
+        .map(|(workspace, _)| workspace)
+        .collect();
+    state
+        .state
+        .workspaces
+        .iter()
+        .map(|ws| ws.id)
+        .filter(|workspace| running.contains(workspace))
+        .collect()
 }
 
 fn build_snapshot(state: &mut ServerState) -> Snapshot {
@@ -1025,7 +1051,36 @@ pub fn initialize_runtime(state: &mut ServerState, warnings: Vec<String>) {
     mark_state_dirty(state);
 }
 
+/// All persisted pane ids of a workspace across every tab (tiled, floating and metadata-only).
+fn workspace_pane_ids(state: &PersistedState, workspace: WorkspaceId) -> Vec<PaneId> {
+    state
+        .workspaces
+        .iter()
+        .find(|ws| ws.id == workspace)
+        .map(|ws| {
+            ws.tabs
+                .iter()
+                .flat_map(|tab| tab.panes.keys().copied())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Clears the transient dormant marker of the currently active workspace.
+fn wake_active_workspace(state: &mut ServerState) {
+    if let Some(workspace) = state.state.active_workspace {
+        state.dormant_workspaces.remove(&workspace);
+    }
+}
+
 fn restore_active_tab(state: &mut ServerState) {
+    if state
+        .state
+        .active_workspace
+        .is_some_and(|workspace| state.dormant_workspaces.contains(&workspace))
+    {
+        return;
+    }
     let Some(ws) = state.state.active_workspace() else {
         return;
     };
@@ -1566,6 +1621,8 @@ async fn handle_attach(
     });
     state.layout_dirty = true;
     reset_drags(state);
+    // Reattaching counts as visiting the active workspace, so its dormant tab starts fresh.
+    wake_active_workspace(state);
     tracing::info!(
         conn,
         pid = hello.pid,
@@ -2947,6 +3004,7 @@ fn select_tab(state: &mut ServerState, tab: TabId) -> bool {
     let Some(index) = ws.tabs.iter().position(|t| t.id == tab) else {
         return false;
     };
+    let workspace = ws.id;
     let previous = ws.active_tab;
     let changed = previous != Some(tab);
 
@@ -2957,11 +3015,14 @@ fn select_tab(state: &mut ServerState, tab: TabId) -> bool {
         new_tab.active_pane = None;
     }
     ws.active_tab = Some(tab);
+    let woke = state.dormant_workspaces.remove(&workspace);
 
     reset_drags(state);
     mark_state_dirty(state);
     if changed {
         clear_zoom(state);
+        refresh_visible(state);
+    } else if woke {
         refresh_visible(state);
     } else {
         state.view_dirty = true;
@@ -2979,6 +3040,7 @@ fn select_workspace(state: &mut ServerState, ws_id: WorkspaceId) -> bool {
         tab.active_pane = None;
     }
     state.state.active_workspace = Some(ws_id);
+    state.dormant_workspaces.remove(&ws_id);
     if let Some(tab) = state.state.active_tab_mut() {
         tab.active_pane = None;
     }
@@ -3008,6 +3070,9 @@ fn handle_command(state: &mut ServerState, cmd: Command) {
             }
         }
         Command::MoveWorkspace { workspace, dir } => cmd_move_workspace(state, workspace, dir),
+        Command::StopWorkspaceSessions { workspace } => {
+            cmd_stop_workspace_sessions(state, workspace)
+        }
         Command::NewTab { workspace, cwd } => cmd_new_tab(state, workspace, cwd),
         Command::CloseTab { tab } => cmd_close_tab(state, tab),
         Command::SelectTab { tab } => cmd_select_tab(state, tab),
@@ -3091,6 +3156,44 @@ fn cmd_add_workspace(state: &mut ServerState, name: Option<String>, path: String
     state.view_dirty = true;
 }
 
+fn cmd_stop_workspace_sessions(state: &mut ServerState, workspace: WorkspaceId) {
+    if !state.state.workspaces.iter().any(|ws| ws.id == workspace) {
+        toast_key(state, ToastLevel::Error, "error.workspace_not_found");
+        return;
+    }
+    let panes = workspace_pane_ids(&state.state, workspace);
+    // Late output, exit and delayed startup events from the removed runtimes keep their old
+    // generation and are ignored once the panes are restored under fresh generations.
+    for &pane in &panes {
+        kill_runtime(state, pane);
+    }
+    state.pending_restore.extend(panes.iter().copied());
+    state.dormant_workspaces.insert(workspace);
+    if state
+        .zoomed_pane
+        .is_some_and(|zoomed| panes.contains(&zoomed))
+    {
+        clear_zoom(state);
+    }
+    let stopped_drag = match &state.drag {
+        DragState::FloatMove { pane, .. }
+        | DragState::FloatResize { pane, .. }
+        | DragState::PaneTitleDrag { pane, .. } => panes.contains(pane),
+        _ => false,
+    };
+    if stopped_drag {
+        reset_drags(state);
+    }
+    if state
+        .title_click
+        .is_some_and(|(pane, _, _)| panes.contains(&pane))
+    {
+        state.title_click = None;
+    }
+    state.layout_dirty = true;
+    state.view_dirty = true;
+}
+
 fn cmd_remove_workspace(state: &mut ServerState, workspace: WorkspaceId) {
     let lang = state.config.language;
     if !state.state.workspaces.iter().any(|ws| ws.id == workspace) {
@@ -3098,12 +3201,14 @@ fn cmd_remove_workspace(state: &mut ServerState, workspace: WorkspaceId) {
         return;
     }
     let was_active = state.state.active_workspace == Some(workspace);
+    state.dormant_workspaces.remove(&workspace);
     let panes = ops::close_workspace(&mut state.state, workspace);
     for pane in panes {
         kill_runtime(state, pane);
     }
     reset_drags(state);
     if was_active {
+        wake_active_workspace(state);
         clear_zoom(state);
     }
     state.layout_dirty = true;
@@ -3247,6 +3352,7 @@ fn cmd_close_tab(state: &mut ServerState, tab: TabId) {
         active.active_pane = None;
     }
     if was_active {
+        wake_active_workspace(state);
         clear_zoom(state);
         refresh_visible(state);
     } else {
@@ -4364,6 +4470,12 @@ mod tests {
         state.layout_dirty = false;
         state.view_dirty = false;
         state.persist.mark_clean();
+    }
+
+    fn sorted_panes(ids: impl IntoIterator<Item = PaneId>) -> Vec<PaneId> {
+        let mut ids: Vec<PaneId> = ids.into_iter().collect();
+        ids.sort();
+        ids
     }
 
     fn tab_order(state: &ServerState) -> Vec<TabId> {
@@ -5868,6 +5980,778 @@ mod tests {
         assert_eq!(
             resolve_restored_cwd(1, &missing, &missing_workspace),
             home_dir_or_dot()
+        );
+    }
+
+    fn configure_test_shell(state: &mut ServerState) {
+        state.config.default_shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into();
+    }
+
+    #[tokio::test]
+    async fn stop_active_workspace_unloads_all_tabs_and_wakes_on_selection() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        configure_test_shell(&mut state);
+        let (pane_tx, _pane_rx) = mpsc::channel(1024);
+        state.pane_tx = pane_tx;
+        let _rx = attach_test_client(&mut state, 64);
+
+        let workspace = state.state.active_workspace.expect("workspace");
+        let first_tab = state.state.active_tab().expect("tab").id;
+        let tiled = single_pane_id(&state);
+        spawn_new_pane(&mut state, tiled, temp.path().to_path_buf(), &[]);
+        cmd_split_pane(&mut state, Some(tiled), Axis::Horizontal, None);
+        let split = active_pane(&state).expect("split pane");
+        cmd_new_floating(&mut state, None, None, None);
+        let floating = active_pane(&state).expect("floating pane");
+        cmd_new_tab(&mut state, None, None);
+        let second_tab = state.state.active_tab().expect("second tab").id;
+        let second_pane = single_pane_id(&state);
+        let metadata_only = ops::alloc_id(&mut state.state);
+        let mut meta = pane_meta(&state, second_pane).clone();
+        meta.id = metadata_only;
+        state
+            .state
+            .active_workspace_mut()
+            .expect("workspace")
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == second_tab)
+            .expect("second tab")
+            .panes
+            .insert(metadata_only, meta);
+
+        assert!(select_tab(&mut state, first_tab));
+        cmd_zoom_pane(&mut state, tiled);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(tiled));
+        let old_generations: BTreeMap<PaneId, u64> = state
+            .runtime
+            .iter()
+            .map(|(&pane, rt)| (pane, rt.generation))
+            .collect();
+        state.drag = DragState::FloatMove {
+            pane: floating,
+            grab_dx: 0,
+            grab_dy: 0,
+            moved: false,
+            start_col: 0,
+            start_row: 0,
+            intent: FloatMoveIntent::default(),
+        };
+        state.selection_drag = Some(SelectionAnchor {
+            pane: tiled,
+            col: 0,
+            row: 0,
+            dragged: false,
+        });
+        state.title_click = Some((tiled, Pos { x: 0, y: 0 }, Instant::now()));
+        state.dirty_panes.insert(tiled);
+        state.force_full.insert(tiled);
+        state.sync_scheduled.insert(tiled, Instant::now());
+        let before = state.state.clone();
+        clear_pending_updates(&mut state);
+
+        handle_command(&mut state, Command::StopWorkspaceSessions { workspace });
+
+        assert_eq!(
+            state.state, before,
+            "stopping sessions never edits persisted layout or tabs"
+        );
+        assert!(state.runtime.is_empty());
+        assert_eq!(
+            sorted_panes(state.pending_restore.iter().copied()),
+            sorted_panes([tiled, split, floating, second_pane, metadata_only,])
+        );
+        assert!(state.dormant_workspaces.contains(&workspace));
+        assert_eq!(state.zoomed_pane, None);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.selection_drag, None);
+        assert!(state.title_click.is_none());
+        assert!(state.dirty_panes.is_empty());
+        assert!(state.force_full.is_empty());
+        assert!(state.sync_scheduled.is_empty());
+        assert!(state.layout_dirty);
+        assert!(state.view_dirty);
+        assert!(
+            !state.persist.is_dirty(),
+            "stopping sessions does not schedule a save"
+        );
+        assert!(build_session_view(&state).running_workspaces.is_empty());
+
+        sync_layout(&mut state);
+        assert!(
+            state.runtime.is_empty(),
+            "a dormant workspace does not respawn on layout sync"
+        );
+        assert_eq!(state.pending_restore.len(), 5);
+
+        // Selecting the already active stopped workspace wakes its active tab only.
+        assert!(select_workspace(&mut state, workspace));
+        assert!(!state.dormant_workspaces.contains(&workspace));
+        assert_eq!(
+            sorted_panes(state.runtime.keys().copied()),
+            sorted_panes([tiled, split, floating])
+        );
+        assert_eq!(
+            sorted_panes(state.pending_restore.iter().copied()),
+            sorted_panes([second_pane, metadata_only])
+        );
+        for pane in [tiled, split, floating] {
+            assert_ne!(state.runtime[&pane].generation, old_generations[&pane]);
+        }
+        assert_eq!(
+            build_session_view(&state).running_workspaces,
+            vec![workspace]
+        );
+
+        // Stopping again and selecting the already active tab also wakes the workspace.
+        handle_command(&mut state, Command::StopWorkspaceSessions { workspace });
+        assert!(state.runtime.is_empty());
+        assert!(state.dormant_workspaces.contains(&workspace));
+        sync_layout(&mut state);
+        assert!(state.runtime.is_empty());
+        assert!(select_tab(&mut state, first_tab));
+        assert!(!state.dormant_workspaces.contains(&workspace));
+        assert_eq!(
+            sorted_panes(state.runtime.keys().copied()),
+            sorted_panes([tiled, split, floating])
+        );
+        assert_eq!(
+            sorted_panes(state.pending_restore.iter().copied()),
+            sorted_panes([second_pane, metadata_only])
+        );
+
+        // Selecting the other tab restores its panes, including its metadata-only pane.
+        assert!(select_tab(&mut state, second_tab));
+        assert_eq!(
+            sorted_panes(state.runtime.keys().copied()),
+            sorted_panes([tiled, split, floating, second_pane, metadata_only,])
+        );
+        assert!(state.pending_restore.is_empty());
+
+        for pane in sorted_panes(state.runtime.keys().copied()) {
+            kill_runtime(&mut state, pane);
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_inactive_workspace_keeps_active_runtime_and_wakes_only_active_tab() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        configure_test_shell(&mut state);
+        let (pane_tx, _pane_rx) = mpsc::channel(1024);
+        state.pane_tx = pane_tx;
+        let _rx = attach_test_client(&mut state, 64);
+
+        let workspace_a = state.state.active_workspace.expect("workspace a");
+        let pane_a = single_pane_id(&state);
+        spawn_new_pane(&mut state, pane_a, temp.path().to_path_buf(), &[]);
+        let second_dir = temp.path().join("second");
+        std::fs::create_dir_all(&second_dir).expect("second workspace dir");
+        cmd_add_workspace(
+            &mut state,
+            Some("second".to_string()),
+            second_dir.to_string_lossy().into_owned(),
+        );
+        let workspace_b = state.state.active_workspace.expect("workspace b");
+        let b_first_tab = state.state.active_tab().expect("b first tab").id;
+        let b_tiled = single_pane_id(&state);
+        cmd_split_pane(&mut state, Some(b_tiled), Axis::Horizontal, None);
+        let b_split = active_pane(&state).expect("b split");
+        cmd_new_floating(&mut state, None, None, None);
+        let b_floating = active_pane(&state).expect("b floating");
+        cmd_new_tab(&mut state, None, None);
+        let b_second_tab = state.state.active_tab().expect("b second tab").id;
+        let b_second_pane = single_pane_id(&state);
+        let b_metadata_only = ops::alloc_id(&mut state.state);
+        let mut b_meta = pane_meta(&state, b_second_pane).clone();
+        b_meta.id = b_metadata_only;
+        state
+            .state
+            .active_workspace_mut()
+            .expect("workspace b")
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == b_second_tab)
+            .expect("b second tab")
+            .panes
+            .insert(b_metadata_only, b_meta);
+        assert!(select_tab(&mut state, b_first_tab));
+        assert!(select_workspace(&mut state, workspace_a));
+        let a_generation = state.runtime[&pane_a].generation;
+        let b_old_generations: BTreeMap<PaneId, u64> = state
+            .runtime
+            .iter()
+            .filter(|(pane, _)| *pane != &pane_a)
+            .map(|(&pane, rt)| (pane, rt.generation))
+            .collect();
+        let before = state.state.clone();
+        clear_pending_updates(&mut state);
+
+        handle_command(
+            &mut state,
+            Command::StopWorkspaceSessions {
+                workspace: workspace_b,
+            },
+        );
+
+        assert_eq!(state.state, before);
+        assert_eq!(
+            state.runtime.keys().copied().collect::<Vec<_>>(),
+            vec![pane_a]
+        );
+        assert_eq!(state.runtime[&pane_a].generation, a_generation);
+        assert_eq!(
+            sorted_panes(state.pending_restore.iter().copied()),
+            sorted_panes([b_tiled, b_split, b_floating, b_second_pane, b_metadata_only,])
+        );
+        assert!(state.dormant_workspaces.contains(&workspace_b));
+        assert!(state.layout_dirty);
+        assert!(state.view_dirty);
+        assert!(!state.persist.is_dirty());
+        assert_eq!(
+            build_session_view(&state).running_workspaces,
+            vec![workspace_a]
+        );
+
+        // Selecting the dormant workspace wakes only its active tab.
+        assert!(select_workspace(&mut state, workspace_b));
+        assert!(!state.dormant_workspaces.contains(&workspace_b));
+        assert!(state.runtime.contains_key(&pane_a));
+        assert_eq!(
+            sorted_panes(state.runtime.keys().copied()),
+            sorted_panes([pane_a, b_tiled, b_split, b_floating])
+        );
+        assert_eq!(
+            sorted_panes(state.pending_restore.iter().copied()),
+            sorted_panes([b_second_pane, b_metadata_only])
+        );
+        for pane in [b_tiled, b_split, b_floating] {
+            assert_ne!(state.runtime[&pane].generation, b_old_generations[&pane]);
+        }
+        assert_eq!(
+            build_session_view(&state).running_workspaces,
+            vec![workspace_a, workspace_b]
+        );
+
+        // The other tab stays pending until it is selected.
+        assert!(select_tab(&mut state, b_second_tab));
+        assert_eq!(
+            sorted_panes(state.runtime.keys().copied()),
+            sorted_panes([
+                pane_a,
+                b_tiled,
+                b_split,
+                b_floating,
+                b_second_pane,
+                b_metadata_only,
+            ])
+        );
+        assert!(state.pending_restore.is_empty());
+
+        for pane in sorted_panes(state.runtime.keys().copied()) {
+            kill_runtime(&mut state, pane);
+        }
+    }
+
+    #[tokio::test]
+    async fn running_workspaces_ignores_exited_shells_and_raw_stop_clears_transients() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        configure_test_shell(&mut state);
+        let (pane_tx, _pane_rx) = mpsc::channel(1024);
+        state.pane_tx = pane_tx;
+        let mut rx = attach_test_client(&mut state, 32);
+
+        let workspace = state.state.active_workspace.expect("workspace");
+        let exited_pane = single_pane_id(&state);
+        spawn_new_pane(&mut state, exited_pane, temp.path().to_path_buf(), &[]);
+        assert_eq!(running_workspaces(&state), vec![workspace]);
+        let exited_generation = state.runtime[&exited_pane].generation;
+        state.view_dirty = false;
+        handle_pane_event(
+            &mut state,
+            PaneEvent::Exited {
+                pane: exited_pane,
+                generation: exited_generation,
+                status: crate::terminal::ExitStatusInfo {
+                    code: Some(0),
+                    signal: None,
+                },
+            },
+        );
+        assert!(state.view_dirty);
+        assert_eq!(
+            state.runtime[&exited_pane].exited,
+            Some(ExitInfo {
+                code: Some(0),
+                signal: None,
+            })
+        );
+        assert!(running_workspaces(&state).is_empty());
+        assert!(build_session_view(&state).running_workspaces.is_empty());
+        let exited_toast = next_toast(&mut rx);
+        assert_eq!(exited_toast.level, ToastLevel::Info);
+
+        // A live pane makes the workspace running again; the raw stop command unloads both
+        // live and exited runtimes immediately.
+        cmd_split_pane(&mut state, Some(exited_pane), Axis::Horizontal, None);
+        let live_pane = active_pane(&state).expect("live pane");
+        assert_eq!(running_workspaces(&state), vec![workspace]);
+        state.selection_drag = Some(SelectionAnchor {
+            pane: exited_pane,
+            col: 0,
+            row: 0,
+            dragged: false,
+        });
+        state.drag = DragState::PaneTitleDrag {
+            pane: live_pane,
+            start_col: 0,
+            start_row: 0,
+            grab_dx: 0,
+            grab_dy: 0,
+            moved: false,
+        };
+        state.dirty_panes.insert(live_pane);
+        state.force_full.insert(live_pane);
+        state.sync_scheduled.insert(live_pane, Instant::now());
+        let before = state.state.clone();
+        clear_pending_updates(&mut state);
+
+        handle_command(&mut state, Command::StopWorkspaceSessions { workspace });
+
+        assert!(state.runtime.is_empty());
+        assert_eq!(
+            sorted_panes(state.pending_restore.iter().copied()),
+            sorted_panes([exited_pane, live_pane])
+        );
+        assert!(state.drag == DragState::None);
+        assert_eq!(state.selection_drag, None);
+        assert!(state.dirty_panes.is_empty());
+        assert!(state.force_full.is_empty());
+        assert!(state.sync_scheduled.is_empty());
+        assert_eq!(state.state, before);
+        assert!(state.layout_dirty && state.view_dirty);
+        assert!(!state.persist.is_dirty());
+        assert!(rx.try_recv().is_err(), "stop queues no success toast");
+        assert!(running_workspaces(&state).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_workspace_sessions_rejects_unknown_workspace_without_mutation() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        configure_test_shell(&mut state);
+        let (pane_tx, _pane_rx) = mpsc::channel(1024);
+        state.pane_tx = pane_tx;
+        let mut rx = attach_test_client(&mut state, 8);
+        let pane = single_pane_id(&state);
+        spawn_new_pane(&mut state, pane, temp.path().to_path_buf(), &[]);
+        let before = state.state.clone();
+        clear_pending_updates(&mut state);
+
+        handle_command(
+            &mut state,
+            Command::StopWorkspaceSessions { workspace: 9999 },
+        );
+
+        let toast = next_toast(&mut rx);
+        assert_eq!(toast.level, ToastLevel::Error);
+        assert_eq!(
+            toast.message,
+            i18n::t(state.config.language, "error.workspace_not_found")
+        );
+        assert_eq!(state.state, before);
+        assert!(state.runtime.contains_key(&pane));
+        assert!(state.pending_restore.is_empty());
+        assert!(state.dormant_workspaces.is_empty());
+        assert!(!state.layout_dirty);
+        assert!(!state.view_dirty);
+        assert!(!state.persist.is_dirty());
+        kill_runtime(&mut state, pane);
+    }
+
+    #[tokio::test]
+    async fn new_panes_in_dormant_workspace_start_without_reviving_stopped_panes() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        configure_test_shell(&mut state);
+        let (pane_tx, _pane_rx) = mpsc::channel(1024);
+        state.pane_tx = pane_tx;
+        let _rx = attach_test_client(&mut state, 64);
+
+        let workspace = state.state.active_workspace.expect("workspace");
+        let first_tab = state.state.active_tab().expect("first tab").id;
+        let original = single_pane_id(&state);
+        spawn_new_pane(&mut state, original, temp.path().to_path_buf(), &[]);
+        let old_generation = state.runtime[&original].generation;
+
+        handle_command(&mut state, Command::StopWorkspaceSessions { workspace });
+        assert!(state.runtime.is_empty());
+        assert!(state.dormant_workspaces.contains(&workspace));
+
+        // Splitting, adding a floating pane and creating a tab in the dormant workspace start
+        // only the newly created panes; the stopped one stays pending.
+        cmd_split_pane(&mut state, Some(original), Axis::Horizontal, None);
+        let split = active_pane(&state).expect("split pane");
+        assert_eq!(sorted_panes(state.runtime.keys().copied()), vec![split]);
+        cmd_new_floating(&mut state, None, None, None);
+        let floating = active_pane(&state).expect("floating pane");
+        assert_eq!(
+            sorted_panes(state.runtime.keys().copied()),
+            sorted_panes([split, floating])
+        );
+        cmd_new_tab(&mut state, None, None);
+        let new_tab_pane = single_pane_id(&state);
+        assert_eq!(
+            sorted_panes(state.runtime.keys().copied()),
+            sorted_panes([split, floating, new_tab_pane])
+        );
+        assert_eq!(
+            sorted_panes(state.pending_restore.iter().copied()),
+            vec![original]
+        );
+        assert!(state.dormant_workspaces.contains(&workspace));
+        sync_layout(&mut state);
+        assert_eq!(
+            sorted_panes(state.runtime.keys().copied()),
+            sorted_panes([split, floating, new_tab_pane])
+        );
+        assert_eq!(running_workspaces(&state), vec![workspace]);
+
+        // A real visit to the stopped tab wakes the workspace and restores the original pane.
+        assert!(select_tab(&mut state, first_tab));
+        assert!(!state.dormant_workspaces.contains(&workspace));
+        assert!(state.runtime[&original].generation > old_generation);
+        assert!(state.pending_restore.is_empty());
+        for pane in sorted_panes(state.runtime.keys().copied()) {
+            kill_runtime(&mut state, pane);
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_active_tab_after_stop_wakes_fallback_tab() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        configure_test_shell(&mut state);
+        let (pane_tx, _pane_rx) = mpsc::channel(1024);
+        state.pane_tx = pane_tx;
+        let _rx = attach_test_client(&mut state, 32);
+
+        let workspace = state.state.active_workspace.expect("workspace");
+        let first_tab = state.state.active_tab().expect("first tab").id;
+        let first_pane = single_pane_id(&state);
+        spawn_new_pane(&mut state, first_pane, temp.path().to_path_buf(), &[]);
+        cmd_new_tab(&mut state, None, None);
+        let second_tab = state.state.active_tab().expect("second tab").id;
+        let second_pane = single_pane_id(&state);
+        let first_generation = state.runtime[&first_pane].generation;
+
+        handle_command(&mut state, Command::StopWorkspaceSessions { workspace });
+        assert!(state.runtime.is_empty());
+        assert!(state.dormant_workspaces.contains(&workspace));
+        assert_eq!(
+            sorted_panes(state.pending_restore.iter().copied()),
+            sorted_panes([first_pane, second_pane])
+        );
+
+        handle_command(&mut state, Command::CloseTab { tab: second_tab });
+
+        assert_eq!(state.state.active_tab().map(|tab| tab.id), Some(first_tab));
+        assert!(!state.dormant_workspaces.contains(&workspace));
+        assert_eq!(
+            state.runtime.keys().copied().collect::<Vec<_>>(),
+            vec![first_pane]
+        );
+        assert_ne!(state.runtime[&first_pane].generation, first_generation);
+        assert!(state.pending_restore.is_empty());
+        for pane in sorted_panes(state.runtime.keys().copied()) {
+            kill_runtime(&mut state, pane);
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_active_workspace_after_stop_wakes_fallback_neighbor() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        configure_test_shell(&mut state);
+        let (pane_tx, _pane_rx) = mpsc::channel(1024);
+        state.pane_tx = pane_tx;
+        let _rx = attach_test_client(&mut state, 32);
+
+        let workspace_a = state.state.active_workspace.expect("workspace a");
+        let pane_a = single_pane_id(&state);
+        spawn_new_pane(&mut state, pane_a, temp.path().to_path_buf(), &[]);
+        let second_dir = temp.path().join("second");
+        std::fs::create_dir_all(&second_dir).expect("second workspace dir");
+        cmd_add_workspace(
+            &mut state,
+            Some("second".to_string()),
+            second_dir.to_string_lossy().into_owned(),
+        );
+        let workspace_b = state.state.active_workspace.expect("workspace b");
+        let b_first_tab = state.state.active_tab().expect("b first tab").id;
+        let b_first = single_pane_id(&state);
+        cmd_new_tab(&mut state, None, None);
+        let b_second_pane = single_pane_id(&state);
+        assert!(select_tab(&mut state, b_first_tab));
+        assert!(select_workspace(&mut state, workspace_a));
+        let b_generation = state.runtime[&b_first].generation;
+
+        handle_command(
+            &mut state,
+            Command::StopWorkspaceSessions {
+                workspace: workspace_b,
+            },
+        );
+        handle_command(
+            &mut state,
+            Command::StopWorkspaceSessions {
+                workspace: workspace_a,
+            },
+        );
+        assert!(state.runtime.is_empty());
+        assert!(state.dormant_workspaces.contains(&workspace_a));
+        assert!(state.dormant_workspaces.contains(&workspace_b));
+
+        handle_command(
+            &mut state,
+            Command::RemoveWorkspace {
+                workspace: workspace_a,
+            },
+        );
+
+        assert!(!state.state.workspaces.iter().any(|ws| ws.id == workspace_a));
+        assert_eq!(state.state.active_workspace, Some(workspace_b));
+        assert!(!state.dormant_workspaces.contains(&workspace_a));
+        assert!(!state.dormant_workspaces.contains(&workspace_b));
+        assert_eq!(
+            state.runtime.keys().copied().collect::<Vec<_>>(),
+            vec![b_first]
+        );
+        assert_ne!(state.runtime[&b_first].generation, b_generation);
+        assert_eq!(
+            sorted_panes(state.pending_restore.iter().copied()),
+            vec![b_second_pane]
+        );
+        assert_eq!(running_workspaces(&state), vec![workspace_b]);
+        for pane in sorted_panes(state.runtime.keys().copied()) {
+            kill_runtime(&mut state, pane);
+        }
+    }
+
+    #[tokio::test]
+    async fn attaching_after_stop_wakes_active_workspace() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        configure_test_shell(&mut state);
+        let (pane_tx, _pane_rx) = mpsc::channel(1024);
+        state.pane_tx = pane_tx;
+        let workspace = state.state.active_workspace.expect("workspace");
+        let pane = single_pane_id(&state);
+        spawn_new_pane(&mut state, pane, temp.path().to_path_buf(), &[]);
+        let old_generation = state.runtime[&pane].generation;
+
+        handle_command(&mut state, Command::StopWorkspaceSessions { workspace });
+        assert!(state.runtime.is_empty());
+        assert!(state.dormant_workspaces.contains(&workspace));
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let (_closed_tx, closed_rx) = oneshot::channel();
+        let hello = Hello {
+            protocol: PROTOCOL_VERSION,
+            version: "test".to_string(),
+            pid: 1,
+            kind: ClientKind::Attach { cols: 80, rows: 24 },
+        };
+        handle_attach(&mut state, 5, hello, 80, 24, tx, closed_rx).await;
+
+        assert!(state.attached.is_some());
+        assert!(!state.dormant_workspaces.contains(&workspace));
+        assert_eq!(
+            state.runtime.keys().copied().collect::<Vec<_>>(),
+            vec![pane]
+        );
+        assert_ne!(state.runtime[&pane].generation, old_generation);
+        assert!(state.pending_restore.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(ServerMsg::Welcome { .. })));
+        let snapshot = match rx.try_recv() {
+            Ok(ServerMsg::Snapshot(snapshot)) => snapshot,
+            other => panic!("expected snapshot, got {other:?}"),
+        };
+        assert_eq!(snapshot.view.running_workspaces, vec![workspace]);
+        kill_runtime(&mut state, pane);
+    }
+
+    #[tokio::test]
+    async fn stop_then_restore_uses_saved_cwd_and_argv() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        configure_test_shell(&mut state);
+        let (pane_tx, _pane_rx) = mpsc::channel(1024);
+        state.pane_tx = pane_tx;
+        let _rx = attach_test_client(&mut state, 32);
+
+        let workspace = state.state.active_workspace.expect("workspace");
+        let saved_dir = temp.path().join("saved");
+        std::fs::create_dir_all(&saved_dir).expect("saved dir");
+        let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+        let pane = single_pane_id(&state);
+        {
+            let meta = pane_meta_mut(&mut state, pane);
+            meta.cwd = saved_dir.clone();
+            meta.argv = vec![shell.to_string()];
+        }
+        spawn_new_pane(&mut state, pane, temp.path().to_path_buf(), &[]);
+        let old_generation = state.runtime[&pane].generation;
+        assert_eq!(state.runtime[&pane].cwd, temp.path());
+
+        handle_command(&mut state, Command::StopWorkspaceSessions { workspace });
+        assert!(state.runtime.is_empty());
+
+        // An invalid default shell proves the restored pane uses its saved argv.
+        state.config.default_shell = "fram-missing-shell".into();
+        assert!(select_workspace(&mut state, workspace));
+        assert_eq!(
+            state.runtime.keys().copied().collect::<Vec<_>>(),
+            vec![pane]
+        );
+        assert_ne!(state.runtime[&pane].generation, old_generation);
+        assert_eq!(state.runtime[&pane].cwd, saved_dir);
+        assert!(state.pending_restore.is_empty());
+        kill_runtime(&mut state, pane);
+    }
+
+    #[tokio::test]
+    async fn stop_drops_old_generation_events_and_restores_delayed_startup_command() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        configure_test_shell(&mut state);
+        let (pane_tx, _pane_rx) = mpsc::channel(1024);
+        state.pane_tx = pane_tx;
+        let (core_tx, mut core_rx) = mpsc::channel(8);
+        state.core_tx = core_tx;
+        let _rx = attach_test_client(&mut state, 32);
+
+        let workspace = state.state.active_workspace.expect("workspace");
+        let saved_dir = temp.path().join("saved");
+        std::fs::create_dir_all(&saved_dir).expect("saved dir");
+        let pane = single_pane_id(&state);
+        {
+            let meta = pane_meta_mut(&mut state, pane);
+            meta.cwd = saved_dir.clone();
+            meta.startup_command = Some("echo old > old.txt".to_string());
+            meta.startup_command_delay_ms = 25;
+        }
+        let workspace_path = state
+            .state
+            .active_workspace()
+            .expect("workspace")
+            .path
+            .clone();
+        spawn_saved_pane(&mut state, pane, &workspace_path, PaneLaunch::Restore);
+        let old_generation = state.runtime[&pane].generation;
+        assert_eq!(state.runtime[&pane].cwd, saved_dir);
+        let old_event = tokio::time::timeout(Duration::from_secs(3), core_rx.recv())
+            .await
+            .expect("old startup timer")
+            .expect("old startup event");
+        assert!(matches!(
+            &old_event,
+            ServerEvent::StartupCommand { pane: p, generation, command }
+                if *p == pane
+                    && *generation == old_generation
+                    && command == "echo old > old.txt"
+        ));
+
+        pane_meta_mut(&mut state, pane).startup_command = Some("echo new > new.txt".to_string());
+        let before = state.state.clone();
+        clear_pending_updates(&mut state);
+        handle_command(&mut state, Command::StopWorkspaceSessions { workspace });
+        assert_eq!(state.state, before);
+        assert!(state.runtime.is_empty());
+        assert!(state.dormant_workspaces.contains(&workspace));
+        assert_eq!(
+            sorted_panes(state.pending_restore.iter().copied()),
+            vec![pane]
+        );
+        assert!(!state.persist.is_dirty());
+
+        let start = Instant::now();
+        assert!(select_workspace(&mut state, workspace));
+        let new_generation = state.runtime[&pane].generation;
+        assert_ne!(new_generation, old_generation);
+        assert_eq!(state.runtime[&pane].cwd, saved_dir);
+        let new_event = tokio::time::timeout(Duration::from_secs(3), core_rx.recv())
+            .await
+            .expect("new startup timer")
+            .expect("new startup event");
+        assert!(start.elapsed() >= Duration::from_millis(25));
+        assert!(matches!(
+            &new_event,
+            ServerEvent::StartupCommand { pane: p, generation, command }
+                if *p == pane
+                    && *generation == new_generation
+                    && command == "echo new > new.txt"
+        ));
+
+        // Old-generation terminal events from the stopped runtime are ignored.
+        state.view_dirty = false;
+        state.dirty_panes.clear();
+        state.force_full.clear();
+        let stale_status = crate::terminal::ExitStatusInfo {
+            code: Some(0),
+            signal: None,
+        };
+        handle_pane_event(
+            &mut state,
+            PaneEvent::Output {
+                pane,
+                generation: old_generation,
+                bytes: b"stale".to_vec(),
+            },
+        );
+        handle_pane_event(
+            &mut state,
+            PaneEvent::Title {
+                pane,
+                generation: old_generation,
+                title: Some("stale".to_string()),
+            },
+        );
+        handle_pane_event(
+            &mut state,
+            PaneEvent::Exited {
+                pane,
+                generation: old_generation,
+                status: stale_status,
+            },
+        );
+        assert!(state.runtime[&pane].osc_title.is_none());
+        assert!(state.runtime[&pane].exited.is_none());
+        assert!(!state.view_dirty);
+        assert!(!state.dirty_panes.contains(&pane));
+
+        // The stale delayed startup command is dropped; the new one runs in the new shell.
+        handle_event(&mut state, old_event).await;
+        handle_event(&mut state, new_event).await;
+        let new_marker = saved_dir.join("new.txt");
+        let old_marker = saved_dir.join("old.txt");
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            while !std::fs::read_to_string(&new_marker).is_ok_and(|s| s.trim() == "new") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        kill_runtime(&mut state, pane);
+        assert!(
+            result.is_ok(),
+            "the restored shell did not run the saved startup command"
+        );
+        assert!(
+            !old_marker.exists(),
+            "the stale startup command must not reach the restored shell"
         );
     }
 }

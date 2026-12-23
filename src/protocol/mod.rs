@@ -357,6 +357,9 @@ pub struct SessionView {
     pub config_warning: Option<String>,
     pub state: PersistedState,
     pub runtime: Vec<PaneRuntimeView>,
+    /// Workspaces that currently have at least one live pane runtime, in workspace order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_workspaces: Vec<WorkspaceId>,
     pub focused: Option<PaneId>,
     #[serde(default)]
     pub layout: LayoutSnapshot,
@@ -607,6 +610,9 @@ pub enum Command {
     MoveWorkspace {
         workspace: WorkspaceId,
         dir: Dir,
+    },
+    StopWorkspaceSessions {
+        workspace: WorkspaceId,
     },
     NewTab {
         workspace: Option<WorkspaceId>,
