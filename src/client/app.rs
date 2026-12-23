@@ -13,7 +13,7 @@ use crate::input::{
     PrefixAction, PrefixMachine, PrefixOutcome, key_event_to_chord, mouse_event_to_input,
     parse_chord,
 };
-use crate::layout::{self, FloatingButton, Hit};
+use crate::layout::{self, Hit};
 use crate::model::view::{
     pane_is_configured, pane_owner, pane_title_custom, tab_needs_close_confirmation,
 };
@@ -534,20 +534,38 @@ impl ClientApp {
         }
     }
 
+    /// Active tab's floating entry for the focused pane when that pane is floating.
+    fn focused_floating_entry(&self) -> Option<(PaneId, bool)> {
+        let pane = self.view.focused?;
+        let entry = self
+            .view
+            .state
+            .active_tab()?
+            .floating
+            .iter()
+            .find(|entry| entry.pane == pane)?;
+        Some((entry.pane, entry.minimized))
+    }
+
     /// Contextual hints for the current view state, omitting shortcuts that are no-ops here
-    /// (zoom for a single-pane tab or minimized floating pane).
+    /// (zoom for a single-pane tab or minimized floating pane, and minimize for a tiled pane).
     pub fn context_hints(&self, context: HintContext) -> Vec<Hint> {
         let prefix = crate::input::prefix_display(&self.view.config.prefix);
         let lang = self.lang();
         let mut hints = hints_for(context, lang, &prefix);
-        if context == HintContext::Pane
-            && !self
+        if context == HintContext::Pane {
+            if !self
                 .view
                 .focused
                 .is_some_and(|pane| pane_can_zoom(&self.view, pane))
-        {
-            let zoom_label = i18n::t(lang, "hint.pane.zoom");
-            hints.retain(|hint| hint.text != zoom_label);
+            {
+                let zoom_label = i18n::t(lang, "hint.pane.zoom");
+                hints.retain(|hint| hint.text != zoom_label);
+            }
+            if self.focused_floating_entry().is_none() {
+                let minimize_label = i18n::t(lang, "hint.pane.minimize");
+                hints.retain(|hint| hint.text != minimize_label);
+            }
         }
         hints
     }
@@ -1165,6 +1183,14 @@ impl ClientApp {
                     }));
                 }
             },
+            PrefixAction::ToggleFloatingMinimized => {
+                if let Some((pane, minimized)) = self.focused_floating_entry() {
+                    self.send(ClientMsg::Command(Command::SetFloatingMinimized {
+                        pane,
+                        minimized: !minimized,
+                    }));
+                }
+            }
             PrefixAction::ToggleZoom => {
                 if let Some(pane) = self.view.focused {
                     self.send(ClientMsg::Command(Command::ZoomPane { pane }));
@@ -1276,13 +1302,6 @@ impl ClientApp {
                         self.request_close_tab(tab);
                         return;
                     }
-                    Hit::FloatingButton {
-                        pane,
-                        button: FloatingButton::Close,
-                    } if self.view.focused == Some(pane) => {
-                        self.request_close_pane(pane);
-                        return;
-                    }
                     _ => {}
                 }
                 self.send(ClientMsg::Input(InputEvent::Mouse(m)));
@@ -1313,21 +1332,24 @@ impl ClientApp {
     }
 
     fn update_focus_area(&mut self, hit: &Hit) {
-        self.focus_area = match hit {
-            Hit::SidebarItem(_) | Hit::SidebarEmpty | Hit::SidebarResize | Hit::SidebarToggle => {
-                FocusArea::Sidebar
-            }
-            Hit::Tab(_) | Hit::TabClose(_) | Hit::TabAdd | Hit::HelpButton | Hit::TabBarEmpty => {
-                FocusArea::TabBar
-            }
-            Hit::HintBar | Hit::WorkspaceEmpty { .. } | Hit::Outside | Hit::Divider { .. } => {
-                FocusArea::Workspace
-            }
-            Hit::PaneBorder { .. }
-            | Hit::PaneContent { .. }
-            | Hit::FloatingHeader { .. }
-            | Hit::MinimizedPane(_)
-            | Hit::FloatingButton { .. } => FocusArea::Pane,
+        self.focus_area = if matches!(
+            hit,
+            Hit::SidebarItem(_) | Hit::SidebarEmpty | Hit::SidebarResize | Hit::SidebarToggle
+        ) {
+            FocusArea::Sidebar
+        } else if matches!(
+            hit,
+            Hit::Tab(_) | Hit::TabClose(_) | Hit::TabAdd | Hit::HelpButton | Hit::TabBarEmpty
+        ) {
+            FocusArea::TabBar
+        } else if matches!(
+            hit,
+            Hit::PaneBorder { .. } | Hit::PaneContent { .. } | Hit::MinimizedPane(_)
+        ) {
+            FocusArea::Pane
+        } else {
+            // Hint bar, empty workspace, outside cells, dividers and divider junctions.
+            FocusArea::Workspace
         };
     }
 
@@ -1348,10 +1370,7 @@ impl ClientApp {
     fn handle_mouse_move(&mut self, m: &MouseInput) {
         let hit = layout::hit_test(&self.view.layout, m.col, m.row);
         let hovered_pane = match &hit {
-            Hit::PaneContent { pane, .. }
-            | Hit::PaneBorder { pane, .. }
-            | Hit::FloatingHeader { pane }
-            | Hit::FloatingButton { pane, .. } => Some(*pane),
+            Hit::PaneContent { pane, .. } | Hit::PaneBorder { pane, .. } => Some(*pane),
             _ => None,
         };
         if self.view.config.auto_focus {
@@ -1407,16 +1426,20 @@ impl ClientApp {
     }
 
     fn open_context_menu(&mut self, m: &MouseInput) {
-        // Divider bands cover the adjacent pane borders (including the title row of a lower
-        // pane in a vertical split), so context menus resolve the pane underneath.
+        // Divider-junction cells do not open pane menus; regular divider bands cover adjacent
+        // pane borders (including the title row of a lower pane in a vertical split), so context
+        // menus resolve the pane underneath.
+        let raw = layout::hit_test(&self.view.layout, m.col, m.row);
+        if matches!(raw, Hit::DividerJunction { .. }) {
+            return;
+        }
         let hit = layout::hit_test_ignoring_dividers(&self.view.layout, m.col, m.row);
         let kind = match hit {
             Hit::PaneBorder {
                 pane,
                 floating: true,
                 ..
-            }
-            | Hit::FloatingHeader { pane } => Some(MenuKind::FloatingPane { pane }),
+            } => Some(MenuKind::FloatingPane { pane }),
             Hit::PaneBorder {
                 pane,
                 floating: false,
@@ -1431,15 +1454,7 @@ impl ClientApp {
             Hit::WorkspaceEmpty { .. } => Some(MenuKind::WorkspaceEmpty {
                 at: Pos { x: m.col, y: m.row },
             }),
-            Hit::PaneContent { .. }
-            | Hit::Divider { .. }
-            | Hit::TabClose(_)
-            | Hit::HelpButton
-            | Hit::FloatingButton { .. }
-            | Hit::SidebarResize
-            | Hit::SidebarToggle
-            | Hit::HintBar
-            | Hit::Outside => None,
+            _ => None,
         };
         if let Some(kind) = kind {
             self.open_menu(kind, Pos { x: m.col, y: m.row });
@@ -7008,6 +7023,88 @@ mod tests {
     }
 
     #[test]
+    fn prefix_m_minimizes_or_restores_the_focused_floating_pane() {
+        // Focused visible floating pane -> minimize.
+        let transport = RecordingTransport::default();
+        let mut app = app_with_floating(&transport);
+        let floating = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .pane;
+        app.view.focused = Some(floating);
+        press_prefix(&mut app);
+        press_char(&mut app, 'm');
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::SetFloatingMinimized {
+                pane: floating,
+                minimized: true
+            }))
+        );
+
+        // Minimized floating entry -> restore.
+        let tab = app.view.state.active_tab_mut().expect("tab");
+        tab.floating
+            .iter_mut()
+            .find(|entry| entry.pane == floating)
+            .expect("floating entry")
+            .minimized = true;
+        let sent_before = transport.sent.borrow().len();
+        press_prefix(&mut app);
+        press_char(&mut app, 'm');
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::SetFloatingMinimized {
+                pane: floating,
+                minimized: false
+            }))
+        );
+        assert_eq!(transport.sent.borrow().len(), sent_before + 1);
+
+        // Focused tiled pane -> no command, even when the tab has a floating pane.
+        let transport = RecordingTransport::default();
+        let mut app = app_with_floating(&transport);
+        assert_eq!(app.view.focused, Some(3));
+        press_prefix(&mut app);
+        press_char(&mut app, 'm');
+        assert!(transport.sent.borrow().is_empty());
+
+        // No focused pane -> no command.
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.view.focused = None;
+        press_prefix(&mut app);
+        press_char(&mut app, 'm');
+        assert!(transport.sent.borrow().is_empty());
+
+        // Missing active-tab floating entry -> no command.
+        let transport = RecordingTransport::default();
+        let mut app = app_with_floating(&transport);
+        let floating = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .pane;
+        app.view.focused = Some(floating);
+        app.view
+            .state
+            .active_tab_mut()
+            .expect("tab")
+            .floating
+            .clear();
+        press_prefix(&mut app);
+        press_char(&mut app, 'm');
+        assert!(transport.sent.borrow().is_empty());
+    }
+
+    #[test]
     fn tabs_add_menu_offers_new_floating_pane() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
@@ -7278,6 +7375,73 @@ mod tests {
     }
 
     #[test]
+    fn context_hints_omit_minimize_when_the_focused_pane_is_not_floating() {
+        let transport = RecordingTransport::default();
+        let minimize_label = i18n::t(Lang::En, "hint.pane.minimize");
+        let has_minimize = |app: &ClientApp| {
+            app.context_hints(HintContext::Pane)
+                .iter()
+                .any(|hint| hint.text == minimize_label)
+        };
+
+        // Tiled panes and missing focus cannot toggle floating minimize.
+        let app = app_with(&transport);
+        assert!(!has_minimize(&app));
+        let mut unfocused = app_with(&transport);
+        unfocused.view.focused = None;
+        assert!(!has_minimize(&unfocused));
+
+        // A focused floating pane shows both the key and the localized label.
+        let mut app = app_with_floating(&transport);
+        let floating = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .pane;
+        app.view.focused = Some(floating);
+        let hints = app.context_hints(HintContext::Pane);
+        assert!(
+            hints
+                .iter()
+                .any(|hint| { hint.keys == "Ctrl+b m" && hint.text == minimize_label })
+        );
+        assert!(has_minimize(&app));
+
+        // Focusing the tiled pane hides the hint again even with a floating pane present.
+        app.view.focused = Some(3);
+        assert!(!has_minimize(&app));
+
+        // Missing floating entry hides the hint even if its id is focused.
+        app.view.focused = Some(floating);
+        app.view
+            .state
+            .active_tab_mut()
+            .expect("tab")
+            .floating
+            .clear();
+        assert!(!has_minimize(&app));
+
+        // The label follows the configured interface language.
+        let mut ru_app = app_with_floating(&transport);
+        ru_app.view.config.language = Lang::Ru;
+        let ru_floating = ru_app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .pane;
+        ru_app.view.focused = Some(ru_floating);
+        assert!(ru_app.context_hints(HintContext::Pane).iter().any(|hint| {
+            hint.keys == "Ctrl+b m" && hint.text == "Свернуть плавающую"
+        }));
+    }
+
+    #[test]
     fn shifted_plus_is_forwarded_as_plus() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
@@ -7417,6 +7581,20 @@ mod tests {
                 pane: floating_pane
             }
         );
+        let minimize_item = menu
+            .entries
+            .iter()
+            .filter_map(MenuEntry::as_item)
+            .find(|item| {
+                item.action
+                    == MenuAction::Command(Command::SetFloatingMinimized {
+                        pane: floating_pane,
+                        minimized: true,
+                    })
+            })
+            .expect("floating minimize menu item");
+        assert_eq!(minimize_item.label, "Minimize");
+        assert_eq!(minimize_item.hint.as_deref(), Some("Ctrl+b m"));
         let zoom_index = menu
             .entries
             .iter()
@@ -7552,6 +7730,7 @@ mod tests {
         // The minimized chip was not focused by the right click (and cannot zoom), so pane
         // shortcuts that act on the focused pane are not advertised.
         assert_eq!(hints[0], None);
+        assert_eq!(hints[1], None);
         assert_eq!(hints[2], None);
         assert_eq!(hints[6], None);
         assert_eq!(hints[7], Some("Ctrl+b s"));
@@ -7670,21 +7849,28 @@ mod tests {
         let menu = app.menu.as_ref().expect("menu open");
         assert_eq!(menu.kind, MenuKind::FloatingPane { pane: floating });
 
-        // Floating buttons open no menu; right click on floating content opens no menu either
-        // when mouse reporting is off (it never reaches the server).
+        // The floating top-right border (where the title-bar buttons used to live) is part of
+        // the floating pane's border, so right click there opens the floating pane menu too.
         let transport = RecordingTransport::default();
         let mut app = app_with_floating(&transport);
-        let buttons = floating_layout.buttons.expect("buttons");
+        let button_cell = (
+            floating_layout.outer.right().saturating_sub(1),
+            floating_layout.outer.y,
+        );
         send_mouse(
             &mut app,
             mouse(
                 MouseKindDto::Down,
                 Some(MouseButtonDto::Right),
-                buttons.close.x,
-                buttons.close.y,
+                button_cell.0,
+                button_cell.1,
             ),
         );
-        assert!(app.menu.is_none());
+        assert_eq!(
+            app.menu.as_ref().expect("floating menu").kind,
+            MenuKind::FloatingPane { pane: floating }
+        );
+        app.menu = None;
         send_mouse(
             &mut app,
             mouse(
@@ -7933,6 +8119,81 @@ mod tests {
         assert_eq!(items[7].label, "Close pane");
         assert_eq!(items[7].hint, None);
         assert_eq!(items[8].hint.as_deref(), Some("Ctrl+b s"));
+    }
+
+    #[test]
+    fn right_click_on_divider_junction_opens_no_menu_and_left_click_focuses_workspace() {
+        let mut view = session_view("C-b", (80, 24));
+        let right = ops::alloc_id(&mut view.state);
+        let tab = view.state.active_tab_mut().expect("tab");
+        tab.panes.insert(
+            right,
+            crate::model::Pane {
+                id: right,
+                cwd: std::path::PathBuf::from("/tmp/ws"),
+                argv: Vec::new(),
+                startup_command: None,
+                startup_command_delay_ms: 0,
+                title: None,
+            },
+        );
+        assert!(ops::split_leaf(
+            &mut tab.root,
+            3,
+            Axis::Horizontal,
+            right,
+            500
+        ));
+        let bottom = ops::alloc_id(&mut view.state);
+        let tab = view.state.active_tab_mut().expect("tab");
+        tab.panes.insert(
+            bottom,
+            crate::model::Pane {
+                id: bottom,
+                cwd: std::path::PathBuf::from("/tmp/ws"),
+                argv: Vec::new(),
+                startup_command: None,
+                startup_command_delay_ms: 0,
+                title: None,
+            },
+        );
+        assert!(ops::split_leaf(
+            &mut tab.root,
+            3,
+            Axis::Vertical,
+            bottom,
+            500
+        ));
+        view.layout = layout::compute_layout(&view.state, &view.config, 80, 24);
+        let mut junction = None;
+        'scan: for row in 0..24 {
+            for col in 0..80 {
+                if matches!(
+                    layout::hit_test(&view.layout, col, row),
+                    Hit::DividerJunction { .. }
+                ) {
+                    junction = Some((col, row));
+                    break 'scan;
+                }
+            }
+        }
+        let (col, row) = junction.expect("divider junction");
+
+        let transport = RecordingTransport::default();
+        let mut app = ClientApp::new(view, Vec::new(), Box::new(transport.clone()), (80, 24));
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Down, Some(MouseButtonDto::Right), col, row),
+        );
+        assert!(app.menu.is_none(), "junction opens no context menu");
+        assert!(transport.sent.borrow().is_empty());
+
+        app.focus_area = FocusArea::Pane;
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), col, row),
+        );
+        assert_eq!(app.focus_area, FocusArea::Workspace);
     }
 
     #[test]
@@ -8932,10 +9193,46 @@ mod tests {
             (ConfirmAction::ClosePane(3), ConfirmChoice::No)
         );
         assert!(transport.sent.borrow().is_empty());
+
+        // The floating pane menu Close item also routes through the confirmation path.
+        let transport = RecordingTransport::default();
+        let mut app = app_with_floating(&transport);
+        let floating_layout = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .clone();
+        let floating_id = floating_layout.pane;
+        set_startup_command(&mut app, floating_id, Some("cargo test"));
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                floating_layout.outer.x + 2,
+                floating_layout.outer.y,
+            ),
+        );
+        let menu = app.menu.as_ref().expect("floating menu").clone();
+        assert_eq!(menu.kind, MenuKind::FloatingPane { pane: floating_id });
+        let close_index = menu_index_of(
+            &menu,
+            &MenuAction::Command(Command::ClosePane { pane: floating_id }),
+        );
+        click_menu_item(&mut app, close_index);
+        assert!(app.menu.is_none());
+        assert!(transport.sent.borrow().is_empty());
+        assert_eq!(
+            confirm_state(&app),
+            (ConfirmAction::ClosePane(floating_id), ConfirmChoice::No)
+        );
     }
 
     #[test]
-    fn floating_close_intercepts_only_when_focused() {
+    fn floating_button_clicks_are_forwarded_without_local_close() {
         // Inactive floating pane: the click is forwarded to preserve focus/raise behavior.
         let transport = RecordingTransport::default();
         let mut app = app_with_floating(&transport);
@@ -8948,15 +9245,15 @@ mod tests {
             .expect("floating pane")
             .clone();
         let floating_id = floating.pane;
-        let close = floating.buttons.expect("buttons").close;
+        let close = (floating.outer.right().saturating_sub(1), floating.outer.y);
         assert_ne!(app.view.focused, Some(floating_id));
         send_mouse(
             &mut app,
             mouse(
                 MouseKindDto::Down,
                 Some(MouseButtonDto::Left),
-                close.x,
-                close.y,
+                close.0,
+                close.1,
             ),
         );
         assert!(app.dialog.is_none());
@@ -8967,43 +9264,13 @@ mod tests {
             ClientMsg::Input(InputEvent::Mouse(m))
                 if m.kind == MouseKindDto::Down
                     && m.button == Some(MouseButtonDto::Left)
-                    && m.col == close.x
-                    && m.row == close.y
+                    && m.col == close.0
+                    && m.row == close.1
         ));
         drop(sent);
 
-        // Focused default floating pane closes directly.
-        let transport = RecordingTransport::default();
-        let mut app = app_with_floating(&transport);
-        let floating_layout = app
-            .view
-            .layout
-            .panes
-            .iter()
-            .find(|pane| pane.floating)
-            .expect("floating pane")
-            .clone();
-        let floating_id = floating_layout.pane;
-        app.view.focused = Some(floating_id);
-        let close = floating_layout.buttons.expect("buttons").close;
-        send_mouse(
-            &mut app,
-            mouse(
-                MouseKindDto::Down,
-                Some(MouseButtonDto::Left),
-                close.x,
-                close.y,
-            ),
-        );
-        assert!(app.dialog.is_none());
-        assert_eq!(
-            transport.sent.borrow().last(),
-            Some(&ClientMsg::Command(Command::ClosePane {
-                pane: floating_id
-            }))
-        );
-
-        // Focused configured floating pane asks for confirmation.
+        // Focused configured floating pane: border clicks are forwarded without a local close
+        // or confirmation dialog.
         let transport = RecordingTransport::default();
         let mut app = app_with_floating(&transport);
         let floating_layout = app
@@ -9017,21 +9284,30 @@ mod tests {
         let floating_id = floating_layout.pane;
         set_startup_command(&mut app, floating_id, Some("cargo test"));
         app.view.focused = Some(floating_id);
-        let close = floating_layout.buttons.expect("buttons").close;
+        let close = (
+            floating_layout.outer.right().saturating_sub(1),
+            floating_layout.outer.y,
+        );
         send_mouse(
             &mut app,
             mouse(
                 MouseKindDto::Down,
                 Some(MouseButtonDto::Left),
-                close.x,
-                close.y,
+                close.0,
+                close.1,
             ),
         );
-        assert!(transport.sent.borrow().is_empty());
-        assert_eq!(
-            confirm_state(&app),
-            (ConfirmAction::ClosePane(floating_id), ConfirmChoice::No)
-        );
+        assert!(app.dialog.is_none());
+        let sent = transport.sent.borrow();
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(
+            &sent[0],
+            ClientMsg::Input(InputEvent::Mouse(m))
+                if m.kind == MouseKindDto::Down
+                    && m.button == Some(MouseButtonDto::Left)
+                    && m.col == close.0
+                    && m.row == close.1
+        ));
     }
 
     #[test]

@@ -38,12 +38,11 @@ fn edge_bit(edge: Edge) -> u8 {
     }
 }
 
-/// Action button on a floating pane header/border.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FloatingButton {
-    Close,
-    Minimize,
+/// One axis of a divider junction: the split path and its split axis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DividerTarget {
+    pub path: SplitPath,
+    pub axis: Axis,
 }
 
 /// What lies under a screen cell. Never serialized: produced by [`hit_test`].
@@ -69,6 +68,10 @@ pub enum Hit {
         path: SplitPath,
         axis: Axis,
     },
+    /// Junction of two or more incident perpendicular dividers (unique targets in layout order).
+    DividerJunction {
+        dividers: Vec<DividerTarget>,
+    },
     PaneBorder {
         pane: PaneId,
         floating: bool,
@@ -80,13 +83,6 @@ pub enum Hit {
         col: u16,
         /// Row relative to the content rectangle.
         row: u16,
-    },
-    FloatingHeader {
-        pane: PaneId,
-    },
-    FloatingButton {
-        pane: PaneId,
-        button: FloatingButton,
     },
     WorkspaceEmpty {
         /// Column relative to the workspace rectangle.
@@ -177,54 +173,20 @@ fn hit_test_impl(layout: &LayoutSnapshot, col: u16, row: u16, ignore_dividers: b
         // Floating panes sit above dividers and tiled panes; iterate in reverse layout order
         // (ascending z in the layout) so the highest floating pane wins for overlaps.
         for pane in layout.panes.iter().rev().filter(|pane| pane.floating) {
-            if let Some(buttons) = &pane.buttons {
-                for button in [FloatingButton::Close, FloatingButton::Minimize] {
-                    if buttons.rect(button).contains(col, row) {
-                        return Hit::FloatingButton {
-                            pane: pane.pane,
-                            button,
-                        };
-                    }
-                }
+            if let Some(hit) = content_hit(pane) {
+                return hit;
             }
-            if !pane.outer.contains(col, row) {
-                continue;
-            }
-            // The top border row is the drag header except for its two corner cells, which
-            // resize the pane like the other ring cells.
-            if row == pane.outer.y {
-                let on_corner = col == pane.outer.x || col.saturating_add(1) == pane.outer.right();
-                if !on_corner {
-                    return Hit::FloatingHeader { pane: pane.pane };
-                }
+            if pane.outer.contains(col, row) {
                 return Hit::PaneBorder {
                     pane: pane.pane,
                     floating: true,
                     edges: touched_edges(pane, col, row),
                 };
             }
-            if let Some(hit) = content_hit(pane) {
-                return hit;
-            }
-            return Hit::PaneBorder {
-                pane: pane.pane,
-                floating: true,
-                edges: touched_edges(pane, col, row),
-            };
         }
 
-        if !ignore_dividers {
-            for divider in &layout.dividers {
-                // Vertical split bands are two rows high: the upper row is the shared resize
-                // handle, the lower row is the lower pane's title row (drag-to-float handle).
-                let is_drag_row = divider.axis != Axis::Vertical || row == divider.band.y;
-                if divider.band.contains(col, row) && is_drag_row {
-                    return Hit::Divider {
-                        path: divider.path.clone(),
-                        axis: divider.axis,
-                    };
-                }
-            }
+        if !ignore_dividers && let Some(hit) = divider_hit(layout, col, row) {
+            return hit;
         }
 
         // Tiled pane content takes precedence over the shared border ring.
@@ -251,6 +213,117 @@ fn hit_test_impl(layout: &LayoutSnapshot, col: u16, row: u16, ignore_dividers: b
     }
 
     Hit::Outside
+}
+
+/// Resolves `(col, row)` against the divider bands, grouping all incident perpendicular dividers
+/// into a junction. Lower-row-only vertical band cells fall through to the pane border underneath.
+fn divider_hit(layout: &LayoutSnapshot, col: u16, row: u16) -> Option<Hit> {
+    let mut direct_column = None;
+    let mut direct_row_upper = None;
+    let mut direct_row_lower = None;
+    for (index, divider) in layout.dividers.iter().enumerate() {
+        if !divider.band.contains(col, row) {
+            continue;
+        }
+        match divider.axis {
+            Axis::Horizontal => {
+                if direct_column.is_none() {
+                    direct_column = Some(index);
+                }
+            }
+            Axis::Vertical => {
+                if row == divider.band.y {
+                    if direct_row_upper.is_none() {
+                        direct_row_upper = Some(index);
+                    }
+                } else if row == divider.band.y.saturating_add(1) && direct_row_lower.is_none() {
+                    direct_row_lower = Some(index);
+                }
+            }
+        }
+    }
+    if direct_column.is_none() && direct_row_upper.is_none() {
+        return None;
+    }
+
+    let mut selected = vec![false; layout.dividers.len()];
+    if let Some(index) = direct_column {
+        selected[index] = true;
+    }
+    if let Some(index) = direct_row_upper.or(direct_row_lower)
+        && !selected[index]
+    {
+        selected[index] = true;
+    }
+
+    // Grow the selection to every perpendicular divider genuinely incident at the pointer's
+    // coordinate along each selected line.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for source in 0..layout.dividers.len() {
+            if !selected[source] {
+                continue;
+            }
+            let divider = &layout.dividers[source];
+            for (index, candidate) in layout.dividers.iter().enumerate() {
+                if selected[index]
+                    || candidate.axis == divider.axis
+                    || !divider.band.intersects(&candidate.band)
+                {
+                    continue;
+                }
+                let pointer_on_band = match divider.axis {
+                    Axis::Horizontal => row >= candidate.band.y && row < candidate.band.bottom(),
+                    Axis::Vertical => col >= candidate.band.x && col < candidate.band.right(),
+                };
+                if !pointer_on_band {
+                    continue;
+                }
+                let duplicate_axis_band =
+                    layout
+                        .dividers
+                        .iter()
+                        .enumerate()
+                        .any(|(other_index, other)| {
+                            selected[other_index]
+                                && other.axis == candidate.axis
+                                && other.band == candidate.band
+                        });
+                if duplicate_axis_band {
+                    continue;
+                }
+                selected[index] = true;
+                changed = true;
+            }
+        }
+    }
+
+    let selected_dividers: Vec<DividerTarget> = layout
+        .dividers
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| selected[*index])
+        .map(|(_, divider)| DividerTarget {
+            path: divider.path.clone(),
+            axis: divider.axis,
+        })
+        .collect();
+    if selected_dividers.len() == 1 {
+        selected_dividers
+            .into_iter()
+            .next()
+            .map(|target| Hit::Divider {
+                path: target.path,
+                axis: target.axis,
+            })
+    } else if selected_dividers.is_empty() {
+        None
+    } else {
+        Some(Hit::DividerJunction {
+            dividers: selected_dividers,
+        })
+    }
 }
 
 fn touched_edges(pane: &PaneLayout, col: u16, row: u16) -> EdgeMask {
@@ -505,6 +578,7 @@ mod tests {
             dividers: Vec::new(),
             dock_preview: None,
             zoomed_pane: None,
+            active_drag: None,
             panes: vec![PaneLayout {
                 pane: 7,
                 outer: Rect::new(2, 2, 2, 2),
@@ -542,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn hit_test_floating_header_and_buttons() {
+    fn hit_test_floating_border_ignores_legacy_buttons_and_header() {
         let layout = LayoutSnapshot {
             cols: 40,
             rows: 12,
@@ -559,6 +633,7 @@ mod tests {
             dividers: Vec::new(),
             dock_preview: None,
             zoomed_pane: None,
+            active_drag: None,
             panes: vec![
                 PaneLayout {
                     pane: 1,
@@ -581,14 +656,51 @@ mod tests {
                 },
             ],
         };
+        // Legacy button cells now resolve to the floating pane's top border.
         assert_eq!(
             hit_test(&layout, 14, 3),
-            Hit::FloatingButton {
+            Hit::PaneBorder {
                 pane: 2,
-                button: FloatingButton::Close
+                floating: true,
+                edges: {
+                    let mut mask = EdgeMask::default();
+                    mask.insert(Edge::Top);
+                    mask
+                }
             }
         );
-        assert_eq!(hit_test(&layout, 8, 3), Hit::FloatingHeader { pane: 2 });
+        // Every non-corner cell on the top row is the same top border, not a header hit.
+        for col in 6..=15 {
+            assert_eq!(
+                hit_test(&layout, col, 3),
+                Hit::PaneBorder {
+                    pane: 2,
+                    floating: true,
+                    edges: {
+                        let mut mask = EdgeMask::default();
+                        mask.insert(Edge::Top);
+                        mask
+                    }
+                },
+                "top border cell {col},3"
+            );
+        }
+        // Top corners resize along both touched sides.
+        for (col, side) in [(5, Edge::Left), (16, Edge::Right)] {
+            match hit_test(&layout, col, 3) {
+                Hit::PaneBorder {
+                    pane,
+                    floating,
+                    edges,
+                } => {
+                    assert_eq!(pane, 2);
+                    assert!(floating);
+                    assert!(edges.contains(Edge::Top));
+                    assert!(edges.contains(side));
+                }
+                other => panic!("expected top corner border, got {other:?}"),
+            }
+        }
         // The row below the top border is terminal content, not a header strip.
         assert_eq!(
             hit_test(&layout, 8, 4),
@@ -649,6 +761,7 @@ mod tests {
             }],
             dock_preview: None,
             zoomed_pane: None,
+            active_drag: None,
         }
     }
 
@@ -794,8 +907,8 @@ mod tests {
     }
 
     #[test]
-    fn hit_test_floating_buttons_corners_header_content_and_edges() {
-        // outer (5,3,12,6): corner 5, title 6..12, close 13..15, corner 16.
+    fn hit_test_floating_ring_all_sides_corners_content_and_legacy_buttons() {
+        // Legacy buttons are present on the pane but never consulted by hit-testing.
         let buttons = super::super::FloatingButtons {
             close: Rect::new(13, 3, 3, 1),
             minimize: Rect::new(10, 3, 3, 1),
@@ -806,14 +919,23 @@ mod tests {
             1,
             Some(buttons),
         )]);
-        for x in [13, 14, 15] {
-            assert_eq!(
-                hit_test(&layout, x, 3),
-                Hit::FloatingButton {
-                    pane: 2,
-                    button: FloatingButton::Close
+        // Every interior top-row cell (including the old button cells) is the top border.
+        for x in 6..=15 {
+            match hit_test(&layout, x, 3) {
+                Hit::PaneBorder {
+                    pane,
+                    floating,
+                    edges,
+                } => {
+                    assert_eq!(pane, 2);
+                    assert!(floating);
+                    assert!(edges.contains(Edge::Top));
+                    assert!(!edges.contains(Edge::Bottom));
+                    assert!(!edges.contains(Edge::Left));
+                    assert!(!edges.contains(Edge::Right));
                 }
-            );
+                other => panic!("expected top border at {x},3, got {other:?}"),
+            }
         }
         // Top corners are resize handles (TOP plus the side), not header cells.
         for (x, side) in [(5, Edge::Left), (16, Edge::Right)] {
@@ -837,19 +959,6 @@ mod tests {
                 other => panic!("expected corner border at {x},3, got {other:?}"),
             }
         }
-        for x in [10, 11, 12] {
-            assert_eq!(
-                hit_test(&layout, x, 3),
-                Hit::FloatingButton {
-                    pane: 2,
-                    button: FloatingButton::Minimize,
-                }
-            );
-        }
-        // Remaining top-row cells between the corner and the minimize button are the header.
-        for x in [6, 7, 8, 9] {
-            assert_eq!(hit_test(&layout, x, 3), Hit::FloatingHeader { pane: 2 });
-        }
         // All four ring sides.
         match hit_test(&layout, 5, 5) {
             Hit::PaneBorder { edges, .. } => {
@@ -864,6 +973,8 @@ mod tests {
             Hit::PaneBorder { edges, .. } => {
                 assert!(edges.contains(Edge::Right));
                 assert!(!edges.contains(Edge::Left));
+                assert!(!edges.contains(Edge::Top));
+                assert!(!edges.contains(Edge::Bottom));
             }
             other => panic!("expected right border, got {other:?}"),
         }
@@ -901,15 +1012,26 @@ mod tests {
     }
 
     #[test]
-    fn hit_test_small_floating_panes_without_buttons_and_degenerate_sizes() {
-        // 6x4 pane without buttons: the whole top row except corners is the header.
+    fn hit_test_small_floating_panes_and_degenerate_edge_masks() {
+        // 6x4 pane: the top row is border cells; corners touch two edges.
         let layout = floating_layout(vec![floating_pane(2, Rect::new(25, 2, 6, 4), 1, None)]);
-        assert_eq!(hit_test(&layout, 26, 2), Hit::FloatingHeader { pane: 2 });
-        assert_eq!(hit_test(&layout, 29, 2), Hit::FloatingHeader { pane: 2 });
+        for x in 26..=29 {
+            match hit_test(&layout, x, 2) {
+                Hit::PaneBorder { pane, edges, .. } => {
+                    assert_eq!(pane, 2);
+                    assert!(edges.contains(Edge::Top));
+                    assert!(!edges.contains(Edge::Bottom));
+                    assert!(!edges.contains(Edge::Left));
+                    assert!(!edges.contains(Edge::Right));
+                }
+                other => panic!("expected top border at {x},2, got {other:?}"),
+            }
+        }
         match hit_test(&layout, 25, 2) {
             Hit::PaneBorder { edges, .. } => {
                 assert!(edges.contains(Edge::Top));
                 assert!(edges.contains(Edge::Left));
+                assert!(!edges.contains(Edge::Right));
             }
             other => panic!("expected top-left corner, got {other:?}"),
         }
@@ -917,11 +1039,12 @@ mod tests {
             Hit::PaneBorder { edges, .. } => {
                 assert!(edges.contains(Edge::Top));
                 assert!(edges.contains(Edge::Right));
+                assert!(!edges.contains(Edge::Left));
             }
             other => panic!("expected top-right corner, got {other:?}"),
         }
 
-        // One row high: corners carry TOP|BOTTOM plus the side; inner cells are header cells.
+        // One row high: corners carry TOP|BOTTOM plus the side; inner cells carry TOP|BOTTOM.
         let flat = floating_layout(vec![floating_pane(5, Rect::new(24, 10, 8, 1), 1, None)]);
         match hit_test(&flat, 24, 10) {
             Hit::PaneBorder { pane, edges, .. } => {
@@ -933,7 +1056,16 @@ mod tests {
             }
             other => panic!("expected flat corner border, got {other:?}"),
         }
-        assert_eq!(hit_test(&flat, 27, 10), Hit::FloatingHeader { pane: 5 });
+        match hit_test(&flat, 27, 10) {
+            Hit::PaneBorder { pane, edges, .. } => {
+                assert_eq!(pane, 5);
+                assert!(edges.contains(Edge::Top));
+                assert!(edges.contains(Edge::Bottom));
+                assert!(!edges.contains(Edge::Left));
+                assert!(!edges.contains(Edge::Right));
+            }
+            other => panic!("expected flat top/bottom border, got {other:?}"),
+        }
         match hit_test(&flat, 31, 10) {
             Hit::PaneBorder { edges, .. } => {
                 assert!(edges.contains(Edge::Top));
@@ -943,7 +1075,7 @@ mod tests {
             other => panic!("expected flat right corner, got {other:?}"),
         }
 
-        // One column wide: every cell touches both left and right borders; top cell is a corner.
+        // One column wide: every cell touches both left and right borders; end cells also top/bottom.
         let skinny = floating_layout(vec![floating_pane(6, Rect::new(33, 2, 1, 3), 1, None)]);
         match hit_test(&skinny, 33, 2) {
             Hit::PaneBorder { pane, edges, .. } => {
@@ -951,6 +1083,7 @@ mod tests {
                 assert!(edges.contains(Edge::Top));
                 assert!(edges.contains(Edge::Left));
                 assert!(edges.contains(Edge::Right));
+                assert!(!edges.contains(Edge::Bottom));
             }
             other => panic!("expected skinny top corner, got {other:?}"),
         }
@@ -963,6 +1096,16 @@ mod tests {
                 assert!(!edges.contains(Edge::Bottom));
             }
             other => panic!("expected skinny side border, got {other:?}"),
+        }
+        match hit_test(&skinny, 33, 4) {
+            Hit::PaneBorder { pane, edges, .. } => {
+                assert_eq!(pane, 6);
+                assert!(edges.contains(Edge::Bottom));
+                assert!(edges.contains(Edge::Left));
+                assert!(edges.contains(Edge::Right));
+                assert!(!edges.contains(Edge::Top));
+            }
+            other => panic!("expected skinny bottom corner, got {other:?}"),
         }
     }
 
@@ -998,6 +1141,45 @@ mod tests {
 
     fn test_state_with_split() -> (crate::model::PersistedState, ()) {
         (split_state(Axis::Horizontal), ())
+    }
+
+    fn add_pane_meta(state: &mut crate::model::PersistedState, pane: PaneId) {
+        let cwd = state
+            .active_tab()
+            .and_then(|tab| tab.panes.get(&3))
+            .map(|p| p.cwd.clone())
+            .unwrap_or_default();
+        let tab = state.active_tab_mut().expect("active tab");
+        tab.panes.insert(
+            pane,
+            crate::model::Pane {
+                id: pane,
+                cwd,
+                argv: Vec::new(),
+                startup_command: None,
+                startup_command_delay_ms: 0,
+                title: None,
+            },
+        );
+    }
+
+    fn split_with(
+        state: &mut crate::model::PersistedState,
+        target: PaneId,
+        axis: Axis,
+        ratio: u16,
+    ) -> PaneId {
+        let pane = crate::model::ops::alloc_id(state);
+        add_pane_meta(state, pane);
+        let tab = state.active_tab_mut().expect("active tab");
+        assert!(crate::model::ops::split_leaf(
+            &mut tab.root,
+            target,
+            axis,
+            pane,
+            ratio
+        ));
+        pane
     }
 
     #[test]
@@ -1119,5 +1301,446 @@ mod tests {
         // Regions outside the workspace resolve exactly like hit_test.
         assert_eq!(hit_test_ignoring_dividers(&layout, 0, 0), Hit::TabBarEmpty);
         assert_eq!(hit_test_ignoring_dividers(&layout, 50, 2), Hit::Outside);
+    }
+
+    #[test]
+    fn hit_test_root_horizontal_and_child_vertical_dividers_intersect() {
+        let config = test_config();
+        let mut state = test_state();
+        let _right = split_with(&mut state, 3, Axis::Horizontal, 500);
+        let left_bottom = split_with(&mut state, 3, Axis::Vertical, 500);
+        let layout = super::super::compute_layout(&state, &config, 80, 24);
+        // Root band (51,2,2,21); left child vertical band (24,11,28,2).
+        let column = DividerTarget {
+            path: SplitPath(vec![]),
+            axis: Axis::Horizontal,
+        };
+        let row = DividerTarget {
+            path: SplitPath(vec![false]),
+            axis: Axis::Vertical,
+        };
+        let junction = Hit::DividerJunction {
+            dividers: vec![column.clone(), row.clone()],
+        };
+        // Both rows of the nested band and both columns of the root band belong to the junction.
+        for row_index in [11u16, 12] {
+            for col in [51u16, 52] {
+                assert_eq!(
+                    hit_test(&layout, col, row_index),
+                    junction,
+                    "junction cell ({col},{row_index})"
+                );
+            }
+        }
+        assert_eq!(
+            hit_test(&layout, 51, 13),
+            Hit::Divider {
+                path: SplitPath(vec![]),
+                axis: Axis::Horizontal,
+            }
+        );
+        assert_eq!(
+            hit_test(&layout, 30, 11),
+            Hit::Divider {
+                path: SplitPath(vec![false]),
+                axis: Axis::Vertical,
+            }
+        );
+        // Lower-row-only cells fall through to the lower pane's top border.
+        match hit_test(&layout, 30, 12) {
+            Hit::PaneBorder {
+                pane,
+                floating: false,
+                edges,
+            } => {
+                assert_eq!(pane, left_bottom);
+                assert!(edges.contains(Edge::Top));
+                assert!(!edges.contains(Edge::Bottom));
+                assert!(!edges.contains(Edge::Left));
+                assert!(!edges.contains(Edge::Right));
+            }
+            other => panic!("expected lower-row pane border, got {other:?}"),
+        }
+        // Ignoring dividers resolves the crossing to the tiled pane corner underneath.
+        match hit_test_ignoring_dividers(&layout, 51, 11) {
+            Hit::PaneBorder {
+                pane,
+                floating,
+                edges,
+            } => {
+                assert_eq!(pane, 3);
+                assert!(!floating);
+                assert!(edges.contains(Edge::Bottom));
+                assert!(edges.contains(Edge::Right));
+                assert!(!edges.contains(Edge::Top));
+                assert!(!edges.contains(Edge::Left));
+            }
+            other => panic!("expected tiled corner under intersection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hit_test_root_vertical_and_bottom_horizontal_dividers_intersect() {
+        let config = test_config();
+        let mut state = test_state();
+        let bottom = split_with(&mut state, 3, Axis::Vertical, 500);
+        let _bottom_right = split_with(&mut state, bottom, Axis::Horizontal, 500);
+        let layout = super::super::compute_layout(&state, &config, 80, 24);
+        // Root band rows 11..=12; bottom child horizontal band cols 51..=52 from row 12.
+        let junction = Hit::DividerJunction {
+            dividers: vec![
+                DividerTarget {
+                    path: SplitPath(vec![]),
+                    axis: Axis::Vertical,
+                },
+                DividerTarget {
+                    path: SplitPath(vec![true]),
+                    axis: Axis::Horizontal,
+                },
+            ],
+        };
+        for col in [51u16, 52] {
+            for row_index in [11u16, 12] {
+                assert_eq!(
+                    hit_test(&layout, col, row_index),
+                    junction,
+                    "junction cell ({col},{row_index})"
+                );
+            }
+            assert_eq!(
+                hit_test(&layout, col, 13),
+                Hit::Divider {
+                    path: SplitPath(vec![true]),
+                    axis: Axis::Horizontal,
+                }
+            );
+        }
+        assert_eq!(
+            hit_test(&layout, 40, 11),
+            Hit::Divider {
+                path: SplitPath(vec![]),
+                axis: Axis::Vertical,
+            }
+        );
+        // The lower band row outside the bottom horizontal band is the pane's top border.
+        match hit_test(&layout, 40, 12) {
+            Hit::PaneBorder {
+                pane,
+                floating: false,
+                edges,
+            } => {
+                assert_eq!(pane, bottom);
+                assert!(edges.contains(Edge::Top));
+                assert!(!edges.contains(Edge::Bottom));
+                assert!(!edges.contains(Edge::Left));
+                assert!(!edges.contains(Edge::Right));
+            }
+            other => panic!("expected lower-row pane top border, got {other:?}"),
+        }
+        match hit_test_ignoring_dividers(&layout, 51, 12) {
+            Hit::PaneBorder {
+                pane,
+                floating: false,
+                edges,
+            } => {
+                assert_eq!(pane, bottom);
+                assert!(edges.contains(Edge::Top));
+                assert!(edges.contains(Edge::Right));
+                assert!(!edges.contains(Edge::Bottom));
+                assert!(!edges.contains(Edge::Left));
+            }
+            other => panic!("expected lower pane top-right border, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hit_test_differing_vertical_dividers_per_root_column() {
+        let config = test_config();
+        let mut state = test_state();
+        let right = split_with(&mut state, 3, Axis::Horizontal, 500);
+        let _left_bottom = split_with(&mut state, 3, Axis::Vertical, 500);
+        let _right_bottom = split_with(&mut state, right, Axis::Vertical, 600);
+        let layout = super::super::compute_layout(&state, &config, 80, 24);
+        // Root horizontal band columns 51, 52; left child vertical band rows 11, 12;
+        // right child vertical band rows 13, 14.
+        let column = DividerTarget {
+            path: SplitPath(vec![]),
+            axis: Axis::Horizontal,
+        };
+        let left_row = DividerTarget {
+            path: SplitPath(vec![false]),
+            axis: Axis::Vertical,
+        };
+        let right_row = DividerTarget {
+            path: SplitPath(vec![true]),
+            axis: Axis::Vertical,
+        };
+        let left_junction = Hit::DividerJunction {
+            dividers: vec![column.clone(), left_row.clone()],
+        };
+        let right_junction = Hit::DividerJunction {
+            dividers: vec![column.clone(), right_row.clone()],
+        };
+        for row_index in [11u16, 12] {
+            for col in [51u16, 52] {
+                assert_eq!(
+                    hit_test(&layout, col, row_index),
+                    left_junction,
+                    "left junction cell ({col},{row_index})"
+                );
+            }
+        }
+        for row_index in [13u16, 14] {
+            for col in [51u16, 52] {
+                assert_eq!(
+                    hit_test(&layout, col, row_index),
+                    right_junction,
+                    "right junction cell ({col},{row_index})"
+                );
+            }
+        }
+        assert_eq!(
+            hit_test(&layout, 30, 11),
+            Hit::Divider {
+                path: SplitPath(vec![false]),
+                axis: Axis::Vertical,
+            }
+        );
+        assert_eq!(
+            hit_test(&layout, 60, 13),
+            Hit::Divider {
+                path: SplitPath(vec![true]),
+                axis: Axis::Vertical,
+            }
+        );
+    }
+
+    #[test]
+    fn hit_test_aligned_four_pane_root_horizontal_groups_all_three_divider_targets() {
+        let config = test_config();
+        let mut state = test_state();
+        let right = split_with(&mut state, 3, Axis::Horizontal, 500);
+        let _left_bottom = split_with(&mut state, 3, Axis::Vertical, 500);
+        let _right_bottom = split_with(&mut state, right, Axis::Vertical, 500);
+        let layout = super::super::compute_layout(&state, &config, 80, 24);
+        // Root horizontal band cols 51..=52; both child vertical bands rows 11..=12.
+        let junction = Hit::DividerJunction {
+            dividers: vec![
+                DividerTarget {
+                    path: SplitPath(vec![]),
+                    axis: Axis::Horizontal,
+                },
+                DividerTarget {
+                    path: SplitPath(vec![false]),
+                    axis: Axis::Vertical,
+                },
+                DividerTarget {
+                    path: SplitPath(vec![true]),
+                    axis: Axis::Vertical,
+                },
+            ],
+        };
+        for col in [51u16, 52] {
+            for row in [11u16, 12] {
+                assert_eq!(
+                    hit_test(&layout, col, row),
+                    junction,
+                    "2x2 center cell ({col},{row})"
+                );
+            }
+        }
+        assert_eq!(
+            hit_test(&layout, 30, 11),
+            Hit::Divider {
+                path: SplitPath(vec![false]),
+                axis: Axis::Vertical,
+            }
+        );
+        assert_eq!(
+            hit_test(&layout, 60, 11),
+            Hit::Divider {
+                path: SplitPath(vec![true]),
+                axis: Axis::Vertical,
+            }
+        );
+        assert_eq!(
+            hit_test(&layout, 51, 13),
+            Hit::Divider {
+                path: SplitPath(vec![]),
+                axis: Axis::Horizontal,
+            }
+        );
+    }
+
+    #[test]
+    fn hit_test_aligned_four_pane_root_vertical_groups_all_three_divider_targets() {
+        let config = test_config();
+        let mut state = test_state();
+        let bottom = split_with(&mut state, 3, Axis::Vertical, 500);
+        let _top_right = split_with(&mut state, 3, Axis::Horizontal, 500);
+        let _bottom_right = split_with(&mut state, bottom, Axis::Horizontal, 500);
+        let layout = super::super::compute_layout(&state, &config, 80, 24);
+        // Root vertical band rows 11..=12; both child horizontal bands cols 51..=52.
+        let junction = Hit::DividerJunction {
+            dividers: vec![
+                DividerTarget {
+                    path: SplitPath(vec![]),
+                    axis: Axis::Vertical,
+                },
+                DividerTarget {
+                    path: SplitPath(vec![false]),
+                    axis: Axis::Horizontal,
+                },
+                DividerTarget {
+                    path: SplitPath(vec![true]),
+                    axis: Axis::Horizontal,
+                },
+            ],
+        };
+        for col in [51u16, 52] {
+            for row in [11u16, 12] {
+                assert_eq!(
+                    hit_test(&layout, col, row),
+                    junction,
+                    "2x2 center cell ({col},{row})"
+                );
+            }
+        }
+        assert_eq!(
+            hit_test(&layout, 51, 5),
+            Hit::Divider {
+                path: SplitPath(vec![false]),
+                axis: Axis::Horizontal,
+            }
+        );
+        assert_eq!(
+            hit_test(&layout, 51, 18),
+            Hit::Divider {
+                path: SplitPath(vec![true]),
+                axis: Axis::Horizontal,
+            }
+        );
+        assert_eq!(
+            hit_test(&layout, 30, 11),
+            Hit::Divider {
+                path: SplitPath(vec![]),
+                axis: Axis::Vertical,
+            }
+        );
+    }
+
+    #[test]
+    fn hit_test_same_axis_overlaps_pick_first_divider_and_floating_wins_junction() {
+        let mut layout = floating_layout(Vec::new());
+        let split_rect = layout.workspace;
+        layout.dividers = vec![
+            super::super::DividerLayout {
+                path: SplitPath(vec![false]),
+                axis: Axis::Horizontal,
+                band: Rect::new(10, 1, 3, 10),
+                split_rect,
+            },
+            super::super::DividerLayout {
+                path: SplitPath(vec![true]),
+                axis: Axis::Horizontal,
+                band: Rect::new(10, 1, 3, 10),
+                split_rect,
+            },
+            super::super::DividerLayout {
+                path: SplitPath(vec![false, false]),
+                axis: Axis::Vertical,
+                band: Rect::new(0, 5, 40, 2),
+                split_rect,
+            },
+            super::super::DividerLayout {
+                path: SplitPath(vec![true, false]),
+                axis: Axis::Vertical,
+                band: Rect::new(0, 5, 40, 2),
+                split_rect,
+            },
+        ];
+        let first_column = DividerTarget {
+            path: SplitPath(vec![false]),
+            axis: Axis::Horizontal,
+        };
+        let first_row = DividerTarget {
+            path: SplitPath(vec![false, false]),
+            axis: Axis::Vertical,
+        };
+        let expected = Hit::DividerJunction {
+            dividers: vec![first_column.clone(), first_row.clone()],
+        };
+        for row_index in [5u16, 6] {
+            assert_eq!(hit_test(&layout, 10, row_index), expected);
+        }
+        assert_eq!(
+            hit_test(&layout, 5, 5),
+            Hit::Divider {
+                path: SplitPath(vec![false, false]),
+                axis: Axis::Vertical,
+            }
+        );
+        // Lower-row-only cells fall through to tiled content instead of a divider hit.
+        assert_eq!(
+            hit_test(&layout, 5, 6),
+            Hit::PaneContent {
+                pane: 1,
+                col: 4,
+                row: 4,
+            }
+        );
+        assert_eq!(
+            hit_test(&layout, 13, 5),
+            Hit::Divider {
+                path: SplitPath(vec![false, false]),
+                axis: Axis::Vertical,
+            }
+        );
+
+        // A floating pane over the crossing wins for cells inside its ring/content.
+        layout.panes.push(PaneLayout {
+            pane: 9,
+            outer: Rect::new(9, 4, 3, 3),
+            content: Rect::new(10, 5, 1, 1),
+            floating: true,
+            z: 1,
+            buttons: None,
+        });
+        assert_eq!(
+            hit_test(&layout, 10, 5),
+            Hit::PaneContent {
+                pane: 9,
+                col: 0,
+                row: 0,
+            }
+        );
+        match hit_test(&layout, 9, 4) {
+            Hit::PaneBorder {
+                pane,
+                floating: true,
+                edges,
+            } => {
+                assert_eq!(pane, 9);
+                assert!(edges.contains(Edge::Top));
+                assert!(edges.contains(Edge::Left));
+                assert!(!edges.contains(Edge::Right));
+                assert!(!edges.contains(Edge::Bottom));
+            }
+            other => panic!("expected floating top-left corner, got {other:?}"),
+        }
+        match hit_test(&layout, 10, 6) {
+            Hit::PaneBorder {
+                pane,
+                floating: true,
+                edges,
+            } => {
+                assert_eq!(pane, 9);
+                assert!(edges.contains(Edge::Bottom));
+                assert!(!edges.contains(Edge::Top));
+            }
+            other => panic!("expected floating bottom border, got {other:?}"),
+        }
+        // Outside the floating pane the crossing still resolves as a junction of both dividers.
+        assert_eq!(hit_test(&layout, 12, 5), expected);
     }
 }

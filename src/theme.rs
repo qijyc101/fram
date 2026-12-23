@@ -357,7 +357,8 @@ pub struct Theme {
     pub border_unfocused: Color,
     /// Hovered inactive pane border (border base lightened by a small brightness step).
     pub border_hover: Color,
-    /// Highlighted draggable border / edge under the pointer (sidebar/drag chrome).
+    /// Persistent active-drag highlight for dividers, resize edges, pane titles and the sidebar
+    /// resize handle.
     pub border_drag_hover: Color,
     /// Corner shape used by every boxed surface (panes, dialogs, menus, popups, toasts, tabs).
     pub border_style: BorderStyle,
@@ -473,8 +474,6 @@ pub struct Theme {
     /// Dropdown popup background (transparent).
     pub select_bg: Color,
 
-    /// Floating pane close button when hovered.
-    pub floating_close_hover_fg: Color,
     /// Dashed outline of the docking preview frame (accent mixed toward the text base).
     pub dock_preview_border: Color,
 
@@ -587,7 +586,6 @@ impl Theme {
             select_hover_fg: accent_soft,
             select_border: border,
             select_bg: transparent,
-            floating_close_hover_fg: accent,
             dock_preview_border: accent_soft,
             hint_bar_fg: text_dim,
             hint_bar_key_fg: text,

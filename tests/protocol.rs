@@ -1279,3 +1279,151 @@ fn startup_command_roundtrips_through_snapshot_and_view() {
     assert_eq!(legacy_pane.startup_command, None);
     assert_eq!(legacy_pane.startup_command_delay_ms, 0);
 }
+
+#[test]
+fn active_drag_wire_shape_roundtrips_and_omits_none() {
+    use fram::layout::{ActiveDrag, DividerTarget, EdgeMask};
+    use fram::model::SplitPath;
+
+    let snapshot = sample_snapshot();
+    let value = serde_json::to_value(&snapshot).expect("snapshot json");
+    assert!(
+        value["view"]["layout"].get("active_drag").is_none(),
+        "idle layout omits active_drag"
+    );
+    let layout: fram::layout::LayoutSnapshot =
+        serde_json::from_value(value["view"]["layout"].clone())
+            .expect("layout without active_drag");
+    assert_eq!(layout.active_drag, None);
+
+    let column = DividerTarget {
+        path: SplitPath(vec![]),
+        axis: Axis::Horizontal,
+    };
+    let row = DividerTarget {
+        path: SplitPath(vec![true]),
+        axis: Axis::Vertical,
+    };
+    let mut edges = EdgeMask::default();
+    edges.insert(Edge::Top);
+    edges.insert(Edge::Left);
+    let variants = vec![
+        (
+            ActiveDrag::Divider {
+                path: SplitPath(vec![false]),
+                axis: Axis::Vertical,
+            },
+            serde_json::json!({
+                "kind": "divider",
+                "path": [false],
+                "axis": "vertical"
+            }),
+        ),
+        (
+            ActiveDrag::DividerJunction {
+                dividers: vec![column.clone(), row.clone()],
+            },
+            serde_json::json!({
+                "kind": "divider_junction",
+                "dividers": [
+                    {"path": [], "axis": "horizontal"},
+                    {"path": [true], "axis": "vertical"}
+                ]
+            }),
+        ),
+        (
+            ActiveDrag::FloatingResize { pane: 3, edges },
+            serde_json::json!({
+                "kind": "floating_resize",
+                "pane": 3,
+                "edges": 5
+            }),
+        ),
+        (
+            ActiveDrag::PaneTitle { pane: 3 },
+            serde_json::json!({
+                "kind": "pane_title",
+                "pane": 3
+            }),
+        ),
+        (
+            ActiveDrag::SidebarResize,
+            serde_json::json!({
+                "kind": "sidebar_resize"
+            }),
+        ),
+    ];
+    for (drag, expected) in variants {
+        let mut layout = sample_snapshot().view.layout;
+        layout.active_drag = Some(drag.clone());
+        let layout_value = serde_json::to_value(&layout).expect("layout json");
+        assert_eq!(layout_value["active_drag"], expected);
+        let decoded_layout: fram::layout::LayoutSnapshot =
+            serde_json::from_value(layout_value).expect("decode layout");
+        assert_eq!(decoded_layout.active_drag, Some(drag.clone()));
+
+        let mut snapshot = sample_snapshot();
+        snapshot.view.layout.active_drag = Some(drag.clone());
+        let value = serde_json::to_value(ServerMsg::Snapshot(Box::new(snapshot))).expect("json");
+        assert_eq!(value["view"]["layout"]["active_drag"], expected);
+        let decoded: ServerMsg = serde_json::from_value(value).expect("decode");
+        match decoded {
+            ServerMsg::Snapshot(decoded) => {
+                assert_eq!(decoded.view.layout.active_drag, Some(drag.clone()));
+            }
+            other => panic!("expected snapshot, got {other:?}"),
+        }
+
+        let mut view = sample_snapshot().view;
+        view.layout.active_drag = Some(drag.clone());
+        let view_value = serde_json::to_value(&view).expect("view json");
+        let decoded_view: SessionView = serde_json::from_value(view_value).expect("decode view");
+        assert_eq!(decoded_view.layout.active_drag, Some(drag));
+    }
+}
+
+#[test]
+fn computed_layout_buttons_serialize_null_and_legacy_buttons_decode() {
+    let snapshot = sample_snapshot();
+    let value = serde_json::to_value(&snapshot).expect("snapshot json");
+    let layout = &value["view"]["layout"];
+    assert_eq!(layout["panes"][0]["buttons"], serde_json::Value::Null);
+
+    // Legacy layout payloads with a buttons object (and optional minimize) still decode.
+    let mut legacy = value["view"]["layout"].clone();
+    legacy["panes"][0]["buttons"] = serde_json::json!({
+        "close": {"x": 60, "y": 2, "w": 3, "h": 1},
+        "minimize": {"x": 57, "y": 2, "w": 3, "h": 1}
+    });
+    let decoded: fram::layout::LayoutSnapshot =
+        serde_json::from_value(legacy).expect("legacy buttons");
+    let buttons = decoded.panes[0]
+        .buttons
+        .as_ref()
+        .expect("legacy buttons decoded");
+    assert_eq!(buttons.close, fram::layout::Rect::new(60, 2, 3, 1));
+    assert_eq!(buttons.minimize, fram::layout::Rect::new(57, 2, 3, 1));
+
+    let mut legacy_close_only = value["view"]["layout"].clone();
+    legacy_close_only["panes"][0]["buttons"] = serde_json::json!({
+        "close": {"x": 60, "y": 2, "w": 3, "h": 1}
+    });
+    let decoded: fram::layout::LayoutSnapshot =
+        serde_json::from_value(legacy_close_only).expect("legacy close-only buttons");
+    let buttons = decoded.panes[0]
+        .buttons
+        .as_ref()
+        .expect("close-only buttons");
+    assert_eq!(buttons.close, fram::layout::Rect::new(60, 2, 3, 1));
+    assert!(buttons.minimize.is_empty());
+
+    // A layout payload missing buttons entirely also defaults to None.
+    let mut legacy_no_buttons = value["view"]["layout"].clone();
+    legacy_no_buttons["panes"][0]
+        .as_object_mut()
+        .expect("pane object")
+        .remove("buttons");
+    let decoded: fram::layout::LayoutSnapshot =
+        serde_json::from_value(legacy_no_buttons).expect("layout without buttons");
+    assert!(decoded.panes[0].buttons.is_none());
+}

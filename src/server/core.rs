@@ -21,10 +21,10 @@ use crate::layout::floating::{
     dock_preview_layout, resize_rect,
 };
 use crate::layout::{
-    BORDER_TOTAL, DockPreview, EdgeMask, FloatingButton, Hit, LayoutSnapshot, Rect,
+    ActiveDrag, BORDER_TOTAL, DividerTarget, DockPreview, EdgeMask, Hit, LayoutSnapshot, Rect,
     SIDEBAR_COLLAPSE_COL, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_COLS, SIDEBAR_MIN_WIDTH,
     adjacent_vertical_divider, compute_layout_with, find_neighbor, floating_screen_rect, hit_test,
-    hit_test_ignoring_dividers, ratio_from_pointer, tiled_title_span,
+    hit_test_ignoring_dividers, pane_title_span, ratio_from_pointer, zoom_badge_rect,
 };
 use crate::model::ops;
 use crate::model::persist as state_persist;
@@ -89,6 +89,10 @@ pub enum DragState {
     Divider {
         path: SplitPath,
         axis: Axis,
+    },
+    /// Drag of an internal divider junction, resizing all incident split ratios from one pointer.
+    DividerJunction {
+        dividers: Vec<DividerTarget>,
     },
     TabReorder {
         tab: TabId,
@@ -476,6 +480,7 @@ fn sync_layout(state: &mut ServerState) {
         state.zoomed_pane,
         Some(&pane_titles),
     );
+    layout.active_drag = active_drag_view(&state.drag);
     state.zoomed_pane = layout.zoomed_pane;
     layout.dock_preview = if state.zoomed_pane.is_some() {
         None
@@ -1790,9 +1795,41 @@ fn set_dock_preview(state: &mut ServerState, preview: Option<DockPreview>) {
     state.view_dirty = true;
 }
 
+fn active_drag_view(drag: &DragState) -> Option<ActiveDrag> {
+    match drag {
+        DragState::Divider { path, axis } => Some(ActiveDrag::Divider {
+            path: path.clone(),
+            axis: *axis,
+        }),
+        DragState::DividerJunction { dividers } => Some(ActiveDrag::DividerJunction {
+            dividers: dividers.clone(),
+        }),
+        DragState::FloatResize { pane, edges, .. } => Some(ActiveDrag::FloatingResize {
+            pane: *pane,
+            edges: *edges,
+        }),
+        DragState::FloatMove { pane, .. } | DragState::PaneTitleDrag { pane, .. } => {
+            Some(ActiveDrag::PaneTitle { pane: *pane })
+        }
+        DragState::SidebarResize { .. } => Some(ActiveDrag::SidebarResize),
+        DragState::None | DragState::TabReorder { .. } | DragState::WorkspaceReorder { .. } => None,
+    }
+}
+
+/// Publishes the current drag projection into the layout snapshot, dirtying the view only when it
+/// changed.
+fn update_active_drag(state: &mut ServerState) {
+    let next = active_drag_view(&state.drag);
+    if state.layout.active_drag != next {
+        state.layout.active_drag = next;
+        state.view_dirty = true;
+    }
+}
+
 /// Ends any mouse gesture in progress (application drags and text selection drags).
 fn reset_drags(state: &mut ServerState) {
     state.drag = DragState::None;
+    update_active_drag(state);
     state.selection_drag = None;
     state.focus_click_suppress = false;
     state.title_click = None;
@@ -1801,6 +1838,58 @@ fn reset_drags(state: &mut ServerState) {
         state.layout_dirty = true;
         state.view_dirty = true;
     }
+}
+
+/// Rendered display title of a pane, matching the title text drawn on its top border.
+fn pane_title_label(state: &ServerState, pane: PaneId) -> String {
+    let custom = state
+        .state
+        .active_tab()
+        .and_then(|tab| tab.panes.get(&pane))
+        .and_then(pane_title_custom);
+    let runtime = state.runtime.get(&pane);
+    let osc = runtime.and_then(|rt| rt.osc_title.as_deref());
+    let exited = runtime.is_some_and(|rt| rt.exited.is_some());
+    pane_display_title(custom, osc, exited, state.config.language)
+}
+
+/// Screen rectangle of the title glyph cells drawn on `pane`'s top border, reserving room for the
+/// zoom badge when the pane is zoomed and the badge is visible.
+fn pane_title_span_for(state: &ServerState, pane: PaneId, outer: Rect) -> Option<Rect> {
+    let label = pane_title_label(state, pane);
+    let zoom_badge_width = if state.zoomed_pane == Some(pane) {
+        let badge = i18n::t(state.config.language, "pane.zoomed_badge");
+        zoom_badge_rect(outer, badge).map(|rect| rect.w)
+    } else {
+        None
+    };
+    pane_title_span(outer, &label, zoom_badge_width)
+}
+
+/// Whether a tiled pane's rendered title can currently detach or zoom.
+fn tiled_title_interactive(state: &ServerState, pane: PaneId) -> bool {
+    let Some(tab) = state.state.active_tab() else {
+        return false;
+    };
+    let tiled = ops::tiled_panes(&tab.root);
+    (tiled.contains(&pane) && tiled.len() > 1)
+        || (tab.panes.contains_key(&pane)
+            && tab.pane_ids().len() > 1
+            && !tab.is_minimized(pane)
+            && tiled.contains(&pane))
+}
+
+/// Returns the tiled pane whose rendered title text lies under `(col, row)`, if any.
+fn tiled_title_at(state: &ServerState, col: u16, row: u16) -> Option<PaneId> {
+    state
+        .layout
+        .panes
+        .iter()
+        .filter(|layout| !layout.floating && layout.outer.y == row)
+        .find_map(|layout| {
+            let span = pane_title_span_for(state, layout.pane, layout.outer)?;
+            span.contains(col, row).then_some(layout.pane)
+        })
 }
 
 /// Returns the tiled pane whose title text lies under `(col, row)` for `hit`, if any.
@@ -1819,8 +1908,19 @@ fn tiled_title_click_target(state: &ServerState, hit: &Hit, col: u16, row: u16) 
         .iter()
         .find(|layout| layout.pane == *pane && !layout.floating)?
         .outer;
-    let span = tiled_pane_title_span(state, *pane, outer)?;
-    (row == span.y && col >= span.x && col < span.right()).then_some(*pane)
+    let span = pane_title_span_for(state, *pane, outer)?;
+    (span.contains(col, row) && tiled_title_interactive(state, *pane)).then_some(*pane)
+}
+
+/// Returns whether `(col, row)` is on the rendered title glyphs of a floating pane.
+fn floating_title_at(state: &ServerState, pane: PaneId, col: u16, row: u16) -> bool {
+    state
+        .layout
+        .panes
+        .iter()
+        .find(|layout| layout.pane == pane && layout.floating)
+        .and_then(|layout| pane_title_span_for(state, pane, layout.outer))
+        .is_some_and(|span| span.contains(col, row))
 }
 
 /// Adds or removes a transient zoom for a tiled or floating pane in the active tab.
@@ -1895,29 +1995,23 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
     }
 
     let hit = hit_test(&state.layout, m.col, m.row);
-    let tiled_title = tiled_title_click_target(state, &hit, m.col, m.row);
+    let tiled_title = tiled_title_click_target(state, &hit, m.col, m.row).or_else(|| {
+        if matches!(hit, Hit::DividerJunction { .. }) {
+            tiled_title_at(state, m.col, m.row)
+        } else {
+            None
+        }
+    });
 
     if left_down {
         let last_restore = state.floating_restore_click.take();
-        let visibility_change = match hit {
-            Hit::FloatingButton {
-                pane,
-                button: FloatingButton::Minimize,
-            } => Some((pane, true)),
-            Hit::MinimizedPane(pane) => Some((pane, false)),
-            _ => None,
-        };
-        if let Some((pane, minimized)) = visibility_change {
-            let repeated_restore = !minimized
-                && last_restore.is_some_and(|(pos, at)| {
-                    pos.y == m.row && pos.x == m.col && at.elapsed() <= DOUBLE_CLICK_INTERVAL
-                });
+        if let Hit::MinimizedPane(pane) = hit {
+            let repeated_restore = last_restore.is_some_and(|(pos, at)| {
+                pos.y == m.row && pos.x == m.col && at.elapsed() <= DOUBLE_CLICK_INTERVAL
+            });
             if !repeated_restore {
-                set_floating_minimized(state, pane, minimized);
-                if !minimized {
-                    state.floating_restore_click =
-                        Some((Pos { x: m.col, y: m.row }, Instant::now()));
-                }
+                set_floating_minimized(state, pane, false);
+                state.floating_restore_click = Some((Pos { x: m.col, y: m.row }, Instant::now()));
             }
             state.focus_click_suppress = true;
             return;
@@ -1925,12 +2019,18 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
     }
 
     // Clicks focus the hit pane and raise floating panes. Consume a focus-only click, except on
-    // floating and tiled titles: they also start a move or a double-click zoom.
+    // rendered floating and tiled titles: they also start a move or a double-click zoom.
     if left_down {
         let active_before = active_pane(state);
         if let Hit::Divider { .. } = hit {
             // A divider band covers the adjacent pane borders; focus the pane under the pointer
             // while still starting the divider drag below.
+            let underlying = hit_test_ignoring_dividers(&state.layout, m.col, m.row);
+            if let Some(pane) = hit_pane(&underlying) {
+                focus_pane(state, pane);
+            }
+        } else if matches!(hit, Hit::DividerJunction { .. }) && tiled_title.is_none() {
+            // A divider junction focuses the pane under the pointer like a divider band.
             let underlying = hit_test_ignoring_dividers(&state.layout, m.col, m.row);
             if let Some(pane) = hit_pane(&underlying) {
                 focus_pane(state, pane);
@@ -1943,14 +2043,15 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
                 state.view_dirty = true;
                 mark_state_dirty(state);
             }
-            if active_before != Some(pane) && !matches!(hit, Hit::FloatingHeader { .. }) {
+            let on_title = floating_title_at(state, pane, m.col, m.row);
+            if active_before != Some(pane) && !on_title {
                 focus_pane(state, pane);
                 reset_drags(state);
                 state.focus_click_suppress = true;
                 return;
             }
             focus_pane(state, pane);
-        } else if let Some(pane) = hit_pane(&hit) {
+        } else if let Some(pane) = hit_pane(&hit).or(tiled_title) {
             if active_before != Some(pane) {
                 focus_pane(state, pane);
                 reset_drags(state);
@@ -1968,7 +2069,11 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
     // region where it started.
     match state.drag.clone() {
         DragState::Divider { path, axis } if left_drag => {
-            drag_divider(state, &path, axis, m.col, m.row);
+            drag_dividers(state, &[DividerTarget { path, axis }], m.col, m.row);
+            return;
+        }
+        DragState::DividerJunction { dividers } if left_drag => {
+            drag_dividers(state, &dividers, m.col, m.row);
             return;
         }
         DragState::TabReorder { tab, start_col, .. } if left_drag => {
@@ -2279,6 +2384,7 @@ fn drag_pane_title(
         start_row: row,
         intent: FloatMoveIntent::default(),
     };
+    update_active_drag(state);
     state.layout_dirty = true;
     state.view_dirty = true;
     state.dirty_panes.insert(pane);
@@ -2286,26 +2392,10 @@ fn drag_pane_title(
     mark_state_dirty(state);
 }
 
-/// Screen rectangle of the title glyph cells drawn on a tiled pane's top border.
-fn tiled_pane_title_span(state: &ServerState, pane: PaneId, outer: Rect) -> Option<Rect> {
-    let custom = state
-        .state
-        .active_tab()
-        .and_then(|tab| tab.panes.get(&pane))
-        .and_then(pane_title_custom);
-    let runtime = state.runtime.get(&pane);
-    let osc = runtime.and_then(|rt| rt.osc_title.as_deref());
-    let exited = runtime.is_some_and(|rt| rt.exited.is_some());
-    let label = pane_display_title(custom, osc, exited, state.config.language);
-    tiled_title_span(outer, &label)
-}
-
 /// Returns the floating pane a left click landed on, if any.
 fn floating_hit_pane(state: &ServerState, hit: &Hit) -> Option<PaneId> {
     match hit {
-        Hit::FloatingHeader { pane }
-        | Hit::FloatingButton { pane, .. }
-        | Hit::PaneBorder {
+        Hit::PaneBorder {
             pane,
             floating: true,
             ..
@@ -2322,10 +2412,7 @@ fn floating_hit_pane(state: &ServerState, hit: &Hit) -> Option<PaneId> {
 
 fn hit_pane(hit: &Hit) -> Option<PaneId> {
     match hit {
-        Hit::PaneContent { pane, .. }
-        | Hit::PaneBorder { pane, .. }
-        | Hit::FloatingHeader { pane }
-        | Hit::FloatingButton { pane, .. } => Some(*pane),
+        Hit::PaneContent { pane, .. } | Hit::PaneBorder { pane, .. } => Some(*pane),
         _ => None,
     }
 }
@@ -2463,6 +2550,35 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
                     path: path.clone(),
                     axis: *axis,
                 };
+                update_active_drag(state);
+            }
+        }
+        Hit::DividerJunction { dividers } => {
+            if left_down {
+                if let Some(pane) = tiled_title_at(state, m.col, m.row) {
+                    let Some(outer) = state
+                        .layout
+                        .panes
+                        .iter()
+                        .find(|layout| layout.pane == pane && !layout.floating)
+                        .map(|layout| layout.outer)
+                    else {
+                        return;
+                    };
+                    state.drag = DragState::PaneTitleDrag {
+                        pane,
+                        start_col: m.col,
+                        start_row: m.row,
+                        grab_dx: i32::from(m.col) - i32::from(outer.x),
+                        grab_dy: i32::from(m.row) - i32::from(outer.y),
+                        moved: false,
+                    };
+                } else {
+                    state.drag = DragState::DividerJunction {
+                        dividers: dividers.clone(),
+                    };
+                }
+                update_active_drag(state);
             }
         }
         Hit::Tab(tab) => handle_tab_mouse(state, *tab, m),
@@ -2484,6 +2600,7 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
                     moved: false,
                     start_row: m.row,
                 };
+                update_active_drag(state);
             }
         }
         Hit::SidebarResize => {
@@ -2492,6 +2609,7 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
                     start_width: state.config.sidebar_width,
                     moved: false,
                 };
+                update_active_drag(state);
             }
         }
         Hit::SidebarToggle => {
@@ -2523,31 +2641,16 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
             edges,
         } => {
             if left_down {
-                let start_rect = state
-                    .state
-                    .active_tab()
-                    .and_then(|tab| tab.floating.iter().find(|f| f.pane == *pane))
-                    .map(|f| Rect::new(f.x, f.y, f.w, f.h));
-                if let Some(start_rect) = start_rect {
-                    state.drag = DragState::FloatResize {
-                        pane: *pane,
-                        edges: *edges,
-                        start_rect,
-                        start_col: m.col,
-                        start_row: m.row,
-                    };
-                }
-            }
-        }
-        Hit::FloatingHeader { pane } => {
-            if left_down {
                 let outer = state
                     .layout
                     .panes
                     .iter()
                     .find(|layout| layout.pane == *pane && layout.floating)
                     .map(|layout| layout.outer);
-                if let Some(outer) = outer {
+                let Some(outer) = outer else {
+                    return;
+                };
+                if floating_title_at(state, *pane, m.col, m.row) {
                     state.drag = DragState::FloatMove {
                         pane: *pane,
                         grab_dx: i32::from(m.col) - i32::from(outer.x),
@@ -2557,23 +2660,28 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
                         start_row: m.row,
                         intent: FloatMoveIntent::default(),
                     };
+                    update_active_drag(state);
+                } else if state.zoomed_pane != Some(*pane) {
+                    let start_rect = state
+                        .state
+                        .active_tab()
+                        .and_then(|tab| tab.floating.iter().find(|f| f.pane == *pane))
+                        .map(|f| Rect::new(f.x, f.y, f.w, f.h));
+                    if let Some(start_rect) = start_rect {
+                        state.drag = DragState::FloatResize {
+                            pane: *pane,
+                            edges: *edges,
+                            start_rect,
+                            start_col: m.col,
+                            start_row: m.row,
+                        };
+                        update_active_drag(state);
+                    }
                 }
             }
         }
-        Hit::FloatingButton {
-            pane,
-            button: FloatingButton::Close,
-        } => {
-            if left_down {
-                cmd_close_pane(state, *pane);
-            }
-        }
         // Handled before the focus and drag routing so the click cannot reach the terminal.
-        Hit::MinimizedPane(_)
-        | Hit::FloatingButton {
-            button: FloatingButton::Minimize,
-            ..
-        } => {}
+        Hit::MinimizedPane(_) => {}
         Hit::PaneBorder {
             floating: false,
             pane,
@@ -2592,23 +2700,27 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
                 if m.row != outer.y {
                     return;
                 }
-                let on_title = tiled_pane_title_span(state, *pane, outer)
-                    .is_some_and(|span| m.col >= span.x && m.col < span.right());
+                let on_title = pane_title_span_for(state, *pane, outer)
+                    .is_some_and(|span| span.contains(m.col, m.row));
                 if on_title {
-                    state.drag = DragState::PaneTitleDrag {
-                        pane: *pane,
-                        start_col: m.col,
-                        start_row: m.row,
-                        grab_dx: i32::from(m.col) - i32::from(outer.x),
-                        grab_dy: i32::from(m.row) - i32::from(outer.y),
-                        moved: false,
-                    };
+                    if tiled_title_interactive(state, *pane) {
+                        state.drag = DragState::PaneTitleDrag {
+                            pane: *pane,
+                            start_col: m.col,
+                            start_row: m.row,
+                            grab_dx: i32::from(m.col) - i32::from(outer.x),
+                            grab_dy: i32::from(m.row) - i32::from(outer.y),
+                            moved: false,
+                        };
+                        update_active_drag(state);
+                    }
                 } else if let Some((path, axis)) =
                     adjacent_vertical_divider(&state.layout, m.col, m.row)
                         .map(|divider| (divider.path.clone(), divider.axis))
                 {
                     // Non-title top border of a lower pane in a vertical split resizes the split.
                     state.drag = DragState::Divider { path, axis };
+                    update_active_drag(state);
                 }
             }
         }
@@ -2777,23 +2889,41 @@ fn drag_float_resize(
     mark_state_dirty(state);
 }
 
-fn drag_divider(state: &mut ServerState, path: &SplitPath, axis: Axis, col: u16, row: u16) {
-    let Some(divider) = state
-        .layout
-        .dividers
+/// Updates every incident split ratio of a divider target set from the same pointer position.
+/// All targets are resolved against the pre-update layout snapshot before mutating the active tab,
+/// so no ratio update changes another target's precomputed pointer ratio.
+fn drag_dividers(state: &mut ServerState, targets: &[DividerTarget], col: u16, row: u16) {
+    let updates: Vec<(SplitPath, u16)> = targets
         .iter()
-        .find(|d| &d.path == path && d.axis == axis)
-        .cloned()
-    else {
+        .filter_map(|target| {
+            let divider = state
+                .layout
+                .dividers
+                .iter()
+                .find(|divider| divider.path == target.path && divider.axis == target.axis)?;
+            Some((
+                target.path.clone(),
+                ratio_from_pointer(divider.split_rect, target.axis, col, row),
+            ))
+        })
+        .collect();
+    if updates.is_empty() {
+        return;
+    }
+    let Some(tab) = state.state.active_tab_mut() else {
         return;
     };
-    let ratio = ratio_from_pointer(divider.split_rect, axis, col, row);
-    if let Some(tab) = state.state.active_tab_mut()
-        && let Some(SplitNode::Split { ratio: current, .. }) =
-            ops::find_split_mut(&mut tab.root, path)
-        && *current != ratio
-    {
-        *current = ratio;
+    let mut changed = false;
+    for (path, ratio) in updates {
+        if let Some(SplitNode::Split { ratio: current, .. }) =
+            ops::find_split_mut(&mut tab.root, &path)
+            && *current != ratio
+        {
+            *current = ratio;
+            changed = true;
+        }
+    }
+    if changed {
         state.layout_dirty = true;
         state.view_dirty = true;
         mark_state_dirty(state);
@@ -2815,6 +2945,7 @@ fn handle_tab_mouse(state: &mut ServerState, tab: TabId, m: &MouseInput) {
                     moved: false,
                     start_col: m.col,
                 };
+                update_active_drag(state);
             }
         }
         (MouseKindDto::Down, Some(MouseButtonDto::Middle)) => cmd_close_tab(state, tab),
@@ -2914,6 +3045,7 @@ fn drag_tab(state: &mut ServerState, tab: TabId, start_col: u16, col: u16) {
             moved: true,
             start_col,
         };
+        update_active_drag(state);
     }
 }
 
@@ -2994,6 +3126,7 @@ fn drag_workspace(state: &mut ServerState, workspace: WorkspaceId, start_row: u1
             moved: true,
             start_row,
         };
+        update_active_drag(state);
     }
 }
 
@@ -4192,6 +4325,7 @@ async fn shutdown_cleanup(state: &mut ServerState, rx: &mut mpsc::Receiver<Serve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{RATIO_MAX, RATIO_MIN};
     use crate::protocol::{ClientKind, ErrorCode, Hello, PROTOCOL_VERSION};
 
     fn test_state(config_dir: &Path) -> ServerState {
@@ -4554,6 +4688,139 @@ mod tests {
                 mods: Default::default(),
             },
         );
+    }
+
+    fn click_left(state: &mut ServerState, col: u16, row: u16) {
+        mouse_left(state, MouseKindDto::Down, col, row);
+        mouse_left(state, MouseKindDto::Up, col, row);
+    }
+
+    fn edge_mask(edges: &[Edge]) -> EdgeMask {
+        let mut mask = EdgeMask::default();
+        for edge in edges {
+            mask.insert(*edge);
+        }
+        mask
+    }
+
+    fn set_active_pane(state: &mut ServerState, pane: PaneId) {
+        state
+            .state
+            .active_tab_mut()
+            .expect("active tab")
+            .active_pane = Some(pane);
+    }
+
+    fn split_test_pane(state: &mut ServerState, target: PaneId, axis: Axis) -> PaneId {
+        let template = pane_meta(state, target).clone();
+        let pane = ops::alloc_id(&mut state.state);
+        let tab = state.state.active_tab_mut().expect("active tab");
+        tab.panes.insert(
+            pane,
+            Pane {
+                id: pane,
+                ..template
+            },
+        );
+        assert!(ops::split_leaf(
+            &mut tab.root,
+            target,
+            axis,
+            pane,
+            RATIO_EVEN
+        ));
+        state.layout_dirty = true;
+        pane
+    }
+
+    fn add_test_floating(
+        state: &mut ServerState,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        z: u32,
+    ) -> PaneId {
+        let template = state
+            .state
+            .active_tab()
+            .and_then(|tab| tab.panes.values().next())
+            .cloned()
+            .expect("template pane");
+        let pane = ops::alloc_id(&mut state.state);
+        let tab = state.state.active_tab_mut().expect("active tab");
+        tab.panes.insert(
+            pane,
+            Pane {
+                id: pane,
+                ..template
+            },
+        );
+        tab.floating.push(FloatingPane {
+            pane,
+            x,
+            y,
+            w,
+            h,
+            z,
+            minimized: false,
+        });
+        state.layout_dirty = true;
+        pane
+    }
+
+    fn set_floating_geometry(
+        state: &mut ServerState,
+        pane: PaneId,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+    ) {
+        let entry = state
+            .state
+            .active_tab_mut()
+            .and_then(|tab| tab.floating.iter_mut().find(|entry| entry.pane == pane))
+            .expect("floating entry");
+        entry.x = x;
+        entry.y = y;
+        entry.w = w;
+        entry.h = h;
+        state.layout_dirty = true;
+        sync_layout(state);
+    }
+
+    fn pane_outer(state: &ServerState, pane: PaneId) -> Rect {
+        state
+            .layout
+            .panes
+            .iter()
+            .find(|layout| layout.pane == pane)
+            .map(|layout| layout.outer)
+            .expect("pane in layout")
+    }
+
+    fn floating_state_entry(state: &ServerState, pane: PaneId) -> FloatingPane {
+        state
+            .state
+            .active_tab()
+            .and_then(|tab| tab.floating.iter().find(|entry| entry.pane == pane))
+            .cloned()
+            .expect("floating entry")
+    }
+
+    fn title_cell(state: &ServerState, pane: PaneId) -> (u16, u16) {
+        let outer = pane_outer(state, pane);
+        let span = pane_title_span_for(state, pane, outer).expect("rendered title span");
+        (span.x, span.y)
+    }
+
+    fn attach_layout_state(temp: &Path) -> (ServerState, mpsc::Receiver<ServerMsg>) {
+        let mut state = test_state(temp);
+        let rx = attach_test_client(&mut state, 16);
+        state.layout_dirty = true;
+        sync_layout(&mut state);
+        (state, rx)
     }
 
     #[tokio::test]
@@ -5210,7 +5477,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn floating_title_double_click_toggles_zoom_and_button_and_command_minimize() {
+    async fn floating_title_double_click_toggles_zoom_and_command_minimize() {
         let temp = tempfile::tempdir().unwrap();
         let mut state = test_state(temp.path());
         state.config.default_shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into();
@@ -5262,7 +5529,7 @@ mod tests {
         assert_eq!(zoomed.pane, pane);
         assert!(zoomed.floating);
         assert_eq!(zoomed.outer, state.layout.workspace);
-        assert!(zoomed.buttons.is_some());
+        assert!(zoomed.buttons.is_none());
         assert_eq!(active_pane(&state), Some(pane));
         assert!(state.layout.minimized_panes.is_empty());
 
@@ -5329,12 +5596,12 @@ mod tests {
         assert_eq!(state.zoomed_pane, None);
         assert!(state.layout.panes.contains(&floating));
 
-        // The minimize button still collapses the floating pane to a compact title chip,
-        // including while zoomed (which clears the transient zoom).
+        // Minimizing via the context-menu command collapses the floating pane to a compact title
+        // chip, including while zoomed (which clears the transient zoom).
         cmd_zoom_pane(&mut state, pane);
         sync_layout(&mut state);
-        let button = state.layout.panes[0].buttons.as_ref().unwrap().minimize;
-        click(&mut state, button.x, button.y);
+        assert_eq!(state.zoomed_pane, Some(pane));
+        cmd_set_floating_minimized(&mut state, pane, true);
         sync_layout(&mut state);
         assert_eq!(state.zoomed_pane, None);
         assert!(!pane_visible(&state, pane));
@@ -5429,7 +5696,7 @@ mod tests {
             .find(|pane| pane.pane == left)
             .unwrap()
             .outer;
-        let title = tiled_pane_title_span(&state, left, left_outer).unwrap();
+        let title = pane_title_span_for(&state, left, left_outer).unwrap();
         click(&mut state, title.x, title.y);
         sync_layout(&mut state);
         assert_eq!(active_pane(&state), Some(left));
@@ -6752,6 +7019,1718 @@ mod tests {
         assert!(
             !old_marker.exists(),
             "the stale startup command must not reach the restored shell"
+        );
+    }
+
+    #[test]
+    fn active_drag_projection_publishes_only_on_change_and_reset_clears_immediately() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let path = SplitPath(vec![true]);
+        let column = DividerTarget {
+            path: SplitPath(vec![]),
+            axis: Axis::Horizontal,
+        };
+        let row = DividerTarget {
+            path: SplitPath(vec![true]),
+            axis: Axis::Vertical,
+        };
+        let extra = DividerTarget {
+            path: SplitPath(vec![false]),
+            axis: Axis::Vertical,
+        };
+        let edges = edge_mask(&[Edge::Top, Edge::Left]);
+        let cases = vec![
+            (DragState::None, None),
+            (
+                DragState::Divider {
+                    path: path.clone(),
+                    axis: Axis::Horizontal,
+                },
+                Some(ActiveDrag::Divider {
+                    path: path.clone(),
+                    axis: Axis::Horizontal,
+                }),
+            ),
+            (
+                DragState::DividerJunction {
+                    dividers: vec![column.clone(), row.clone()],
+                },
+                Some(ActiveDrag::DividerJunction {
+                    dividers: vec![column.clone(), row.clone()],
+                }),
+            ),
+            (
+                DragState::DividerJunction {
+                    dividers: vec![column.clone(), extra.clone(), row.clone()],
+                },
+                Some(ActiveDrag::DividerJunction {
+                    dividers: vec![column.clone(), extra.clone(), row.clone()],
+                }),
+            ),
+            (
+                DragState::FloatMove {
+                    pane: 1,
+                    grab_dx: 2,
+                    grab_dy: 3,
+                    moved: false,
+                    start_col: 4,
+                    start_row: 5,
+                    intent: FloatMoveIntent::default(),
+                },
+                Some(ActiveDrag::PaneTitle { pane: 1 }),
+            ),
+            (
+                DragState::PaneTitleDrag {
+                    pane: 2,
+                    start_col: 4,
+                    start_row: 5,
+                    grab_dx: 2,
+                    grab_dy: 0,
+                    moved: false,
+                },
+                Some(ActiveDrag::PaneTitle { pane: 2 }),
+            ),
+            (
+                DragState::FloatResize {
+                    pane: 3,
+                    edges,
+                    start_rect: Rect::new(1, 2, 30, 10),
+                    start_col: 4,
+                    start_row: 5,
+                },
+                Some(ActiveDrag::FloatingResize { pane: 3, edges }),
+            ),
+            (
+                DragState::SidebarResize {
+                    start_width: 24,
+                    moved: false,
+                },
+                Some(ActiveDrag::SidebarResize),
+            ),
+            (
+                DragState::TabReorder {
+                    tab: 7,
+                    moved: false,
+                    start_col: 1,
+                },
+                None,
+            ),
+            (
+                DragState::WorkspaceReorder {
+                    workspace: 8,
+                    moved: false,
+                    start_row: 1,
+                },
+                None,
+            ),
+        ];
+
+        for (drag, expected) in cases {
+            state.drag = drag.clone();
+            state.layout.active_drag = None;
+            state.view_dirty = false;
+            update_active_drag(&mut state);
+            assert_eq!(
+                state.layout.active_drag, expected,
+                "projection for {drag:?}"
+            );
+            assert_eq!(
+                state.view_dirty,
+                expected.is_some(),
+                "view dirty only when projection appears for {drag:?}"
+            );
+            state.view_dirty = false;
+            update_active_drag(&mut state);
+            assert!(
+                !state.view_dirty,
+                "unchanged projection must not dirty the view for {drag:?}"
+            );
+        }
+
+        // Clearing a previously published drag dirties the view once.
+        state.drag = DragState::FloatResize {
+            pane: 3,
+            edges,
+            start_rect: Rect::new(1, 2, 30, 10),
+            start_col: 4,
+            start_row: 5,
+        };
+        update_active_drag(&mut state);
+        assert!(state.layout.active_drag.is_some());
+        state.view_dirty = false;
+        state.layout_dirty = false;
+        reset_drags(&mut state);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+        assert!(state.view_dirty, "reset publishes the cleared drag");
+        assert!(
+            !state.layout_dirty,
+            "clearing the drag does not require recomputing geometry"
+        );
+
+        // sync_layout stamps the active drag into an unchanged recomputation without a diff.
+        state.drag = DragState::SidebarResize {
+            start_width: 24,
+            moved: false,
+        };
+        update_active_drag(&mut state);
+        assert_eq!(
+            build_session_view(&state).layout.active_drag,
+            Some(ActiveDrag::SidebarResize)
+        );
+        state.view_dirty = false;
+        state.layout_dirty = true;
+        sync_layout(&mut state);
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::SidebarResize),
+            "layout recomputation preserves the active drag"
+        );
+        assert!(
+            !state.view_dirty,
+            "preserved projection creates no layout diff"
+        );
+    }
+
+    #[tokio::test]
+    async fn floating_title_moves_and_non_title_borders_resize_diagonally_and_clamp() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let _tiled = single_pane_id(&state);
+        let floating = add_test_floating(&mut state, 6, 4, 30, 10, 1);
+        set_active_pane(&mut state, floating);
+        sync_layout(&mut state);
+        let workspace = state.layout.workspace;
+        let min_outer = min_outer_size(&state);
+        let outer = pane_outer(&state, floating);
+        assert_eq!(outer, Rect::new(workspace.x + 6, workspace.y + 4, 30, 10));
+        let blank_col = outer.x + 10;
+        assert!(
+            !pane_title_span_for(&state, floating, outer)
+                .expect("title span")
+                .contains(blank_col, outer.y)
+        );
+
+        // Blank top border starts a top-edge resize; upward motion lowers y and grows height
+        // while the bottom edge stays anchored.
+        clear_pending_updates(&mut state);
+        mouse_left(&mut state, MouseKindDto::Down, blank_col, outer.y);
+        let top_edges = edge_mask(&[Edge::Top]);
+        assert_eq!(
+            state.drag,
+            DragState::FloatResize {
+                pane: floating,
+                edges: top_edges,
+                start_rect: Rect::new(6, 4, 30, 10),
+                start_col: blank_col,
+                start_row: outer.y,
+            }
+        );
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::FloatingResize {
+                pane: floating,
+                edges: top_edges,
+            })
+        );
+        assert_eq!(
+            build_session_view(&state).layout.active_drag,
+            state.layout.active_drag
+        );
+        assert!(state.view_dirty);
+        assert_eq!(
+            floating_state_entry(&state, floating).y,
+            4,
+            "press does not move the pane"
+        );
+        mouse_left(&mut state, MouseKindDto::Drag, blank_col, outer.y - 3);
+        let resized = floating_state_entry(&state, floating);
+        assert_eq!((resized.x, resized.y, resized.w, resized.h), (6, 1, 30, 13));
+        assert_eq!(resized.y + resized.h, 4 + 10, "bottom stays anchored");
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::FloatingResize {
+                pane: floating,
+                edges: top_edges,
+            })
+        );
+        sync_layout(&mut state);
+        let resized_outer = pane_outer(&state, floating);
+        assert_eq!(resized_outer.y, outer.y - 3);
+        assert_eq!(resized_outer.bottom(), outer.bottom());
+        mouse_left(&mut state, MouseKindDto::Up, blank_col, outer.y - 3);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+        assert!(state.view_dirty);
+        assert_eq!(build_session_view(&state).layout.active_drag, None);
+
+        // Blank top border horizontal motion is ignored (never moves the window).
+        set_floating_geometry(&mut state, floating, 6, 4, 30, 10);
+        set_active_pane(&mut state, floating);
+        let outer = pane_outer(&state, floating);
+        let blank_col = outer.x + 10;
+        mouse_left(&mut state, MouseKindDto::Down, blank_col, outer.y);
+        mouse_left(&mut state, MouseKindDto::Drag, blank_col + 5, outer.y);
+        mouse_left(&mut state, MouseKindDto::Up, blank_col + 5, outer.y);
+        assert_eq!(
+            (
+                floating_state_entry(&state, floating).x,
+                floating_state_entry(&state, floating).y
+            ),
+            (6, 4),
+            "non-title border drag never moves the floating pane"
+        );
+
+        // Pressing rendered title glyphs moves the window by the pointer delta.
+        let (title_col, title_row) = title_cell(&state, floating);
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        assert!(matches!(
+            state.drag,
+            DragState::FloatMove { pane, .. } if pane == floating
+        ));
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::PaneTitle { pane: floating })
+        );
+        mouse_left(&mut state, MouseKindDto::Drag, title_col + 4, title_row + 2);
+        let moved = floating_state_entry(&state, floating);
+        assert_eq!(
+            (moved.x, moved.y, moved.w, moved.h),
+            (10, 6, 30, 10),
+            "title drag moves by the pointer delta"
+        );
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::PaneTitle { pane: floating })
+        );
+        mouse_left(&mut state, MouseKindDto::Up, title_col + 4, title_row + 2);
+        assert_eq!(state.layout.active_drag, None);
+        assert_eq!(state.drag, DragState::None);
+
+        // Top border clamp at the workspace top and minimum height, keeping the bottom anchored
+        // while shrinking.
+        set_floating_geometry(&mut state, floating, 6, 4, 30, 10);
+        set_active_pane(&mut state, floating);
+        let outer = pane_outer(&state, floating);
+        let blank_col = outer.x + 10;
+        mouse_left(&mut state, MouseKindDto::Down, blank_col, outer.y);
+        mouse_left(&mut state, MouseKindDto::Drag, blank_col, 0);
+        let clamped_top = floating_state_entry(&state, floating);
+        assert_eq!(clamped_top.y, 0);
+        sync_layout(&mut state);
+        assert_eq!(pane_outer(&state, floating).y, workspace.y);
+        mouse_left(&mut state, MouseKindDto::Up, blank_col, 0);
+        assert_eq!(state.layout.active_drag, None);
+
+        set_floating_geometry(&mut state, floating, 6, 4, 30, 10);
+        set_active_pane(&mut state, floating);
+        let outer = pane_outer(&state, floating);
+        let blank_col = outer.x + 10;
+        mouse_left(&mut state, MouseKindDto::Down, blank_col, outer.y);
+        let far_below = outer.bottom().saturating_add(20);
+        mouse_left(&mut state, MouseKindDto::Drag, blank_col, far_below);
+        let clamped_min = floating_state_entry(&state, floating);
+        assert_eq!(clamped_min.h, min_outer.1);
+        assert_eq!(clamped_min.y + clamped_min.h, 4 + 10);
+        assert_eq!((clamped_min.x, clamped_min.w), (6, 30));
+        mouse_left(&mut state, MouseKindDto::Up, blank_col, far_below);
+
+        // Every corner combines both axes and anchors the opposite corner.
+        let corners = [
+            (false, false, -2, -3, (6, 1, 32, 13)),
+            (true, false, 4, -2, (8, 2, 34, 12)),
+            (false, true, -2, 4, (6, 4, 32, 14)),
+            (true, true, 3, 2, (8, 4, 33, 12)),
+        ];
+        for (right, bottom, dx, dy, expected) in corners {
+            set_floating_geometry(&mut state, floating, 8, 4, 30, 10);
+            set_active_pane(&mut state, floating);
+            reset_drags(&mut state);
+            let outer = pane_outer(&state, floating);
+            let press_col = if right { outer.right() - 1 } else { outer.x };
+            let press_row = if bottom { outer.bottom() - 1 } else { outer.y };
+            let mut edges = vec![if bottom { Edge::Bottom } else { Edge::Top }];
+            edges.push(if right { Edge::Right } else { Edge::Left });
+            mouse_left(&mut state, MouseKindDto::Down, press_col, press_row);
+            let mask = edge_mask(&edges);
+            assert_eq!(
+                state.drag,
+                DragState::FloatResize {
+                    pane: floating,
+                    edges: mask,
+                    start_rect: Rect::new(8, 4, 30, 10),
+                    start_col: press_col,
+                    start_row: press_row,
+                },
+                "corner edges {edges:?}"
+            );
+            let drag_col = u16::try_from(i32::from(press_col) + dx).expect("drag col");
+            let drag_row = u16::try_from(i32::from(press_row) + dy).expect("drag row");
+            mouse_left(&mut state, MouseKindDto::Drag, drag_col, drag_row);
+            let entry = floating_state_entry(&state, floating);
+            assert_eq!(
+                (entry.x, entry.y, entry.w, entry.h),
+                expected,
+                "corner {edges:?}"
+            );
+            assert_eq!(
+                state.layout.active_drag,
+                Some(ActiveDrag::FloatingResize {
+                    pane: floating,
+                    edges: mask,
+                })
+            );
+            mouse_left(&mut state, MouseKindDto::Up, drag_col, drag_row);
+            assert_eq!(state.layout.active_drag, None);
+        }
+
+        // Left, right and bottom edge drags keep their previous single-axis behavior.
+        let single_edges = [
+            (false, false, -4, 2, 0, 4, (4, 4, 34, 10)),
+            (true, false, 5, 0, 3, 4, (8, 4, 35, 10)),
+            (false, true, 2, 2, 3, 4, (8, 4, 30, 12)),
+        ];
+        for (right, bottom, dx, dy, press_dx, press_dy, expected) in single_edges {
+            set_floating_geometry(&mut state, floating, 8, 4, 30, 10);
+            set_active_pane(&mut state, floating);
+            reset_drags(&mut state);
+            let outer = pane_outer(&state, floating);
+            let press_col = if right {
+                outer.right() - 1
+            } else if bottom {
+                outer.x + press_dx
+            } else {
+                outer.x
+            };
+            let press_row = if bottom {
+                outer.bottom() - 1
+            } else {
+                outer.y + press_dy
+            };
+            mouse_left(&mut state, MouseKindDto::Down, press_col, press_row);
+            assert!(matches!(
+                state.drag,
+                DragState::FloatResize { pane, .. } if pane == floating
+            ));
+            let drag_col = u16::try_from(i32::from(press_col) + dx).expect("drag col");
+            let drag_row = u16::try_from(i32::from(press_row) + dy).expect("drag row");
+            mouse_left(&mut state, MouseKindDto::Drag, drag_col, drag_row);
+            let entry = floating_state_entry(&state, floating);
+            assert_eq!(
+                (entry.x, entry.y, entry.w, entry.h),
+                expected,
+                "single edge right={right} bottom={bottom}"
+            );
+            mouse_left(&mut state, MouseKindDto::Up, drag_col, drag_row);
+            assert_eq!(state.layout.active_drag, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn floating_inactive_first_click_focuses_and_zoomed_edges_do_not_resize() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let tiled = single_pane_id(&state);
+        let low = add_test_floating(&mut state, 1, 1, 24, 8, 1);
+        let high = add_test_floating(&mut state, 28, 10, 24, 8, 2);
+        set_active_pane(&mut state, tiled);
+        sync_layout(&mut state);
+
+        // Inactive first click on a non-title border focuses and raises without starting a drag.
+        let low_outer = pane_outer(&state, low);
+        let blank_col = low_outer.x + 12;
+        let before = floating_state_entry(&state, low);
+        let before_geometry = (before.x, before.y, before.w, before.h);
+        mouse_left(&mut state, MouseKindDto::Down, blank_col, low_outer.y);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+        assert!(state.focus_click_suppress);
+        assert_eq!(active_pane(&state), Some(low));
+        let tab = state.state.active_tab().expect("tab");
+        assert_eq!(
+            tab.floating
+                .iter()
+                .find(|entry| entry.pane == low)
+                .map(|e| e.z),
+            Some(2)
+        );
+        assert_eq!(
+            tab.floating
+                .iter()
+                .find(|entry| entry.pane == high)
+                .map(|e| e.z),
+            Some(1)
+        );
+        mouse_left(
+            &mut state,
+            MouseKindDto::Drag,
+            blank_col + 2,
+            low_outer.y + 2,
+        );
+        mouse_left(&mut state, MouseKindDto::Up, blank_col + 2, low_outer.y + 2);
+        let consumed = floating_state_entry(&state, low);
+        assert_eq!(
+            (consumed.x, consumed.y, consumed.w, consumed.h),
+            before_geometry,
+            "consumed focus click does not resize or move"
+        );
+        assert_eq!(state.layout.active_drag, None);
+
+        // With the pane active, a second press on the blank border starts a top resize.
+        sync_layout(&mut state);
+        let low_outer = pane_outer(&state, low);
+        let blank_col = low_outer.x + 12;
+        mouse_left(&mut state, MouseKindDto::Down, blank_col, low_outer.y);
+        let top_edges = edge_mask(&[Edge::Top]);
+        assert!(matches!(
+            state.drag,
+            DragState::FloatResize { pane, edges, .. } if pane == low && edges == top_edges
+        ));
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::FloatingResize {
+                pane: low,
+                edges: top_edges,
+            })
+        );
+        mouse_left(&mut state, MouseKindDto::Up, blank_col, low_outer.y);
+        assert_eq!(state.layout.active_drag, None);
+
+        // An inactive floating title press raises, focuses and immediately starts moving.
+        set_active_pane(&mut state, tiled);
+        reset_drags(&mut state);
+        sync_layout(&mut state);
+        let high_before = floating_state_entry(&state, high);
+        let (title_col, title_row) = title_cell(&state, high);
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        assert_eq!(active_pane(&state), Some(high));
+        assert!(!state.focus_click_suppress);
+        assert!(matches!(
+            state.drag,
+            DragState::FloatMove { pane, .. } if pane == high
+        ));
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::PaneTitle { pane: high })
+        );
+        assert_eq!(
+            state
+                .state
+                .active_tab()
+                .and_then(|tab| tab.floating.iter().find(|e| e.pane == high))
+                .map(|e| e.z),
+            Some(2),
+            "title press raises the inactive floating pane"
+        );
+        mouse_left(&mut state, MouseKindDto::Drag, title_col - 3, title_row - 2);
+        let moved = floating_state_entry(&state, high);
+        assert_eq!(
+            (moved.x, moved.y, moved.w, moved.h),
+            (
+                high_before.x.saturating_sub(3),
+                high_before.y.saturating_sub(2),
+                high_before.w,
+                high_before.h
+            )
+        );
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::PaneTitle { pane: high })
+        );
+        mouse_left(&mut state, MouseKindDto::Up, title_col - 3, title_row - 2);
+        assert_eq!(state.layout.active_drag, None);
+        assert_eq!(state.drag, DragState::None);
+
+        // Zoomed floating borders never start resize drags or change the saved geometry.
+        let saved = floating_state_entry(&state, high);
+        cmd_zoom_pane(&mut state, high);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(high));
+        let zoom_outer = pane_outer(&state, high);
+        assert_eq!(zoom_outer, state.layout.workspace);
+        mouse_left(
+            &mut state,
+            MouseKindDto::Down,
+            zoom_outer.x,
+            zoom_outer.y + 2,
+        );
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+        mouse_left(
+            &mut state,
+            MouseKindDto::Drag,
+            zoom_outer.x + 3,
+            zoom_outer.y + 5,
+        );
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(floating_state_entry(&state, high), saved);
+        mouse_left(
+            &mut state,
+            MouseKindDto::Up,
+            zoom_outer.x + 3,
+            zoom_outer.y + 5,
+        );
+        sync_layout(&mut state);
+        let zoom_outer = pane_outer(&state, high);
+        let blank_col = zoom_outer.x + 10;
+        mouse_left(&mut state, MouseKindDto::Down, blank_col, zoom_outer.y);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+        mouse_left(&mut state, MouseKindDto::Up, blank_col, zoom_outer.y);
+        assert_eq!(floating_state_entry(&state, high), saved);
+
+        // Double-clicking the zoomed title toggles the zoom back off.
+        let (title_col, title_row) = title_cell(&state, high);
+        click_left(&mut state, title_col, title_row);
+        assert_eq!(state.zoomed_pane, Some(high));
+        click_left(&mut state, title_col, title_row);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, None);
+        assert_eq!(state.layout.zoomed_pane, None);
+        assert_eq!(floating_state_entry(&state, high), saved);
+        assert_eq!(state.layout.active_drag, None);
+    }
+
+    #[tokio::test]
+    async fn tiled_title_drag_detaches_and_lower_border_resizes_split() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let top = single_pane_id(&state);
+        let bottom = split_test_pane(&mut state, top, Axis::Vertical);
+        set_active_pane(&mut state, bottom);
+        sync_layout(&mut state);
+        let min_outer = min_outer_size(&state);
+        let top_outer = pane_outer(&state, top);
+        let bottom_outer = pane_outer(&state, bottom);
+        let divider = state.layout.dividers[0].clone();
+        assert_eq!(divider.axis, Axis::Vertical);
+        assert_eq!(divider.path, SplitPath(vec![]));
+        assert_eq!(bottom_outer.y, divider.band.y + 1);
+
+        // A non-title cell on the lower pane's top border starts a divider drag upward.
+        let border_col = bottom_outer.x + 20;
+        let border_row = bottom_outer.y;
+        clear_pending_updates(&mut state);
+        mouse_left(&mut state, MouseKindDto::Down, border_col, border_row);
+        assert_eq!(
+            state.drag,
+            DragState::Divider {
+                path: SplitPath(vec![]),
+                axis: Axis::Vertical,
+            }
+        );
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::Divider {
+                path: SplitPath(vec![]),
+                axis: Axis::Vertical,
+            })
+        );
+        assert_eq!(
+            build_session_view(&state).layout.active_drag,
+            state.layout.active_drag
+        );
+        assert!(state.view_dirty);
+        let drag_row = border_row - 1;
+        mouse_left(&mut state, MouseKindDto::Drag, border_col, drag_row);
+        let expected_ratio =
+            ratio_from_pointer(divider.split_rect, Axis::Vertical, border_col, drag_row);
+        assert_ne!(expected_ratio, RATIO_EVEN);
+        match state.state.active_tab().expect("tab").root {
+            SplitNode::Split { ratio, .. } => assert_eq!(ratio, expected_ratio),
+            ref other => panic!("expected split root, got {other:?}"),
+        }
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::Divider {
+                path: SplitPath(vec![]),
+                axis: Axis::Vertical,
+            })
+        );
+        mouse_left(&mut state, MouseKindDto::Up, border_col, drag_row);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+        let resized_top = pane_outer(&state, top);
+        let resized_bottom = pane_outer(&state, bottom);
+        assert!(resized_top.h < top_outer.h, "divider moved upward");
+        assert!(resized_bottom.y < bottom_outer.y);
+        assert!(resized_top.h >= min_outer.1);
+        assert!(resized_bottom.h >= min_outer.1);
+
+        // A rendered title glyph on the same lower border row starts a title drag, not a resize.
+        let ratio_before = match state.state.active_tab().expect("tab").root {
+            SplitNode::Split { ratio, .. } => ratio,
+            ref other => panic!("expected split root, got {other:?}"),
+        };
+        let bottom_outer = pane_outer(&state, bottom);
+        let (title_col, title_row) = title_cell(&state, bottom);
+        assert_eq!(title_row, bottom_outer.y);
+        set_active_pane(&mut state, bottom);
+        reset_drags(&mut state);
+        state.title_click = None;
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        assert_eq!(
+            state.drag,
+            DragState::PaneTitleDrag {
+                pane: bottom,
+                start_col: title_col,
+                start_row: title_row,
+                grab_dx: i32::from(title_col) - i32::from(bottom_outer.x),
+                grab_dy: 0,
+                moved: false,
+            }
+        );
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::PaneTitle { pane: bottom })
+        );
+        mouse_left(&mut state, MouseKindDto::Drag, title_col + 1, title_row + 1);
+        assert!(matches!(
+            state.drag,
+            DragState::PaneTitleDrag { pane, moved: false, .. } if pane == bottom
+        ));
+        match state.state.active_tab().expect("tab").root {
+            SplitNode::Split { ratio, .. } => assert_eq!(ratio, ratio_before),
+            ref other => panic!("expected split root, got {other:?}"),
+        }
+        assert!(state.state.active_tab().expect("tab").floating.is_empty());
+        mouse_left(&mut state, MouseKindDto::Up, title_col + 1, title_row + 1);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+
+        // Double-clicking the lower title toggles zoom without resizing the split.
+        reset_drags(&mut state);
+        state.title_click = None;
+        let (title_col, title_row) = title_cell(&state, bottom);
+        click_left(&mut state, title_col, title_row);
+        assert_eq!(state.zoomed_pane, None);
+        click_left(&mut state, title_col, title_row);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(bottom));
+        match state.state.active_tab().expect("tab").root {
+            SplitNode::Split { ratio, .. } => assert_eq!(ratio, ratio_before),
+            ref other => panic!("expected split root, got {other:?}"),
+        }
+        cmd_zoom_pane(&mut state, bottom);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, None);
+
+        // Dragging the title glyphs past the threshold detaches the tiled pane to floating.
+        set_active_pane(&mut state, bottom);
+        reset_drags(&mut state);
+        state.title_click = None;
+        let (title_col, title_row) = title_cell(&state, bottom);
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::PaneTitle { pane: bottom })
+        );
+        mouse_left(&mut state, MouseKindDto::Drag, title_col + 3, title_row + 2);
+        let tab = state.state.active_tab().expect("tab");
+        assert_eq!(tab.floating.len(), 1);
+        assert_eq!(tab.floating[0].pane, bottom);
+        assert_eq!(tab.root, SplitNode::leaf(top));
+        assert_eq!(tab.active_pane, Some(bottom));
+        assert!(matches!(
+            state.drag,
+            DragState::FloatMove { pane, moved: true, .. } if pane == bottom
+        ));
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::PaneTitle { pane: bottom }),
+            "detaching into FloatMove keeps the title drag projection"
+        );
+        assert!(state.layout_dirty);
+        mouse_left(&mut state, MouseKindDto::Up, title_col + 3, title_row + 2);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+        sync_layout(&mut state);
+        let floating_outer = pane_outer(&state, bottom);
+        assert!(floating_outer.w > 0 && floating_outer.h > 0);
+        let top_outer = pane_outer(&state, top);
+        assert_eq!(top_outer, state.layout.workspace);
+        assert_eq!(
+            state
+                .layout
+                .panes
+                .iter()
+                .filter(|pane| pane.floating)
+                .count(),
+            1
+        );
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+    }
+
+    #[test]
+    fn tiled_outer_borders_never_start_drags() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let top = single_pane_id(&state);
+        let bottom = split_test_pane(&mut state, top, Axis::Vertical);
+        sync_layout(&mut state);
+        let top_outer = pane_outer(&state, top);
+        let bottom_outer = pane_outer(&state, bottom);
+        let cases = [
+            (top, top_outer.x + 20, top_outer.y),
+            (top, top_outer.x, top_outer.y + 2),
+            (top, top_outer.right() - 1, top_outer.y + 2),
+            (bottom, bottom_outer.x + 20, bottom_outer.bottom() - 1),
+            (bottom, bottom_outer.x, bottom_outer.y + 2),
+            (bottom, bottom_outer.right() - 1, bottom_outer.y + 2),
+        ];
+        for (pane, col, row) in cases {
+            set_active_pane(&mut state, pane);
+            reset_drags(&mut state);
+            let hit = hit_test(&state.layout, col, row);
+            assert!(
+                matches!(
+                    hit,
+                    Hit::PaneBorder {
+                        floating: false,
+                        ..
+                    }
+                ),
+                "expected tiled border at ({col},{row}), got {hit:?}"
+            );
+            mouse_left(&mut state, MouseKindDto::Down, col, row);
+            assert_eq!(state.drag, DragState::None, "border ({col},{row})");
+            assert_eq!(state.layout.active_drag, None);
+            mouse_left(&mut state, MouseKindDto::Up, col, row);
+        }
+    }
+
+    #[test]
+    fn single_pane_tiled_title_does_not_start_a_drag_or_publish_active_drag() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let pane = single_pane_id(&state);
+        set_active_pane(&mut state, pane);
+        reset_drags(&mut state);
+        sync_layout(&mut state);
+        let (col, row) = title_cell(&state, pane);
+
+        mouse_left(&mut state, MouseKindDto::Down, col, row);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+        mouse_left(&mut state, MouseKindDto::Drag, col + 4, row + 2);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+        assert_eq!(state.state.active_tab().expect("tab").floating.len(), 0);
+        mouse_left(&mut state, MouseKindDto::Up, col + 4, row + 2);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+    }
+
+    #[tokio::test]
+    async fn divider_junction_drag_updates_all_ratios_and_nested_columns() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let left = single_pane_id(&state);
+        let right = split_test_pane(&mut state, left, Axis::Horizontal);
+        let _bottom = split_test_pane(&mut state, right, Axis::Vertical);
+        sync_layout(&mut state);
+        let column_target = DividerTarget {
+            path: SplitPath(vec![]),
+            axis: Axis::Horizontal,
+        };
+        let row_target = DividerTarget {
+            path: SplitPath(vec![true]),
+            axis: Axis::Vertical,
+        };
+        let column_divider = state
+            .layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.path == column_target.path && divider.axis == column_target.axis
+            })
+            .cloned()
+            .expect("column divider");
+        let row_divider = state
+            .layout
+            .dividers
+            .iter()
+            .find(|divider| divider.path == row_target.path && divider.axis == row_target.axis)
+            .cloned()
+            .expect("row divider");
+        let col = column_divider.band.x + 1;
+        let row = row_divider.band.y;
+        assert_eq!(
+            hit_test(&state.layout, col, row),
+            Hit::DividerJunction {
+                dividers: vec![column_target.clone(), row_target.clone()],
+            }
+        );
+        clear_pending_updates(&mut state);
+        mouse_left(&mut state, MouseKindDto::Down, col, row);
+        assert_eq!(
+            state.drag,
+            DragState::DividerJunction {
+                dividers: vec![column_target.clone(), row_target.clone()],
+            }
+        );
+        let expected_active = ActiveDrag::DividerJunction {
+            dividers: vec![column_target.clone(), row_target.clone()],
+        };
+        assert_eq!(state.layout.active_drag, Some(expected_active.clone()));
+        assert_eq!(
+            build_session_view(&state).layout.active_drag,
+            Some(expected_active.clone())
+        );
+        assert!(state.view_dirty);
+
+        let workspace = state.layout.workspace;
+        let target_col = workspace.x + 14;
+        let target_row = workspace.y + 6;
+        let expected_column = ratio_from_pointer(
+            column_divider.split_rect,
+            Axis::Horizontal,
+            target_col,
+            target_row,
+        );
+        let expected_row = ratio_from_pointer(
+            row_divider.split_rect,
+            Axis::Vertical,
+            target_col,
+            target_row,
+        );
+        assert_ne!(expected_column, RATIO_EVEN);
+        assert_ne!(expected_row, RATIO_EVEN);
+        mouse_left(&mut state, MouseKindDto::Drag, target_col, target_row);
+        let root = &state.state.active_tab().expect("tab").root;
+        match root {
+            SplitNode::Split {
+                ratio,
+                second,
+                axis,
+                ..
+            } => {
+                assert_eq!(*axis, Axis::Horizontal);
+                assert_eq!(*ratio, expected_column);
+                match &**second {
+                    SplitNode::Split { ratio, axis, .. } => {
+                        assert_eq!(*axis, Axis::Vertical);
+                        assert_eq!(*ratio, expected_row);
+                    }
+                    other => panic!("expected nested row split, got {other:?}"),
+                }
+            }
+            other => panic!("expected root split, got {other:?}"),
+        }
+        assert_eq!(state.layout.active_drag, Some(expected_active.clone()));
+
+        // Changing only the row moves only the nested row ratio.
+        let target_row = workspace.y + 12;
+        let expected_row2 = ratio_from_pointer(
+            row_divider.split_rect,
+            Axis::Vertical,
+            target_col,
+            target_row,
+        );
+        mouse_left(&mut state, MouseKindDto::Drag, target_col, target_row);
+        let root = &state.state.active_tab().expect("tab").root;
+        match root {
+            SplitNode::Split { ratio, second, .. } => {
+                assert_eq!(*ratio, expected_column);
+                match &**second {
+                    SplitNode::Split { ratio, .. } => assert_eq!(*ratio, expected_row2),
+                    other => panic!("expected nested row split, got {other:?}"),
+                }
+            }
+            other => panic!("expected root split, got {other:?}"),
+        }
+
+        // Extreme pointers clamp both ratios and the layout keeps every pane above minimum size.
+        let min_outer = min_outer_size(&state);
+        mouse_left(&mut state, MouseKindDto::Drag, 0, 0);
+        let root = &state.state.active_tab().expect("tab").root;
+        match root {
+            SplitNode::Split { ratio, second, .. } => {
+                assert_eq!(*ratio, RATIO_MIN);
+                match &**second {
+                    SplitNode::Split { ratio, .. } => assert_eq!(*ratio, RATIO_MIN),
+                    other => panic!("expected nested row split, got {other:?}"),
+                }
+            }
+            other => panic!("expected root split, got {other:?}"),
+        }
+        sync_layout(&mut state);
+        for pane in state.layout.panes.iter().filter(|pane| !pane.floating) {
+            assert!(pane.outer.w >= min_outer.0);
+            assert!(pane.outer.h >= min_outer.1);
+        }
+        mouse_left(&mut state, MouseKindDto::Drag, 79, 23);
+        let root = &state.state.active_tab().expect("tab").root;
+        match root {
+            SplitNode::Split { ratio, second, .. } => {
+                assert_eq!(*ratio, RATIO_MAX);
+                match &**second {
+                    SplitNode::Split { ratio, .. } => assert_eq!(*ratio, RATIO_MAX),
+                    other => panic!("expected nested row split, got {other:?}"),
+                }
+            }
+            other => panic!("expected root split, got {other:?}"),
+        }
+        mouse_left(&mut state, MouseKindDto::Up, 79, 23);
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+
+        // Nested row dividers differ per column: the intersection picks the right child's path.
+        let temp2 = tempfile::tempdir().expect("second temp dir");
+        let (mut state, _rx) = attach_layout_state(temp2.path());
+        let left_pane = single_pane_id(&state);
+        let right_pane = split_test_pane(&mut state, left_pane, Axis::Horizontal);
+        let _left_bottom = split_test_pane(&mut state, left_pane, Axis::Vertical);
+        let _right_bottom = split_test_pane(&mut state, right_pane, Axis::Vertical);
+        if let SplitNode::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } = &mut state.state.active_tab_mut().expect("tab").root
+        {
+            *ratio = RATIO_EVEN;
+            if let SplitNode::Split { ratio, .. } = first.as_mut() {
+                *ratio = 300;
+            }
+            if let SplitNode::Split { ratio, .. } = second.as_mut() {
+                *ratio = 700;
+            }
+        }
+        state.layout_dirty = true;
+        sync_layout(&mut state);
+        let column = state
+            .layout
+            .dividers
+            .iter()
+            .find(|divider| divider.axis == Axis::Horizontal && divider.path == SplitPath(vec![]))
+            .cloned()
+            .expect("root column divider");
+        let left_row = state
+            .layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.axis == Axis::Vertical && divider.path == SplitPath(vec![false])
+            })
+            .cloned()
+            .expect("left nested row divider");
+        let right_row = state
+            .layout
+            .dividers
+            .iter()
+            .find(|divider| divider.axis == Axis::Vertical && divider.path == SplitPath(vec![true]))
+            .cloned()
+            .expect("right nested row divider");
+        assert_ne!(left_row.band.y, right_row.band.y);
+        let left_column_target = DividerTarget {
+            path: SplitPath(vec![]),
+            axis: Axis::Horizontal,
+        };
+        assert_eq!(
+            hit_test(&state.layout, column.band.x, left_row.band.y),
+            Hit::DividerJunction {
+                dividers: vec![
+                    left_column_target.clone(),
+                    DividerTarget {
+                        path: SplitPath(vec![false]),
+                        axis: Axis::Vertical,
+                    },
+                ],
+            }
+        );
+        assert_eq!(
+            hit_test(&state.layout, column.band.x + 1, right_row.band.y),
+            Hit::DividerJunction {
+                dividers: vec![
+                    left_column_target,
+                    DividerTarget {
+                        path: SplitPath(vec![true]),
+                        axis: Axis::Vertical,
+                    },
+                ],
+            }
+        );
+        let press_col = column.band.x;
+        let press_row = left_row.band.y;
+        mouse_left(&mut state, MouseKindDto::Down, press_col, press_row);
+        let workspace = state.layout.workspace;
+        mouse_left(
+            &mut state,
+            MouseKindDto::Drag,
+            workspace.x + 10,
+            workspace.y + 8,
+        );
+        let root = &state.state.active_tab().expect("tab").root;
+        let left_ratio = match root {
+            SplitNode::Split { first, .. } => match &**first {
+                SplitNode::Split { ratio, .. } => *ratio,
+                other => panic!("expected left row split, got {other:?}"),
+            },
+            other => panic!("expected root split, got {other:?}"),
+        };
+        let right_ratio = match root {
+            SplitNode::Split { second, .. } => match &**second {
+                SplitNode::Split { ratio, .. } => *ratio,
+                other => panic!("expected right row split, got {other:?}"),
+            },
+            other => panic!("expected root split, got {other:?}"),
+        };
+        assert_ne!(left_ratio, 300, "left nested row divider moved");
+        assert_eq!(right_ratio, 700, "right nested row divider stays untouched");
+        mouse_left(
+            &mut state,
+            MouseKindDto::Up,
+            workspace.x + 10,
+            workspace.y + 8,
+        );
+        assert_eq!(state.layout.active_drag, None);
+
+        // The right T junction groups only the root divider and the right nested divider;
+        // dragging it leaves the left nested ratio untouched.
+        let left_before = match &state.state.active_tab().expect("tab").root {
+            SplitNode::Split { first, .. } => match &**first {
+                SplitNode::Split { ratio, .. } => *ratio,
+                other => panic!("expected left row split, got {other:?}"),
+            },
+            other => panic!("expected root split, got {other:?}"),
+        };
+        let right_before = match &state.state.active_tab().expect("tab").root {
+            SplitNode::Split { second, .. } => match &**second {
+                SplitNode::Split { ratio, .. } => *ratio,
+                other => panic!("expected right row split, got {other:?}"),
+            },
+            other => panic!("expected root split, got {other:?}"),
+        };
+        mouse_left(
+            &mut state,
+            MouseKindDto::Down,
+            right_row.band.x,
+            right_row.band.y,
+        );
+        mouse_left(
+            &mut state,
+            MouseKindDto::Drag,
+            workspace.x + 40,
+            workspace.y + 10,
+        );
+        let root = &state.state.active_tab().expect("tab").root;
+        match root {
+            SplitNode::Split {
+                ratio: root_ratio,
+                first,
+                second,
+                ..
+            } => {
+                assert_ne!(*root_ratio, RATIO_EVEN, "root ratio moved at the right T");
+                match &**first {
+                    SplitNode::Split { ratio, .. } => {
+                        assert_eq!(*ratio, left_before, "left nested ratio stays untouched")
+                    }
+                    other => panic!("expected left row split, got {other:?}"),
+                }
+                match &**second {
+                    SplitNode::Split { ratio, .. } => {
+                        assert_ne!(*ratio, right_before, "right nested ratio moved")
+                    }
+                    other => panic!("expected right row split, got {other:?}"),
+                }
+            }
+            other => panic!("expected root split, got {other:?}"),
+        }
+        mouse_left(
+            &mut state,
+            MouseKindDto::Up,
+            workspace.x + 40,
+            workspace.y + 10,
+        );
+        assert_eq!(state.layout.active_drag, None);
+    }
+
+    #[test]
+    fn divider_junction_t_covers_all_four_band_cells() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let left = single_pane_id(&state);
+        let right = split_test_pane(&mut state, left, Axis::Horizontal);
+        let _bottom = split_test_pane(&mut state, right, Axis::Vertical);
+        sync_layout(&mut state);
+        let column = state
+            .layout
+            .dividers
+            .iter()
+            .find(|divider| divider.axis == Axis::Horizontal && divider.path == SplitPath(vec![]))
+            .cloned()
+            .expect("root horizontal divider");
+        let row = state
+            .layout
+            .dividers
+            .iter()
+            .find(|divider| divider.axis == Axis::Vertical && divider.path == SplitPath(vec![true]))
+            .cloned()
+            .expect("right vertical divider");
+        let expected = Hit::DividerJunction {
+            dividers: vec![
+                DividerTarget {
+                    path: column.path.clone(),
+                    axis: column.axis,
+                },
+                DividerTarget {
+                    path: row.path.clone(),
+                    axis: row.axis,
+                },
+            ],
+        };
+        for col in column.band.x..column.band.right() {
+            for row_index in row.band.y..row.band.bottom() {
+                assert_eq!(
+                    hit_test(&state.layout, col, row_index),
+                    expected,
+                    "junction cell ({col},{row_index})"
+                );
+            }
+        }
+        // Cells on the root divider away from the nested vertical band stay a single divider.
+        assert_eq!(
+            hit_test(&state.layout, column.band.x, column.band.y),
+            Hit::Divider {
+                path: SplitPath(vec![]),
+                axis: Axis::Horizontal,
+            }
+        );
+        // A standalone lower-row-only vertical band cell falls through to the pane border.
+        let strip_col = row.band.x.saturating_add(5);
+        assert!(matches!(
+            hit_test(&state.layout, strip_col, row.band.y.saturating_add(1)),
+            Hit::PaneBorder {
+                floating: false,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn aligned_four_pane_junction_drags_all_three_ratios_and_four_panes() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let left = single_pane_id(&state);
+        let right = split_test_pane(&mut state, left, Axis::Horizontal);
+        let _left_bottom = split_test_pane(&mut state, left, Axis::Vertical);
+        let _right_bottom = split_test_pane(&mut state, right, Axis::Vertical);
+        sync_layout(&mut state);
+        let column = state
+            .layout
+            .dividers
+            .iter()
+            .find(|divider| divider.axis == Axis::Horizontal && divider.path == SplitPath(vec![]))
+            .cloned()
+            .expect("root horizontal divider");
+        let left_row = state
+            .layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.axis == Axis::Vertical && divider.path == SplitPath(vec![false])
+            })
+            .cloned()
+            .expect("left vertical divider");
+        let right_row = state
+            .layout
+            .dividers
+            .iter()
+            .find(|divider| divider.axis == Axis::Vertical && divider.path == SplitPath(vec![true]))
+            .cloned()
+            .expect("right vertical divider");
+        let targets = vec![
+            DividerTarget {
+                path: column.path.clone(),
+                axis: column.axis,
+            },
+            DividerTarget {
+                path: left_row.path.clone(),
+                axis: left_row.axis,
+            },
+            DividerTarget {
+                path: right_row.path.clone(),
+                axis: right_row.axis,
+            },
+        ];
+        let expected_hit = Hit::DividerJunction {
+            dividers: targets.clone(),
+        };
+        for col in column.band.x..column.band.right() {
+            for row_index in left_row.band.y..left_row.band.bottom() {
+                assert_eq!(
+                    hit_test(&state.layout, col, row_index),
+                    expected_hit,
+                    "2x2 center cell ({col},{row_index})"
+                );
+            }
+        }
+        let panes_before: Vec<Rect> = state.layout.panes.iter().map(|pane| pane.outer).collect();
+        let press_col = column.band.x;
+        let press_row = left_row.band.y;
+        mouse_left(&mut state, MouseKindDto::Down, press_col, press_row);
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::DividerJunction {
+                dividers: targets.clone(),
+            })
+        );
+        let workspace = state.layout.workspace;
+        let target_col = workspace.x + 14;
+        let target_row = workspace.y + 5;
+        let expected_root =
+            ratio_from_pointer(column.split_rect, Axis::Horizontal, target_col, target_row);
+        let expected_left =
+            ratio_from_pointer(left_row.split_rect, Axis::Vertical, target_col, target_row);
+        let expected_right =
+            ratio_from_pointer(right_row.split_rect, Axis::Vertical, target_col, target_row);
+        mouse_left(&mut state, MouseKindDto::Drag, target_col, target_row);
+        match &state.state.active_tab().expect("tab").root {
+            SplitNode::Split {
+                ratio: root_ratio,
+                first,
+                second,
+                ..
+            } => {
+                assert_eq!(*root_ratio, expected_root);
+                match &**first {
+                    SplitNode::Split { ratio, .. } => assert_eq!(*ratio, expected_left),
+                    other => panic!("expected left row split, got {other:?}"),
+                }
+                match &**second {
+                    SplitNode::Split { ratio, .. } => assert_eq!(*ratio, expected_right),
+                    other => panic!("expected right row split, got {other:?}"),
+                }
+            }
+            other => panic!("expected root split, got {other:?}"),
+        }
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::DividerJunction { dividers: targets })
+        );
+        sync_layout(&mut state);
+        let panes_after: Vec<Rect> = state.layout.panes.iter().map(|pane| pane.outer).collect();
+        assert_eq!(panes_before.len(), 4);
+        assert_eq!(panes_after.len(), 4);
+        for (index, (before, after)) in panes_before.iter().zip(&panes_after).enumerate() {
+            assert_ne!(before, after, "pane {index} resized by the junction drag");
+        }
+        mouse_left(&mut state, MouseKindDto::Up, target_col, target_row);
+        assert_eq!(state.layout.active_drag, None);
+    }
+
+    #[tokio::test]
+    async fn transposed_aligned_four_pane_junction_drags_all_three_ratios() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let top = single_pane_id(&state);
+        let bottom = split_test_pane(&mut state, top, Axis::Vertical);
+        let _top_right = split_test_pane(&mut state, top, Axis::Horizontal);
+        let _bottom_right = split_test_pane(&mut state, bottom, Axis::Horizontal);
+        sync_layout(&mut state);
+        let row = state
+            .layout
+            .dividers
+            .iter()
+            .find(|divider| divider.axis == Axis::Vertical && divider.path == SplitPath(vec![]))
+            .cloned()
+            .expect("root vertical divider");
+        let top_column = state
+            .layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.axis == Axis::Horizontal && divider.path == SplitPath(vec![false])
+            })
+            .cloned()
+            .expect("top horizontal divider");
+        let bottom_column = state
+            .layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.axis == Axis::Horizontal && divider.path == SplitPath(vec![true])
+            })
+            .cloned()
+            .expect("bottom horizontal divider");
+        let targets = vec![
+            DividerTarget {
+                path: row.path.clone(),
+                axis: row.axis,
+            },
+            DividerTarget {
+                path: top_column.path.clone(),
+                axis: top_column.axis,
+            },
+            DividerTarget {
+                path: bottom_column.path.clone(),
+                axis: bottom_column.axis,
+            },
+        ];
+        let expected_hit = Hit::DividerJunction {
+            dividers: targets.clone(),
+        };
+        for col in top_column.band.x..top_column.band.right() {
+            for row_index in row.band.y..row.band.bottom() {
+                assert_eq!(
+                    hit_test(&state.layout, col, row_index),
+                    expected_hit,
+                    "2x2 center cell ({col},{row_index})"
+                );
+            }
+        }
+        let press_col = top_column.band.x;
+        let press_row = row.band.y;
+        mouse_left(&mut state, MouseKindDto::Down, press_col, press_row);
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::DividerJunction {
+                dividers: targets.clone(),
+            })
+        );
+        let workspace = state.layout.workspace;
+        let target_col = workspace.x + 14;
+        let target_row = workspace.y + 4;
+        let expected_root =
+            ratio_from_pointer(row.split_rect, Axis::Vertical, target_col, target_row);
+        let expected_top = ratio_from_pointer(
+            top_column.split_rect,
+            Axis::Horizontal,
+            target_col,
+            target_row,
+        );
+        let expected_bottom = ratio_from_pointer(
+            bottom_column.split_rect,
+            Axis::Horizontal,
+            target_col,
+            target_row,
+        );
+        mouse_left(&mut state, MouseKindDto::Drag, target_col, target_row);
+        match &state.state.active_tab().expect("tab").root {
+            SplitNode::Split {
+                ratio: root_ratio,
+                first,
+                second,
+                ..
+            } => {
+                assert_eq!(*root_ratio, expected_root);
+                match &**first {
+                    SplitNode::Split { ratio, .. } => assert_eq!(*ratio, expected_top),
+                    other => panic!("expected top column split, got {other:?}"),
+                }
+                match &**second {
+                    SplitNode::Split { ratio, .. } => assert_eq!(*ratio, expected_bottom),
+                    other => panic!("expected bottom column split, got {other:?}"),
+                }
+            }
+            other => panic!("expected root split, got {other:?}"),
+        }
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::DividerJunction { dividers: targets })
+        );
+        mouse_left(&mut state, MouseKindDto::Up, target_col, target_row);
+        assert_eq!(state.layout.active_drag, None);
+    }
+
+    #[tokio::test]
+    async fn active_drag_views_update_on_start_end_and_clear_on_commands() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let mut rx = attach_test_client(&mut state, 32);
+        state.layout_dirty = true;
+        sync_layout(&mut state);
+        let floating = add_test_floating(&mut state, 4, 3, 24, 8, 1);
+        set_active_pane(&mut state, floating);
+        sync_layout(&mut state);
+        while rx.try_recv().is_ok() {}
+
+        // Starting and ending a title press with no geometry change still sends view updates.
+        let before = floating_state_entry(&state, floating);
+        clear_pending_updates(&mut state);
+        let (title_col, title_row) = title_cell(&state, floating);
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::PaneTitle { pane: floating })
+        );
+        assert!(state.view_dirty);
+        let _ = flush(&mut state);
+        match rx.try_recv() {
+            Ok(ServerMsg::View(view)) => assert_eq!(
+                view.layout.active_drag,
+                Some(ActiveDrag::PaneTitle { pane: floating })
+            ),
+            other => panic!("expected view update with active drag, got {other:?}"),
+        }
+        assert!(!state.view_dirty);
+        assert_eq!(floating_state_entry(&state, floating), before);
+        update_active_drag(&mut state);
+        assert!(
+            !state.view_dirty,
+            "republishing the same drag projection is a no-op"
+        );
+        mouse_left(&mut state, MouseKindDto::Up, title_col, title_row);
+        assert_eq!(state.layout.active_drag, None);
+        assert!(state.view_dirty);
+        assert_eq!(floating_state_entry(&state, floating), before);
+        let _ = flush(&mut state);
+        match rx.try_recv() {
+            Ok(ServerMsg::View(view)) => assert_eq!(view.layout.active_drag, None),
+            other => panic!("expected view update clearing active drag, got {other:?}"),
+        }
+        assert!(!state.view_dirty);
+
+        // A floating border press publishes the resize edges before any motion.
+        reset_drags(&mut state);
+        clear_pending_updates(&mut state);
+        let outer = pane_outer(&state, floating);
+        let right_edge = edge_mask(&[Edge::Right]);
+        mouse_left(
+            &mut state,
+            MouseKindDto::Down,
+            outer.right() - 1,
+            outer.y + 3,
+        );
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::FloatingResize {
+                pane: floating,
+                edges: right_edge,
+            })
+        );
+        assert_eq!(
+            build_session_view(&state).layout.active_drag,
+            state.layout.active_drag
+        );
+        let _ = flush(&mut state);
+        match rx.try_recv() {
+            Ok(ServerMsg::View(view)) => assert_eq!(
+                view.layout.active_drag,
+                Some(ActiveDrag::FloatingResize {
+                    pane: floating,
+                    edges: right_edge,
+                })
+            ),
+            other => panic!("expected floating resize view update, got {other:?}"),
+        }
+
+        // A zoom command resets the active drag and publishes its removal.
+        handle_command(&mut state, Command::ZoomPane { pane: floating });
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+        assert_eq!(state.zoomed_pane, Some(floating));
+        clear_pending_updates(&mut state);
+        handle_command(&mut state, Command::ZoomPane { pane: floating });
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, None);
+
+        // Starting a drag while zoomed and unzooming via the command clears the drag too.
+        let (zoom_title_col, zoom_title_row) = title_cell(&state, floating);
+        mouse_left(
+            &mut state,
+            MouseKindDto::Down,
+            zoom_title_col,
+            zoom_title_row,
+        );
+        assert!(matches!(state.drag, DragState::FloatMove { .. }));
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::PaneTitle { pane: floating })
+        );
+
+        // Clear the previous zoom title click so the command path is deterministic.
+        reset_drags(&mut state);
+        handle_command(&mut state, Command::ZoomPane { pane: floating });
+        assert_eq!(state.zoomed_pane, Some(floating));
+        sync_layout(&mut state);
+        let (zoom_title_col, zoom_title_row) = title_cell(&state, floating);
+        mouse_left(
+            &mut state,
+            MouseKindDto::Down,
+            zoom_title_col,
+            zoom_title_row,
+        );
+        assert!(matches!(state.drag, DragState::FloatMove { .. }));
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::PaneTitle { pane: floating })
+        );
+        handle_command(&mut state, Command::ZoomPane { pane: floating });
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+        assert_eq!(state.zoomed_pane, None);
+
+        // Switching tabs via command clears an active drag and its projection.
+        sync_layout(&mut state);
+        let tab1 = state.state.active_tab().expect("tab1").id;
+        let tab2 = add_test_tab(&mut state, None);
+        set_active_tab(&mut state, tab1);
+        set_active_pane(&mut state, floating);
+        sync_layout(&mut state);
+        reset_drags(&mut state);
+        let outer = pane_outer(&state, floating);
+        mouse_left(
+            &mut state,
+            MouseKindDto::Down,
+            outer.right() - 1,
+            outer.y + 3,
+        );
+        assert!(matches!(state.drag, DragState::FloatResize { .. }));
+        assert!(state.layout.active_drag.is_some());
+        handle_command(&mut state, Command::SelectTab { tab: tab2 });
+        assert_eq!(state.drag, DragState::None);
+        assert_eq!(state.layout.active_drag, None);
+    }
+
+    #[tokio::test]
+    async fn context_menu_floating_commands_minimize_restore_and_close_without_prompt() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, mut rx) = attach_layout_state(temp.path());
+        let tiled = single_pane_id(&state);
+        let floating = add_test_floating(&mut state, 5, 4, 24, 8, 1);
+        set_active_pane(&mut state, floating);
+        sync_layout(&mut state);
+        while rx.try_recv().is_ok() {}
+
+        handle_command(
+            &mut state,
+            Command::SetFloatingMinimized {
+                pane: floating,
+                minimized: true,
+            },
+        );
+        sync_layout(&mut state);
+        assert!(
+            state
+                .layout
+                .minimized_panes
+                .iter()
+                .any(|item| item.pane == floating)
+        );
+        assert!(state.layout.panes.iter().all(|pane| pane.pane != floating));
+        assert_eq!(active_pane(&state), Some(tiled));
+        assert!(
+            rx.try_recv().is_err(),
+            "minimize command shows no confirmation or toast"
+        );
+
+        handle_command(
+            &mut state,
+            Command::SetFloatingMinimized {
+                pane: floating,
+                minimized: false,
+            },
+        );
+        sync_layout(&mut state);
+        assert!(state.layout.minimized_panes.is_empty());
+        assert!(
+            state
+                .layout
+                .panes
+                .iter()
+                .any(|pane| pane.pane == floating && pane.floating)
+        );
+        assert_eq!(active_pane(&state), Some(floating));
+        assert!(!floating_state_entry(&state, floating).minimized);
+
+        clear_pending_updates(&mut state);
+        handle_command(&mut state, Command::ClosePane { pane: floating });
+        sync_layout(&mut state);
+        let tab = state.state.active_tab().expect("tab");
+        assert!(tab.floating.is_empty());
+        assert!(!tab.panes.contains_key(&floating));
+        assert!(
+            state
+                .layout
+                .panes
+                .iter()
+                .all(|pane| pane.pane == tiled && !pane.floating)
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "close-pane command shows no confirmation or toast"
+        );
+
+        let second = add_test_workspace(&mut state, "second");
+        handle_command(&mut state, Command::RemoveWorkspace { workspace: second });
+        assert!(state.state.workspaces.iter().all(|ws| ws.id != second));
+        assert!(
+            rx.try_recv().is_err(),
+            "remove-workspace command shows no confirmation or toast"
+        );
+    }
+
+    #[test]
+    fn junction_title_glyphs_take_priority_over_junction_drag() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let pane = single_pane_id(&state);
+        set_active_pane(&mut state, pane);
+        sync_layout(&mut state);
+        let outer = pane_outer(&state, pane);
+        let divider_targets = vec![
+            DividerTarget {
+                path: SplitPath(vec![]),
+                axis: Axis::Horizontal,
+            },
+            DividerTarget {
+                path: SplitPath(vec![]),
+                axis: Axis::Vertical,
+            },
+        ];
+        let hit = Hit::DividerJunction {
+            dividers: divider_targets.clone(),
+        };
+        let (title_col, title_row) = title_cell(&state, pane);
+        let down = MouseInput {
+            kind: MouseKindDto::Down,
+            button: Some(MouseButtonDto::Left),
+            col: title_col,
+            row: title_row,
+            mods: Default::default(),
+        };
+        handle_app_mouse(&mut state, &hit, &down);
+        assert_eq!(
+            state.drag,
+            DragState::PaneTitleDrag {
+                pane,
+                start_col: title_col,
+                start_row: title_row,
+                grab_dx: 2,
+                grab_dy: 0,
+                moved: false,
+            }
+        );
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::PaneTitle { pane })
+        );
+        assert_eq!(state.layout.active_drag, active_drag_view(&state.drag));
+
+        // A non-title cell on the same border starts the all-target junction drag.
+        reset_drags(&mut state);
+        let blank_col = outer.x + 10;
+        let down = MouseInput {
+            col: blank_col,
+            ..down
+        };
+        handle_app_mouse(&mut state, &hit, &down);
+        assert_eq!(
+            state.drag,
+            DragState::DividerJunction {
+                dividers: divider_targets.clone(),
+            }
+        );
+        assert_eq!(
+            state.layout.active_drag,
+            Some(ActiveDrag::DividerJunction {
+                dividers: divider_targets,
+            })
         );
     }
 }

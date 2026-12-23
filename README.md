@@ -68,11 +68,24 @@ on every OS.
   visible style: brighter accent text (mixed toward the text base) and bold on a transparent
   row. Focused panes and active tabs use the
   accent border, while inactive pane borders use the configured base **border** color. Hovering
-  a pane border lightens that border's own color: a focused pane uses `border_focused_hover` (a
+  an interactive boundary lightens its own color: a focused pane uses `border_focused_hover` (a
   slightly brighter accent) and an inactive pane uses `border_hover` (the configured border
-  color lightened, never the accent); hovering content inside the focused pane leaves its
-  border unchanged. Shared dividers, tiled title drag handles and floating headers/edges follow
-  the same focused vs inactive rule. Box corners follow the configurable `border_style`
+  color lightened, never the accent); hover highlights only the exact interactive
+  side/corner/edge or full shared divider band (at an internal divider junction every incident
+  full divider band and corner highlights uniformly, including both perpendicular bands of a T
+  junction and all incident bands around a four-pane 2x2 center), and non-interactive outer workspace edges
+  (topmost top, bottommost bottom, leftmost left, rightmost right and outer corners) never
+  highlight. Tiled title glyph cells highlight only when a title interaction is available
+  (detach or zoom possible); a floating pane's rendered title glyph cells always highlight.
+  Hovering content inside the focused pane leaves its border unchanged. Shared dividers and
+  floating resizable edges follow the same focused vs inactive rule; a single divider uses
+  `border_focused_hover` when it borders the focused pane, otherwise `border_hover`, while at an
+  internal divider junction every incident band and corner shares one junction-wide color:
+  `border_focused_hover` if any incident divider borders the focused pane, otherwise
+  `border_hover`. While a border/divider drag is active,
+  the exact dragged side/corner or all full shared divider bands of the drag stay highlighted
+  for the whole drag (updating with geometry and even when the pointer leaves the border) using
+  the bright accent `border_drag_hover` token; the highlight clears on release, cancel or reset. Box corners follow the configurable `border_style`
   (`rounded` by default or `square`). All backgrounds are transparent (`Color::Reset`) so your
   terminal's own background shows through, including the tab strip, menus, dialogs, dropdown
   popups and toasts. Borders are single-line boxes around panes, floating panes, menus, dialogs,
@@ -83,30 +96,55 @@ on every OS.
   dropdown popup and toasts stay at full brightness. Hover
   feedback is local to the client and never changes server state (except with `auto_focus`,
   where entering a different pane sends a focus command): tabs, tab close, `+`, menu
-  items (brighter-accent bold text), pane borders/dividers/title drag handles
-  (lightening the hovered pane's own border color), floating headers and edges, floating pane
-  buttons, the sidebar resize edge, settings rows (the same full-row highlight as menu items),
+  items (brighter-accent bold text), interactive pane boundaries and shared dividers
+  (lightening the hovered pane's own border color, with one junction-wide uniform hover color
+  across all incident bands; persistent `border_drag_hover` while
+  dragging), rendered title glyph cells when title interaction is available, resizable floating
+  edges and corners, the sidebar resize edge, settings rows (the same full-row highlight as menu items),
   dropdown options and dialog buttons highlight under the pointer.
 * **Split tree** — panes split horizontally or vertically with draggable dividers, per-mille
   ratios and configurable minimum pane size; each pane has an application-owned 1-cell frame
   around the terminal content. A split that would leave either new pane below the minimum size
   shows a toast. Each tab can hold up to eight panes, including floating and minimized panes.
-  Dragging a tiled pane's title text (only a left press landing on
-  the rendered title glyph cells — custom title, OSC title, exited label or default `Shell`) by
-  at least 2 cells detaches it into a floating pane (same pane id, shell/runtime and screen
-  content) when the tab has another tiled pane; a plain click only focuses it, and dragging the
-  last tiled pane's title does nothing. In a vertical split the upper divider row resizes the
-  split; on the lower pane's top border, pressing on the rendered title glyph cells starts a
-  title drag, while pressing on any non-title border cell starts resizing the adjacent vertical
-  divider instead (it never detaches the pane). Hovering the title text or any border cell
-  lightens that pane's border color (accent-derived when focused, border-derived when inactive);
-  shared dividers use the focused accent hover when they border the focused pane, otherwise the
-  border-derived hover.
+  Moving, detaching or zooming a tiled pane starts only from a left press landing on the
+  rendered title glyph cells (custom title, OSC title, exited label or default `Shell`); dragging
+  them by at least 2 cells detaches it into a floating pane (same pane id, shell/runtime and
+  screen content) when the tab has another tiled pane; a plain click only focuses it, and
+  dragging the last tiled pane's title does nothing. In a vertical split the upper divider row
+  resizes the split; on the lower pane's top border, pressing on the rendered title glyph cells
+  starts a title drag, while pressing on any non-title border cell starts resizing the shared
+  horizontal divider upward instead (it never detaches the pane). Shared dividers are
+  resizable, and a left drag at an internal divider junction groups every genuinely incident
+  perpendicular divider: at a T junction (for example three panes) both perpendicular bands are
+  grouped across the junction neighborhood so the wider pane's side approaches both bands; at
+  the center of an aligned four-pane 2x2 grid all incident bands are grouped and dragging resizes
+  all four panes together from the same pointer, while staggered or separate T junctions stay
+  independent. All incident split ratios are updated from the same pointer with minimum-size
+  clamps applied per split. Outer workspace boundaries (topmost top, bottommost bottom, leftmost
+  left, rightmost right and outer corners) are non-interactive and never highlight. Hover
+  highlights only the exact interactive side/corner or all full shared divider bands of the
+  junction with one junction-wide color, and title glyph cells highlight only
+  when a title interaction is available (tiled title only if detach or zoom is possible; title
+  glyph cells take priority over a junction drag). Hovered boundaries lighten that pane's own
+  border color (accent-derived when focused, border-derived when inactive); a single shared divider
+  uses the focused accent hover when it borders the focused pane, otherwise the border-derived
+  hover, while at a junction all incident bands and shared corners uniformly use the focused
+  accent hover when any incident divider borders the focused pane, otherwise the border-derived
+  hover. During a drag all highlighted side/corner/divider bands persist for the whole gesture
+  (updating with geometry, even when the pointer leaves the border) in the bright accent
+  `border_drag_hover` token, and clear on release, cancel or reset.
 * **Floating panes** — per tab, created from a pane menu / prefix binding, the tab `+` menu, or
-  the empty-workspace context menu; draggable title bar, edge/corner resize, z-order on click, a
-  `[−]` minimize and `[×]` close buttons (shown when the pane is at least 6×2 cells), smart edge
-  docking and a live destination preview. Docking follows the drag direction and the pane's own outer
-  frame: moving right only considers the right workspace edge (when the pane's right side is
+  the empty-workspace context menu; no `[×]`/`[−]` close or minimize buttons on the top border
+  (the zoom badge remains anchored at the right end of that border), move/drag only by dragging
+  the rendered title text glyph cells (blank border, dashes, corners and sides do not move;
+  title double-click zoom and title drag-to-dock are preserved), all four sides and corners
+  resizable — including the top border resizing upward with the bottom anchored and diagonal
+  corner resizing — clamped to the minimum pane size and workspace bounds, z-order on click,
+  smart edge docking and a live destination preview. Close, minimize and restore remain in the
+  floating context menu (close still uses the Yes/No confirmation with default No where
+  applicable) and prefix commands. A zoomed floating pane suppresses side/corner resize (no-op
+  geometry) while its title zoom toggle remains. Docking follows the drag direction and the
+  pane's own outer frame: moving right only considers the right workspace edge (when the pane's right side is
   within 2 cells of the boundary), and likewise for left, top and bottom, so sliding a
   top-positioned pane sideways never docks it to the top. A one-cell perpendicular hysteresis
   buffer keeps the docking axis and preview stable through small cross-axis jitter (a 1-cell
@@ -126,15 +164,19 @@ on every OS.
   choose **Zoom pane** in its context menu; an inactive pane's first click only focuses it) to
   make it temporarily fill the workspace while every other tiled and floating pane, minimized
   chip and divider is hidden. A bold localized ` ZOOM ` / ` ЗУМ ` badge marks the zoomed pane
-  (just left of the top-right corner on a tiled pane, or left of the floating title-bar buttons
-  on a floating pane), whose shell keeps its runtime and receives focus/input/resize; hidden
+  (just left of the top-right corner on a tiled pane, or anchored at the right end of the
+  floating top border), whose shell keeps its runtime and receives focus/input/resize; hidden
   panes get none. Double-clicking the zoomed title again, choosing **Unzoom pane**, switching
   tabs or workspaces, or any structural layout change restores the exact prior tiled/floating
   layout and redraws the restored panes. Single-pane tabs and minimized floating chips cannot
   zoom, and zoom is transient server state that is never persisted. Double-clicking a visible
-  floating title toggles zoom (it never minimizes): minimize from the `[−]` button or the
-  floating pane menu (**Minimize**), and restore from the same menu's **Restore** or by clicking
-  its minimized chip. Minimized floating panes appear right-aligned in the bottom bar as
+  floating title toggles zoom (it never minimizes): minimize from the floating pane menu
+  (**Minimize**) or the prefix shortcut `Ctrl+b m`, and restore from the same menu's
+  **Restore**, the same shortcut (it toggles the focused floating pane), or by clicking its
+  minimized chip. `Ctrl+b m` (**Minimize floating** / **Свернуть плавающую** in the help dialog
+  and pane hints) is a silent no-op for a tiled pane or when no pane is focused, and its hint is
+  hidden in the pane hints when the focused pane is not floating. Minimized floating panes
+  appear right-aligned in the bottom bar as
   compact `[title]` chips sized to their own displayed title (custom, OSC or exited title;
   capped at 28 cells and ellipsized when longer), separated by one-cell gaps. Chips stay within
   half the bar while they fit so hints keep the left side; otherwise the chip cluster expands
@@ -198,7 +240,8 @@ on every OS.
 * **Context menus everywhere** — panes, floating panes, minimized-pane chips, tabs, sidebar and
   empty workspace; the tiled and floating pane menus include **Set startup command…** and
   **Restart shell**. Both tiled and floating pane menus toggle **Zoom pane** / **Unzoom pane**;
-  floating pane menus also toggle **Minimize** / **Restore**. Tab menus place **Move left** / **Move right**
+  floating pane menus also toggle **Minimize** / **Restore** (showing the `{prefix} m` shortcut
+  hint only when the target pane is focused). Tab menus place **Move left** / **Move right**
   after **Rename tab…**, and workspace item menus place **Move up** / **Move down** after
   **Rename workspace…**, followed by **Stop all sessions** (shown disabled while that workspace
   has no running sessions) and **Remove workspace**; the move items are shown but disabled at
@@ -239,9 +282,8 @@ on every OS.
   (even the last one). A default single unconfigured pane and a single-pane tab with the default
   title close directly; closing the last tiled pane or last tab still goes straight to the
   server's error guard. The same confirmation applies from the prefix shortcut, pane/tab
-  context menus, clicking a tab's close button, middle-clicking a tab and clicking the focused
-  floating pane's close button (an inactive floating pane's first click only focuses/raises it
-  without prompting). `←`/`→`, `Tab`/`Shift+Tab` and `↑`/`↓` switch the choice, `Enter`
+  context menus, clicking a tab's close button, middle-clicking a tab and **Close** in the
+  floating pane context menu. `←`/`→`, `Tab`/`Shift+Tab` and `↑`/`↓` switch the choice, `Enter`
   activates it, `Esc` cancels, and clicking **Yes** / **No** accepts / cancels; clicks outside
   are ignored. The raw protocol commands remain immediate; confirmation is client-side.
   `cwd` updated from OSC 7 and pane identity are not treated as configuration. The same
@@ -421,8 +463,9 @@ All key chords go to the focused pane except the configured prefix chord (defaul
 With no focused pane, keys are dropped; prefix commands still work. Settings are opened from
 the context menu (**Settings**). Clicking pane content, a pane frame or a floating title focuses
 that pane; clicking empty workspace, tab bar, sidebar or a tab clears focus. An inactive pane's
-first left click only focuses/raises it and is consumed (drag/move/release of that gesture are
-ignored); click again to act in the now-focused pane.
+first left click focuses/raises it and is consumed (drag/move/release of that gesture are
+ignored), except a press on a floating pane's title text, which raises and focuses the pane and
+starts moving it immediately; click again to act in the now-focused pane.
 
 | Keys | Action |
 | --- | --- |
@@ -434,6 +477,7 @@ ignored); click again to act in the now-focused pane.
 | `Ctrl+b` `"` | split the focused pane downward |
 | `Ctrl+b` `f` | make the focused tiled pane floating; tile the focused floating pane back; create a new floating pane when no pane is focused |
 | `Ctrl+b` `z` | toggle transient zoom for the focused tiled or floating pane (same as **Zoom pane** / **Unzoom pane** in its context menu) |
+| `Ctrl+b` `m` | toggle minimize for the focused floating pane: minimize it to a compact `[title]` chip, or restore it if already minimized (silent no-op for a tiled pane or no focused pane; **Minimize floating** / **Свернуть плавающую**) |
 | `Ctrl+b` `x` | close the focused pane (asks for confirmation when the pane is configured; the last tiled pane is rejected by the server) |
 | `Ctrl+b` `←` `→` `↑` `↓` | focus the pane in that direction |
 | `Ctrl+b` `[` / `]` | previous / next tab (wraps around) |
@@ -481,21 +525,22 @@ Clipboard text is never logged.
 
 | Action | Effect |
 | --- | --- |
-| left click pane border, floating header, floating content or close button | focus the pane; floating panes rise to the top. On an inactive pane, clicks outside the floating header only focus/raise it; double-clicking a floating header toggles zoom |
+| left click pane border, floating title text, floating border/content | focus the pane; floating panes rise to the top. On an inactive pane, a non-title click only focuses/raises it, while a floating title press raises/focuses and starts moving at once; double-clicking the floating title text toggles zoom |
 | left drag a tiled pane's title text by at least 2 cells | detach the pane into a floating pane at the pointer, preserving pane id, runtime and content; only a left press on the rendered title glyph cells starts this drag; a shorter click only focuses; the last tiled pane of a tab is not detached; if `floating_width`/`floating_height` are configured the detached pane takes those clamped sizes instead of its tiled size |
-| left click / drag split divider | focus the pane under the pointer and resize the adjacent panes (per-mille ratio, minimum pane sizes enforced); in a vertical split the upper band row resizes the split, while the lower pane's non-title top border cells resize the adjacent vertical divider; the lower pane's title text cells start a title drag/click instead |
-| hover a tiled pane title text / border / divider | lightens the hovered pane's own border color (focused accent hover or inactive base-border hover); a shared divider uses the focused accent hover when it borders the focused pane, otherwise the inactive base-border hover |
+| left click / drag shared divider or internal divider junction | focus the pane under the pointer and resize the adjacent panes (per-mille ratio, minimum pane sizes enforced); dragging an internal junction (perpendicular horizontal/vertical split bands meeting at a T or 2x2 center, including nested splits) resizes all genuinely incident split ratios from the same pointer with per-split minimum-size clamps — at a T junction both perpendicular bands are grouped across the junction neighborhood, and at an aligned four-pane 2x2 center all incident bands resize all four panes together, while staggered or unrelated junctions stay independent; outer workspace boundaries are non-interactive; in a vertical split the upper band row resizes the split, while the lower pane's non-title top border cells resize the shared horizontal divider upward; the lower pane's title text cells start a title drag/click instead |
+| hover an interactive pane boundary, divider or title glyph cells | highlights only the exact interactive side/corner/edge or all full incident shared divider bands and corners of a junction (both perpendicular bands at a T, all incident bands at a 2x2 center) with one junction-wide color — the focused accent hover when any incident divider borders the focused pane, otherwise the inactive base-border hover; a single shared divider uses the focused accent hover when it borders the focused pane, otherwise the inactive base-border hover; title glyph cells highlight only when title interaction is available; outer non-interactive workspace boundaries never highlight |
+| active border/divider drag highlight | the dragged side/corner or all full incident shared divider bands stay highlighted for the whole drag (updating with geometry, even when the pointer leaves the border) in the bright accent `border_drag_hover` token, and clear on release, cancel or reset |
 | hover a pane with `auto_focus = true` | moving the pointer into a different pane focuses it (when disabled, the default, hover never changes focus) |
 | hover an enabled context-menu item | highlights the full row with brighter accent bold text on a transparent background; right-aligned shortcut hints use a slightly dimmer derived color |
 | hover a settings row | immediately highlights the full row with the same brighter-accent bold style as a highlighted context-menu item; the field description tooltip still appears only after the 250 ms hover delay |
-| left click floating `[×]` button | close the floating pane (the tab keeps its tiled pane); asks for confirmation when the pane is configured (or closes directly when default); an inactive pane's first click only focuses/raises it; tile back from the floating menu, `Ctrl+b f` or dragging the header to an edge |
-| click the floating `[−]` button or choose **Minimize** in its context menu | minimize the pane to a compact `[title]` chip at the right side of the bottom bar; its shell keeps running |
-| double-click a tiled or floating pane title (or choose **Zoom pane** / **Unzoom pane** in its context menu) | toggle a transient zoom: the pane fills the workspace with a localized ` ZOOM ` / ` ЗУМ ` badge (at the top-right of a tiled border, or left of the floating title-bar buttons while keeping those controls); all other panes/dividers/minimized chips are hidden; toggling again or any tab/workspace switch or structural layout change restores the prior layout; single-pane tabs and minimized floating chips cannot zoom |
-| double-click floating title bar | toggle zoom for the floating pane (it never minimizes); while zoomed, dragging/resizing its border leaves the saved floating geometry untouched; double-clicking a minimized chip is absorbed to avoid opening two panes as the bar reflows |
+| choose **Close** in the floating context menu | close the floating pane (the tab keeps its tiled pane); asks for confirmation when the pane is configured (default **No**; closes directly when default); tile back from the floating menu, `Ctrl+b f` or dragging the rendered floating title text to an edge |
+| `Ctrl+b m` (focused floating pane) or choose **Minimize** in a floating pane's context menu | minimize the floating pane to a compact `[title]` chip at the right side of the bottom bar; its shell keeps running; toggling `Ctrl+b m` restores an already-minimized focused floating pane (silent no-op for a tiled pane or no focus) |
+| double-click a tiled or floating pane title (or choose **Zoom pane** / **Unzoom pane** in its context menu) | toggle a transient zoom: the pane fills the workspace with a localized ` ZOOM ` / ` ЗУМ ` badge (at the top-right of a tiled border, or anchored at the right end of the floating top border); all other panes/dividers/minimized chips are hidden; toggling again or any tab/workspace switch or structural layout change restores the prior layout; single-pane tabs and minimized floating chips cannot zoom |
+| double-click floating title text | toggle zoom for the floating pane (it never minimizes); while zoomed, side/corner resize is suppressed (no-op geometry) and leaves the saved floating geometry untouched, while the title zoom toggle remains; double-clicking a minimized chip is absorbed to avoid opening two panes as the bar reflows |
 | left click a minimized `[title]` chip in the bottom bar | restore the pane in the same position and bring it to the front (same shell); the chip width matches its displayed title, capped at 28 cells with ellipsis and one-cell gaps between chips |
 | right click a minimized `[title]` chip | open that floating pane's context menu with **Restore** (without focusing it first) |
-| left drag floating title bar | move the pane (clamped to the workspace); when the pane is pushed toward a workspace edge and its outer side is within 2 cells of that boundary, a live destination preview appears: the existing tiled panes reflow to their post-dock geometry and an empty dashed frame marks the incoming pane's slot; a 1-cell perpendicular jitter buffer keeps the current docking axis and preview through small cross-axis movement, while moving 2 or more net cells perpendicular switches axis; release tiles it at the previewed edge, otherwise it stays floating |
-| left drag floating border / corner | resize within `min_pane_width` / `min_pane_height` and workspace bounds |
+| left drag floating rendered title text | move the pane (clamped to the workspace); only the rendered title glyph cells move — blank top border, dashes, corners and sides do not; when the pane is pushed toward a workspace edge and its outer side is within 2 cells of that boundary, a live destination preview appears: the existing tiled panes reflow to their post-dock geometry and an empty dashed frame marks the incoming pane's slot; a 1-cell perpendicular jitter buffer keeps the current docking axis and preview through small cross-axis movement, while moving 2 or more net cells perpendicular switches axis; release tiles it at the previewed edge, otherwise it stays floating |
+| left drag floating border / corner | resize any of the four sides or corners — top border upward with the bottom anchored, and diagonal two-axis corner resizing — within `min_pane_width` / `min_pane_height` and workspace bounds; suppressed while zoomed |
 | left click tab / sidebar workspace | select it on release and clear pane focus (the press alone does not select, so dragging from a truncated strip or sidebar list starts without recentering it; dragging an inactive item makes it active on the first actual reorder; the sidebar session dot is part of the unchanged workspace hit target) |
 | left click empty workspace, tab bar or sidebar | clear pane focus |
 | left drag the sidebar's rightmost column | resize the sidebar live (saved to `config.toml` on release); drag to the far left (4 columns or fewer) to collapse it; this edge keeps priority over workspace item drags |
@@ -507,7 +552,7 @@ Clipboard text is never logged.
 | left click `+` on the tab bar | menu: new tab, new floating pane |
 | left click `?` at the right of the tab bar | open the keyboard-shortcuts help dialog (all prefix commands, dialog/menu keys; `↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End`, the wheel and its scrollbar—click the track or drag the thumb—scroll the list; a scrollbar appears on the right while it overflows; `Esc`/`Enter`, **Close** at the bottom right, or clicking it closes it) |
 | right click tiled pane border (including a lower pane's title text in a vertical split) | pane menu: split right, split down / make floating / zoom pane (or unzoom pane while zoomed) / rename…, set startup command…, restart shell, close pane (asks for confirmation when configured) / settings, exit |
-| right click floating header, border or minimized chip | floating pane menu: tile back / minimize (or restore when minimized) / zoom pane (or unzoom pane while zoomed) / rename…, set startup command…, restart shell, close pane (asks for confirmation when configured) / settings, exit |
+| right click floating title text, border or minimized chip | floating pane menu: tile back / minimize (or restore when minimized) / zoom pane (or unzoom pane while zoomed) / rename…, set startup command…, restart shell, close pane (asks for confirmation when configured) / settings, exit |
 | right click tab | tab menu: rename tab…, move left, move right, restart all, close tab (asks for confirmation when needed) / settings, exit (move left/right are disabled on the first/last tab respectively and never move a tab to another workspace) |
 | right click sidebar workspace | workspace item menu: rename workspace…, move up, move down, stop all sessions, remove workspace / settings, exit (move up/down are disabled on the first/last workspace; stop all sessions is disabled while the workspace has no running sessions; stop all sessions and remove workspace always ask for confirmation) |
 | right click sidebar empty area, empty workspace | context menu for that region (including settings and exit); the empty-workspace menu creates a split pane or a floating pane at the click point |
@@ -524,13 +569,14 @@ border color token, without dimming), a **Settings** item with hint `Ctrl+b s` (
 prefix plus `s`) that opens the settings screen, and an **Exit** item with hint
 `Ctrl+Click` that detaches only the client unless activated with Ctrl held, in which case
 it sends `Command::Quit` and stops the server. Other items show right-aligned **shortcut hints**
-on item rows (`Ctrl+b %`, `Ctrl+b "`, `Ctrl+b f`, `Ctrl+b z`, `Ctrl+b x`, `Ctrl+b c`, `Ctrl+b w`,
+on item rows (`Ctrl+b %`, `Ctrl+b "`, `Ctrl+b f`, `Ctrl+b z`, `Ctrl+b m`, `Ctrl+b x`, `Ctrl+b c`, `Ctrl+b w`,
 `Ctrl+b s`) reflecting the configured prefix, but only when the shortcut performs the same action
 in that context: pane-target shortcuts appear only when the menu targets the currently focused
 pane (not on inactive pane menus or minimized-chip menus, since right click does not focus them),
-**New floating pane** shows `prefix f` only when no pane is focused, and **Zoom pane** hides its
-hint when the target pane cannot zoom (a single-pane tab or a minimized floating chip; the bottom
-hint bar likewise omits zoom when the focused pane cannot zoom). Restart items show `Ctrl+Click` when
+**New floating pane** shows `prefix f` only when no pane is focused, **Minimize** / **Restore**
+in a floating pane menu shows `prefix m` only when the target pane is focused, and **Zoom pane**
+hides its hint when the target pane cannot zoom (a single-pane tab or a minimized floating chip;
+the bottom hint bar likewise omits zoom when the focused pane cannot zoom). Restart items show `Ctrl+Click` when
 a targeted pane has a startup command. Prefix shortcuts also work while a menu is open: they
 close the menu and run their normal focused-pane action (a pending prefix can still be cancelled
 with `Esc` while the menu stays open). Holding Ctrl while a menu is open (tracked from mouse
@@ -550,13 +596,14 @@ outside or right-clicking closes it.
 
 #### Mouse routing inside pane content
 
-Pane frames, floating title bars, split dividers, tabs, the sidebar and empty workspace belong
-to fram. Everything inside a pane's content rectangle belongs to the terminal application, but
-only when that pane is focused:
+Pane frames, floating title text and borders, split dividers, tabs, the sidebar and empty
+workspace belong to fram. Everything inside a pane's content rectangle belongs to the terminal
+application, but only when that pane is focused:
 
 * **Focus gating**: an inactive pane's left click only focuses it (and raises it if floating)
-  and consumes the press, drag, motion and release of that gesture. Once focused, terminal mouse
-  events route normally. With `auto_focus = true`, moving the pointer into a different pane
+  and consumes the press, drag, motion and release of that gesture, except a press on a floating
+  pane's title text, which raises/focuses the pane and starts moving it immediately. Once
+  focused, terminal mouse events route normally. With `auto_focus = true`, moving the pointer into a different pane
   focuses it once per pane entry (the pointer leaving all panes resets the hover state). The
   client forwards pointer motion only over the focused pane and only
   when the application enabled `1003` motion reporting; other hover highlighting never sends
@@ -640,7 +687,7 @@ are drawn top-right over the screen). It shows localized keyboard shortcut hints
 configured prefix for the active context (mouse gestures are deliberately not advertised):
 
 * **Pane** when a pane is focused (new tab, splits, floating/tile back, close, focus, tab switch,
-  detach, settings);
+  detach, settings; **Minimize floating** appears only while the focused pane is floating);
 * **Sidebar**, **Tab bar** or **Workspace** when no pane is focused, selected by the last clicked
   UI area (workspace also when clicking the hint bar or empty workspace);
 * **Menu** while a context menu is open.
@@ -859,26 +906,37 @@ and settings rows share the brighter-accent bold row highlight.
   the active workspace/tab/pane focus (dragging an inactive item selects it on the first actual
   reorder).
 * **Splits** are created from the pane border menu (**Split right** / **Split down**), the
-  empty-workspace menu, or `Ctrl+b %` / `"`; dividers resize by drag.
+  empty-workspace menu, or `Ctrl+b %` / `"`; shared dividers resize by drag (including internal
+  divider junctions with all incident bands/ratios resized together — T junctions group both
+  perpendicular bands, aligned four-pane 2x2 centers resize all four panes together, staggered
+  or separate junctions stay independent — with per-split minimum-size clamps), and outer
+  workspace boundaries are non-interactive.
 * **Floating panes** can be created three ways: from a tiled pane's menu or `Ctrl+b f`
   (**Make floating**, keeping the shell process and screen content), from the `+`/tab-bar menu
   (**New floating pane**, cascaded), or from the empty-workspace context menu (at the click
   point, with optional cwd). They can also be created by dragging a tiled pane's rendered title
   text (only presses on the title glyph cells start the drag) by at least 2 cells when the tab
   has at least one other tiled pane; making the last tiled pane
-  floating shows an error toast, and dragging its title is silently ignored. Floating panes show
-  title-bar controls at 6×2 cells or more, sit above the tiled grid in z-order, and can be
-  minimized (the `[−]` button or the floating context menu's **Minimize** / **Restore**, never a
-  title double-click), moved, resized, raised, tiled back (floating context menu, `Ctrl+b f`, or
-  by dragging the title bar toward a workspace edge) or closed. Minimized floating panes sit
-  right-aligned in the bottom bar as compact `[title]` chips sized to their displayed title
-  (capped at 28 cells, one-cell gaps, overflow deferred on narrow bars); clicking a chip restores
-  and raises the pane, and right-clicking opens its floating menu with **Restore**. A tiled or
-  floating pane's title double-click (or **Zoom pane** / **Unzoom pane** in its menu) toggles a
-  transient workspace-filling zoom marked by a localized bold ` ZOOM ` / ` ЗУМ ` badge at the
-  top-right of a tiled border or left of the floating title-bar buttons (which stay usable);
-  other panes are hidden (no focus, input or resize), and zooming a single-pane tab or minimized
-  floating chip is a no-op. Zoom resets on another double-click/menu toggle, tab or workspace
+  floating shows an error toast, and dragging its title is silently ignored. Floating panes have
+  no `[×]`/`[−]` close or minimize buttons on the top border (the zoom badge remains anchored at
+  the right end of that border), sit above the tiled grid in z-order, move only by dragging their
+  rendered title text glyph cells (blank top border, dashes, corners and sides do not move;
+  double-clicking the title still toggles zoom), and resize from all four sides and four corners
+  — including the top border resizing upward with the bottom anchored and diagonal corner
+  resizing — clamped to the minimum pane size and workspace bounds. They can be minimized (the
+  floating context menu's **Minimize** / **Restore**, or `Ctrl+b m` toggling the focused floating
+  pane; never a title double-click), raised, tiled back (floating context menu, `Ctrl+b f`, or
+  by dragging the rendered title text toward a workspace edge) or closed from the floating
+  context menu (with the standard Yes/No confirmation where applicable). A zoomed floating pane
+  suppresses side/corner resize (no-op geometry) while its title zoom toggle remains. Minimized
+  floating panes sit right-aligned in the bottom bar as compact `[title]` chips sized to their
+  displayed title (capped at 28 cells, one-cell gaps, overflow deferred on narrow bars); clicking
+  a chip restores and raises the pane, and right-clicking opens its floating menu with
+  **Restore**. A tiled or floating pane's title double-click (or **Zoom pane** / **Unzoom pane**
+  in its menu) toggles a transient workspace-filling zoom marked by a localized bold ` ZOOM ` /
+  ` ЗУМ ` badge at the top-right of a tiled border or anchored at the right end of the floating
+  top border; other panes are hidden (no focus, input or resize), and zooming a single-pane tab
+  or minimized floating chip is a no-op. Zoom resets on another double-click/menu toggle, tab or workspace
   switch, and structural layout changes. Edge docking is smart and
   direction-based: only the edge the pane moves toward is considered, using the pane's own outer
   frame (moving right requires the pane's right side within 2 cells of the workspace right
@@ -893,7 +951,8 @@ and settings rows share the brighter-accent bold row highlight.
   with a dashed border (corners follow `border_style`, edges use `┄`/`┆`, colored with the
   accent-derived preview token, transparent background) previews the exact post-drop rectangle of
   the incoming pane; releasing anywhere while the preview is shown tiles the pane into that slot.
-  An inactive pane's first left click focuses it before any button action.
+  An inactive pane's first left click focuses/raises it before any border action; a press on a
+  floating pane's title text raises/focuses it and starts moving immediately.
 
 ## Configuration
 
@@ -932,7 +991,7 @@ screen writes `0` for a disabled axis and validates other values as positive int
 # sidebar_width = 24
 
 # Standard floating pane size (in cells) used when creating new floating panes and when a
-# tiled pane is detached into floating by dragging its title bar. Each axis is optional and
+# tiled pane is detached into floating by dragging its title text. Each axis is optional and
 # clamped to the minimum pane size and workspace; omit/comment out or set to 0 to disable.
 # floating_width = 60
 # floating_height = 20
@@ -993,8 +1052,9 @@ separated by `-`, followed by one character (`b`, `,`, `%`, …) or a key name: 
 `white`), `border_color` (default `gray`) and `accent_color` (default `cyan`) — and every other
 token is derived deterministically from them (dim/disabled/hover text, three-quarter-strength
 menu shortcut hints, brighter-accent highlighted rows, focus-aware border hover
-steps — focused accent lightened and inactive border lightened independently, drag highlights,
-error text, dialog/menu/tab/toast/cursor tokens) so the UI never introduces unrelated hues.
+steps — focused accent lightened and inactive border lightened independently, persistent
+`border_drag_hover` drag highlights, error text, dialog/menu/tab/toast/cursor tokens) so the UI
+never introduces unrelated hues.
 Shortcut key chords use the text base (except the dimmer menu shortcut hints), menu/settings
 row highlights use the brighter accent step, and inactive pane borders use the border base;
 focused panes and active tabs stay accent-colored. `border_style` selects the corner glyphs for every
@@ -1310,11 +1370,19 @@ logged with `tracing` and surfaced as localized toasts where a client is attache
 Tests:
 
 * **Unit tests** cover the layout engine and hit-testing (including divider-ignoring hit
-  resolution, transient zoomed tiled/floating workspace layout, and compact title-sized
-  minimized-pane chips with one-cell gaps/truncation/overflow), menu placement at the click
-  point, zoom badge (including left of floating buttons) and compact minimized-chip rendering,
-  zoom/unzoom and minimize/restore menu items and client
-  context actions, model ops and state
+  resolution, exact interactive boundary/title-glyph hit regions, shared-divider full-band
+  highlighting, non-interactive outer-boundary suppression, tiled divider-junction resizing
+  (T junction grouping and aligned four-pane 2x2 all-target resizing; staggered or unrelated
+  junctions independent, with uniform junction-wide hover colors across all incident bands and
+  corners), floating title-glyph-only move and top-upward/corner resize, zoomed floating resize
+  suppression, persistent active-drag highlighting (`border_drag_hover`), and additive
+  `LayoutSnapshot.active_drag` publishing/omission/legacy defaults with computed
+  `PaneLayout.buttons: null` and legacy button decoding, transient zoomed tiled/floating
+  workspace layout, and compact title-sized minimized-pane chips with one-cell
+  gaps/truncation/overflow), menu placement at the click
+  point, zoom badge (including anchored at the right end of the floating top border) and compact
+  minimized-chip rendering, zoom/unzoom and minimize/restore menu items, focused-only
+  Minimize/Restore `{prefix} m` hints and client context actions, model ops and state
   persistence/migration/repair (including optional `startup_command` validation, omission and
   text-free repair warnings, and per-pane `startup_command_delay_ms` validation, zero-delay
   omission, clamping and legacy decoding), tab/workspace reorder ops and
@@ -1322,7 +1390,8 @@ Tests:
   and live drag reordering (including truncated strip/window edge stepping, boundary no-ops and
   stale/unknown drag releases), config parsing/sanitizing/comment-preserving saves,
   OSC 7 parsing,
-  keyboard/focus encoding, prefix machine (including `prefix z` zoom) and prefix display formatting,
+  keyboard/focus encoding, prefix machine (including `prefix z` zoom and `prefix m` floating
+  minimize/restore toggle, silent no-op for tiled/no focus) and prefix display formatting,
   kitty enhancement flags (alternate keys + all keys), mouse encoding matrix
   (SGR/UTF-8/X10, buttons,
   modifiers, coordinates, reporting-mode filtering, alternate-scroll arrows), kitty keyboard
@@ -1338,45 +1407,55 @@ Tests:
   lifecycle (all tabs/panes including floating and metadata-only, no state write, sleep/wake on
   selection/tab/fallback/attach, new panes starting without reviving stopped ones, saved
   cwd/argv/startup delay restore, old-generation event dropping, missing-workspace toast),
-  protocol framing/serde compatibility, i18n
-  dictionary parity/sorting, keyboard-shortcuts help dialog rows (including zoom), client menu
+  protocol framing/serde compatibility (including additive `LayoutSnapshot.active_drag` omission
+  and legacy default, legacy `PaneLayout.buttons` decoding and null computed buttons), i18n
+  dictionary parity/sorting, keyboard-shortcuts help dialog rows (including zoom and
+  **Minimize floating** / **Свернуть плавающую**), client menu
   model/placement/rendering (including **Set startup command…**, **Restart shell**, **Stop all
   sessions** disabled state, **Exit** in
   every menu, live Ctrl label updates, context-aware shortcut hints that omit unavailable
-  pane actions and zoom, prefix shortcuts from an open menu, zoom/minimize actions, and the
+  pane actions and zoom, focused-only floating Minimize/Restore `{prefix} m` hint, prefix
+  shortcuts from an open menu, zoom/minimize actions, and the
   localized **Move left**/**Move right**/**Move up**/**Move down** items with boundary-disabled
   states),
   dialog/settings/right-click routing, configured-pane/tab/workspace confirmation predicates,
   modal Yes/No confirmation dialog layout/rendering/hints (including the stop-all-sessions
   message and default **No**), client-side close/remove/stop routing
-  (prefix, menus and mouse tab-close/middle-click/floating-close interception with inactive
-  floating click forwarding) and stale-target closing, cached viewport dropping for stopped
+  (prefix, menus and mouse tab-close/middle-click/floating context-menu close interception with
+  inactive floating click forwarding) and stale-target closing, cached viewport dropping for stopped
   active-tab panes missing from the runtime view list (while exited runtimes still listed keep
   their display), settings grouping, select dropdown state/geometry/rendering and color palette labels,
   true-color swatches for palette/custom colors, theme derivation from three bases (including
   dimmer menu shortcut hints and brighter highlighted rows), backdrop dimming behind dialogs,
-  focus-area/hint contexts, focus-aware border hover rendering, context-menu and
+  focus-area/hint contexts (including the pane hint hidden when the focused pane is not
+  floating), exact-boundary, shared-divider and uniform junction-wide hover rendering, persistent active-drag
+  highlight rendering/clearing, non-interactive outer-edge suppression, context-menu and
   settings-row hover highlighting, dialog
   layout with body-only vertical padding, footer separator, plain buttons and rename
   placeholders, top-right multi-row wrapped toasts, tab geometry/close hit rects and mandatory
   space + dash + close titles, six cursor shapes/styles and blink phase transitions applied to
   panes and dialog inputs, cursor previews, rounded/square border glyphs, adaptive dialog layout
   with outside hints (including the prefilled startup-command dialog with inline validation),
-  and title-text-only dragging vs. adjacent divider dragging.
+  title-glyph-only dragging vs. adjacent/shared divider dragging, floating title-glyph move vs.
+  border/corner resize without button hit regions, and zoomed floating resize suppression.
 * **Integration smoke tests** (`tests/server_smoke.rs`, Unix only) spawn the real `fram __server`
   binary with an isolated config directory, a real PTY and a real socket, and drive the protocol
   directly: attach/I/O/resize/detach/reattach/status/kill, layout/tabs/workspaces/mouse, tab and
   workspace reordering via `Command::MoveTab`/`Command::MoveWorkspace` and real mouse drags
   (order, active/focus semantics and boundary no-ops), state
   persistence with OSC 7 restore after `SIGKILL`, settings/config saves, `on_close`, corrupt/old
-  state recovery, floating panes (creation, drag, resize, z-order, smart edge docking with live
-  dashed destination preview, persistence),
-  last-tab and last-tiled-pane guards (close/floating/drag-detach rejection), transient zoom
+  state recovery, floating panes (creation, title-glyph-only move, top-upward/corner resize,
+  z-order, smart edge docking with live dashed destination preview, persistence,
+  `LayoutSnapshot.active_drag` publishing, zoomed resize suppression, `prefix m` minimize/restore
+  toggle, context-menu close confirmation), last-tab and last-tiled-pane guards
+  (close/floating/drag-detach rejection), transient zoom
   (including floating panes and title double-click) and compact minimized-pane commands (zoom
   fill/unzoom restore, compact title chip, preserved runtime), scrollback wheel,
   selection highlight/replace/clear on typing, mouse reporting passthrough + Alt override,
   alternate-screen wheel arrows, bracketed-paste mode reporting, focus-gated inactive clicks,
-  title-text-only drag detach and non-title lower-border adjacent-divider resizing, extreme
+  title-text-only drag detach, non-title lower-border shared divider resizing, divider-junction
+  resizing (T junction and aligned four-pane 2x2 all-target active drag) and non-interactive
+  outer-boundary behavior, extreme
   screen-size clamping and attach recovery, context-menu `Command::Detach` keeping the server
   alive even with `on_close = "quit"` and `Command::Quit` stopping it, per-pane startup commands (set/clear persistence
   with the omitted JSON keys, no live execution, execution on first tab display,

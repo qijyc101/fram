@@ -17,14 +17,6 @@ const DEFAULT_SIZE_PERCENT: u32 = 70;
 const CASCADE_STEP: u16 = 2;
 /// Distance (cells) from the workspace edge at which a floating pane can dock to that edge.
 pub const DOCK_SNAP: u16 = 2;
-/// Smallest title-bar width that fits the close button, the resize corner and a title cell.
-pub const BUTTONS_MIN_WIDTH: u16 = 6;
-/// Smallest title-bar height: the border row plus at least one row of content/ring.
-pub const BUTTONS_MIN_HEIGHT: u16 = 2;
-/// Number of cells one floating title-bar button occupies.
-pub const BUTTON_WIDTH: u16 = 3;
-/// Width of the corner resize cells reserved at both ends of a floating title bar.
-pub const CORNER_WIDTH: u16 = 1;
 
 /// Clamps `rect` into `bounds`, enforcing `min_size` where `bounds` allows it.
 pub fn clamp_rect(rect: Rect, bounds: Rect, min_size: (u16, u16)) -> Rect {
@@ -822,6 +814,38 @@ mod tests {
         assert_eq!(
             resize_rect(start, mask(&[Edge::Right]), 5, 5, (0, 0), MIN),
             Rect::new(0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn resize_top_upward_and_all_four_corners_anchor_opposite_sides() {
+        let start = Rect::new(10, 5, 30, 10);
+        let ws = (70, 20);
+        // Dragging the top edge upward decreases y while the bottom edge stays anchored.
+        let upward = resize_rect(start, mask(&[Edge::Top]), 0, -4, ws, MIN);
+        assert_eq!(upward, Rect::new(10, 1, 30, 14));
+        assert_eq!(upward.y, start.y - 4);
+        assert_eq!(upward.bottom(), start.bottom());
+        // Every corner combines both axes and keeps the opposite corner anchored.
+        let top_left = resize_rect(start, mask(&[Edge::Left, Edge::Top]), -2, -3, ws, MIN);
+        assert_eq!(top_left, Rect::new(8, 2, 32, 13));
+        assert_eq!(top_left.right(), start.right());
+        assert_eq!(top_left.bottom(), start.bottom());
+        let top_right = resize_rect(start, mask(&[Edge::Right, Edge::Top]), 4, -2, ws, MIN);
+        assert_eq!(top_right, Rect::new(10, 3, 34, 12));
+        assert_eq!(top_right.y, start.y - 2);
+        let bottom_left = resize_rect(start, mask(&[Edge::Left, Edge::Bottom]), -2, 4, ws, MIN);
+        assert_eq!(bottom_left, Rect::new(8, 5, 32, 14));
+        let bottom_right = resize_rect(start, mask(&[Edge::Right, Edge::Bottom]), 3, 2, ws, MIN);
+        assert_eq!(bottom_right, Rect::new(10, 5, 33, 12));
+        // Opposite-side corners clamp independently to minimum and workspace bounds.
+        assert_eq!(
+            resize_rect(start, mask(&[Edge::Left, Edge::Bottom]), -100, 100, ws, MIN),
+            Rect::new(0, 5, 70, 15)
+        );
+        assert_eq!(
+            resize_rect(start, mask(&[Edge::Right, Edge::Top]), 100, -100, ws, MIN),
+            Rect::new(10, 0, 60, 20)
         );
     }
 }

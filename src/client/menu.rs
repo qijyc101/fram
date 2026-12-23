@@ -287,7 +287,7 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
                 } else {
                     "menu.pane.minimize"
                 },
-                None,
+                pane_binding("m", *pane),
                 MenuAction::Command(Command::SetFloatingMinimized {
                     pane: *pane,
                     minimized: !ctx.floating_minimized,
@@ -916,7 +916,7 @@ mod tests {
             hints(&entries),
             vec![
                 Some("Ctrl+b f"),
-                None,
+                Some("Ctrl+b m"),
                 Some("Ctrl+b z"),
                 None,
                 None,
@@ -1008,6 +1008,7 @@ mod tests {
         let restored_items: Vec<&MenuItem> =
             restored.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(restored_items[1].label, "Restore");
+        assert_eq!(restored_items[1].hint, None);
         assert_eq!(restored_items[2].label, "Zoom pane");
         // A minimized chip opened without focusing its pane hides shortcuts that target the
         // focused pane (`prefix f` tiles the focused floating pane, not this chip).
@@ -1028,7 +1029,44 @@ mod tests {
         let ru_restored_items: Vec<&MenuItem> =
             ru_restored.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(ru_restored_items[1].label, "Восстановить");
+        assert_eq!(ru_restored_items[1].hint, None);
         assert_eq!(ru_restored_items[2].label, "Зумировать панель");
+
+        // A focused minimized floating pane advertises `prefix m` on Restore as well.
+        let focused_minimized = MenuContext {
+            focused_pane: Some(4),
+            floating_minimized: true,
+            ..ctx()
+        };
+        let (_, focused_restored) = build_menu(
+            &MenuKind::FloatingPane { pane: 4 },
+            Lang::En,
+            &focused_minimized,
+        );
+        let focused_restored_items: Vec<&MenuItem> = focused_restored
+            .iter()
+            .filter_map(MenuEntry::as_item)
+            .collect();
+        assert_eq!(focused_restored_items[1].label, "Restore");
+        assert_eq!(focused_restored_items[1].hint.as_deref(), Some("Ctrl+b m"));
+        assert_eq!(
+            focused_restored_items[1].action,
+            MenuAction::Command(Command::SetFloatingMinimized {
+                pane: 4,
+                minimized: false
+            })
+        );
+        let (_, ru_focused_restored) = build_menu(
+            &MenuKind::FloatingPane { pane: 4 },
+            Lang::Ru,
+            &focused_minimized,
+        );
+        let ru_focused_items: Vec<&MenuItem> = ru_focused_restored
+            .iter()
+            .filter_map(MenuEntry::as_item)
+            .collect();
+        assert_eq!(ru_focused_items[1].label, "Восстановить");
+        assert_eq!(ru_focused_items[1].hint.as_deref(), Some("Ctrl+b m"));
     }
 
     #[test]

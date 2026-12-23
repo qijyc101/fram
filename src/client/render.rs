@@ -8,7 +8,7 @@ use ratatui::style::{Modifier, Style};
 
 use crate::config::{BorderStyle, Lang};
 use crate::i18n;
-use crate::layout::{self, FloatingButton, Hit};
+use crate::layout::{self, Hit};
 use crate::model::view::{pane_title_custom, tab_custom_title};
 use crate::model::{Edge, PaneId};
 use crate::model::{Tab, Workspace};
@@ -48,7 +48,7 @@ pub fn draw(frame: &mut Frame, app: &ClientApp) {
     };
     draw_sidebar(buf, area, app);
     draw_tab_bar(buf, area, app, chrome_pointer);
-    draw_panes(buf, area, app, chrome_pointer);
+    draw_panes(buf, area, app);
     draw_hint_bar(buf, area, app);
     apply_hover_highlights(buf, app, chrome_pointer);
 
@@ -215,16 +215,6 @@ fn draw_sidebar(buf: &mut Buffer, area: Rect, app: &ClientApp) {
 fn pointer_in(pointer: Option<(u16, u16)>, rect: layout::Rect) -> bool {
     pointer.is_some_and(|(col, row)| {
         col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
-    })
-}
-
-fn pointer_on_border_ring(pointer: Option<(u16, u16)>, rect: layout::Rect) -> bool {
-    pointer.is_some_and(|(col, row)| {
-        rect.contains(col, row)
-            && (col == rect.x
-                || col.saturating_add(1) == rect.right()
-                || row == rect.y
-                || row.saturating_add(1) == rect.bottom())
     })
 }
 
@@ -424,11 +414,7 @@ fn draw_tab_widget(
     }
 }
 
-/// Label drawn on floating pane title bars; each glyph is one cell wide.
-pub const FLOAT_CLOSE_LABEL: &str = "[×]";
-const FLOAT_MINIMIZE_LABEL: &str = "[−]";
-
-fn draw_panes(buf: &mut Buffer, area: Rect, app: &ClientApp, pointer: Option<(u16, u16)>) {
+fn draw_panes(buf: &mut Buffer, area: Rect, app: &ClientApp) {
     let lang = app.lang();
     let focused = app.view.focused;
     let active_tab = app.view.state.active_tab();
@@ -439,15 +425,11 @@ fn draw_panes(buf: &mut Buffer, area: Rect, app: &ClientApp, pointer: Option<(u1
     // pre-dock frames are not drawn at all.
     if let Some(preview) = preview {
         for pane in &preview.panes {
-            draw_pane(
-                buf, area, app, pane, lang, focused, active_tab, false, pointer,
-            );
+            draw_pane(buf, area, app, pane, lang, focused, active_tab);
         }
     } else {
         for pane in app.view.layout.panes.iter().filter(|pane| !pane.floating) {
-            draw_pane(
-                buf, area, app, pane, lang, focused, active_tab, false, pointer,
-            );
+            draw_pane(buf, area, app, pane, lang, focused, active_tab);
         }
     }
     // The docking preview is an empty dashed frame between the tiled grid and floating panes,
@@ -456,14 +438,12 @@ fn draw_panes(buf: &mut Buffer, area: Rect, app: &ClientApp, pointer: Option<(u1
         draw_dock_preview(buf, area, app, preview.rect);
     }
     // Floating panes sit on top of the tiled grid: clear the outer rect first so frames and
-    // terminal cells underneath never bleed through, then draw the frame, title, buttons and
+    // terminal cells underneath never bleed through, then draw the frame, title, badge and
     // content in ascending z order.
     for pane in app.view.layout.panes.iter().filter(|pane| pane.floating) {
         let outer = to_ui(pane.outer);
         fill_rect(buf, outer, base_style());
-        draw_pane(
-            buf, area, app, pane, lang, focused, active_tab, true, pointer,
-        );
+        draw_pane(buf, area, app, pane, lang, focused, active_tab);
     }
 }
 
@@ -545,88 +525,67 @@ fn draw_pane(
     lang: Lang,
     focused: Option<PaneId>,
     active_tab: Option<&Tab>,
-    floating: bool,
-    pointer: Option<(u16, u16)>,
 ) {
     let full_outer = to_ui(pane.outer);
     let Some(outer) = clamp_rect_to(full_outer, area) else {
         return;
     };
     let is_focused = focused == Some(pane.pane);
-    // Focused panes highlight only while the pointer is on their border ring; inactive panes
-    // highlight when the pointer hovers the pane (content or border) and lighten their own base
-    // border color, never switching to the accent.
-    let hovered = if is_focused {
-        pointer_on_border_ring(pointer, pane.outer)
-    } else {
-        pointer_in(pointer, pane.outer)
-    };
     let border_color = if is_focused {
-        if hovered {
-            app.theme.border_focused_hover
-        } else {
-            app.theme.border_focused
-        }
-    } else if hovered {
-        app.theme.border_hover
+        app.theme.border_focused
     } else {
         app.theme.border_unfocused
     };
     let border = base_style().fg(border_color);
     draw_box(buf, outer, border, app.theme.border_style);
 
-    // A zoomed pane carries a localized badge on the right end of its top border so the
-    // temporary single-pane view is never mistaken for a tab with only one pane. Floating
-    // panes place it left of their title-bar buttons.
+    // A zoomed pane carries a localized badge anchored at the right end of its top border so the
+    // temporary single-pane view is never mistaken for a tab with only one pane.
     let zoomed = app.view.layout.zoomed_pane == Some(pane.pane);
     let zoom_badge = if zoomed {
         let text = i18n::t(lang, "pane.zoomed_badge");
-        let width = u16::try_from(layout::display_width(text)).unwrap_or(u16::MAX);
-        let anchor_right = match &pane.buttons {
-            Some(buttons) => buttons.left().saturating_sub(1),
-            None => full_outer.right().saturating_sub(2),
-        };
-        if full_outer.width >= width.saturating_add(8)
-            && anchor_right >= full_outer.x.saturating_add(width).saturating_add(2)
-        {
-            let x = anchor_right.saturating_sub(width);
-            Some((Rect::new(x, full_outer.y, width, 1), text))
-        } else {
-            None
-        }
+        layout::zoom_badge_rect(pane.outer, text).map(|rect| (to_ui(rect), text))
     } else {
         None
     };
+    let badge_width = zoom_badge.as_ref().map(|(rect, _)| rect.width);
 
-    // Title on the top border: " title " or " title (exited) ".
+    // Title on the top border: " title " or " title (exited) ", clipped well clear of the badge.
     let title = pane_display_title_for(&app.view, active_tab, pane.pane, lang);
-    let title_text = format!(" {title} ");
+    let title_span = layout::pane_title_span(pane.outer, &title, badge_width).map(to_ui);
     let mut title_style = base_style().fg(border_color);
     if is_focused {
         title_style = title_style.add_modifier(Modifier::BOLD);
     }
-    // Tiled titles use the whole top border; floating titles stop left of the buttons.
-    let mut title_width = match (&pane.buttons, floating) {
-        (Some(buttons), true) => usize::from(
-            buttons
-                .left()
-                .saturating_sub(full_outer.x.saturating_add(1)),
-        ),
-        _ => usize::from(full_outer.width.saturating_sub(2)),
-    };
-    if let Some((badge, _)) = zoom_badge {
-        title_width = title_width.saturating_sub(usize::from(badge.width.saturating_add(2)));
-    }
-    if title_width > 0 {
-        let clipped = layout::truncate_to_width(&title_text, title_width);
-        draw_text(
+    if let Some(span) = title_span {
+        let mut title_width = usize::from(full_outer.width.saturating_sub(2));
+        if let Some(width) = badge_width {
+            title_width = title_width.saturating_sub(usize::from(width.saturating_add(2)));
+        }
+        put_cell(
             buf,
             full_outer.x.saturating_add(1),
             full_outer.y,
-            &clipped,
-            title_width,
+            " ",
             title_style,
         );
+        let clipped = layout::truncate_to_width(&title, usize::from(span.width));
+        draw_text(
+            buf,
+            span.x,
+            span.y,
+            &clipped,
+            usize::from(span.width),
+            title_style,
+        );
+        let after = span.right();
+        let max_end = full_outer
+            .x
+            .saturating_add(1)
+            .saturating_add(u16::try_from(title_width).unwrap_or(u16::MAX));
+        if after < max_end {
+            put_cell(buf, after, span.y, " ", title_style);
+        }
     }
     if let Some((badge, text)) = zoom_badge {
         draw_text(
@@ -639,20 +598,6 @@ fn draw_pane(
                 .fg(app.theme.text_accent)
                 .add_modifier(Modifier::BOLD),
         );
-    }
-    if floating && let Some(buttons) = &pane.buttons {
-        for (button, full, compact) in [
-            (FloatingButton::Minimize, FLOAT_MINIMIZE_LABEL, "−"),
-            (FloatingButton::Close, FLOAT_CLOSE_LABEL, "×"),
-        ] {
-            let rect = buttons.rect(button);
-            let label = if rect.w >= layout::FLOAT_BUTTON_W {
-                full
-            } else {
-                compact
-            };
-            draw_text(buf, rect.x, rect.y, label, usize::from(rect.w), title_style);
-        }
     }
 
     // Terminal content inside the frame.
@@ -801,96 +746,225 @@ fn divider_borders_focused(app: &ClientApp, divider: &layout::DividerLayout) -> 
         .any(|pane| pane.pane == focused && !pane.floating && pane.outer.intersects(&divider.band))
 }
 
-/// Recolors borders/edges under the pointer so the user can see what is hovered or dragged.
+/// Width of the zoom badge drawn on `pane`'s top border, when `pane` is the zoomed pane and the
+/// badge fits; matches the renderer's badge placement for title-span geometry.
+fn zoom_badge_width_for(
+    snapshot: &layout::LayoutSnapshot,
+    pane: &layout::PaneLayout,
+    lang: Lang,
+) -> Option<u16> {
+    if snapshot.zoomed_pane != Some(pane.pane) {
+        return None;
+    }
+    layout::zoom_badge_rect(pane.outer, i18n::t(lang, "pane.zoomed_badge")).map(|rect| rect.w)
+}
+
+/// Screen rectangle of the title glyph cells currently drawn for `pane`.
+fn pane_title_span_for(
+    app: &ClientApp,
+    snapshot: &layout::LayoutSnapshot,
+    pane: &layout::PaneLayout,
+) -> Option<layout::Rect> {
+    let lang = app.lang();
+    let active_tab = app.view.state.active_tab();
+    let label = pane_display_title_for(&app.view, active_tab, pane.pane, lang);
+    let badge_width = zoom_badge_width_for(snapshot, pane, lang);
+    layout::pane_title_span(pane.outer, &label, badge_width)
+}
+
+/// Whether `pane` can toggle transient zoom (tiled leaf or floating pane in a multi-pane tab).
+fn pane_can_zoom(view: &SessionView, pane: PaneId) -> bool {
+    view.state.active_tab().is_some_and(|tab| {
+        tab.panes.contains_key(&pane)
+            && tab.pane_ids().len() > 1
+            && !tab.is_minimized(pane)
+            && (tab.is_floating(pane) || crate::model::ops::tiled_panes(&tab.root).contains(&pane))
+    })
+}
+
+/// Whether hovering or dragging a tiled pane's title can change anything: detaching needs another
+/// tiled pane and zooming needs another pane in the tab.
+fn tiled_title_interactive(app: &ClientApp, pane: PaneId) -> bool {
+    let Some(tab) = app.view.state.active_tab() else {
+        return false;
+    };
+    let tiled = crate::model::ops::tiled_panes(&tab.root);
+    (tiled.contains(&pane) && tiled.len() > 1) || pane_can_zoom(&app.view, pane)
+}
+
+/// Finds the rendered tiled-pane title glyph cells containing `(col, row)`, if any.
+fn tiled_title_at(
+    app: &ClientApp,
+    snapshot: &layout::LayoutSnapshot,
+    col: u16,
+    row: u16,
+) -> Option<(PaneId, layout::Rect)> {
+    let lang = app.lang();
+    let active_tab = app.view.state.active_tab();
+    for pane in snapshot.panes.iter().filter(|pane| !pane.floating) {
+        if row != pane.outer.y {
+            continue;
+        }
+        let label = pane_display_title_for(&app.view, active_tab, pane.pane, lang);
+        let badge_width = zoom_badge_width_for(snapshot, pane, lang);
+        if let Some(span) = layout::pane_title_span(pane.outer, &label, badge_width)
+            && col >= span.x
+            && col < span.right()
+        {
+            return Some((pane.pane, span));
+        }
+    }
+    None
+}
+
+fn divider_hover_color(app: &ClientApp, divider: &layout::DividerLayout) -> ratatui::style::Color {
+    if divider_borders_focused(app, divider) {
+        app.theme.border_focused_hover
+    } else {
+        app.theme.border_hover
+    }
+}
+
+fn highlight_divider(
+    buf: &mut Buffer,
+    divider: &layout::DividerLayout,
+    color: ratatui::style::Color,
+) {
+    let band = divider.band;
+    recolor_cells(buf, band.x, band.right(), band.y, band.bottom(), color);
+}
+
+fn highlight_title_span(buf: &mut Buffer, span: layout::Rect, color: ratatui::style::Color) {
+    recolor_cells(
+        buf,
+        span.x,
+        span.right(),
+        span.y,
+        span.y.saturating_add(1),
+        color,
+    );
+}
+
+/// Highlights the geometry of the gesture in progress, independent of the pointer position.
+fn apply_active_drag_highlight(buf: &mut Buffer, app: &ClientApp, drag: &layout::ActiveDrag) {
+    let snapshot = &app.view.layout;
+    let color = app.theme.border_drag_hover;
+    match drag {
+        layout::ActiveDrag::Divider { path, axis } => {
+            if let Some(divider) = snapshot
+                .dividers
+                .iter()
+                .find(|divider| divider.path == *path && divider.axis == *axis)
+            {
+                highlight_divider(buf, divider, color);
+            }
+        }
+        layout::ActiveDrag::DividerJunction { dividers } => {
+            for target in dividers {
+                if let Some(divider) = snapshot
+                    .dividers
+                    .iter()
+                    .find(|divider| divider.path == target.path && divider.axis == target.axis)
+                {
+                    highlight_divider(buf, divider, color);
+                }
+            }
+        }
+        layout::ActiveDrag::FloatingResize { pane, edges } => {
+            if snapshot.zoomed_pane == Some(*pane) {
+                return;
+            }
+            if let Some(layout_pane) = snapshot
+                .panes
+                .iter()
+                .find(|layout_pane| layout_pane.pane == *pane && layout_pane.floating)
+            {
+                highlight_edges(buf, layout_pane.outer, *edges, color);
+            }
+        }
+        layout::ActiveDrag::PaneTitle { pane } => {
+            if let Some(layout_pane) = snapshot
+                .panes
+                .iter()
+                .find(|layout_pane| layout_pane.pane == *pane)
+                && let Some(span) = pane_title_span_for(app, snapshot, layout_pane)
+            {
+                highlight_title_span(buf, span, color);
+            }
+        }
+        layout::ActiveDrag::SidebarResize => {
+            let sidebar = snapshot.sidebar;
+            if !sidebar.is_empty() {
+                let x = sidebar.right().saturating_sub(1);
+                recolored_sidebar(buf, x, sidebar, color);
+            }
+        }
+    }
+}
+
+/// Recolors borders/edges under the pointer or the active gesture so the user can see what is
+/// hovered or dragged.
 fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u16, u16)>) {
+    let snapshot = &app.view.layout;
+    if let Some(drag) = snapshot.active_drag.as_ref() {
+        apply_active_drag_highlight(buf, app, drag);
+        return;
+    }
     let Some((col, row)) = pointer else {
         return;
     };
-    let snapshot = &app.view.layout;
-    let previewing = snapshot.dock_preview.is_some();
     if col >= snapshot.cols || row >= snapshot.rows {
         return;
     }
     let accent_drag = app.theme.border_drag_hover;
+    let previewing = snapshot.dock_preview.is_some();
     let hit = layout::hit_test(snapshot, col, row);
     match hit {
         Hit::Divider { path, axis } => {
             // During a docking preview the tiled grid is drawn at its simulated post-dock
             // geometry, so the pre-dock divider hover bands are stale; skip them.
-            if !previewing
-                && let Some(divider) = snapshot
-                    .dividers
-                    .iter()
-                    .find(|divider| divider.path == path && divider.axis == axis)
+            if previewing {
+                return;
+            }
+            if let Some(divider) = snapshot
+                .dividers
+                .iter()
+                .find(|divider| divider.path == path && divider.axis == axis)
             {
-                let rect = divider.split_rect;
-                let color = if divider_borders_focused(app, divider) {
-                    app.theme.border_focused_hover
-                } else {
-                    app.theme.border_hover
-                };
-                match axis {
-                    crate::model::Axis::Horizontal => {
-                        recolor_cells(
-                            buf,
-                            col,
-                            col.saturating_add(1),
-                            rect.y,
-                            rect.bottom(),
-                            color,
-                        );
-                    }
-                    crate::model::Axis::Vertical => {
-                        recolor_cells(buf, rect.x, rect.right(), row, row.saturating_add(1), color);
-                    }
-                }
+                let color = divider_hover_color(app, divider);
+                highlight_divider(buf, divider, color);
             }
         }
-        Hit::PaneBorder {
-            pane,
-            floating: false,
-            ..
-        } => {
-            // Tiled hover geometry follows the pre-dock layout while previewing; skip it to
-            // avoid recoloring cells that no longer belong to the pane border.
-            if !previewing
-                && let Some(layout_pane) = snapshot
-                    .panes
+        Hit::DividerJunction { dividers } => {
+            if previewing {
+                return;
+            }
+            if let Some((pane, span)) = tiled_title_at(app, snapshot, col, row) {
+                if tiled_title_interactive(app, pane) {
+                    let color = pane_hover_color(app, pane);
+                    highlight_title_span(buf, span, color);
+                }
+                return;
+            }
+            let focused = dividers.iter().any(|target| {
+                snapshot
+                    .dividers
                     .iter()
-                    .find(|layout_pane| layout_pane.pane == pane && !layout_pane.floating)
-                && row == layout_pane.outer.y
-            {
-                let outer = layout_pane.outer;
-                let color = pane_hover_color(app, pane);
-                let lang = app.lang();
-                let active_tab = app.view.state.active_tab();
-                let label = pane_display_title_for(&app.view, active_tab, pane, lang);
-                let title_span = layout::tiled_title_span(outer, &label);
-                if let Some(span) = title_span
-                    && col >= span.x
-                    && col < span.right()
+                    .find(|divider| divider.path == target.path && divider.axis == target.axis)
+                    .is_some_and(|divider| divider_borders_focused(app, divider))
+            });
+            let color = if focused {
+                app.theme.border_focused_hover
+            } else {
+                app.theme.border_hover
+            };
+            for target in &dividers {
+                if let Some(divider) = snapshot
+                    .dividers
+                    .iter()
+                    .find(|divider| divider.path == target.path && divider.axis == target.axis)
                 {
-                    // Title text is the drag-to-float handle.
-                    recolor_cells(
-                        buf,
-                        span.x,
-                        span.right(),
-                        span.y,
-                        span.y.saturating_add(1),
-                        color,
-                    );
-                } else {
-                    // Non-title border cells use the same focus-aware hover color as the title.
-                    let y1 = outer.y.saturating_add(1);
-                    match title_span {
-                        Some(span) => {
-                            recolor_cells(buf, outer.x, span.x, outer.y, y1, color);
-                            recolor_cells(buf, span.right(), outer.right(), outer.y, y1, color);
-                        }
-                        None => {
-                            recolor_cells(buf, outer.x, outer.right(), outer.y, y1, color);
-                        }
-                    }
+                    highlight_divider(buf, divider, color);
                 }
             }
         }
@@ -905,41 +979,53 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
                 .find(|layout_pane| layout_pane.pane == pane && layout_pane.floating)
             {
                 let color = pane_hover_color(app, pane);
+                if let Some(span) = pane_title_span_for(app, snapshot, layout_pane)
+                    && row == span.y
+                    && col >= span.x
+                    && col < span.right()
+                {
+                    highlight_title_span(buf, span, color);
+                    return;
+                }
+                if snapshot.zoomed_pane == Some(pane) {
+                    return;
+                }
                 highlight_edges(buf, layout_pane.outer, edges, color);
             }
         }
-        Hit::FloatingHeader { pane } => {
-            if let Some(layout_pane) = snapshot
-                .panes
-                .iter()
-                .find(|layout_pane| layout_pane.pane == pane && layout_pane.floating)
-            {
-                let outer = layout_pane.outer;
-                let x0 = outer.x.saturating_add(1);
-                let x1 = match &layout_pane.buttons {
-                    Some(buttons) => buttons.left(),
-                    None => outer.right().saturating_sub(1),
-                };
-                let color = pane_hover_color(app, pane);
-                recolor_cells(buf, x0, x1, outer.y, outer.y.saturating_add(1), color);
+        Hit::PaneBorder {
+            pane,
+            floating: false,
+            ..
+        } => {
+            // Tiled hover geometry follows the pre-dock layout while previewing; skip it to
+            // avoid recoloring cells that no longer belong to the pane border.
+            if previewing {
+                return;
             }
-        }
-        Hit::FloatingButton { pane, button } => {
-            if let Some(layout_pane) = snapshot
+            let Some(layout_pane) = snapshot
                 .panes
                 .iter()
-                .find(|layout_pane| layout_pane.pane == pane && layout_pane.floating)
-                && let Some(buttons) = &layout_pane.buttons
+                .find(|layout_pane| layout_pane.pane == pane && !layout_pane.floating)
+            else {
+                return;
+            };
+            if let Some(span) = pane_title_span_for(app, snapshot, layout_pane)
+                && row == span.y
+                && col >= span.x
+                && col < span.right()
             {
-                let rect = buttons.rect(button);
-                recolor_cells(
-                    buf,
-                    rect.x,
-                    rect.right(),
-                    rect.y,
-                    rect.bottom(),
-                    app.theme.floating_close_hover_fg,
-                );
+                if tiled_title_interactive(app, pane) {
+                    let color = pane_hover_color(app, pane);
+                    highlight_title_span(buf, span, color);
+                }
+                return;
+            }
+            if row == layout_pane.outer.y
+                && let Some(divider) = layout::adjacent_vertical_divider(snapshot, col, row)
+            {
+                let color = divider_hover_color(app, divider);
+                highlight_divider(buf, divider, color);
             }
         }
         Hit::MinimizedPane(pane) => {
@@ -1189,6 +1275,20 @@ mod tests {
         (0..width)
             .map(|x| buf[(x, y)].symbol().to_string())
             .collect()
+    }
+
+    fn span_row_string(buf: &Buffer, span: layout::Rect) -> String {
+        (span.x..span.right())
+            .map(|x| buf[(x, span.y)].symbol().to_string())
+            .collect()
+    }
+
+    fn edge_mask(edges: &[Edge]) -> layout::EdgeMask {
+        let mut mask = layout::EdgeMask::default();
+        for edge in edges {
+            mask.insert(*edge);
+        }
+        mask
     }
 
     fn render(app: &ClientApp, size: (u16, u16)) -> Buffer {
@@ -2423,12 +2523,64 @@ mod tests {
         (view, deltas)
     }
 
+    fn single_pane_state() -> PersistedState {
+        PersistedState::single_pane(
+            "ws",
+            std::path::Path::new("/tmp/ws"),
+            std::path::Path::new("/tmp/ws"),
+        )
+        .0
+    }
+
+    fn add_split_pane(
+        state: &mut PersistedState,
+        target: PaneId,
+        axis: crate::model::Axis,
+        ratio: u16,
+        title: Option<&str>,
+    ) -> PaneId {
+        let pane = ops::alloc_id(state);
+        let cwd = state
+            .active_tab()
+            .and_then(|tab| tab.panes.get(&target))
+            .map(|pane| pane.cwd.clone())
+            .unwrap_or_default();
+        let tab = state.active_tab_mut().expect("active tab");
+        tab.panes.insert(
+            pane,
+            crate::model::Pane {
+                id: pane,
+                cwd,
+                argv: Vec::new(),
+                startup_command: None,
+                startup_command_delay_ms: 0,
+                title: title.map(str::to_string),
+            },
+        );
+        assert!(ops::split_leaf(&mut tab.root, target, axis, pane, ratio));
+        pane
+    }
+
+    fn session_view_for(
+        state: PersistedState,
+        focused: Option<PaneId>,
+        size: (u16, u16),
+    ) -> SessionView {
+        let config = Config::default();
+        let layout = compute_layout(&state, &config, size.0, size.1);
+        SessionView {
+            config,
+            config_warning: None,
+            state,
+            runtime: Vec::new(),
+            running_workspaces: Vec::new(),
+            focused,
+            layout,
+        }
+    }
+
     #[test]
-    fn floating_pane_draws_cleared_frame_title_buttons_and_content() {
-        use unicode_width::UnicodeWidthStr;
-
-        assert_eq!(UnicodeWidthStr::width(FLOAT_CLOSE_LABEL), 3);
-
+    fn floating_pane_draws_cleared_frame_title_and_content_without_buttons() {
         let size = (90, 24);
         let (view, panes) = floating_sample(size);
         let layout = view.layout.clone();
@@ -2438,40 +2590,41 @@ mod tests {
             .find(|pane| pane.floating)
             .expect("floating pane")
             .clone();
-        let buttons = floating.buttons.as_ref().expect("floating buttons");
+        assert!(floating.buttons.is_none());
         // Workspace is (24,2,66,21); the floating pane sits at workspace-relative (2,0).
         assert_eq!(floating.outer, layout::Rect::new(26, 2, 30, 10));
         assert_eq!(floating.content, layout::Rect::new(27, 3, 28, 8));
-        assert_eq!(buttons.close, layout::Rect::new(52, 2, 3, 1));
 
         let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
         let buf = render(&app, size);
 
-        // Top border: corners, title left of the close button, close label, right corner.
+        // Top border: corners, title and no close/minimize button artifacts.
         let top = row_string(&buf, 2, size.0);
         assert!(top.contains("Shell"), "title missing: {top:?}");
-        assert!(top.contains("[−]"), "minimize button missing: {top:?}");
-        assert!(top.contains("[×]"), "close button missing: {top:?}");
-        assert!(
-            !top.contains("[⇱]"),
-            "tile-back button must be gone: {top:?}"
-        );
+        for forbidden in ["[×]", "[−]", "×", "−", "[", "]"] {
+            assert!(
+                !top.contains(forbidden),
+                "button artifact {forbidden:?} found: {top:?}"
+            );
+        }
         assert_eq!(buf[(floating.outer.x, floating.outer.y)].symbol(), "╭");
         assert_eq!(
             buf[(floating.outer.x + floating.outer.w - 1, floating.outer.y)].symbol(),
             "╮"
         );
         assert_eq!(buf[(floating.outer.x, floating.outer.y + 9)].symbol(), "╰");
-        // The title never runs into the buttons.
-        let title: String = (floating.outer.x + 1..buttons.left())
-            .map(|x| buf[(x, 2)].symbol().to_string())
-            .collect();
-        assert!(title.contains("Shell"));
-        assert!(!title.contains('['));
-        // Focused floating pane uses the accent border color for frame, title and buttons.
+        let title_span =
+            layout::pane_title_span(floating.outer, "Shell", None).expect("title span");
+        assert_eq!(title_span, layout::Rect::new(28, 2, 5, 1));
+        assert_eq!(span_row_string(&buf, title_span), "Shell");
+        // The right end of the top border is plain border, not a button area.
+        for x in floating.outer.right() - 4..floating.outer.right() - 1 {
+            assert_eq!(buf[(x, 2)].symbol(), "─", "cell {x}: {top:?}");
+        }
+        // Focused floating pane uses the accent border color for frame and title.
         let accent = app.theme.border_focused;
         assert_eq!(buf[(floating.outer.x, floating.outer.y)].fg, accent);
-        assert_eq!(buf[(buttons.close.x, buttons.close.y)].fg, accent);
+        assert_eq!(buf[(title_span.x, title_span.y)].fg, accent);
 
         // The tiled row under the floating pane is cleared, not overwritten by old 'x' cells.
         // Column 25 is still the tiled pane content (outside the floating outer rect).
@@ -2505,7 +2658,15 @@ mod tests {
         let bottom = row_string(&buf, size.1 - 1, size.0);
         assert!(bottom.contains("[Shell]"), "bottom bar: {bottom:?}");
         assert_eq!(buf[(item.right() - 1, item.y)].symbol(), "]");
-        assert!(!row_string(&buf, 2, size.0).contains(FLOAT_MINIMIZE_LABEL));
+        let top = row_string(&buf, 2, size.0);
+        assert!(
+            !top.contains("[−]"),
+            "minimized pane draws no button: {top:?}"
+        );
+        assert!(
+            !top.contains("[×]"),
+            "minimized pane draws no button: {top:?}"
+        );
         assert!(!row_string(&buf, 3, size.0).contains("floaty"));
     }
 
@@ -2563,7 +2724,7 @@ mod tests {
     }
 
     #[test]
-    fn zoomed_floating_pane_fills_workspace_with_badge_and_controls() {
+    fn zoomed_floating_pane_fills_workspace_with_badge_and_no_controls() {
         let size = (90, 24);
         for (lang, badge_text) in [(Lang::En, " ZOOM "), (Lang::Ru, " ЗУМ ")] {
             let (mut view, _) = floating_sample(size);
@@ -2588,7 +2749,7 @@ mod tests {
             let zoomed_pane = zoomed.panes[0].clone();
             assert!(zoomed_pane.floating);
             assert_eq!(zoomed_pane.outer, zoomed.workspace);
-            let buttons = zoomed_pane.buttons.as_ref().expect("floating buttons");
+            assert!(zoomed_pane.buttons.is_none());
             let content = zoomed_pane.content;
             let delta = pane_delta(pane, content.w.max(2), content.h.max(1), "zoomed");
             view.layout = zoomed.clone();
@@ -2607,18 +2768,18 @@ mod tests {
                 "Оболочка"
             };
             assert!(top.contains(title), "title missing: {top:?}");
-            assert!(
-                top.contains(FLOAT_MINIMIZE_LABEL),
-                "minimize missing: {top:?}"
-            );
-            assert!(top.contains(FLOAT_CLOSE_LABEL), "close missing: {top:?}");
-            let badge_width = layout::display_width(badge_text) as u16;
-            let badge_x = buttons.left() - 1 - badge_width;
-            let badge = &buf[(badge_x, outer.y)];
-            assert_eq!(badge.fg, app.theme.text_accent);
-            assert!(badge.modifier.contains(Modifier::BOLD));
-            // The badge stops one cell left of the title-bar buttons and never overlaps them.
-            assert_eq!(buf[(buttons.left() - 1, outer.y)].symbol(), "─");
+            for forbidden in ["[−]", "[×]", "×", "−", "[", "]"] {
+                assert!(
+                    !top.contains(forbidden),
+                    "button artifact {forbidden:?} found: {top:?}"
+                );
+            }
+            let badge = layout::zoom_badge_rect(outer, badge_text).expect("badge rect");
+            assert_eq!(badge.right(), outer.right() - 2, "badge is right-aligned");
+            let badge_cell = &buf[(badge.x, outer.y)];
+            assert_eq!(badge_cell.fg, app.theme.text_accent);
+            assert!(badge_cell.modifier.contains(Modifier::BOLD));
+            assert_eq!(buf[(outer.right() - 2, outer.y)].symbol(), "─");
             assert_eq!(buf[(outer.x, outer.y)].symbol(), "╭");
             assert_eq!(buf[(outer.right() - 1, outer.y)].symbol(), "╮");
         }
@@ -2699,16 +2860,18 @@ mod tests {
             .panes
             .iter()
             .find(|pane| pane.floating)
-            .expect("floating");
+            .expect("floating")
+            .clone();
         let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
         let buf = render(&app, size);
         assert_eq!(
             buf[(floating.outer.x, floating.outer.y)].fg,
             app.theme.border_unfocused
         );
-        let close_x = floating.buttons.as_ref().expect("buttons").close.x;
+        let title_span =
+            layout::pane_title_span(floating.outer, "Shell", None).expect("title span");
         assert_eq!(
-            buf[(close_x, floating.outer.y)].fg,
+            buf[(title_span.x, title_span.y)].fg,
             app.theme.border_unfocused
         );
         // The focused tiled pane keeps the accent color.
@@ -2723,18 +2886,29 @@ mod tests {
             app.theme.border_focused
         );
 
-        // Hovering the inactive floating pane header/edge lightens its own base border color,
-        // never the accent or the focused-border hover.
-        let header_at = (floating.outer.x + 1, floating.outer.y);
-        app.pointer = Some(header_at);
+        // Hovering the inactive floating pane title glyphs lightens only its title span with its
+        // own base border color, never the accent or the focused-border hover.
+        app.pointer = Some((title_span.x, title_span.y));
         let buf = render(&app, size);
-        assert_eq!(buf[header_at].fg, app.theme.border_hover);
-        assert_ne!(buf[header_at].fg, app.theme.border_focused_hover);
-        assert_ne!(buf[header_at].fg, app.theme.accent);
+        for x in title_span.x..title_span.right() {
+            assert_eq!(buf[(x, title_span.y)].fg, app.theme.border_hover);
+        }
+        assert_eq!(
+            buf[(floating.outer.x, floating.outer.y)].fg,
+            app.theme.border_unfocused
+        );
+        assert_ne!(app.theme.border_hover, app.theme.border_focused_hover);
+        assert_ne!(app.theme.border_hover, app.theme.accent);
+
+        // Hovering the inactive left edge highlights that whole side with the same token.
         let edge_at = (floating.outer.x, floating.outer.y + 3);
         app.pointer = Some(edge_at);
         let buf = render(&app, size);
         assert_eq!(buf[edge_at].fg, app.theme.border_hover);
+        assert_eq!(
+            buf[(floating.outer.right() - 1, floating.outer.y + 3)].fg,
+            app.theme.border_unfocused
+        );
     }
     #[test]
     fn hint_bar_is_contextual_styled_and_localized() {
@@ -2902,7 +3076,6 @@ mod tests {
         let size = (90, 24);
         let (view, panes) = sample_view(size);
         let layout = view.layout.clone();
-        let focused = view.focused.expect("focused pane");
         let active_tab = view.state.active_workspace().and_then(|ws| ws.active_tab);
         let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
 
@@ -2951,18 +3124,6 @@ mod tests {
         let buf = render(&app, size);
         assert_eq!(buf[(help.x + 1, help.y)].fg, app.theme.tab_add_hover_fg);
         assert_eq!(buf[(help.x + 1, help.y)].bg, Color::Reset);
-
-        // Hover an inactive pane border cell (not the draggable title row).
-        let inactive_pane = layout
-            .panes
-            .iter()
-            .find(|pane| !pane.floating && pane.pane != focused)
-            .expect("inactive pane")
-            .clone();
-        let border_at = (inactive_pane.outer.x, inactive_pane.outer.y + 2);
-        app.pointer = Some(border_at);
-        let buf = render(&app, size);
-        assert_eq!(buf[border_at].fg, app.theme.border_hover);
 
         // Hover a split divider adjacent to the focused pane: the full drag line uses the
         // focused border hover (lighter accent), not the inactive border hover.
@@ -3016,10 +3177,10 @@ mod tests {
             .expect("focused layout")
             .clone();
         let label = "editor";
-        let span = layout::tiled_title_span(focused.outer, label).expect("title span");
+        let span = layout::pane_title_span(focused.outer, label, None).expect("title span");
         let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
 
-        // Hovering the focused pane's title text lightens the accent border.
+        // Hovering the focused pane's title glyphs lightens only the title span.
         app.pointer = Some((span.x, span.y));
         let buf = render(&app, size);
         for x in span.x..span.right() {
@@ -3031,22 +3192,28 @@ mod tests {
         }
         assert_eq!(
             buf[(focused.outer.x, focused.outer.y)].fg,
-            app.theme.border_focused_hover
-        );
-        assert_ne!(
-            buf[(focused.outer.x, focused.outer.y)].fg,
             app.theme.border_focused
         );
+        assert_eq!(
+            buf[(focused.outer.x + 1, focused.outer.y)].fg,
+            app.theme.border_focused,
+            "leading title padding is not part of the title glyph span"
+        );
+        assert_eq!(
+            buf[(span.right() + 2, span.y)].fg,
+            app.theme.border_focused,
+            "border dashes are not highlighted by title hover"
+        );
 
-        // Hovering a non-title border cell of the focused pane also uses the lighter accent.
+        // Hovering a non-title top border cell of the focused pane does nothing when it is not
+        // the lower row of a vertical split above a divider.
         app.pointer = Some((focused.outer.x + 1, focused.outer.y));
         let buf = render(&app, size);
         assert_eq!(
             buf[(focused.outer.x + 1, focused.outer.y)].fg,
-            app.theme.border_focused_hover
+            app.theme.border_focused
         );
-        assert_eq!(buf[(span.x, span.y)].fg, app.theme.border_focused_hover);
-        assert_ne!(buf[(span.x, span.y)].fg, app.theme.border_hover);
+        assert_eq!(buf[(span.x, span.y)].fg, app.theme.border_focused);
 
         // Hovering content inside the focused pane never recolors its border.
         let content_at = (focused.content.x + 1, focused.content.y + 1);
@@ -3063,7 +3230,7 @@ mod tests {
     }
 
     #[test]
-    fn floating_hover_highlights_close_header_and_edges() {
+    fn floating_hover_highlights_exact_sides_corners_title_and_zoom() {
         let size = (90, 24);
         let (view, panes) = floating_sample(size);
         let layout = view.layout.clone();
@@ -3073,25 +3240,184 @@ mod tests {
             .find(|pane| pane.floating)
             .expect("floating pane")
             .clone();
-        let close = floating.buttons.expect("buttons").close;
+        let outer = floating.outer;
+        let title_span =
+            layout::pane_title_span(outer, "Shell", None).expect("floating title span");
         let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let base = app.theme.border_focused;
+        let hover = app.theme.border_focused_hover;
+        assert_ne!(base, hover);
 
-        app.pointer = Some((close.x, close.y));
+        // Pointer on a top border non-title cell highlights the whole top edge line only.
+        app.pointer = Some((outer.x + 1, outer.y));
         let buf = render(&app, size);
+        for x in outer.x..outer.right() {
+            assert_eq!(buf[(x, outer.y)].fg, hover, "top edge ({x})");
+        }
+        assert_eq!(buf[(outer.x, outer.y + 3)].fg, base);
+        assert_eq!(buf[(outer.right() - 1, outer.y + 3)].fg, base);
+        assert_eq!(buf[(outer.x + 5, outer.bottom() - 1)].fg, base);
+
+        // Title glyph hover highlights only the rendered title glyphs, not the ring.
+        app.pointer = Some((title_span.x, title_span.y));
+        let buf = render(&app, size);
+        for x in title_span.x..title_span.right() {
+            assert_eq!(buf[(x, title_span.y)].fg, hover, "title glyph ({x})");
+        }
+        assert_eq!(buf[(outer.x, outer.y)].fg, base, "top-left corner");
+        assert_eq!(buf[(outer.x + 1, outer.y)].fg, base, "leading padding");
         assert_eq!(
-            buf[(close.x, close.y)].fg,
-            app.theme.floating_close_hover_fg
+            buf[(outer.right() - 2, outer.y)].fg,
+            base,
+            "border dash at the right end"
         );
+        assert_eq!(buf[(outer.x, outer.y + 3)].fg, base);
 
-        let header_at = (floating.outer.x + 1, floating.outer.y);
-        app.pointer = Some(header_at);
-        let buf = render(&app, size);
-        assert_eq!(buf[header_at].fg, app.theme.border_focused_hover);
+        // Each non-corner side highlights only its own full line.
+        let cases: [((u16, u16), Edge); 4] = [
+            ((outer.x + 10, outer.y), Edge::Top),
+            ((outer.x + 10, outer.bottom() - 1), Edge::Bottom),
+            ((outer.x, outer.y + 4), Edge::Left),
+            ((outer.right() - 1, outer.y + 4), Edge::Right),
+        ];
+        for ((col, row), edge) in cases {
+            app.pointer = Some((col, row));
+            let buf = render(&app, size);
+            let edge_coords: Vec<(u16, u16)> = match edge {
+                Edge::Top => (outer.x..outer.right()).map(|x| (x, outer.y)).collect(),
+                Edge::Bottom => (outer.x..outer.right())
+                    .map(|x| (x, outer.bottom() - 1))
+                    .collect(),
+                Edge::Left => (outer.y..outer.bottom()).map(|y| (outer.x, y)).collect(),
+                Edge::Right => (outer.y..outer.bottom())
+                    .map(|y| (outer.right() - 1, y))
+                    .collect(),
+            };
+            for (x, y) in &edge_coords {
+                assert_eq!(buf[(*x, *y)].fg, hover, "{edge:?} cell ({x},{y})");
+            }
+            // A cell on the opposite side (never a corner) stays at the base color.
+            let opposite = match edge {
+                Edge::Top => (outer.x + 5, outer.bottom() - 1),
+                Edge::Bottom => (outer.x + 5, outer.y),
+                Edge::Left => (outer.right() - 1, outer.y + 4),
+                Edge::Right => (outer.x, outer.y + 4),
+            };
+            assert_eq!(
+                buf[(opposite.0, opposite.1)].fg,
+                base,
+                "opposite side after hovering {edge:?}"
+            );
+            // Sideways cells not on the highlighted line stay base too.
+            match edge {
+                Edge::Top | Edge::Bottom => {
+                    assert_eq!(buf[(outer.x, outer.y + 4)].fg, base);
+                    assert_eq!(buf[(outer.right() - 1, outer.y + 4)].fg, base);
+                }
+                Edge::Left | Edge::Right => {
+                    assert_eq!(buf[(outer.x + 5, outer.y)].fg, base);
+                    assert_eq!(buf[(outer.x + 5, outer.bottom() - 1)].fg, base);
+                }
+            }
+        }
 
-        let edge_at = (floating.outer.x, floating.outer.y + 3);
-        app.pointer = Some(edge_at);
+        // Each corner highlights both touching lines and no others.
+        let corner_cases: [((u16, u16), bool, bool); 4] = [
+            ((outer.x, outer.y), true, false),
+            ((outer.right() - 1, outer.y), true, true),
+            ((outer.x, outer.bottom() - 1), false, false),
+            ((outer.right() - 1, outer.bottom() - 1), false, true),
+        ];
+        for ((col, row), top, right_side) in corner_cases {
+            app.pointer = Some((col, row));
+            let buf = render(&app, size);
+            let top_y = if top { outer.y } else { outer.bottom() - 1 };
+            for x in outer.x..outer.right() {
+                assert_eq!(
+                    buf[(x, top_y)].fg,
+                    hover,
+                    "corner ({col},{row}) horizontal line"
+                );
+            }
+            let side_x = if right_side {
+                outer.right() - 1
+            } else {
+                outer.x
+            };
+            for y in outer.y..outer.bottom() {
+                assert_eq!(
+                    buf[(side_x, y)].fg,
+                    hover,
+                    "corner ({col},{row}) vertical line"
+                );
+            }
+            // The opposite horizontal line away from the vertical side stays base.
+            let other_y = if top { outer.bottom() - 1 } else { outer.y };
+            let other_x = if right_side {
+                outer.x + 5
+            } else {
+                outer.right() - 5
+            };
+            assert_eq!(
+                buf[(other_x, other_y)].fg,
+                base,
+                "opposite line after corner ({col},{row})"
+            );
+        }
+
+        // Content hover highlights nothing.
+        app.pointer = Some((floating.content.x + 1, floating.content.y + 1));
         let buf = render(&app, size);
-        assert_eq!(buf[edge_at].fg, app.theme.border_focused_hover);
+        assert_eq!(buf[(outer.x, outer.y)].fg, base);
+        assert_eq!(buf[(title_span.x, title_span.y)].fg, base);
+
+        // Zoomed floating pane: edges are a resize no-op so they never highlight, while the
+        // title still highlights and can toggle zoom back.
+        let (mut view, _) = floating_sample(size);
+        let pane_id = view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .pane;
+        let zoomed = layout::compute_layout_with(
+            &view.state,
+            &view.config,
+            size.0,
+            size.1,
+            Some(pane_id),
+            None,
+        );
+        let zoomed_pane = zoomed.panes[0].clone();
+        let zoomed_outer = zoomed_pane.outer;
+        let badge_text = i18n::t(Lang::En, "pane.zoomed_badge");
+        let badge = layout::zoom_badge_rect(zoomed_outer, badge_text).expect("badge rect");
+        let zoomed_span =
+            layout::pane_title_span(zoomed_outer, "Shell", Some(badge.w)).expect("title span");
+        view.layout = zoomed;
+        view.focused = Some(pane_id);
+        let mut app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        let base = app.theme.border_focused;
+        let hover = app.theme.border_focused_hover;
+
+        app.pointer = Some((zoomed_outer.x, zoomed_outer.y + 5));
+        let buf = render(&app, size);
+        assert_eq!(buf[(zoomed_outer.x, zoomed_outer.y + 5)].fg, base);
+        assert_eq!(
+            buf[(zoomed_outer.x + 5, zoomed_outer.bottom() - 1)].fg,
+            base
+        );
+        assert_eq!(buf[(badge.x, badge.y)].fg, app.theme.text_accent);
+
+        app.pointer = Some((zoomed_span.x, zoomed_span.y));
+        let buf = render(&app, size);
+        for x in zoomed_span.x..zoomed_span.right() {
+            assert_eq!(buf[(x, zoomed_span.y)].fg, hover, "zoomed title ({x})");
+        }
+        assert_eq!(buf[(zoomed_outer.x, zoomed_outer.y)].fg, base);
+        assert_eq!(buf[(badge.x, badge.y)].fg, app.theme.text_accent);
+        assert_eq!(buf[(zoomed_outer.x, zoomed_outer.y + 5)].fg, base);
     }
 
     #[test]
@@ -3151,21 +3477,25 @@ mod tests {
     }
 
     #[test]
-    fn pane_border_hover_lightens_each_panes_own_color() {
+    fn pane_borders_are_static_until_interactive_hover_and_titles_use_pane_tokens() {
         let size = (90, 24);
         let (view, panes) = sample_view(size);
         let layout = view.layout.clone();
-        let focused_index = layout
+        let focused = layout
             .panes
             .iter()
-            .position(|pane| pane.pane == view.focused.expect("focused"))
-            .expect("focused layout pane");
-        let focused = layout.panes[focused_index].clone();
-        let inactive = layout.panes[1 - focused_index].clone();
+            .find(|pane| pane.pane == view.focused.expect("focused"))
+            .expect("focused layout pane")
+            .clone();
+        let inactive = layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane != focused.pane)
+            .expect("inactive layout pane")
+            .clone();
         let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
 
         // Normal state: focused accent border and configured base border for the inactive pane.
-        app.pointer = None;
         let buf = render(&app, size);
         assert_eq!(
             buf[(focused.outer.x, focused.outer.y)].fg,
@@ -3176,39 +3506,50 @@ mod tests {
             app.theme.border_unfocused
         );
 
-        // Hovering the focused pane border ring lightens the accent itself.
-        app.pointer = Some((focused.outer.x, focused.outer.y));
+        // Non-interactive tiled borders (outer sides) and content never lighten any border.
+        for point in [
+            (focused.outer.x + focused.outer.w - 1, focused.outer.y + 3),
+            (inactive.outer.x, inactive.outer.y + 3),
+            (focused.content.x + 1, focused.content.y + 1),
+        ] {
+            app.pointer = Some(point);
+            let buf = render(&app, size);
+            assert_eq!(
+                buf[(focused.outer.x, focused.outer.y)].fg,
+                app.theme.border_focused
+            );
+            assert_eq!(
+                buf[(inactive.outer.x, inactive.outer.y)].fg,
+                app.theme.border_unfocused
+            );
+        }
+
+        // Focused title glyph hover lightens the accent itself.
+        let focused_span =
+            layout::pane_title_span(focused.outer, "editor", None).expect("focused title span");
+        app.pointer = Some((focused_span.x, focused_span.y));
         let buf = render(&app, size);
         assert_eq!(
-            buf[(focused.outer.x, focused.outer.y)].fg,
+            buf[(focused_span.x, focused_span.y)].fg,
             app.theme.border_focused_hover
         );
         assert_ne!(
-            buf[(focused.outer.x, focused.outer.y)].fg,
+            buf[(focused_span.x, focused_span.y)].fg,
             app.theme.border_focused
         );
 
-        // Hovering content inside the focused pane never recolors its border.
-        app.pointer = Some((focused.content.x + 1, focused.content.y + 1));
+        // Inactive title glyph hover lightens its own base border, never the accent.
+        let inactive_span =
+            layout::pane_title_span(inactive.outer, "Shell", None).expect("inactive title span");
+        app.pointer = Some((inactive_span.x, inactive_span.y));
         let buf = render(&app, size);
         assert_eq!(
-            buf[(focused.outer.x, focused.outer.y)].fg,
-            app.theme.border_focused
-        );
-
-        // Hovering the inactive pane lightens its own base border, never the accent.
-        app.pointer = Some((inactive.outer.x, inactive.outer.y + 2));
-        let buf = render(&app, size);
-        assert_eq!(
-            buf[(inactive.outer.x, inactive.outer.y + 2)].fg,
+            buf[(inactive_span.x, inactive_span.y)].fg,
             app.theme.border_hover
         );
+        assert_ne!(buf[(inactive_span.x, inactive_span.y)].fg, app.theme.accent);
         assert_ne!(
-            buf[(inactive.outer.x, inactive.outer.y + 2)].fg,
-            app.theme.accent
-        );
-        assert_ne!(
-            buf[(inactive.outer.x, inactive.outer.y + 2)].fg,
+            buf[(inactive_span.x, inactive_span.y)].fg,
             app.theme.border_focused_hover
         );
         assert_ne!(app.theme.border_hover, app.theme.border_focused_hover);
@@ -3217,12 +3558,19 @@ mod tests {
         let (mut view, panes) = sample_view(size);
         view.config.accent_color = "#ff0000".to_string();
         let changed_layout = view.layout.clone();
+        let changed_inactive = changed_layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane != focused.pane)
+            .expect("inactive layout pane")
+            .clone();
+        let changed_inactive_span = layout::pane_title_span(changed_inactive.outer, "Shell", None)
+            .expect("inactive title span");
         let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
-        let inactive = changed_layout.panes[1 - focused_index].clone();
-        app.pointer = Some((inactive.outer.x, inactive.outer.y + 2));
+        app.pointer = Some((changed_inactive_span.x, changed_inactive_span.y));
         let buf = render(&app, size);
         assert_eq!(
-            buf[(inactive.outer.x, inactive.outer.y + 2)].fg,
+            buf[(changed_inactive_span.x, changed_inactive_span.y)].fg,
             app.theme.border_hover
         );
         assert_eq!(
@@ -3240,23 +3588,37 @@ mod tests {
         let (mut view, panes) = sample_view(size);
         view.config.border_color = "blue".to_string();
         let changed_layout = view.layout.clone();
+        let changed_focused = changed_layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == focused.pane)
+            .expect("focused layout pane")
+            .clone();
+        let changed_inactive = changed_layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane != focused.pane)
+            .expect("inactive layout pane")
+            .clone();
+        let changed_focused_span = layout::pane_title_span(changed_focused.outer, "editor", None)
+            .expect("focused title span");
+        let changed_inactive_span = layout::pane_title_span(changed_inactive.outer, "Shell", None)
+            .expect("inactive title span");
         let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
-        let focused = changed_layout.panes[focused_index].clone();
-        let inactive = changed_layout.panes[1 - focused_index].clone();
-        app.pointer = Some((focused.outer.x + 1, focused.outer.y));
+        app.pointer = Some((changed_focused_span.x, changed_focused_span.y));
         let buf = render(&app, size);
         assert_eq!(
-            buf[(focused.outer.x + 1, focused.outer.y)].fg,
+            buf[(changed_focused_span.x, changed_focused_span.y)].fg,
             app.theme.border_focused_hover
         );
         assert_eq!(
             app.theme.border_focused_hover,
             crate::theme::DEFAULT_THEME.border_focused_hover
         );
-        app.pointer = Some((inactive.outer.x, inactive.outer.y + 2));
+        app.pointer = Some((changed_inactive_span.x, changed_inactive_span.y));
         let buf = render(&app, size);
         assert_eq!(
-            buf[(inactive.outer.x, inactive.outer.y + 2)].fg,
+            buf[(changed_inactive_span.x, changed_inactive_span.y)].fg,
             app.theme.border_hover
         );
         assert_ne!(
@@ -3976,5 +4338,1276 @@ mod tests {
         assert_eq!(buf[(87, 18)].symbol(), "╮");
         assert_eq!(buf[(80, 19)].symbol(), "┆");
         assert_eq!(buf[(81, 18)].symbol(), "┄");
+    }
+
+    #[test]
+    fn floating_title_truncates_around_zoomed_badge_and_badge_stays_right_aligned() {
+        let size = (90, 24);
+        let long_title = "a very long floating pane title that needs truncation everywhere";
+        for zoomed in [false, true] {
+            let (mut view, _) = floating_sample(size);
+            let pane_id = view
+                .layout
+                .panes
+                .iter()
+                .find(|pane| pane.floating)
+                .expect("floating pane")
+                .pane;
+            view.state
+                .active_tab_mut()
+                .expect("active tab")
+                .panes
+                .get_mut(&pane_id)
+                .expect("floating pane metadata")
+                .title = Some(long_title.to_string());
+            let layout_snapshot = if zoomed {
+                layout::compute_layout_with(
+                    &view.state,
+                    &view.config,
+                    size.0,
+                    size.1,
+                    Some(pane_id),
+                    None,
+                )
+            } else {
+                compute_layout(&view.state, &view.config, size.0, size.1)
+            };
+            let pane_layout = layout_snapshot
+                .panes
+                .iter()
+                .find(|pane| pane.pane == pane_id)
+                .expect("floating layout pane")
+                .clone();
+            let outer = pane_layout.outer;
+            let badge = if zoomed {
+                let text = i18n::t(Lang::En, "pane.zoomed_badge");
+                layout::zoom_badge_rect(outer, text).map(|rect| (rect, text))
+            } else {
+                None
+            };
+            let badge_width = badge.as_ref().map(|(rect, _)| rect.w);
+            let span = layout::pane_title_span(outer, long_title, badge_width).expect("title span");
+            assert_eq!(span.x, outer.x + 2);
+            assert!(
+                span.w < layout::display_width(long_title) as u16,
+                "the long title is clipped"
+            );
+            if let Some((badge, _)) = badge {
+                assert_eq!(badge.right(), outer.right() - 2, "badge right-aligned");
+                assert!(span.right() <= badge.x, "title stops before the badge");
+                assert!(
+                    span.right() < badge.x,
+                    "a gap cell stays between the title and badge"
+                );
+            }
+            view.layout = layout_snapshot;
+            view.focused = Some(pane_id);
+            let app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+            let buf = render(&app, size);
+            let top = row_string(&buf, outer.y, size.0);
+            for forbidden in ["[×]", "[−]", "×", "−", "[", "]"] {
+                assert!(
+                    !top.contains(forbidden),
+                    "button artifact {forbidden:?} on floating top border: {top:?}"
+                );
+            }
+            let expected = layout::truncate_to_width(long_title, usize::from(span.w));
+            assert_eq!(span_row_string(&buf, span), expected);
+            assert_eq!(buf[(outer.right() - 1, outer.y)].symbol(), "╮");
+            if let Some((badge, text)) = badge {
+                let rendered: String = (badge.x..badge.right())
+                    .map(|x| buf[(x, badge.y)].symbol().to_string())
+                    .collect();
+                assert_eq!(rendered, text);
+                assert_eq!(
+                    buf[(badge.x - 1, badge.y)].symbol(),
+                    "─",
+                    "dash gap between the clipped title and badge"
+                );
+                for x in badge.x..badge.right() {
+                    assert_eq!(buf[(x, badge.y)].fg, app.theme.text_accent);
+                    assert!(buf[(x, badge.y)].modifier.contains(Modifier::BOLD));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_hover_highlights_only_interactive_titles_and_dividers() {
+        let size = (90, 24);
+        let (view, panes) = sample_view(size);
+        let layout = view.layout.clone();
+        let focused = layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == view.focused.expect("focused"))
+            .expect("focused layout pane")
+            .clone();
+        let inactive = layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane != focused.pane)
+            .expect("inactive layout pane")
+            .clone();
+        let divider = layout.dividers.first().expect("divider").clone();
+        assert_eq!(divider.axis, crate::model::Axis::Horizontal);
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let focused_base = app.theme.border_focused;
+        let inactive_base = app.theme.border_unfocused;
+        let focused_hover = app.theme.border_focused_hover;
+        let inactive_hover = app.theme.border_hover;
+        assert_ne!(focused_base, focused_hover);
+        assert_ne!(inactive_base, inactive_hover);
+
+        // Non-interactive outer edges and corners (rightmost right, leftmost left, topmost top,
+        // bottommost bottom) produce no highlight.
+        let outer_points = [
+            ((inactive.outer.x, inactive.outer.y + 3), inactive_base),
+            ((inactive.outer.x, inactive.outer.y), inactive_base),
+            ((inactive.outer.x + 10, inactive.outer.y), inactive_base),
+            (
+                (inactive.outer.x + 10, inactive.outer.bottom() - 1),
+                inactive_base,
+            ),
+            (
+                (focused.outer.x + focused.outer.w - 1, focused.outer.y + 3),
+                focused_base,
+            ),
+            (
+                (focused.outer.x + focused.outer.w - 1, focused.outer.y),
+                focused_base,
+            ),
+            (
+                (
+                    focused.outer.x + focused.outer.w - 1,
+                    focused.outer.bottom() - 1,
+                ),
+                focused_base,
+            ),
+        ];
+        for (point, expected) in outer_points {
+            app.pointer = Some(point);
+            let buf = render(&app, size);
+            assert_eq!(
+                buf[point].fg, expected,
+                "non-interactive border at {point:?} must not highlight"
+            );
+        }
+
+        // Hovering a shared divider highlights its entire 2-cell band across the split span.
+        let divider_at = (divider.band.x, divider.band.y + 3);
+        app.pointer = Some(divider_at);
+        let buf = render(&app, size);
+        for y in divider.band.y..divider.band.bottom() {
+            for x in divider.band.x..divider.band.right() {
+                assert_eq!(buf[(x, y)].fg, focused_hover, "divider band cell ({x},{y})");
+            }
+        }
+        assert_ne!(
+            buf[(divider.band.x - 1, divider.band.y + 3)].fg,
+            focused_hover
+        );
+        assert_ne!(
+            buf[(divider.band.right(), divider.band.y + 3)].fg,
+            focused_hover
+        );
+
+        // Hovering focused title glyphs highlights only the title span.
+        let focused_span =
+            layout::pane_title_span(focused.outer, "editor", None).expect("focused title span");
+        app.pointer = Some((focused_span.x, focused_span.y));
+        let buf = render(&app, size);
+        for x in focused_span.x..focused_span.right() {
+            assert_eq!(buf[(x, focused_span.y)].fg, focused_hover);
+        }
+        assert_eq!(buf[(focused.outer.x, focused.outer.y)].fg, focused_base);
+        assert_eq!(buf[(focused.outer.x + 1, focused.outer.y)].fg, focused_base);
+        assert_eq!(
+            buf[(focused_span.right() + 2, focused_span.y)].fg,
+            focused_base
+        );
+
+        // Hovering inactive title glyphs uses the inactive hover token.
+        let inactive_span =
+            layout::pane_title_span(inactive.outer, "Shell", None).expect("inactive title span");
+        app.pointer = Some((inactive_span.x, inactive_span.y));
+        let buf = render(&app, size);
+        for x in inactive_span.x..inactive_span.right() {
+            assert_eq!(buf[(x, inactive_span.y)].fg, inactive_hover);
+        }
+        assert_eq!(buf[(inactive.outer.x, inactive.outer.y)].fg, inactive_base);
+
+        // A single-pane tiled tab has a non-interactive title: hovering it does nothing.
+        let small = (60, 12);
+        let single_view = session_view_small(small);
+        let single_pane = single_view.layout.panes[0].clone();
+        let single_span =
+            layout::pane_title_span(single_pane.outer, "Shell", None).expect("single title span");
+        let mut single_app =
+            ClientApp::new(single_view, Vec::new(), Box::new(NoopTransport), small);
+        single_app.pointer = Some((single_span.x, single_span.y));
+        let single_buf = render(&single_app, small);
+        for x in single_span.x..single_span.right() {
+            assert_eq!(
+                single_buf[(x, single_span.y)].fg,
+                single_app.theme.border_focused,
+                "single-pane tiled title must not highlight"
+            );
+        }
+        assert_ne!(
+            single_app.theme.border_focused,
+            single_app.theme.border_focused_hover
+        );
+
+        // Vertical split: the lower pane's non-title top border highlights the full horizontal
+        // divider band; its title glyph cells highlight the title span instead.
+        let mut state = single_pane_state();
+        let top = state
+            .active_tab()
+            .and_then(|tab| tab.active_pane)
+            .expect("top pane");
+        let bottom = add_split_pane(
+            &mut state,
+            top,
+            crate::model::Axis::Vertical,
+            500,
+            Some("bottom"),
+        );
+        let split_view = session_view_for(state, Some(bottom), size);
+        let split_layout = split_view.layout.clone();
+        let bottom_layout = split_layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == bottom)
+            .expect("bottom pane")
+            .clone();
+        let vertical_divider = split_layout
+            .dividers
+            .iter()
+            .find(|divider| divider.axis == crate::model::Axis::Vertical)
+            .expect("vertical divider")
+            .clone();
+        assert_eq!(bottom_layout.outer.y, vertical_divider.band.y + 1);
+        let mut split_app = ClientApp::new(split_view, Vec::new(), Box::new(NoopTransport), size);
+        let split_hover = split_app.theme.border_focused_hover;
+        let upper_base = split_app.theme.border_unfocused;
+        let lower_base = split_app.theme.border_focused;
+        let non_title_col = bottom_layout.outer.x + 10;
+        split_app.pointer = Some((non_title_col, bottom_layout.outer.y));
+        let buf = render(&split_app, size);
+        for y in vertical_divider.band.y..vertical_divider.band.bottom() {
+            for x in vertical_divider.band.x..vertical_divider.band.right() {
+                assert_eq!(
+                    buf[(x, y)].fg,
+                    split_hover,
+                    "vertical divider band ({x},{y})"
+                );
+            }
+        }
+        let bottom_span = layout::pane_title_span(bottom_layout.outer, "bottom", None)
+            .expect("bottom title span");
+        split_app.pointer = Some((bottom_span.x, bottom_span.y));
+        let buf = render(&split_app, size);
+        for x in bottom_span.x..bottom_span.right() {
+            assert_eq!(buf[(x, bottom_span.y)].fg, split_hover);
+        }
+        assert_eq!(
+            buf[(vertical_divider.band.x, vertical_divider.band.y)].fg,
+            upper_base,
+            "the other divider band row must not highlight on title hover"
+        );
+        assert_eq!(
+            buf[(non_title_col, bottom_layout.outer.y)].fg,
+            lower_base,
+            "non-title lower-row border stays base on title hover"
+        );
+    }
+
+    #[test]
+    fn divider_junction_hover_highlights_incident_lines_and_title_wins() {
+        let size = (90, 24);
+        let (mut state, top_left) = PersistedState::single_pane(
+            "ws",
+            std::path::Path::new("/tmp/ws"),
+            std::path::Path::new("/tmp/ws"),
+        );
+        let right = add_split_pane(
+            &mut state,
+            top_left,
+            crate::model::Axis::Horizontal,
+            500,
+            Some("right-top"),
+        );
+        let long_title = "bottom left very long title reaching the intersection";
+        let bottom_left = add_split_pane(
+            &mut state,
+            top_left,
+            crate::model::Axis::Vertical,
+            400,
+            Some(long_title),
+        );
+        let _bottom_right = add_split_pane(
+            &mut state,
+            right,
+            crate::model::Axis::Vertical,
+            600,
+            Some("right-bottom"),
+        );
+        let view = session_view_for(state, Some(top_left), size);
+        let layout = view.layout.clone();
+        let root = layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.axis == crate::model::Axis::Horizontal && divider.path.0.is_empty()
+            })
+            .expect("root horizontal divider")
+            .clone();
+        let left_row = layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.axis == crate::model::Axis::Vertical
+                    && divider.path == crate::model::SplitPath(vec![false])
+            })
+            .expect("left vertical divider")
+            .clone();
+        let right_row = layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.axis == crate::model::Axis::Vertical
+                    && divider.path == crate::model::SplitPath(vec![true])
+            })
+            .expect("right vertical divider")
+            .clone();
+        assert_ne!(
+            left_row.band.y, right_row.band.y,
+            "the two columns have different horizontal divider spans"
+        );
+        let mut app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        let focused_hover = app.theme.border_focused_hover;
+        let focused_base = app.theme.border_focused;
+        let inactive_hover = app.theme.border_hover;
+        let inactive_base = app.theme.border_unfocused;
+
+        // Left column junction: both incident full divider bands highlight with the focused
+        // hover color because both border the focused top-left pane.
+        let left_intersection = (root.band.x, left_row.band.y);
+        assert!(matches!(
+            layout::hit_test(&layout, left_intersection.0, left_intersection.1),
+            Hit::DividerJunction { .. }
+        ));
+        app.pointer = Some(left_intersection);
+        let buf = render(&app, size);
+        for y in root.band.y..root.band.bottom() {
+            for x in root.band.x..root.band.right() {
+                assert_eq!(buf[(x, y)].fg, focused_hover, "root divider band ({x},{y})");
+            }
+        }
+        for y in left_row.band.y..left_row.band.bottom() {
+            for x in left_row.band.x..left_row.band.right() {
+                assert_eq!(
+                    buf[(x, y)].fg,
+                    focused_hover,
+                    "left nested divider band ({x},{y})"
+                );
+            }
+        }
+        assert_ne!(
+            buf[(right_row.band.x + 5, right_row.band.y)].fg,
+            focused_hover
+        );
+        assert_eq!(
+            buf[(left_row.band.x, left_row.band.y + 3)].fg,
+            inactive_base
+        );
+
+        // Right column junction: the root divider borders the focused pane, so every incident
+        // band (including the right nested divider away from the focused pane) shares the focused
+        // hover color uniformly.
+        let right_intersection = (root.band.x + 1, right_row.band.y);
+        assert!(matches!(
+            layout::hit_test(&layout, right_intersection.0, right_intersection.1),
+            Hit::DividerJunction { .. }
+        ));
+        app.pointer = Some(right_intersection);
+        let buf = render(&app, size);
+        for y in root.band.y..root.band.bottom() {
+            for x in root.band.x..root.band.right() {
+                assert_eq!(buf[(x, y)].fg, focused_hover, "root band cell ({x},{y})");
+            }
+        }
+        for y in right_row.band.y..right_row.band.bottom() {
+            for x in right_row.band.x..right_row.band.right() {
+                assert_eq!(
+                    buf[(x, y)].fg,
+                    focused_hover,
+                    "right nested divider band ({x},{y})"
+                );
+            }
+        }
+        assert_eq!(
+            buf[(left_row.band.x + 5, left_row.band.y)].fg,
+            focused_base,
+            "the unrelated left nested divider band is not highlighted"
+        );
+
+        // Hovering a nested divider away from the crossing highlights only that one full line.
+        let nested_only = (right_row.band.x + 5, right_row.band.y);
+        app.pointer = Some(nested_only);
+        let buf = render(&app, size);
+        for y in right_row.band.y..right_row.band.bottom() {
+            for x in right_row.band.x..right_row.band.right() {
+                assert_eq!(
+                    buf[(x, y)].fg,
+                    inactive_hover,
+                    "right nested divider band ({x},{y})"
+                );
+            }
+        }
+        assert_eq!(
+            buf[(root.band.x, root.band.y + 2)].fg,
+            focused_base,
+            "root divider band is not highlighted away from the nested divider"
+        );
+        assert_eq!(buf[(left_row.band.x + 5, left_row.band.y)].fg, focused_base);
+
+        // A title cell at a junction prioritizes the title span over both divider bands.
+        let (mut view, _) = {
+            let (mut state, top_left) = PersistedState::single_pane(
+                "ws",
+                std::path::Path::new("/tmp/ws"),
+                std::path::Path::new("/tmp/ws"),
+            );
+            let right = add_split_pane(
+                &mut state,
+                top_left,
+                crate::model::Axis::Horizontal,
+                500,
+                Some("right-top"),
+            );
+            let bottom_left = add_split_pane(
+                &mut state,
+                top_left,
+                crate::model::Axis::Vertical,
+                400,
+                Some(long_title),
+            );
+            let _bottom_right = add_split_pane(
+                &mut state,
+                right,
+                crate::model::Axis::Vertical,
+                600,
+                Some("right-bottom"),
+            );
+            let view = session_view_for(state, Some(top_left), size);
+            (view, bottom_left)
+        };
+        let bottom_left_pane = view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == bottom_left)
+            .expect("bottom-left pane")
+            .clone();
+        // Extend the pane's title geometry so its rendered title reaches the crossing column.
+        let index = view
+            .layout
+            .panes
+            .iter()
+            .position(|pane| pane.pane == bottom_left)
+            .expect("bottom-left pane index");
+        view.layout.panes[index].outer.w = bottom_left_pane.outer.w.saturating_add(3);
+        let title_layout = view.layout.clone();
+        let extended_outer = title_layout.panes[index].outer;
+        let title_span =
+            layout::pane_title_span(extended_outer, long_title, None).expect("title span");
+        let title_cell = (root.band.x, left_row.band.y + 1);
+        assert_eq!(left_row.band.y + 1, extended_outer.y);
+        assert!(
+            title_cell.0 >= title_span.x && title_cell.0 < title_span.right(),
+            "pointer cell lies on the rendered title span"
+        );
+        assert!(matches!(
+            layout::hit_test(&title_layout, title_cell.0, title_cell.1),
+            Hit::DividerJunction { .. }
+        ));
+        let mut title_app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        title_app.pointer = Some(title_cell);
+        let buf = render(&title_app, size);
+        for x in title_span.x..title_span.right() {
+            assert_eq!(
+                buf[(x, title_span.y)].fg,
+                title_app.theme.border_hover,
+                "title span cell ({x})"
+            );
+        }
+        assert_eq!(
+            buf[(root.band.x, root.band.y + 2)].fg,
+            title_app.theme.border_focused,
+            "root divider band stays base because title hover wins"
+        );
+        assert_eq!(
+            buf[(left_row.band.x + 5, left_row.band.y)].fg,
+            title_app.theme.border_focused,
+            "nested divider band stays base because title hover wins"
+        );
+    }
+
+    #[test]
+    fn divider_junction_t_hover_covers_all_four_band_cells() {
+        let size = (90, 24);
+        let (mut state, top_left) = PersistedState::single_pane(
+            "ws",
+            std::path::Path::new("/tmp/ws"),
+            std::path::Path::new("/tmp/ws"),
+        );
+        let _right = add_split_pane(
+            &mut state,
+            top_left,
+            crate::model::Axis::Horizontal,
+            500,
+            Some("right"),
+        );
+        let _bottom_left = add_split_pane(
+            &mut state,
+            top_left,
+            crate::model::Axis::Vertical,
+            400,
+            Some("bottom-left"),
+        );
+        let view = session_view_for(state, Some(top_left), size);
+        let layout = view.layout.clone();
+        let root = layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.axis == crate::model::Axis::Horizontal && divider.path.0.is_empty()
+            })
+            .expect("root horizontal divider")
+            .clone();
+        let left_row = layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.axis == crate::model::Axis::Vertical
+                    && divider.path == crate::model::SplitPath(vec![false])
+            })
+            .expect("left vertical divider")
+            .clone();
+        let expected = Hit::DividerJunction {
+            dividers: vec![
+                layout::DividerTarget {
+                    path: root.path.clone(),
+                    axis: root.axis,
+                },
+                layout::DividerTarget {
+                    path: left_row.path.clone(),
+                    axis: left_row.axis,
+                },
+            ],
+        };
+        let mut app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        let focused_hover = app.theme.border_focused_hover;
+        let focused_base = app.theme.border_focused;
+        for col in root.band.x..root.band.right() {
+            for row in left_row.band.y..left_row.band.bottom() {
+                assert_eq!(
+                    layout::hit_test(&layout, col, row),
+                    expected,
+                    "junction cell ({col},{row})"
+                );
+                app.pointer = Some((col, row));
+                let buf = render(&app, size);
+                for y in root.band.y..root.band.bottom() {
+                    for x in root.band.x..root.band.right() {
+                        assert_eq!(
+                            buf[(x, y)].fg,
+                            focused_hover,
+                            "root band ({x},{y}) at pointer ({col},{row})"
+                        );
+                    }
+                }
+                for y in left_row.band.y..left_row.band.bottom() {
+                    for x in left_row.band.x..left_row.band.right() {
+                        assert_eq!(
+                            buf[(x, y)].fg,
+                            focused_hover,
+                            "left row band ({x},{y}) at pointer ({col},{row})"
+                        );
+                    }
+                }
+            }
+        }
+        // With no incident divider bordering a focused pane, all four junction cells and both
+        // full bands share the inactive border hover color uniformly.
+        let inactive_hover = app.theme.border_hover;
+        let drag_color = app.theme.border_drag_hover;
+        app.view.focused = None;
+        for col in root.band.x..root.band.right() {
+            for row in left_row.band.y..left_row.band.bottom() {
+                app.pointer = Some((col, row));
+                let buf = render(&app, size);
+                for y in root.band.y..root.band.bottom() {
+                    for x in root.band.x..root.band.right() {
+                        assert_eq!(
+                            buf[(x, y)].fg,
+                            inactive_hover,
+                            "inactive root band ({x},{y}) at pointer ({col},{row})"
+                        );
+                    }
+                }
+                for y in left_row.band.y..left_row.band.bottom() {
+                    for x in left_row.band.x..left_row.band.right() {
+                        assert_eq!(
+                            buf[(x, y)].fg,
+                            inactive_hover,
+                            "inactive left row band ({x},{y}) at pointer ({col},{row})"
+                        );
+                    }
+                }
+            }
+        }
+        // Active junction drag still highlights every incident band uniformly.
+        app.view.focused = Some(top_left);
+        app.pointer = Some((0, 0));
+        app.view.layout.active_drag = Some(layout::ActiveDrag::DividerJunction {
+            dividers: vec![
+                layout::DividerTarget {
+                    path: root.path.clone(),
+                    axis: root.axis,
+                },
+                layout::DividerTarget {
+                    path: left_row.path.clone(),
+                    axis: left_row.axis,
+                },
+            ],
+        });
+        let buf = render(&app, size);
+        for divider in [&root, &left_row] {
+            for y in divider.band.y..divider.band.bottom() {
+                for x in divider.band.x..divider.band.right() {
+                    assert_eq!(buf[(x, y)].fg, drag_color, "drag band ({x},{y})");
+                }
+            }
+        }
+        app.view.layout.active_drag = None;
+        // A single divider segment away from the junction highlights only that band.
+        let root_only = (root.band.x, root.band.y + 3);
+        assert!(matches!(
+            layout::hit_test(&layout, root_only.0, root_only.1),
+            Hit::Divider {
+                axis: crate::model::Axis::Horizontal,
+                ..
+            }
+        ));
+        app.pointer = Some(root_only);
+        let buf = render(&app, size);
+        assert_eq!(
+            buf[(root.band.x, root.band.y + 3)].fg,
+            focused_hover,
+            "root divider highlights alone"
+        );
+        assert_eq!(
+            buf[(left_row.band.x + 5, left_row.band.y)].fg,
+            focused_base,
+            "left row divider is not highlighted away from the junction"
+        );
+        let row_only = (left_row.band.x + 5, left_row.band.y);
+        assert!(matches!(
+            layout::hit_test(&layout, row_only.0, row_only.1),
+            Hit::Divider {
+                axis: crate::model::Axis::Vertical,
+                ..
+            }
+        ));
+        app.pointer = Some(row_only);
+        let buf = render(&app, size);
+        assert_eq!(
+            buf[(left_row.band.x + 5, left_row.band.y)].fg,
+            focused_hover,
+            "left row divider highlights alone"
+        );
+        assert_eq!(
+            buf[(root.band.x, root.band.y + 3)].fg,
+            focused_base,
+            "root divider is not highlighted away from the junction"
+        );
+    }
+
+    #[test]
+    fn aligned_four_pane_junction_hover_and_drag_highlight_all_three_bands() {
+        let size = (90, 24);
+        let (mut state, top_left) = PersistedState::single_pane(
+            "ws",
+            std::path::Path::new("/tmp/ws"),
+            std::path::Path::new("/tmp/ws"),
+        );
+        let right = add_split_pane(
+            &mut state,
+            top_left,
+            crate::model::Axis::Horizontal,
+            500,
+            Some("top-right"),
+        );
+        let _bottom_left = add_split_pane(
+            &mut state,
+            top_left,
+            crate::model::Axis::Vertical,
+            500,
+            Some("bottom-left"),
+        );
+        let _bottom_right = add_split_pane(
+            &mut state,
+            right,
+            crate::model::Axis::Vertical,
+            500,
+            Some("bottom-right"),
+        );
+        let view = session_view_for(state, Some(top_left), size);
+        let layout = view.layout.clone();
+        let root = layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.axis == crate::model::Axis::Horizontal && divider.path.0.is_empty()
+            })
+            .expect("root horizontal divider")
+            .clone();
+        let left_row = layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.axis == crate::model::Axis::Vertical
+                    && divider.path == crate::model::SplitPath(vec![false])
+            })
+            .expect("left vertical divider")
+            .clone();
+        let right_row = layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.axis == crate::model::Axis::Vertical
+                    && divider.path == crate::model::SplitPath(vec![true])
+            })
+            .expect("right vertical divider")
+            .clone();
+        let divider_targets = vec![
+            layout::DividerTarget {
+                path: root.path.clone(),
+                axis: root.axis,
+            },
+            layout::DividerTarget {
+                path: left_row.path.clone(),
+                axis: left_row.axis,
+            },
+            layout::DividerTarget {
+                path: right_row.path.clone(),
+                axis: right_row.axis,
+            },
+        ];
+        let expected = Hit::DividerJunction {
+            dividers: divider_targets.clone(),
+        };
+        let mut app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        let focused_hover = app.theme.border_focused_hover;
+        let inactive_hover = app.theme.border_hover;
+        let drag_color = app.theme.border_drag_hover;
+        for col in root.band.x..root.band.right() {
+            for row in left_row.band.y..left_row.band.bottom() {
+                assert_eq!(
+                    layout::hit_test(&layout, col, row),
+                    expected,
+                    "center cell ({col},{row})"
+                );
+                app.pointer = Some((col, row));
+                let buf = render(&app, size);
+                for y in root.band.y..root.band.bottom() {
+                    for x in root.band.x..root.band.right() {
+                        assert_eq!(
+                            buf[(x, y)].fg,
+                            focused_hover,
+                            "root band ({x},{y}) at pointer ({col},{row})"
+                        );
+                    }
+                }
+                for y in left_row.band.y..left_row.band.bottom() {
+                    for x in left_row.band.x..left_row.band.right() {
+                        assert_eq!(
+                            buf[(x, y)].fg,
+                            focused_hover,
+                            "left row band ({x},{y}) at pointer ({col},{row})"
+                        );
+                    }
+                }
+                for y in right_row.band.y..right_row.band.bottom() {
+                    for x in right_row.band.x..right_row.band.right() {
+                        assert_eq!(
+                            buf[(x, y)].fg,
+                            focused_hover,
+                            "right row band ({x},{y}) at pointer ({col},{row})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Without an incident divider bordering a focused pane, every band and junction corner
+        // shares the inactive border hover color uniformly.
+        app.view.focused = None;
+        for col in root.band.x..root.band.right() {
+            for row in left_row.band.y..left_row.band.bottom() {
+                app.pointer = Some((col, row));
+                let buf = render(&app, size);
+                for divider in [&root, &left_row, &right_row] {
+                    for y in divider.band.y..divider.band.bottom() {
+                        for x in divider.band.x..divider.band.right() {
+                            assert_eq!(
+                                buf[(x, y)].fg,
+                                inactive_hover,
+                                "inactive band ({x},{y}) at pointer ({col},{row})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        app.view.focused = Some(top_left);
+
+        app.pointer = Some((0, 0));
+        app.view.layout.active_drag = Some(layout::ActiveDrag::DividerJunction {
+            dividers: divider_targets,
+        });
+        let buf = render(&app, size);
+        for divider in [&root, &left_row, &right_row] {
+            for y in divider.band.y..divider.band.bottom() {
+                for x in divider.band.x..divider.band.right() {
+                    assert_eq!(buf[(x, y)].fg, drag_color, "active drag band ({x},{y})");
+                }
+            }
+        }
+        let moved = layout::Rect::new(30, 4, 20, 2);
+        for divider in &mut app.view.layout.dividers {
+            if divider.path == right_row.path && divider.axis == right_row.axis {
+                divider.band = moved;
+            }
+        }
+        let buf = render(&app, size);
+        for y in moved.y..moved.bottom() {
+            for x in moved.x..moved.right() {
+                assert_eq!(buf[(x, y)].fg, drag_color, "moved band ({x},{y})");
+            }
+        }
+        assert_ne!(
+            buf[(right_row.band.x + 5, right_row.band.y)].fg,
+            drag_color,
+            "old right row geometry is no longer highlighted"
+        );
+        app.view.layout.active_drag = None;
+        app.pointer = None;
+        let buf = render(&app, size);
+        for divider in [&root, &left_row, &right_row] {
+            assert_ne!(
+                buf[(divider.band.x, divider.band.y)].fg,
+                drag_color,
+                "cleared drag band at ({},{})",
+                divider.band.x,
+                divider.band.y
+            );
+        }
+        assert_ne!(buf[(30, 4)].fg, drag_color);
+    }
+
+    #[test]
+    fn active_drag_highlights_dividers_persistently_and_follows_geometry() {
+        let size = (90, 24);
+        let (view, panes) = sample_view(size);
+        let layout = view.layout.clone();
+        let divider = layout.dividers.first().expect("divider").clone();
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let drag_color = app.theme.border_drag_hover;
+        assert_ne!(drag_color, app.theme.border_focused_hover);
+        app.view.layout.active_drag = Some(layout::ActiveDrag::Divider {
+            path: divider.path.clone(),
+            axis: divider.axis,
+        });
+
+        for pointer in [
+            None,
+            Some((0, 0)),
+            Some((size.0, size.1)),
+            Some((layout.sidebar.x + 3, layout.sidebar.y)),
+        ] {
+            app.pointer = pointer;
+            let buf = render(&app, size);
+            for y in divider.band.y..divider.band.bottom() {
+                for x in divider.band.x..divider.band.right() {
+                    assert_eq!(
+                        buf[(x, y)].fg,
+                        drag_color,
+                        "active divider band ({x},{y}) with pointer {pointer:?}"
+                    );
+                }
+            }
+        }
+
+        // The highlight follows the divider's current geometry.
+        let moved = layout::Rect::new(60, 5, 2, 4);
+        app.view.layout.dividers[0].band = moved;
+        app.pointer = None;
+        let buf = render(&app, size);
+        for y in moved.y..moved.bottom() {
+            for x in moved.x..moved.right() {
+                assert_eq!(buf[(x, y)].fg, drag_color, "moved divider ({x},{y})");
+            }
+        }
+        assert_ne!(
+            buf[(divider.band.x, divider.band.y + 3)].fg,
+            drag_color,
+            "old divider geometry is no longer highlighted"
+        );
+
+        // Clearing the active drag removes the persistent highlight.
+        app.view.layout.active_drag = None;
+        let buf = render(&app, size);
+        assert_ne!(buf[(60, 5)].fg, drag_color);
+
+        // DividerJunction highlights all incident lines and follows moved geometry too.
+        let (mut state, top_left) = PersistedState::single_pane(
+            "ws",
+            std::path::Path::new("/tmp/ws"),
+            std::path::Path::new("/tmp/ws"),
+        );
+        let right = add_split_pane(
+            &mut state,
+            top_left,
+            crate::model::Axis::Horizontal,
+            500,
+            Some("right-top"),
+        );
+        let _bottom_left = add_split_pane(
+            &mut state,
+            top_left,
+            crate::model::Axis::Vertical,
+            400,
+            Some("left-bottom"),
+        );
+        let _bottom_right = add_split_pane(
+            &mut state,
+            right,
+            crate::model::Axis::Vertical,
+            600,
+            Some("right-bottom"),
+        );
+        let view = session_view_for(state, Some(top_left), size);
+        let layout = view.layout.clone();
+        let root = layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.axis == crate::model::Axis::Horizontal && divider.path.0.is_empty()
+            })
+            .expect("root divider")
+            .clone();
+        let left_row = layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.axis == crate::model::Axis::Vertical
+                    && divider.path == crate::model::SplitPath(vec![false])
+            })
+            .expect("left row divider")
+            .clone();
+        let right_row = layout
+            .dividers
+            .iter()
+            .find(|divider| {
+                divider.axis == crate::model::Axis::Vertical
+                    && divider.path == crate::model::SplitPath(vec![true])
+            })
+            .expect("right row divider")
+            .clone();
+        let mut app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        let drag_color = app.theme.border_drag_hover;
+        app.view.layout.active_drag = Some(layout::ActiveDrag::DividerJunction {
+            dividers: vec![
+                layout::DividerTarget {
+                    path: root.path.clone(),
+                    axis: root.axis,
+                },
+                layout::DividerTarget {
+                    path: left_row.path.clone(),
+                    axis: left_row.axis,
+                },
+            ],
+        });
+        app.pointer = Some((0, 0));
+        let buf = render(&app, size);
+        for y in root.band.y..root.band.bottom() {
+            for x in root.band.x..root.band.right() {
+                assert_eq!(buf[(x, y)].fg, drag_color, "root band ({x},{y})");
+            }
+        }
+        for y in left_row.band.y..left_row.band.bottom() {
+            for x in left_row.band.x..left_row.band.right() {
+                assert_eq!(buf[(x, y)].fg, drag_color, "left row band ({x},{y})");
+            }
+        }
+        assert_ne!(
+            buf[(right_row.band.x + 5, right_row.band.y)].fg,
+            drag_color,
+            "the right nested divider is not part of this junction drag"
+        );
+
+        let moved = layout::Rect::new(30, 4, 20, 2);
+        for divider in &mut app.view.layout.dividers {
+            if divider.axis == crate::model::Axis::Vertical
+                && divider.path == crate::model::SplitPath(vec![false])
+            {
+                divider.band = moved;
+            }
+        }
+        let buf = render(&app, size);
+        for y in moved.y..moved.bottom() {
+            for x in moved.x..moved.right() {
+                assert_eq!(buf[(x, y)].fg, drag_color, "moved nested band ({x},{y})");
+            }
+        }
+        assert_ne!(
+            buf[(left_row.band.x + 5, left_row.band.y)].fg,
+            drag_color,
+            "old nested band geometry is no longer highlighted"
+        );
+
+        app.view.layout.active_drag = None;
+        app.pointer = None;
+        let buf = render(&app, size);
+        assert_ne!(buf[(30, 4)].fg, drag_color);
+    }
+
+    #[test]
+    fn active_drag_highlights_floating_edges_titles_and_sidebar() {
+        let size = (90, 24);
+        let (view, panes) = floating_sample(size);
+        let layout = view.layout.clone();
+        let floating = layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .clone();
+        let outer = floating.outer;
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let drag_color = app.theme.border_drag_hover;
+        let base = app.theme.border_focused;
+        app.view.layout.active_drag = Some(layout::ActiveDrag::FloatingResize {
+            pane: floating.pane,
+            edges: edge_mask(&[Edge::Top, Edge::Left]),
+        });
+        app.pointer = None;
+        let buf = render(&app, size);
+        for x in outer.x..outer.right() {
+            assert_eq!(buf[(x, outer.y)].fg, drag_color, "top edge ({x})");
+        }
+        for y in outer.y..outer.bottom() {
+            assert_eq!(buf[(outer.x, y)].fg, drag_color, "left edge ({y})");
+        }
+        assert_eq!(buf[(outer.right() - 1, outer.y + 3)].fg, base);
+        assert_eq!(buf[(outer.x + 5, outer.bottom() - 1)].fg, base);
+
+        // Switching the dragged edge mask updates the highlighted sides.
+        app.view.layout.active_drag = Some(layout::ActiveDrag::FloatingResize {
+            pane: floating.pane,
+            edges: edge_mask(&[Edge::Bottom]),
+        });
+        let buf = render(&app, size);
+        for x in outer.x..outer.right() {
+            assert_eq!(buf[(x, outer.bottom() - 1)].fg, drag_color);
+        }
+        assert_eq!(buf[(outer.x, outer.y + 3)].fg, base);
+        assert_eq!(buf[(outer.right() - 1, outer.y + 3)].fg, base);
+
+        // A zoomed floating pane ignores resize highlighting entirely.
+        let (mut view, _) = floating_sample(size);
+        let pane_id = view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .pane;
+        let zoomed = layout::compute_layout_with(
+            &view.state,
+            &view.config,
+            size.0,
+            size.1,
+            Some(pane_id),
+            None,
+        );
+        let zoomed_outer = zoomed.panes[0].outer;
+        view.layout = zoomed;
+        view.focused = Some(pane_id);
+        let mut app = ClientApp::new(view, Vec::new(), Box::new(NoopTransport), size);
+        let zoomed_base = app.theme.border_focused;
+        app.view.layout.active_drag = Some(layout::ActiveDrag::FloatingResize {
+            pane: pane_id,
+            edges: edge_mask(&[Edge::Left]),
+        });
+        app.pointer = None;
+        let buf = render(&app, size);
+        assert_eq!(buf[(zoomed_outer.x, zoomed_outer.y + 3)].fg, zoomed_base);
+        assert_ne!(zoomed_base, app.theme.border_drag_hover);
+
+        // A tiled title drag highlights its current title span and follows title changes.
+        let (view, panes) = sample_view(size);
+        let layout = view.layout.clone();
+        let focused = layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane == view.focused.expect("focused"))
+            .expect("focused pane")
+            .clone();
+        let span =
+            layout::pane_title_span(focused.outer, "editor", None).expect("focused title span");
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let drag_color = app.theme.border_drag_hover;
+        let base = app.theme.border_focused;
+        app.view.layout.active_drag = Some(layout::ActiveDrag::PaneTitle { pane: focused.pane });
+        app.pointer = Some((0, 0));
+        let buf = render(&app, size);
+        for x in span.x..span.right() {
+            assert_eq!(buf[(x, span.y)].fg, drag_color, "active tiled title ({x})");
+        }
+        assert_eq!(buf[(focused.outer.x, focused.outer.y)].fg, base);
+
+        app.view
+            .state
+            .active_tab_mut()
+            .expect("active tab")
+            .panes
+            .get_mut(&focused.pane)
+            .expect("pane metadata")
+            .title = Some("x".to_string());
+        let changed_span =
+            layout::pane_title_span(focused.outer, "x", None).expect("changed title span");
+        let buf = render(&app, size);
+        assert_eq!(buf[(changed_span.x, changed_span.y)].fg, drag_color);
+        assert_ne!(
+            buf[(changed_span.x + 2, changed_span.y)].fg,
+            drag_color,
+            "the shortened title no longer highlights its old glyph cells"
+        );
+
+        // A floating title drag highlights the floating title span too.
+        let (view, panes) = floating_sample(size);
+        let layout = view.layout.clone();
+        let floating = layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .clone();
+        let title_span =
+            layout::pane_title_span(floating.outer, "Shell", None).expect("floating title span");
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let drag_color = app.theme.border_drag_hover;
+        app.view.layout.active_drag = Some(layout::ActiveDrag::PaneTitle {
+            pane: floating.pane,
+        });
+        app.pointer = None;
+        let buf = render(&app, size);
+        for x in title_span.x..title_span.right() {
+            assert_eq!(
+                buf[(x, title_span.y)].fg,
+                drag_color,
+                "active floating title ({x})"
+            );
+        }
+        assert_eq!(
+            buf[(floating.outer.x, floating.outer.y)].fg,
+            app.theme.border_focused
+        );
+
+        // Sidebar resize drag highlights the sidebar's rightmost column with the drag token.
+        let (view, panes) = sample_view(size);
+        let layout = view.layout.clone();
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let drag_color = app.theme.border_drag_hover;
+        app.view.layout.active_drag = Some(layout::ActiveDrag::SidebarResize);
+        app.pointer = None;
+        let buf = render(&app, size);
+        let resize_x = layout.sidebar.right() - 1;
+        for y in layout.sidebar.y..layout.sidebar.bottom() {
+            assert_eq!(
+                buf[(resize_x, y)].fg,
+                drag_color,
+                "sidebar resize column row {y}"
+            );
+        }
+        assert_ne!(buf[(layout.sidebar.x + 5, 5)].fg, drag_color);
+        app.view.layout.active_drag = None;
+        let buf = render(&app, size);
+        assert_ne!(buf[(resize_x, 5)].fg, drag_color);
+    }
+
+    #[test]
+    fn dock_preview_skips_stale_tiled_hover_and_keeps_floating_and_chrome_hover() {
+        let size = (90, 24);
+        let (mut view, panes) = floating_sample(size);
+        let layout = view.layout.clone();
+        let floating = layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .clone();
+        let left_tiled = layout
+            .panes
+            .iter()
+            .find(|pane| !pane.floating)
+            .expect("tiled pane")
+            .clone();
+        let divider = layout.dividers.first().expect("divider").clone();
+        let preview_panes: Vec<_> = layout
+            .panes
+            .iter()
+            .filter(|pane| !pane.floating)
+            .cloned()
+            .collect();
+        view.layout.dock_preview = Some(layout::DockPreview {
+            edge: Edge::Right,
+            rect: layout::Rect::new(70, 16, 8, 5),
+            panes: preview_panes,
+        });
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let inactive_base = app.theme.border_unfocused;
+        let inactive_hover = app.theme.border_hover;
+        let floating_hover = app.theme.border_focused_hover;
+        let drag_color = app.theme.border_drag_hover;
+        assert_ne!(inactive_base, inactive_hover);
+
+        // Stale pre-dock divider and tiled border hover are skipped during the preview.
+        let divider_at = (divider.band.x, divider.band.y + 3);
+        app.pointer = Some(divider_at);
+        let buf = render(&app, size);
+        assert_eq!(buf[divider_at].fg, inactive_base);
+
+        let tiled_at = (left_tiled.outer.x + 1, left_tiled.outer.y);
+        app.pointer = Some(tiled_at);
+        let buf = render(&app, size);
+        assert_eq!(buf[tiled_at].fg, inactive_base);
+
+        // Floating pane hover still works.
+        let floating_at = (floating.outer.x, floating.outer.y + 3);
+        app.pointer = Some(floating_at);
+        let buf = render(&app, size);
+        assert_eq!(buf[floating_at].fg, floating_hover);
+
+        // Chrome hover (sidebar resize) still works as before.
+        let resize_at = (app.view.layout.sidebar.right() - 1, 5);
+        app.pointer = Some(resize_at);
+        let buf = render(&app, size);
+        assert_eq!(buf[resize_at].fg, drag_color);
     }
 }

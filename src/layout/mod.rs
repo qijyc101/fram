@@ -27,7 +27,7 @@ use crate::model::{
 
 pub use crate::config::DEFAULT_SIDEBAR_WIDTH;
 pub use crate::model::{RATIO_EVEN, RATIO_MAX, RATIO_MIN, SplitPath};
-pub use hit::{EdgeMask, FloatingButton, Hit, hit_test, hit_test_ignoring_dividers};
+pub use hit::{DividerTarget, EdgeMask, Hit, hit_test, hit_test_ignoring_dividers};
 pub use menu::place_menu_at;
 pub use panels::{display_width, truncate_to_width};
 pub use rect::Rect;
@@ -93,32 +93,22 @@ pub struct PaneLayout {
     pub content: Rect,
     pub floating: bool,
     pub z: u32,
+    /// Legacy floating title-bar buttons retained for wire compatibility; computed layouts
+    /// always set this to `None`.
+    #[serde(default)]
     pub buttons: Option<FloatingButtons>,
 }
 
-/// Clickable buttons drawn on a floating pane's title bar.
+/// Legacy clickable floating title-bar buttons retained only so older layout payloads decode.
+///
+/// Computed layouts always emit `PaneLayout.buttons: null` and hit-testing never consults this
+/// structure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FloatingButtons {
+    #[serde(default)]
     pub close: Rect,
     #[serde(default)]
     pub minimize: Rect,
-}
-
-impl FloatingButtons {
-    pub fn rect(&self, button: FloatingButton) -> Rect {
-        match button {
-            FloatingButton::Close => self.close,
-            FloatingButton::Minimize => self.minimize,
-        }
-    }
-
-    pub fn left(&self) -> u16 {
-        if self.minimize.is_empty() {
-            self.close.x
-        } else {
-            self.minimize.x
-        }
-    }
 }
 
 /// One minimized floating pane in the right side of the bottom bar.
@@ -148,6 +138,17 @@ pub struct DockPreview {
     pub rect: Rect,
     #[serde(default)]
     pub panes: Vec<PaneLayout>,
+}
+
+/// Pointer drag currently in progress, echoed to clients for persistent drag highlighting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActiveDrag {
+    Divider { path: SplitPath, axis: Axis },
+    DividerJunction { dividers: Vec<DividerTarget> },
+    FloatingResize { pane: PaneId, edges: EdgeMask },
+    PaneTitle { pane: PaneId },
+    SidebarResize,
 }
 
 /// Geometry snapshot for one screen size; sent to clients inside `SessionView`.
@@ -181,6 +182,9 @@ pub struct LayoutSnapshot {
     /// persisted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoomed_pane: Option<PaneId>,
+    /// Pointer drag currently in progress (transient, omitted when idle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_drag: Option<ActiveDrag>,
 }
 
 impl LayoutSnapshot {
@@ -285,18 +289,13 @@ pub fn compute_layout_with(
                 .iter()
                 .find(|entry| entry.pane == pane)
                 .map_or(0, |entry| entry.z);
-            let buttons = if floating {
-                floating_buttons(workspace)
-            } else {
-                None
-            };
             panes.push(PaneLayout {
                 pane,
                 outer: workspace,
                 content: workspace.shrink(BORDER),
                 floating,
                 z,
-                buttons,
+                buttons: None,
             });
         } else {
             let min_outer = (
@@ -340,6 +339,7 @@ pub fn compute_layout_with(
         dividers,
         dock_preview: None,
         zoomed_pane,
+        active_drag: None,
     }
 }
 
@@ -571,16 +571,41 @@ pub fn adjacent_vertical_divider(
     })
 }
 
-/// Screen rectangle of the title glyph cells drawn on a tiled pane's top border.
+/// Screen rectangle of the zoomed-pane badge anchored at the right end of a pane's top border.
 ///
-/// The rendered label is padded with one space after the top-left corner: `" {label} "`. The
-/// returned rectangle covers only the label glyph cells (no padding or border dashes), clipped
-/// to the inner width of `outer`.
-pub fn tiled_title_span(outer: Rect, label: &str) -> Option<Rect> {
+/// Mirrors the renderer conditions: the badge is visible when the outer width leaves room for
+/// the badge plus eight cells and its right anchor (`outer.right() - 2`) leaves a two-cell
+/// margin left of the starting corner. Returns `None` when it does not fit.
+pub fn zoom_badge_rect(outer: Rect, text: &str) -> Option<Rect> {
+    let width = u16::try_from(display_width(text)).unwrap_or(u16::MAX);
+    let anchor_right = outer.right().saturating_sub(2);
+    if outer.w >= width.saturating_add(8)
+        && anchor_right >= outer.x.saturating_add(width).saturating_add(2)
+    {
+        Some(Rect::new(
+            anchor_right.saturating_sub(width),
+            outer.y,
+            width,
+            1,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Screen rectangle of the title glyph cells drawn on a pane's top border.
+///
+/// The label starts two cells after the outer left edge and is clipped to the base inner width
+/// (`outer.w - 2`), minus the zoom badge width plus a two-cell gap when the badge is visible.
+/// Returns `None` when the outer rect cannot show a title or the label is empty.
+pub fn pane_title_span(outer: Rect, label: &str, zoom_badge_width: Option<u16>) -> Option<Rect> {
     if outer.h == 0 || outer.w < 4 {
         return None;
     }
-    let title_width = outer.w.saturating_sub(2);
+    let mut title_width = outer.w.saturating_sub(2);
+    if let Some(badge_width) = zoom_badge_width {
+        title_width = title_width.saturating_sub(badge_width.saturating_add(2));
+    }
     if title_width <= 1 {
         return None;
     }
@@ -831,36 +856,9 @@ fn compute_floating(
             content: outer.shrink(BORDER),
             floating: true,
             z: fp.z,
-            buttons: floating_buttons(outer),
+            buttons: None,
         });
     }
-}
-
-/// Clicks on the right side of a floating top border are reserved as a resize corner.
-pub const FLOAT_BUTTON_W: u16 = floating::BUTTON_WIDTH;
-/// Minimum floating outer width that fits the close button, corner and a title cell.
-pub const FLOAT_BUTTONS_MIN_WIDTH: u16 = floating::BUTTONS_MIN_WIDTH;
-/// Minimum floating outer height that fits a title-bar button row plus content/ring.
-pub const FLOAT_BUTTONS_MIN_HEIGHT: u16 = floating::BUTTONS_MIN_HEIGHT;
-
-/// Button rectangles on a floating pane's top border. The corner cells stay free for resizing.
-pub fn floating_buttons(outer: Rect) -> Option<FloatingButtons> {
-    if outer.w < FLOAT_BUTTONS_MIN_WIDTH || outer.h < FLOAT_BUTTONS_MIN_HEIGHT {
-        return None;
-    }
-    // Leave at least one title cell. Use a single-cell minimize button on narrow panes.
-    let button_space = outer.w - 2 * floating::CORNER_WIDTH - 1;
-    let minimize_width = if button_space >= 2 * FLOAT_BUTTON_W {
-        FLOAT_BUTTON_W
-    } else {
-        1
-    };
-    let close_width = FLOAT_BUTTON_W.min(button_space - minimize_width);
-    let close_x = outer.right() - floating::CORNER_WIDTH - close_width;
-    Some(FloatingButtons {
-        close: Rect::new(close_x, outer.y, close_width, 1),
-        minimize: Rect::new(close_x - minimize_width, outer.y, minimize_width, 1),
-    })
 }
 
 /// Returns the sidebar item height for the given config.
@@ -1592,21 +1590,13 @@ mod tests {
         assert_eq!(first.z, 1);
         assert_eq!(first.outer, Rect::new(24 + 1, 2 + 2, 24, 8));
         assert_eq!(first.content, Rect::new(26, 5, 22, 6));
-        let buttons = first
-            .buttons
-            .as_ref()
-            .expect("wide floating pane has buttons");
-        assert_eq!(
-            buttons.close,
-            Rect::new(first.outer.right() - 4, first.outer.y, 3, 1)
-        );
-        // The close button stays inside the outer rect and leaves both corners free.
-        assert!(buttons.close.x > first.outer.x);
-        assert!(buttons.close.x + 3 < first.outer.right());
+        // Computed layouts never expose legacy floating header buttons anymore.
+        assert!(first.buttons.is_none());
         let second = &layout.panes[2];
         assert_eq!(second.pane, top);
         assert_eq!(second.z, 2);
         assert_eq!(second.outer, Rect::new(24 + 5, 2 + 4, 30, 10));
+        assert!(second.buttons.is_none());
     }
 
     #[test]
@@ -1646,7 +1636,7 @@ mod tests {
         let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
         assert_eq!(floating.outer, Rect::new(22, 2, 22, 7));
         assert_eq!(floating.content, Rect::new(23, 3, 20, 5));
-        assert!(floating.buttons.is_some());
+        assert!(floating.buttons.is_none());
 
         // Workspace narrower than min_outer (21 columns) and only one row high (4 screen rows).
         let layout = compute_layout(&state, &test_config(), 41, 4);
@@ -1654,12 +1644,9 @@ mod tests {
         let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
         assert_eq!(floating.outer, Rect::new(20, 2, 21, 1));
         assert!(floating.content.is_empty());
-        assert!(
-            floating.buttons.is_none(),
-            "one row is too short for buttons"
-        );
+        assert!(floating.buttons.is_none());
 
-        // Workspace only 8 columns wide is still wide enough for the close button.
+        // Workspace only 8 columns wide lays out the floating pane without header buttons.
         let mut state = test_state();
         let pane = ops::alloc_id(&mut state);
         add_floating(&mut state, pane, 0, 0, 4, 2, 1);
@@ -1667,22 +1654,12 @@ mod tests {
         assert_eq!(layout.workspace, Rect::new(0, 2, 8, 2));
         let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
         assert_eq!(floating.outer, Rect::new(0, 2, 8, 2));
-        assert!(floating.buttons.is_some());
+        assert!(floating.buttons.is_none());
 
         // Empty workspace: floating panes are skipped entirely.
         let layout = compute_layout(&state, &test_config(), 80, 1);
         assert!(layout.workspace.is_empty());
         assert!(layout.panes.is_empty());
-    }
-
-    #[test]
-    fn floating_button_constants_share_one_source_of_truth() {
-        assert_eq!(FLOAT_BUTTON_W, floating::BUTTON_WIDTH);
-        assert_eq!(FLOAT_BUTTONS_MIN_WIDTH, floating::BUTTONS_MIN_WIDTH);
-        assert_eq!(FLOAT_BUTTONS_MIN_HEIGHT, floating::BUTTONS_MIN_HEIGHT);
-        assert_eq!(FLOAT_BUTTON_W, 3);
-        assert_eq!(FLOAT_BUTTONS_MIN_WIDTH, 6);
-        assert_eq!(FLOAT_BUTTONS_MIN_HEIGHT, 2);
     }
 
     #[test]
@@ -1732,19 +1709,6 @@ mod tests {
     }
 
     #[test]
-    fn floating_button_rects_require_minimum_space() {
-        assert!(floating_buttons(Rect::new(0, 0, 5, 5)).is_none());
-        assert!(floating_buttons(Rect::new(0, 0, 20, 1)).is_none());
-        let buttons = floating_buttons(Rect::new(3, 4, 6, 2)).expect("buttons at minimum size");
-        // Columns: 3 (corner), 4 (title), 5 (minimize), 6..=7 close, 8 (resize corner).
-        assert_eq!(buttons.minimize, Rect::new(5, 4, 1, 1));
-        assert_eq!(buttons.close, Rect::new(6, 4, 2, 1));
-        let wide = floating_buttons(Rect::new(10, 2, 22, 7)).expect("buttons");
-        assert_eq!(wide.close, Rect::new(10 + 22 - 4, 2, 3, 1));
-        assert_eq!(wide.minimize, Rect::new(10 + 22 - 7, 2, 3, 1));
-    }
-
-    #[test]
     fn tab_close_rect_covers_glyph_and_padding_cells() {
         // 16-wide tab: close hit area spans 3 top-row cells around the glyph at rel 12.
         let tab = Rect::new(20, 0, 16, 2);
@@ -1756,22 +1720,99 @@ mod tests {
     }
 
     #[test]
-    fn tiled_title_span_covers_only_the_label_glyphs() {
+    fn pane_title_span_covers_only_the_label_glyphs_without_badge() {
         let outer = Rect::new(10, 2, 80, 10);
         // Label starts one cell after the corner padding space: x+2.
         assert_eq!(
-            tiled_title_span(outer, "Shell"),
+            pane_title_span(outer, "Shell", None),
             Some(Rect::new(12, 2, 5, 1))
         );
         // Clipped to the inner width minus the leading padding space.
         let narrow = Rect::new(10, 2, 10, 4);
         assert_eq!(
-            tiled_title_span(narrow, "a very long title"),
+            pane_title_span(narrow, "a very long title", None),
             Some(Rect::new(12, 2, 7, 1))
         );
         // Too narrow or empty labels have no draggable title span.
-        assert_eq!(tiled_title_span(Rect::new(0, 0, 3, 2), "Shell"), None);
-        assert_eq!(tiled_title_span(outer, ""), None);
+        assert_eq!(pane_title_span(Rect::new(0, 0, 3, 2), "Shell", None), None);
+        assert_eq!(pane_title_span(outer, "", None), None);
+    }
+
+    #[test]
+    fn zoom_badge_rect_anchors_at_right_end_of_top_border() {
+        let outer = Rect::new(10, 2, 20, 5);
+        assert_eq!(zoom_badge_rect(outer, "zoom"), Some(Rect::new(24, 2, 4, 1)));
+        // Right edge is two cells left of the outer right edge.
+        assert_eq!(
+            zoom_badge_rect(outer, "zoom").map(|rect| rect.right()),
+            Some(outer.right() - 2)
+        );
+        // Exact minimum width: width + 8.
+        assert_eq!(
+            zoom_badge_rect(Rect::new(0, 0, 12, 1), "zoom"),
+            Some(Rect::new(6, 0, 4, 1))
+        );
+        assert_eq!(zoom_badge_rect(Rect::new(0, 0, 11, 1), "zoom"), None);
+        // Display width counts wide glyphs as two cells.
+        assert_eq!(
+            zoom_badge_rect(Rect::new(0, 0, 10, 1), "中"),
+            Some(Rect::new(6, 0, 2, 1))
+        );
+    }
+
+    #[test]
+    fn pane_title_span_reserves_space_for_visible_zoom_badge() {
+        let outer = Rect::new(10, 2, 80, 10);
+        assert_eq!(
+            pane_title_span(outer, "Shell", Some(4)),
+            Some(Rect::new(12, 2, 5, 1))
+        );
+        // Narrow outer clips the title before the reserved badge area.
+        let narrow = Rect::new(10, 2, 12, 4);
+        assert_eq!(
+            pane_title_span(narrow, "LongTitle", Some(4)),
+            Some(Rect::new(12, 2, 3, 1))
+        );
+        // Effective width <= 1 leaves no title glyph cells.
+        assert_eq!(
+            pane_title_span(Rect::new(10, 2, 9, 4), "LongTitle", Some(4)),
+            None
+        );
+        assert_eq!(
+            pane_title_span(Rect::new(10, 2, 8, 4), "LongTitle", Some(4)),
+            None
+        );
+        // Degenerate outer sizes and empty labels yield no span.
+        assert_eq!(pane_title_span(Rect::new(0, 0, 3, 2), "Shell", None), None);
+        assert_eq!(pane_title_span(Rect::new(0, 0, 8, 0), "Shell", None), None);
+        assert_eq!(pane_title_span(outer, "", None), None);
+        // Wide glyphs use their display width.
+        assert_eq!(
+            pane_title_span(Rect::new(10, 2, 10, 3), "中文", None),
+            Some(Rect::new(12, 2, 4, 1))
+        );
+        // A long title stops before the badge anchor, leaving a gap cell.
+        let wide = Rect::new(10, 2, 20, 5);
+        let badge = zoom_badge_rect(wide, "zoom").expect("badge");
+        let span = pane_title_span(wide, "a very long title", Some(badge.w)).expect("span");
+        assert_eq!(badge, Rect::new(24, 2, 4, 1));
+        assert_eq!(span, Rect::new(12, 2, 11, 1));
+        assert!(span.right() <= badge.x);
+    }
+
+    #[test]
+    fn computed_layout_has_no_active_drag_and_never_sets_buttons() {
+        let layout = computed_layout_for_tests(80, 24);
+        assert_eq!(layout.active_drag, None);
+        assert!(layout.panes.iter().all(|pane| pane.buttons.is_none()));
+
+        let mut state = test_state();
+        let pane = ops::alloc_id(&mut state);
+        add_floating(&mut state, pane, 1, 1, 20, 8, 1);
+        let layout = compute_layout(&state, &test_config(), 80, 24);
+        assert_eq!(layout.active_drag, None);
+        assert!(layout.panes.iter().any(|pane| pane.floating));
+        assert!(layout.panes.iter().all(|pane| pane.buttons.is_none()));
     }
 
     #[test]
@@ -1887,7 +1928,7 @@ mod tests {
         assert_eq!(pane.content, zoomed_floating.workspace.shrink(BORDER));
         assert!(pane.floating);
         assert_eq!(pane.z, 1);
-        assert_eq!(pane.buttons, floating_buttons(zoomed_floating.workspace));
+        assert!(pane.buttons.is_none());
         assert!(zoomed_floating.dividers.is_empty());
         assert!(zoomed_floating.minimized_panes.is_empty());
 

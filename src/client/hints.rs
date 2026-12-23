@@ -88,6 +88,7 @@ pub fn help_sections(lang: Lang, prefix_display: &str) -> Vec<HelpSection> {
                 hint(format!("{p} \""), "hint.pane.split_down", lang),
                 hint(format!("{p} ←↑↓→"), "hint.pane.focus", lang),
                 hint(format!("{p} f"), "hint.pane.float", lang),
+                hint(format!("{p} m"), "hint.pane.minimize", lang),
                 hint(format!("{p} z"), "hint.pane.zoom", lang),
                 hint(format!("{p} x"), "hint.pane.close", lang),
             ],
@@ -161,6 +162,7 @@ pub fn hints_for(ctx: HintContext, lang: Lang, prefix_display: &str) -> Vec<Hint
             hint(format!("{p} %"), "hint.pane.split_right", lang),
             hint(format!("{p} \""), "hint.pane.split_down", lang),
             hint(format!("{p} f"), "hint.pane.float", lang),
+            hint(format!("{p} m"), "hint.pane.minimize", lang),
             hint(format!("{p} z"), "hint.pane.zoom", lang),
             hint(format!("{p} x"), "hint.pane.close", lang),
             hint(format!("{p} ←↑↓→"), "hint.pane.focus", lang),
@@ -423,6 +425,7 @@ mod tests {
                 "Ctrl+b %",
                 "Ctrl+b \"",
                 "Ctrl+b f",
+                "Ctrl+b m",
                 "Ctrl+b z",
                 "Ctrl+b x",
                 "Ctrl+b ←↑↓→",
@@ -431,6 +434,18 @@ mod tests {
                 "Ctrl+b s",
             ]
         );
+        let minimize = hints
+            .iter()
+            .find(|hint| hint.keys == "Ctrl+b m")
+            .expect("minimize hint");
+        assert_eq!(minimize.text, "Minimize floating");
+        let ru = hints_for(HintContext::Pane, Lang::Ru, "Ctrl+b");
+        let ru_minimize = ru
+            .iter()
+            .find(|hint| hint.keys == "Ctrl+b m")
+            .expect("Russian minimize hint");
+        assert_eq!(ru_minimize.text, "Свернуть плавающую");
+        assert_eq!(ru.len(), hints.len());
     }
 
     #[test]
@@ -530,6 +545,7 @@ mod tests {
                 "Alt+Space \"",
                 "Alt+Space ←↑↓→",
                 "Alt+Space f",
+                "Alt+Space m",
                 "Alt+Space z",
                 "Alt+Space x",
                 "Alt+Space c",

@@ -121,6 +121,7 @@ pub static EN: &[(&str, &str)] = &[
     ("hint.pane.detach", "Detach"),
     ("hint.pane.float", "Float / tile back"),
     ("hint.pane.focus", "Focus pane"),
+    ("hint.pane.minimize", "Minimize floating"),
     ("hint.pane.new_tab", "New tab"),
     ("hint.pane.settings", "Settings"),
     ("hint.pane.split_down", "Split down"),
@@ -462,6 +463,7 @@ pub static RU: &[(&str, &str)] = &[
     ("hint.pane.detach", "Отсоединить"),
     ("hint.pane.float", "Плавающая / вернуть"),
     ("hint.pane.focus", "Фокус панели"),
+    ("hint.pane.minimize", "Свернуть плавающую"),
     ("hint.pane.new_tab", "Новая вкладка"),
     ("hint.pane.settings", "Настройки"),
     ("hint.pane.split_down", "Разделить вниз"),
@@ -830,6 +832,11 @@ mod tests {
                 "menu.pane.set_startup_command",
                 "Set startup command…",
                 "Задать команду запуска…",
+            ),
+            (
+                "hint.pane.minimize",
+                "Minimize floating",
+                "Свернуть плавающую",
             ),
         ];
         for (key, en, ru) in keys {

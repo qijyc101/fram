@@ -70,7 +70,7 @@ pub fn route_mouse(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{EdgeMask, FloatingButton, SplitPath};
+    use crate::layout::{DividerTarget, EdgeMask, SplitPath};
     use crate::model::{Axis, TabId};
     use crate::protocol::KeyChord;
 
@@ -102,10 +102,22 @@ mod tests {
                 floating: false,
                 edges: EdgeMask(EdgeMask::TOP),
             },
-            Hit::FloatingHeader { pane: 3 },
-            Hit::FloatingButton {
+            Hit::PaneBorder {
                 pane: 3,
-                button: FloatingButton::Close,
+                floating: true,
+                edges: EdgeMask(EdgeMask::TOP),
+            },
+            Hit::DividerJunction {
+                dividers: vec![
+                    DividerTarget {
+                        path: SplitPath(vec![false]),
+                        axis: Axis::Horizontal,
+                    },
+                    DividerTarget {
+                        path: SplitPath(vec![false, false]),
+                        axis: Axis::Vertical,
+                    },
+                ],
             },
             Hit::WorkspaceEmpty { wx: 1, wy: 2 },
         ]

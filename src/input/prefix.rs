@@ -18,6 +18,9 @@ pub enum PrefixAction {
     /// Make the focused pane floating, tile a floating pane back, or create a floating pane
     /// when no pane is focused.
     ToggleFloating,
+    /// Minimize the focused floating pane, or restore it when it is already minimized; does
+    /// nothing when the focused pane is tiled or there is no focused pane.
+    ToggleFloatingMinimized,
     /// Toggle the transient workspace-filling zoom for the focused tiled pane.
     ToggleZoom,
     ClosePane,
@@ -51,6 +54,7 @@ pub fn action_for(chord: &KeyChord) -> PrefixAction {
             '%' => PrefixAction::SplitRight,
             '"' => PrefixAction::SplitDown,
             'f' => PrefixAction::ToggleFloating,
+            'm' => PrefixAction::ToggleFloatingMinimized,
             'z' => PrefixAction::ToggleZoom,
             'x' => PrefixAction::ClosePane,
             '[' => PrefixAction::PrevTab,
@@ -190,6 +194,8 @@ mod tests {
             (KeyCodeDto::Char('"'), PrefixAction::SplitDown),
             (KeyCodeDto::Char('f'), PrefixAction::ToggleFloating),
             (KeyCodeDto::Char('F'), PrefixAction::ToggleFloating),
+            (KeyCodeDto::Char('m'), PrefixAction::ToggleFloatingMinimized),
+            (KeyCodeDto::Char('M'), PrefixAction::ToggleFloatingMinimized),
             (KeyCodeDto::Char('z'), PrefixAction::ToggleZoom),
             (KeyCodeDto::Char('x'), PrefixAction::ClosePane),
             (KeyCodeDto::Left, PrefixAction::FocusDir(Dir::Left)),
@@ -238,6 +244,9 @@ mod tests {
             with_mods(KeyCodeDto::Char('c'), false, true, false, false),
             with_mods(KeyCodeDto::Char('c'), false, false, true, false),
             with_mods(KeyCodeDto::Char('c'), false, false, false, true),
+            with_mods(KeyCodeDto::Char('m'), false, true, false, false),
+            with_mods(KeyCodeDto::Char('m'), false, false, true, false),
+            with_mods(KeyCodeDto::Char('m'), false, false, false, true),
         ] {
             assert_eq!(action_for(&chord), PrefixAction::Unknown);
         }
