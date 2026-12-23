@@ -36,13 +36,14 @@ on every OS.
   left of the tab bar; click the mirrored `›` expand button to bring it back to the standard
   width (`24` columns, saved to `config.toml`). A one-cell session dot sits immediately left of
   every workspace name (the name/path shifts 2 cells right, truncation reserves the slot and hit
-  targets stay unchanged): workspaces with at least one running shell show a slow pulsing dot
-  cycling four theme-derived accent brightness levels (400 ms per level, six steps per 2.4 s
-  breathing cycle, including the first-launch active workspace and inactive visited workspaces),
-  while unloaded or unvisited workspaces show a static dim gray dot. Shells that have exited do
-  not keep the dot lit. The pulse redraws only when a visible brightness step changes and a
-  running indicator is actually shown (not while the sidebar is collapsed, hidden or narrow),
-  leaving cursor blinking unaffected.
+  targets stay unchanged): the active workspace, when it has at least one running shell
+  (including the first-launch active workspace), shows a slow pulsing dot cycling nine
+  theme-derived accent brightness levels (200 ms per level, a sixteen-step 3.2 s breathing
+  cycle), while inactive workspaces with at least one running shell show a static accent dot and
+  unloaded or unvisited workspaces show a static dim gray dot. Shells that have exited do not
+  keep the dot lit. The pulse redraws only when a visible brightness step changes and the active
+  running workspace's dot is actually shown (not while the sidebar is collapsed, hidden or
+  narrow), leaving cursor blinking unaffected.
 * **Tabs** — per workspace, renameable, close button (`✕`, bold, 3-cell clickable area) / middle
   click, reorderable within the active workspace by dragging or from the tab menu (**Move left** /
   **Move right**; tabs never move between workspaces), `+` menu. Tabs are wider 2-row bordered
@@ -157,7 +158,8 @@ on every OS.
   is transient and resets on server restart. Over the protocol,
   `SessionView.running_workspaces` lists workspaces with at least one live pane runtime
   (`exited` shells excluded; the additive field is omitted when empty and defaults to empty for
-  legacy frames) and drives both the indicator and the disabled state; raw
+  legacy frames) and drives the active pulse predicate, the static lit indicator and the
+  disabled state; raw
   `Command::StopWorkspaceSessions { workspace }` (`stop_workspace_sessions`) executes
   immediately server-side without confirmation, unloads all runtimes including exited ones,
   is idempotent and reports a missing workspace with the localized not-found toast.
@@ -812,12 +814,13 @@ and settings rows share the brighter-accent bold row highlight.
   Removing the last workspace creates a default one
   in the home directory. Each workspace item starts with a one-cell dot directly left of its
   name (the name/path starts 2 cells in, truncation reserves the dot cell and the item's hit
-  target is unchanged). The dot pulses slowly through four theme-derived accent brightness
-  levels (400 ms per level, a six-step 2.4 s breathing cycle) when the workspace has at least
-  one runtime whose shell has not exited — including the first-launch active workspace and
-  inactive visited workspaces — and is a static dim gray dot when the workspace is unloaded or
-  never visited; exited shells do not keep it lit. Pulse redraws occur only on visible
-  brightness steps while a running indicator is actually visible (not collapsed, hidden or
+  target is unchanged). The active workspace's dot pulses slowly through nine theme-derived
+  accent brightness levels (200 ms per level, a sixteen-step 3.2 s breathing cycle) when the
+  workspace has at least one runtime whose shell has not exited — including the first-launch
+  active workspace — while inactive workspaces with at least one live runtime show a static
+  accent dot. Non-running workspaces (unloaded or never visited) show a static dim gray dot;
+  exited shells do not keep the dot lit. Pulse redraws occur only on visible brightness steps
+  while the active running workspace's dot is actually visible (not collapsed, hidden or
   narrow), never affecting cursor blinking.
   The workspace item menu's **Stop all sessions** (disabled while the workspace has no running
   sessions) asks for the standard confirmation and then terminates every session across all
@@ -837,8 +840,9 @@ and settings rows share the brighter-accent bold row highlight.
   runtime still present in the list keeps its display. Over the wire,
   `SessionView.running_workspaces` is the server-computed list of workspaces with at least one
   live pane runtime (`exited` shells excluded): the additive field is omitted when empty and
-  defaults to empty for legacy frames, and it drives both the pulse predicate and the disabled
-  menu item. Raw `Command::StopWorkspaceSessions { workspace }` (`stop_workspace_sessions`)
+  defaults to empty for legacy frames, and it drives the active pulse predicate, the static lit
+  indicator and the disabled menu item. Raw
+  `Command::StopWorkspaceSessions { workspace }` (`stop_workspace_sessions`)
   bypasses confirmation, unloads all runtimes including exited ones, is idempotent and reports
   a missing workspace with the existing localized not-found toast.
 * **Tabs** are created with `+` → **New tab** or `Ctrl+b c`, renamed/closed from their context
@@ -1327,8 +1331,9 @@ Tests:
   grapheme clusters, synchronized updates, selection highlight), grapheme-cluster input width
   and Handler forwarding for Windows ConPTY, auto-focus hover transitions, sidebar
   collapse/expand toggle layout and rendering, sidebar session indicator dot placement/truncation
-  and hit-target independence, running pulse brightness cycle/step redraw gating and
-  hidden/collapsed/narrow suppression, `SessionView.running_workspaces` encoding/omission/legacy
+  and hit-target independence, active-only running pulse brightness cycle/step redraw gating
+  (inactive running dots stay static accent) and hidden/collapsed/narrow/offscreen suppression,
+  `SessionView.running_workspaces` encoding/omission/legacy
   default and running predicate (`exited.is_none()`), server-side stop-all-sessions/dormant
   lifecycle (all tabs/panes including floating and metadata-only, no state write, sleep/wake on
   selection/tab/fallback/attach, new panes starting without reviving stopped ones, saved

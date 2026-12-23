@@ -176,9 +176,11 @@ fn draw_sidebar(buf: &mut Buffer, area: Rect, app: &ClientApp) {
         }
         let indicator_x = rect.x.saturating_add(1);
         let running = app.view.running_workspaces.contains(&ws.id);
-        let indicator_style = base_style().fg(app
-            .theme
-            .workspace_indicator(running, app.workspace_pulse_level));
+        let indicator_style = base_style().fg(app.theme.workspace_indicator(
+            active,
+            running,
+            app.workspace_pulse_level,
+        ));
         draw_text(
             buf,
             indicator_x,
@@ -2208,6 +2210,18 @@ mod tests {
             );
         }
 
+        // Both active and inactive idle dots stay static idle at any pulse level.
+        for level in [0u8, 8] {
+            app.workspace_pulse_level = level;
+            let buf = render(&app, size);
+            for item in &layout.sidebar_items {
+                assert_eq!(
+                    buf[(item.rect.x + 1, item.rect.y)].fg,
+                    app.theme.sidebar_indicator_idle
+                );
+            }
+        }
+
         // A running active workspace uses the theme pulse ramp at the current level.
         app.view.running_workspaces = vec![ws0];
         app.workspace_pulse_level = 0;
@@ -2226,30 +2240,55 @@ mod tests {
             .rect;
         let dot_level0 = buf[(item0.x + 1, item0.y)].fg;
         assert_eq!(dot_level0, app.theme.sidebar_indicator_pulse[0]);
-        assert_eq!(dot_level0, app.theme.workspace_indicator(true, 0));
+        assert_eq!(dot_level0, app.theme.workspace_indicator(true, true, 0));
         assert_eq!(
             buf[(item1.x + 1, item1.y)].fg,
             app.theme.sidebar_indicator_idle
         );
 
-        app.workspace_pulse_level = 3;
+        app.workspace_pulse_level = 8;
         let buf = render(&app, size);
-        let dot_level3 = buf[(item0.x + 1, item0.y)].fg;
-        assert_eq!(dot_level3, app.theme.sidebar_indicator_pulse[3]);
-        assert_eq!(dot_level3, app.theme.workspace_indicator(true, 3));
-        assert_ne!(dot_level3, dot_level0);
+        let dot_level8 = buf[(item0.x + 1, item0.y)].fg;
+        assert_eq!(dot_level8, app.theme.sidebar_indicator_pulse[8]);
+        assert_eq!(dot_level8, app.theme.workspace_indicator(true, true, 8));
+        assert_ne!(dot_level8, dot_level0);
 
-        // An inactive visited workspace with a running shell also pulses.
+        // An inactive running workspace shows a static accent dot regardless of the pulse level,
+        // while the active non-running workspace stays idle.
         app.view.running_workspaces = vec![ws1];
-        app.workspace_pulse_level = 2;
+        app.workspace_pulse_level = 0;
         let buf = render(&app, size);
+        let inactive_level0 = buf[(item1.x + 1, item1.y)].fg;
+        assert_eq!(inactive_level0, app.theme.sidebar_indicator_running);
+        assert_eq!(
+            inactive_level0,
+            app.theme.workspace_indicator(false, true, 0)
+        );
+        assert_eq!(
+            buf[(item0.x + 1, item0.y)].fg,
+            app.theme.sidebar_indicator_idle,
+            "active non-running workspace stays idle"
+        );
+
+        app.workspace_pulse_level = 8;
+        let buf = render(&app, size);
+        let inactive_level8 = buf[(item1.x + 1, item1.y)].fg;
+        assert_eq!(inactive_level8, app.theme.sidebar_indicator_running);
+        assert_eq!(
+            inactive_level8,
+            app.theme.workspace_indicator(false, true, 8)
+        );
+        assert_eq!(
+            inactive_level8, inactive_level0,
+            "inactive running dot does not pulse"
+        );
+        assert_ne!(
+            inactive_level0, app.theme.sidebar_indicator_pulse[0],
+            "inactive running dot is not the dimmest pulse token"
+        );
         assert_eq!(
             buf[(item0.x + 1, item0.y)].fg,
             app.theme.sidebar_indicator_idle
-        );
-        assert_eq!(
-            buf[(item1.x + 1, item1.y)].fg,
-            app.theme.sidebar_indicator_pulse[2]
         );
     }
 

@@ -56,12 +56,13 @@ pub const TOAST_TTL: Duration = Duration::from_secs(4);
 pub const TOAST_ERROR_TTL: Duration = Duration::from_secs(8);
 /// Cursor blink half-period (visible and hidden phases).
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
-/// Duration of each brightness step of the sidebar running-workspace indicator pulse.
-pub const WORKSPACE_PULSE_STEP: Duration = Duration::from_millis(400);
+/// Duration of each brightness step of the sidebar active-workspace indicator pulse.
+pub const WORKSPACE_PULSE_STEP: Duration = Duration::from_millis(200);
 /// Number of brightness steps in one full sidebar indicator pulse cycle.
-pub const WORKSPACE_PULSE_CYCLE_STEPS: usize = 6;
+pub const WORKSPACE_PULSE_CYCLE_STEPS: usize = 16;
 /// Brightness levels (indices into the theme pulse ramp) for each step of the pulse cycle.
-pub const WORKSPACE_PULSE_LEVELS: [u8; WORKSPACE_PULSE_CYCLE_STEPS] = [3, 2, 1, 0, 1, 2];
+pub const WORKSPACE_PULSE_LEVELS: [u8; WORKSPACE_PULSE_CYCLE_STEPS] =
+    [8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6, 7];
 /// Number of help rows scrolled by one mouse wheel notch.
 pub const HELP_WHEEL_SCROLL_ROWS: usize = 3;
 /// Number of dropdown options moved by one mouse wheel notch.
@@ -317,9 +318,9 @@ pub struct ClientApp {
     pub blink_visible: bool,
     /// When the blink phase last toggled (or was reset by input).
     blink_last_toggle: Instant,
-    /// Current brightness level of the sidebar running-workspace indicator pulse.
+    /// Current brightness level of the sidebar active-workspace indicator pulse.
     pub workspace_pulse_level: u8,
-    /// When the sidebar running-workspace indicator pulse cycle started.
+    /// When the sidebar active-workspace indicator pulse cycle started.
     workspace_pulse_started: Instant,
     /// Character keys whose press was seen but whose release has not arrived yet. Used on
     /// Windows to detect a `Ctrl+V` press consumed by the outer terminal paste action: only
@@ -389,12 +390,15 @@ impl ClientApp {
         app
     }
 
-    /// Advances the cursor blink timer.
+    /// Advances the sidebar indicator pulse and cursor blink timers.
     ///
-    /// Marks the app dirty only when the phase toggles and a blinking cursor or cursor preview is
-    /// actually present: a blinking cursor-style setting preview in an open settings dialog, an
-    /// active text input with a blinking configured cursor style, or (with no dialog) the focused
-    /// pane's visible app cursor. Static styles and static previews never cause tick redraws.
+    /// The pulse phase always advances so it stays continuous across workspace switches, but the
+    /// app is marked dirty only on a brightness step while the active running workspace's dot is
+    /// visible. The cursor blink marks the app dirty only when the phase toggles and a blinking
+    /// cursor or cursor preview is actually present: a blinking cursor-style setting preview in an
+    /// open settings dialog, an active text input with a blinking configured cursor style, or
+    /// (with no dialog) the focused pane's visible app cursor. Static styles and static previews
+    /// never cause tick redraws.
     pub fn tick(&mut self, now: Instant) {
         if let Some(DialogState::Settings(form)) = self.dialog.as_mut()
             && form.tick_tooltip(now)
@@ -405,7 +409,7 @@ impl ClientApp {
         let pulse_level = workspace_pulse_level_for_elapsed(elapsed);
         if pulse_level != self.workspace_pulse_level {
             self.workspace_pulse_level = pulse_level;
-            if self.has_visible_running_workspace() {
+            if self.has_visible_pulsing_indicator() {
                 self.dirty = true;
             }
         }
@@ -427,17 +431,22 @@ impl ClientApp {
         }
     }
 
-    fn has_visible_running_workspace(&self) -> bool {
-        if self.view.running_workspaces.is_empty()
+    fn has_visible_pulsing_indicator(&self) -> bool {
+        let Some(active) = self.view.state.active_workspace() else {
+            return false;
+        };
+        if !self.view.running_workspaces.contains(&active.id)
             || self.view.state.sidebar_collapsed
             || self.view.layout.sidebar.is_empty()
             || self.view.layout.sidebar_items.is_empty()
         {
             return false;
         }
-        self.view.layout.sidebar_items.iter().any(|item| {
-            !item.rect.is_empty() && self.view.running_workspaces.contains(&item.workspace)
-        })
+        self.view
+            .layout
+            .sidebar_items
+            .iter()
+            .any(|item| item.workspace == active.id && !item.rect.is_empty())
     }
 
     fn has_blinking_cursor(&self) -> bool {
@@ -4961,22 +4970,20 @@ mod tests {
     }
 
     #[test]
-    fn workspace_pulse_maps_elapsed_to_six_step_breathing_cycle() {
+    fn workspace_pulse_maps_elapsed_to_sixteen_step_breathing_cycle() {
         let cases = [
-            (0u64, 3u8),
-            (399, 3),
-            (400, 2),
-            (799, 2),
-            (800, 1),
-            (1199, 1),
-            (1200, 0),
-            (1599, 0),
-            (1600, 1),
-            (1999, 1),
-            (2000, 2),
-            (2399, 2),
-            (2400, 3),
-            (2800, 2),
+            (0u64, 8u8),
+            (199, 8),
+            (200, 7),
+            (399, 7),
+            (400, 6),
+            (1600, 0),
+            (1799, 0),
+            (1800, 1),
+            (3000, 7),
+            (3199, 7),
+            (3200, 8),
+            (3400, 7),
         ];
         for (millis, level) in cases {
             assert_eq!(
@@ -4989,7 +4996,7 @@ mod tests {
         assert_eq!(WORKSPACE_PULSE_LEVELS.len(), WORKSPACE_PULSE_CYCLE_STEPS);
         assert_eq!(
             WORKSPACE_PULSE_STEP * cycle_steps,
-            Duration::from_millis(2400)
+            Duration::from_millis(3200)
         );
         let long = Duration::from_secs(3600) + WORKSPACE_PULSE_STEP;
         assert_eq!(
@@ -5009,11 +5016,24 @@ mod tests {
         (app, start)
     }
 
+    fn add_workspace_with_pane(app: &mut ClientApp, name: &str) -> WorkspaceId {
+        let pane = ops::alloc_id(&mut app.view.state);
+        let id = ops::new_workspace(
+            &mut app.view.state,
+            name.to_string(),
+            Path::new("/tmp").join(name),
+            pane,
+        );
+        app.view.layout =
+            compute_layout(&app.view.state, &app.view.config, TEST_SIZE.0, TEST_SIZE.1);
+        id
+    }
+
     #[test]
-    fn workspace_pulse_tick_dirties_only_on_visible_brightness_steps() {
+    fn workspace_pulse_tick_dirties_only_on_visible_active_running_steps() {
         let transport = RecordingTransport::default();
         let (mut app, start) = pulse_test_app(&transport);
-        assert!(app.has_visible_running_workspace());
+        assert!(app.has_visible_pulsing_indicator());
         assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[0]);
 
         app.tick(start + WORKSPACE_PULSE_STEP - Duration::from_millis(1));
@@ -5029,7 +5049,7 @@ mod tests {
         assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
         assert!(!app.dirty, "same brightness step does not redraw");
 
-        // Without a visible running workspace the phase still advances without redraws.
+        // Without a visible active running workspace the phase still advances without redraws.
         app.view.running_workspaces.clear();
         app.dirty = false;
         app.tick(start + WORKSPACE_PULSE_STEP * 2);
@@ -5049,13 +5069,55 @@ mod tests {
     }
 
     #[test]
+    fn workspace_pulse_ignores_inactive_running_workspaces() {
+        let transport = RecordingTransport::default();
+        let (mut app, start) = pulse_test_app(&transport);
+        let active = app.view.state.active_workspace().expect("ws").id;
+        let other = add_workspace_with_pane(&mut app, "other");
+        assert_ne!(active, other);
+        app.view.state.active_workspace = Some(active);
+        app.view.layout =
+            compute_layout(&app.view.state, &app.view.config, TEST_SIZE.0, TEST_SIZE.1);
+        assert!(
+            app.view
+                .layout
+                .sidebar_items
+                .iter()
+                .any(|item| item.workspace == other && !item.rect.is_empty()),
+            "the inactive workspace must be visible in the sidebar"
+        );
+        app.view.running_workspaces = vec![other];
+        app.dirty = false;
+        assert!(!app.has_visible_pulsing_indicator());
+        app.tick(start + WORKSPACE_PULSE_STEP);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
+        assert!(!app.dirty, "inactive running workspace does not pulse");
+
+        app.tick(start + WORKSPACE_PULSE_STEP * 2);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[2]);
+        assert!(!app.dirty, "phase still advances without redraw");
+    }
+
+    #[test]
+    fn workspace_pulse_ignores_active_non_running_workspace() {
+        let transport = RecordingTransport::default();
+        let (mut app, start) = pulse_test_app(&transport);
+        app.view.running_workspaces.clear();
+        app.dirty = false;
+        assert!(!app.has_visible_pulsing_indicator());
+        app.tick(start + WORKSPACE_PULSE_STEP);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
+        assert!(!app.dirty, "active non-running workspace does not pulse");
+    }
+
+    #[test]
     fn workspace_pulse_is_suppressed_when_sidebar_or_indicator_is_hidden() {
         let transport = RecordingTransport::default();
         let (mut app, start) = pulse_test_app(&transport);
 
         // Collapsed sidebar flag suppresses redraws even before the layout updates.
         app.view.state.sidebar_collapsed = true;
-        assert!(!app.has_visible_running_workspace());
+        assert!(!app.has_visible_pulsing_indicator());
         app.dirty = false;
         app.tick(start + WORKSPACE_PULSE_STEP);
         assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
@@ -5065,14 +5127,14 @@ mod tests {
         app.view.state.sidebar_collapsed = false;
         app.view.layout = compute_layout(&app.view.state, &app.view.config, 30, 10);
         assert!(app.view.layout.sidebar_items.is_empty());
-        assert!(!app.has_visible_running_workspace());
+        assert!(!app.has_visible_pulsing_indicator());
         app.workspace_pulse_level = WORKSPACE_PULSE_LEVELS[0];
         app.dirty = false;
         app.tick(start + WORKSPACE_PULSE_STEP);
         assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
         assert!(!app.dirty, "hidden sidebar suppresses pulse redraws");
 
-        // A running workspace scrolled out of the visible sidebar window does not dirty.
+        // An active running workspace scrolled out of the visible sidebar window does not dirty.
         let mut app = app_with(&transport);
         for index in 0..8 {
             let pane = ops::alloc_id(&mut app.view.state);
@@ -5095,17 +5157,31 @@ mod tests {
                 .iter()
                 .all(|item| item.workspace != hidden)
         );
+        app.view.state.active_workspace = Some(hidden);
         app.view.running_workspaces = vec![hidden];
         let hidden_start = Instant::now();
         app.workspace_pulse_started = hidden_start;
         app.workspace_pulse_level = WORKSPACE_PULSE_LEVELS[0];
         app.dirty = false;
-        assert!(!app.has_visible_running_workspace());
+        assert!(!app.has_visible_pulsing_indicator());
         app.tick(hidden_start + WORKSPACE_PULSE_STEP);
         assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
         assert!(
             !app.dirty,
-            "offscreen running workspace suppresses pulse redraws"
+            "offscreen active running workspace suppresses pulse redraws"
+        );
+
+        // Switching to a visible active running workspace resumes redraws on the next step using
+        // the phase that kept advancing while hidden.
+        app.view.state.active_workspace = Some(visible);
+        app.view.running_workspaces = vec![visible];
+        assert!(app.has_visible_pulsing_indicator());
+        app.dirty = false;
+        app.tick(hidden_start + WORKSPACE_PULSE_STEP * 2);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[2]);
+        assert!(
+            app.dirty,
+            "visible active running workspace resumes redraws"
         );
     }
 
@@ -5124,37 +5200,45 @@ mod tests {
         assert!(app.dirty, "visible pulse step dirties");
 
         app.dirty = false;
+        app.tick(start + WORKSPACE_PULSE_STEP * 2);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[2]);
+        assert!(app.blink_visible);
+        assert!(app.dirty);
+
+        // A blink toggle inside the same pulse step dirties without advancing the pulse.
+        app.dirty = false;
         app.tick(start + CURSOR_BLINK_INTERVAL);
-        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[2]);
         assert!(!app.blink_visible);
         assert!(app.dirty);
 
         app.dirty = false;
-        app.tick(start + WORKSPACE_PULSE_STEP * 2);
-        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[2]);
+        app.tick(start + WORKSPACE_PULSE_STEP * 4);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[4]);
         assert!(!app.blink_visible, "pulse step must not reset blink");
         assert!(app.dirty);
 
         app.dirty = false;
-        app.tick(start + WORKSPACE_PULSE_STEP * 2 + Duration::from_millis(99));
-        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[2]);
+        app.tick(start + WORKSPACE_PULSE_STEP * 4 + Duration::from_millis(99));
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[4]);
         assert!(!app.blink_visible);
         assert!(!app.dirty, "between pulse steps and before blink deadline");
 
         app.dirty = false;
         app.tick(start + CURSOR_BLINK_INTERVAL * 2);
-        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[2]);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[5]);
         assert!(app.blink_visible, "blink keeps its own 500 ms schedule");
         assert!(app.dirty);
 
         app.dirty = false;
-        app.tick(start + WORKSPACE_PULSE_STEP * 3);
-        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[3]);
+        app.tick(start + WORKSPACE_PULSE_STEP * 6);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[6]);
         assert!(app.blink_visible);
         assert!(app.dirty);
 
         app.dirty = false;
         app.tick(start + CURSOR_BLINK_INTERVAL * 3);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[7]);
         assert!(!app.blink_visible);
         assert!(app.dirty);
     }
