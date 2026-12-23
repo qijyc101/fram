@@ -127,11 +127,12 @@ pub struct DividerLayout {
     pub split_rect: Rect,
 }
 
-/// Transient destination preview shown while dragging a floating pane toward a workspace edge.
+/// Transient destination preview shown while dragging a floating pane toward a dock edge.
 ///
-/// `rect` is the destination outer rectangle of the incoming (dragged) pane. `panes` holds the
-/// simulated post-dock layout of the tab's existing tiled panes so the client can reflow them
-/// live, exactly as they will appear after docking; the incoming pane is not included.
+/// `edge` is the selected workspace or tiled-pane side and `rect` is the destination outer
+/// rectangle of the incoming (dragged) pane. `panes` holds the simulated post-dock layout of the
+/// tab's existing tiled panes so the client can reflow them live, exactly as they will appear
+/// after docking; the incoming pane is not included.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DockPreview {
     pub edge: Edge,

@@ -140,19 +140,29 @@ on every OS.
   title double-click zoom and title drag-to-dock are preserved), all four sides and corners
   resizable — including the top border resizing upward with the bottom anchored and diagonal
   corner resizing — clamped to the minimum pane size and workspace bounds, z-order on click,
-  smart edge docking and a live destination preview. Close, minimize and restore remain in the
-  floating context menu (close still uses the Yes/No confirmation with default No where
-  applicable) and prefix commands. A zoomed floating pane suppresses side/corner resize (no-op
-  geometry) while its title zoom toggle remains. Docking follows the drag direction and the
-  pane's own outer frame: moving right only considers the right workspace edge (when the pane's right side is
-  within 2 cells of the boundary), and likewise for left, top and bottom, so sliding a
-  top-positioned pane sideways never docks it to the top. A one-cell perpendicular hysteresis
-  buffer keeps the docking axis and preview stable through small cross-axis jitter (a 1-cell
-  sideways drift while dragging vertically, or up/down while dragging horizontally); moving
-  more than one net cell perpendicular switches to that axis. While a target is available the
-  existing tiled panes reflow live to their simulated post-dock geometry and an empty floating
-  frame with a dashed border (`┄`/`┆`, rounded or square corners) previews the exact slot the
-  incoming pane will occupy; releasing tiles the pane back into that slot. New floating panes
+  cursor-targeted edge docking (1-cell border proximity) and a live destination preview. Close,
+  minimize and restore remain in the floating context menu (close still uses the Yes/No
+  confirmation with default No where applicable) and prefix commands. A zoomed floating pane
+  suppresses side/corner resize (no-op geometry) and docking previews while its title zoom
+  toggle remains. Docking keeps the old border-proximity feel with no direction-dependent
+  trigger: a floating pane docks only when its own outer frame's side is within 1 cell
+  of the target boundary (a 1-cell gap is accepted, 2 cells is rejected), so dragging over a
+  tiled pane with the frame away from its borders leaves the pane floating wherever it is
+  released. The cursor selects the target: over a tiled pane, its aspect-normalized quadrant
+  yields a primary side and an other-axis secondary side (Left/Top insert before the target,
+  Right/Bottom after; exact center defaults to Left then Top), and the first side whose matching
+  frame border is within 1 cell and whose post-split layout keeps the incoming and every existing
+  pane non-empty and at least the effective minimum outer size wins; otherwise, or outside any
+  tiled pane, the workspace edge whose outer 1-cell band (including points outside the
+  workspace) contains the pointer is chosen, nearest boundary first with fixed Left, Right, Top,
+  Bottom tie order, when the frame's matching side is within 1 cell of that workspace edge.
+  Pane-relative splits try the secondary side before falling through and reject undersized or
+  empty layouts, while workspace-edge docking keeps the older permissive whole-root wrap. While
+  a target is available the existing tiled panes reflow live to their simulated post-dock
+  geometry and an empty floating frame with a dashed border (`┄`/`┆`, rounded or square corners)
+  previews the exact slot the incoming pane will occupy; preview and drop use the same layout
+  operation, so releasing tiles the pane back into that exact slot while releasing with no
+  preview keeps it floating. New floating panes
   and title-drag detaches can use optional standard `floating_width`/`floating_height` sizes
   from the settings screen or config (otherwise the 70% default or the pane's current size is
   kept). Tile back also
@@ -539,7 +549,7 @@ Clipboard text is never logged.
 | double-click floating title text | toggle zoom for the floating pane (it never minimizes); while zoomed, side/corner resize is suppressed (no-op geometry) and leaves the saved floating geometry untouched, while the title zoom toggle remains; double-clicking a minimized chip is absorbed to avoid opening two panes as the bar reflows |
 | left click a minimized `[title]` chip in the bottom bar | restore the pane in the same position and bring it to the front (same shell); the chip width matches its displayed title, capped at 28 cells with ellipsis and one-cell gaps between chips |
 | right click a minimized `[title]` chip | open that floating pane's context menu with **Restore** (without focusing it first) |
-| left drag floating rendered title text | move the pane (clamped to the workspace); only the rendered title glyph cells move — blank top border, dashes, corners and sides do not; when the pane is pushed toward a workspace edge and its outer side is within 2 cells of that boundary, a live destination preview appears: the existing tiled panes reflow to their post-dock geometry and an empty dashed frame marks the incoming pane's slot; a 1-cell perpendicular jitter buffer keeps the current docking axis and preview through small cross-axis movement, while moving 2 or more net cells perpendicular switches axis; release tiles it at the previewed edge, otherwise it stays floating |
+| left drag floating rendered title text | move the pane (clamped to the workspace); only the rendered title glyph cells move — blank top border, dashes, corners and sides do not; docking requires the pane's own outer frame side to be within 1 cell of a target boundary and the cursor to select the target: over a tiled pane, its aspect-normalized quadrant picks a pane-relative split side (Left/Top insert before, Right/Bottom after) whose matching frame side is within 1 cell and whose post-split layout meets the minimum pane sizes (the secondary side is tried first as fallback), or in a workspace edge's 1-cell outer band (including outside the workspace) the nearest edge with its matching frame side at the boundary; a live destination preview reflows the existing tiled panes and marks the incoming slot, while dragging over panes without border proximity shows no preview; release tiles into the previewed slot, otherwise the pane stays floating; zoomed drags suppress preview and geometry |
 | left drag floating border / corner | resize any of the four sides or corners — top border upward with the bottom anchored, and diagonal two-axis corner resizing — within `min_pane_width` / `min_pane_height` and workspace bounds; suppressed while zoomed |
 | left click tab / sidebar workspace | select it on release and clear pane focus (the press alone does not select, so dragging from a truncated strip or sidebar list starts without recentering it; dragging an inactive item makes it active on the first actual reorder; the sidebar session dot is part of the unchanged workspace hit target) |
 | left click empty workspace, tab bar or sidebar | clear pane focus |
@@ -926,9 +936,11 @@ and settings rows share the brighter-accent bold row highlight.
   resizing — clamped to the minimum pane size and workspace bounds. They can be minimized (the
   floating context menu's **Minimize** / **Restore**, or `Ctrl+b m` toggling the focused floating
   pane; never a title double-click), raised, tiled back (floating context menu, `Ctrl+b f`, or
-  by dragging the rendered title text toward a workspace edge) or closed from the floating
-  context menu (with the standard Yes/No confirmation where applicable). A zoomed floating pane
-  suppresses side/corner resize (no-op geometry) while its title zoom toggle remains. Minimized
+  by dragging the rendered title text while the frame border is near a dockable boundary) or
+  closed from the floating context menu (with the standard Yes/No confirmation where
+  applicable). A zoomed floating pane suppresses side/corner resize (no-op geometry) and docking
+  previews (its title drag leaves the saved geometry and preview untouched) while its title zoom
+  toggle remains. Minimized
   floating panes sit right-aligned in the bottom bar as compact `[title]` chips sized to their
   displayed title (capped at 28 cells, one-cell gaps, overflow deferred on narrow bars); clicking
   a chip restores and raises the pane, and right-clicking opens its floating menu with
@@ -937,20 +949,41 @@ and settings rows share the brighter-accent bold row highlight.
   ` ЗУМ ` badge at the top-right of a tiled border or anchored at the right end of the floating
   top border; other panes are hidden (no focus, input or resize), and zooming a single-pane tab
   or minimized floating chip is a no-op. Zoom resets on another double-click/menu toggle, tab or workspace
-  switch, and structural layout changes. Edge docking is smart and
-  direction-based: only the edge the pane moves toward is considered, using the pane's own outer
-  frame (moving right requires the pane's right side within 2 cells of the workspace right
-  boundary, and similarly for left/top/bottom), so moving a pane at the top sideways never docks
-  it to the top. The drag direction has a one-cell perpendicular hysteresis buffer: small
-  cross-axis micro-movements (for example moving one cell up while dragging left, or one cell
-  left/right while dragging up) keep the locked docking axis, direction and preview unchanged;
-  moving two or more net cells perpendicular switches to the new axis (accumulating single-cell
-  steps and clamping at the workspace boundary both follow this rule). While a dock target is
-  available, the existing tiled panes are drawn at their
-  simulated post-dock geometry (reflowing live inside the workspace) and an empty floating frame
-  with a dashed border (corners follow `border_style`, edges use `┄`/`┆`, colored with the
+  switch, and structural layout changes. Edge docking is cursor-targeted and
+  border-proximity based: a floating pane can dock only when its own outer frame's side is within
+  1 cell of the target boundary (a 1-cell gap is accepted, 2 cells is rejected). Merely dragging
+  over a tiled pane does not dock while the frame border is not within 1 cell of the relevant
+  boundary, and releasing with no preview leaves the pane floating where it is. The cursor
+  position selects the target:
+  * Over a tiled pane, its quadrant picks a primary side and an other-axis secondary side using
+    doubled, aspect-normalized coordinates `dx2 = 2*col + 1 - (2*x + width)` and
+    `dy2 = 2*row + 1 - (2*y + height)`: horizontal dominates when
+    `|dx2| * height >= |dy2| * width`, otherwise vertical dominates. The primary edge is
+    Left/Right from the `dx2` sign or Top/Bottom from the `dy2` sign, and the secondary edge is
+    the other axis's side in the same direction (an exact pane center defaults to Left then
+    Top). Left/Top insert the incoming pane as the first child of the split target, Right/Bottom
+    as the second, at an even ratio. A candidate needs the frame's matching side within 1 cell
+    of the target pane's side and a valid simulated post-dock layout: the incoming pane and every
+    existing tiled pane must be non-empty and at least the effective minimum outer size (the
+    configured minimum capped to the workspace). If the primary is invalid or ineligible, the
+    secondary is tried; if neither works, workspace-edge docking can still apply when the pointer
+    also lies in an outer band.
+  * Otherwise (or when no pane-relative candidate works), each workspace edge whose outer 1-cell
+    band contains the pointer (points outside the workspace on that side count) is a candidate,
+    ordered by pointer distance to that boundary ascending with the fixed tie order Left, Right,
+    Top, Bottom; the first whose matching frame side is within 1 cell of the workspace edge wins.
+    Workspace-edge docking keeps the older permissive whole-root wrap without minimum-size
+    rejection. Raw `Command::TileBack` behavior (root wrap for a zone or fallback-axis split
+    beside the last leaf) is unchanged.
+
+  While a dock target is available, the existing tiled panes are drawn at their simulated
+  post-dock geometry (reflowing live inside the workspace) and an empty floating frame with a
+  dashed border (corners follow `border_style`, edges use `┄`/`┆`, colored with the
   accent-derived preview token, transparent background) previews the exact post-drop rectangle of
-  the incoming pane; releasing anywhere while the preview is shown tiles the pane into that slot.
+  the incoming pane. Preview and drop use the same layout operation, and the preview updates on
+  every pointer move even while the floating frame is clamped and unchanged; releasing with a
+  preview tiles the pane into that exact slot, while releasing without one keeps it floating.
+  Reset, tab/workspace switch, zoom or a new press clears the transient preview.
   An inactive pane's first left click focuses/raises it before any border action; a press on a
   floating pane's title text raises/focuses it and starts moving immediately.
 
@@ -1445,7 +1478,9 @@ Tests:
   (order, active/focus semantics and boundary no-ops), state
   persistence with OSC 7 restore after `SIGKILL`, settings/config saves, `on_close`, corrupt/old
   state recovery, floating panes (creation, title-glyph-only move, top-upward/corner resize,
-  z-order, smart edge docking with live dashed destination preview, persistence,
+  z-order, cursor-targeted 1-cell border-proximity docking (pane-relative and workspace-edge,
+  free floating without preview, clamped-frame pointer updates, 2x2 restore, zoom suppression)
+  with live dashed destination preview, persistence,
   `LayoutSnapshot.active_drag` publishing, zoomed resize suppression, `prefix m` minimize/restore
   toggle, context-menu close confirmation), last-tab and last-tiled-pane guards
   (close/floating/drag-detach rejection), transient zoom

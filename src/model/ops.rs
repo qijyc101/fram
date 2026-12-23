@@ -187,10 +187,27 @@ pub fn split_leaf(
     new_pane: PaneId,
     ratio: u16,
 ) -> bool {
+    split_leaf_ordered(root, target, axis, new_pane, ratio, false)
+}
+
+/// Splits the leaf holding `target` along `axis`, placing `new_pane` as `first` when requested.
+fn split_leaf_ordered(
+    root: &mut SplitNode,
+    target: PaneId,
+    axis: Axis,
+    new_pane: PaneId,
+    ratio: u16,
+    new_first: bool,
+) -> bool {
     match root {
         SplitNode::Leaf { pane } if *pane == target => {
-            let first = Box::new(SplitNode::Leaf { pane: *pane });
-            let second = Box::new(SplitNode::Leaf { pane: new_pane });
+            let existing = Box::new(SplitNode::Leaf { pane: *pane });
+            let incoming = Box::new(SplitNode::Leaf { pane: new_pane });
+            let (first, second) = if new_first {
+                (incoming, existing)
+            } else {
+                (existing, incoming)
+            };
             *root = SplitNode::Split {
                 axis,
                 ratio: ratio.clamp(RATIO_MIN, RATIO_MAX),
@@ -200,11 +217,36 @@ pub fn split_leaf(
             true
         }
         SplitNode::Split { first, second, .. } => {
-            split_leaf(first, target, axis, new_pane, ratio)
-                || split_leaf(second, target, axis, new_pane, ratio)
+            split_leaf_ordered(first, target, axis, new_pane, ratio, new_first)
+                || split_leaf_ordered(second, target, axis, new_pane, ratio, new_first)
         }
         _ => false,
     }
+}
+
+/// Splits the leaf holding `target` at `edge` so `new_pane` lands on that side of the target.
+///
+/// Left/Top place `new_pane` as the first child and Right/Bottom as the second child at an even
+/// ratio. Returns `false` without mutating the tree when `target` is missing or `new_pane`
+/// already exists in the tree.
+pub fn split_leaf_at_edge(
+    root: &mut SplitNode,
+    target: PaneId,
+    new_pane: PaneId,
+    edge: Edge,
+) -> bool {
+    let mut existing = Vec::new();
+    root.pane_ids(&mut existing);
+    if existing.contains(&new_pane) || !existing.contains(&target) {
+        return false;
+    }
+    let (axis, new_first) = match edge {
+        Edge::Left => (Axis::Horizontal, true),
+        Edge::Right => (Axis::Horizontal, false),
+        Edge::Top => (Axis::Vertical, true),
+        Edge::Bottom => (Axis::Vertical, false),
+    };
+    split_leaf_ordered(root, target, axis, new_pane, RATIO_EVEN, new_first)
 }
 
 /// Inserts `pane` into a tree: an empty tree becomes a leaf, otherwise the rightmost leaf is
@@ -415,6 +457,29 @@ pub fn tile_back_with(
             }
         }
     }
+    tab.active_pane = Some(pane);
+    true
+}
+
+/// Removes the floating `pane` and splits the tiled `target` at `edge` so `pane` lands there.
+///
+/// Both the floating pane and the tiled target are validated before any mutation; on failure the
+/// tab is left untouched. On success the floating entry is removed, the remaining floating
+/// z-order is normalized and `pane` becomes the focused pane.
+pub fn tile_back_at_pane(tab: &mut Tab, pane: PaneId, target: PaneId, edge: Edge) -> bool {
+    if !tab.is_floating(pane) {
+        return false;
+    }
+    let mut tiled = Vec::new();
+    tab.root.pane_ids(&mut tiled);
+    if tiled.contains(&pane) || !tiled.contains(&target) {
+        return false;
+    }
+    if !split_leaf_at_edge(&mut tab.root, target, pane, edge) {
+        return false;
+    }
+    tab.floating.retain(|floating| floating.pane != pane);
+    normalize_floating_z(tab);
     tab.active_pane = Some(pane);
     true
 }
@@ -2123,6 +2188,116 @@ mod tests {
             }
         );
         assert_eq!(tree_ids(&tab.root), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn split_leaf_at_edge_orders_children_and_rejects_invalid_calls() {
+        let cases = [
+            (Edge::Left, Axis::Horizontal, 2, 1),
+            (Edge::Right, Axis::Horizontal, 1, 2),
+            (Edge::Top, Axis::Vertical, 2, 1),
+            (Edge::Bottom, Axis::Vertical, 1, 2),
+        ];
+        for (edge, axis, first_pane, second_pane) in cases {
+            let mut root = SplitNode::leaf(1);
+            assert!(split_leaf_at_edge(&mut root, 1, 2, edge));
+            assert_eq!(
+                root,
+                SplitNode::Split {
+                    axis,
+                    ratio: RATIO_EVEN,
+                    first: Box::new(SplitNode::leaf(first_pane)),
+                    second: Box::new(SplitNode::leaf(second_pane)),
+                },
+                "{edge:?}"
+            );
+        }
+
+        // The new pane replaces only the addressed leaf inside a nested tree.
+        let mut root = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 400,
+            first: Box::new(SplitNode::leaf(1)),
+            second: Box::new(SplitNode::leaf(2)),
+        };
+        assert!(split_leaf_at_edge(&mut root, 2, 3, Edge::Top));
+        assert_eq!(
+            root,
+            SplitNode::Split {
+                axis: Axis::Horizontal,
+                ratio: 400,
+                first: Box::new(SplitNode::leaf(1)),
+                second: Box::new(SplitNode::Split {
+                    axis: Axis::Vertical,
+                    ratio: RATIO_EVEN,
+                    first: Box::new(SplitNode::leaf(3)),
+                    second: Box::new(SplitNode::leaf(2)),
+                }),
+            }
+        );
+
+        // Missing targets, duplicate incoming ids and empty/self splits never mutate the tree.
+        let mut root = SplitNode::leaf(1);
+        let before = root.clone();
+        assert!(!split_leaf_at_edge(&mut root, 9, 2, Edge::Left));
+        assert_eq!(root, before);
+        assert!(!split_leaf_at_edge(&mut root, 1, 1, Edge::Left));
+        assert_eq!(root, before);
+        let mut nested = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 500,
+            first: Box::new(SplitNode::leaf(1)),
+            second: Box::new(SplitNode::leaf(2)),
+        };
+        let before = nested.clone();
+        assert!(!split_leaf_at_edge(&mut nested, 1, 2, Edge::Left));
+        assert_eq!(nested, before);
+        let mut empty = SplitNode::Empty;
+        assert!(!split_leaf_at_edge(&mut empty, 1, 2, Edge::Left));
+        assert_eq!(empty, SplitNode::Empty);
+    }
+
+    #[test]
+    fn tile_back_at_pane_splits_target_and_keeps_failures_atomic() {
+        let nested = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 500,
+            first: Box::new(SplitNode::leaf(1)),
+            second: Box::new(SplitNode::leaf(2)),
+        };
+        let mut tab = empty_tab(nested.clone(), vec![floating_at(3), floating_at(4)]);
+        tab.active_pane = Some(3);
+        let before = tab.clone();
+        assert!(!tile_back_at_pane(&mut tab, 3, 9, Edge::Bottom));
+        assert_eq!(tab, before);
+        assert!(!tile_back_at_pane(&mut tab, 1, 2, Edge::Left));
+        assert_eq!(tab, before);
+        assert!(!tile_back_at_pane(&mut tab, 3, 3, Edge::Left));
+        assert_eq!(tab, before);
+
+        assert!(tile_back_at_pane(&mut tab, 3, 2, Edge::Top));
+        assert_eq!(
+            tab.root,
+            SplitNode::Split {
+                axis: Axis::Horizontal,
+                ratio: 500,
+                first: Box::new(SplitNode::leaf(1)),
+                second: Box::new(SplitNode::Split {
+                    axis: Axis::Vertical,
+                    ratio: RATIO_EVEN,
+                    first: Box::new(SplitNode::leaf(3)),
+                    second: Box::new(SplitNode::leaf(2)),
+                }),
+            }
+        );
+        assert_eq!(tree_ids(&tab.root), vec![1, 3, 2]);
+        assert_eq!(tab.floating.len(), 1);
+        assert_eq!((tab.floating[0].pane, tab.floating[0].z), (4, 1));
+        assert_eq!(tab.active_pane, Some(3));
+
+        let before = tab.clone();
+        assert!(!tile_back_at_pane(&mut tab, 4, 9, Edge::Left));
+        assert_eq!(tab, before);
     }
 
     #[test]

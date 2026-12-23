@@ -4,7 +4,8 @@
 //! top-left cell of the workspace area, independent of where the sidebar/tab bar place it on
 //! screen.
 
-use crate::model::{Edge, Pos, SplitNode};
+use crate::model::ops::split_leaf_at_edge;
+use crate::model::{Edge, PaneId, Pos, SplitNode};
 
 use super::hit::EdgeMask;
 use super::rect::Rect;
@@ -15,8 +16,11 @@ use super::{PaneLayout, SplitPath, compute_tiled};
 const DEFAULT_SIZE_PERCENT: u32 = 70;
 /// Diagonal offset added per previously opened floating pane in the cascade.
 const CASCADE_STEP: u16 = 2;
-/// Distance (cells) from the workspace edge at which a floating pane can dock to that edge.
-pub const DOCK_SNAP: u16 = 2;
+/// Distance (cells) from a floating frame to a target edge at which it can dock to it.
+pub const DOCK_SNAP: u16 = 1;
+
+/// Fixed deterministic tie order for workspace-edge candidates equidistant from the pointer.
+const WORKSPACE_EDGE_ORDER: [Edge; 4] = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
 
 /// Clamps `rect` into `bounds`, enforcing `min_size` where `bounds` allows it.
 pub fn clamp_rect(rect: Rect, bounds: Rect, min_size: (u16, u16)) -> Rect {
@@ -136,120 +140,85 @@ pub fn cascade_rect_ws(
     )
 }
 
-/// Dominant direction of a floating pane's latest drag movement.
+/// Where a floating pane lands when released: on a workspace edge or beside a tiled pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FloatMoveDir {
-    Left,
-    Right,
-    Up,
-    Down,
+pub enum DockPlacement {
+    WorkspaceEdge(Edge),
+    PaneEdge { pane: PaneId, edge: Edge },
 }
 
-/// Perpendicular movement (cells) a floating drag tolerates before switching docking axis.
-pub const DOCK_DIRECTION_BUFFER: i32 = 1;
-
-impl FloatMoveDir {
-    fn from_horizontal(dx: i32) -> Self {
-        if dx > 0 { Self::Right } else { Self::Left }
-    }
-
-    fn from_vertical(dy: i32) -> Self {
-        if dy > 0 { Self::Down } else { Self::Up }
-    }
-
-    fn is_horizontal(self) -> bool {
-        matches!(self, Self::Left | Self::Right)
-    }
-}
-
-/// Docking-direction intent for a floating-pane drag with a one-cell perpendicular hysteresis
-/// buffer.
-///
-/// The first non-zero movement locks the dominant axis. While locked, movement along that axis
-/// updates the direction immediately (reversing along the same axis); perpendicular micro-motion
-/// within [`DOCK_DIRECTION_BUFFER`] cells keeps the current direction and preview. Only net
-/// perpendicular movement beyond the buffer switches to the other axis, which resets the
-/// perpendicular accumulator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct FloatMoveIntent {
-    dir: Option<FloatMoveDir>,
-    perpendicular: i32,
-}
-
-impl FloatMoveIntent {
-    /// Feeds one drag event's actual pane delta `(dx, dy)` and returns the current direction.
-    ///
-    /// Zero deltas preserve the existing direction and accumulator (for example while the pane is
-    /// clamped at a workspace boundary).
-    pub fn update(&mut self, dx: i32, dy: i32) -> Option<FloatMoveDir> {
-        if dx == 0 && dy == 0 {
-            return self.dir;
+impl DockPlacement {
+    /// Edge representing this placement in [`DockPreview`](crate::layout::DockPreview) payloads.
+    pub fn edge(self) -> Edge {
+        match self {
+            Self::WorkspaceEdge(edge) | Self::PaneEdge { edge, .. } => edge,
         }
-        let ax = dx.unsigned_abs();
-        let ay = dy.unsigned_abs();
-        match self.dir {
-            None => {
-                self.dir = Some(if dx != 0 && ax >= ay {
-                    FloatMoveDir::from_horizontal(dx)
-                } else {
-                    FloatMoveDir::from_vertical(dy)
-                });
-                self.perpendicular = 0;
-            }
-            Some(dir) if dir.is_horizontal() => {
-                if dx != 0 && ax >= ay {
-                    self.dir = Some(FloatMoveDir::from_horizontal(dx));
-                    self.perpendicular = 0;
-                } else {
-                    self.perpendicular = self.perpendicular.saturating_add(dy);
-                    if self.perpendicular.unsigned_abs() > DOCK_DIRECTION_BUFFER.unsigned_abs() {
-                        self.dir = Some(FloatMoveDir::from_vertical(self.perpendicular));
-                        self.perpendicular = 0;
-                    }
-                }
-            }
-            Some(_) => {
-                if dy != 0 && ay >= ax {
-                    self.dir = Some(FloatMoveDir::from_vertical(dy));
-                    self.perpendicular = 0;
-                } else {
-                    self.perpendicular = self.perpendicular.saturating_add(dx);
-                    if self.perpendicular.unsigned_abs() > DOCK_DIRECTION_BUFFER.unsigned_abs() {
-                        self.dir = Some(FloatMoveDir::from_horizontal(self.perpendicular));
-                        self.perpendicular = 0;
-                    }
-                }
-            }
-        }
-        self.dir
     }
 }
 
-/// Returns the workspace edge a floating pane docks to when its outer edge is within
-/// [`DOCK_SNAP`] cells of that boundary and its latest movement pushes toward it.
+/// Resolved docking candidate: its destination and the exact simulated post-dock geometry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDock {
+    pub placement: DockPlacement,
+    pub preview: DockPreviewLayout,
+}
+
+/// Whether `pointer` lies in the outer [`DOCK_SNAP`]-cell band of `edge` of `workspace`.
 ///
-/// `workspace` and `floating` are in the same coordinate space. Only the edge matching the
-/// dominant movement direction is considered, so moving a pane horizontally never docks it to
-/// the top or bottom even when it sits flush against that edge, and moving away from an edge
-/// never docks to it.
-pub fn dock_edge(workspace: Rect, floating: Rect, motion: Option<FloatMoveDir>) -> Option<Edge> {
-    if workspace.is_empty() || floating.is_empty() || !workspace.intersects(&floating) {
-        return None;
+/// Points outside the workspace on the edge's side count as well, so dragging past a boundary
+/// keeps that edge selected.
+pub fn pointer_at_workspace_edge(workspace: Rect, pointer: Pos, edge: Edge) -> bool {
+    if workspace.is_empty() {
+        return false;
     }
-    let motion = motion?;
-    let (within_snap, edge) = match motion {
-        FloatMoveDir::Left => (floating.x.abs_diff(workspace.x) <= DOCK_SNAP, Edge::Left),
-        FloatMoveDir::Right => (
-            floating.right().abs_diff(workspace.right()) <= DOCK_SNAP,
-            Edge::Right,
-        ),
-        FloatMoveDir::Up => (floating.y.abs_diff(workspace.y) <= DOCK_SNAP, Edge::Top),
-        FloatMoveDir::Down => (
-            floating.bottom().abs_diff(workspace.bottom()) <= DOCK_SNAP,
-            Edge::Bottom,
-        ),
+    match edge {
+        Edge::Left => pointer.x < workspace.x.saturating_add(DOCK_SNAP),
+        Edge::Right => pointer.x >= workspace.right().saturating_sub(DOCK_SNAP),
+        Edge::Top => pointer.y < workspace.y.saturating_add(DOCK_SNAP),
+        Edge::Bottom => pointer.y >= workspace.bottom().saturating_sub(DOCK_SNAP),
+    }
+}
+
+/// Whether the corresponding side of `frame` is within [`DOCK_SNAP`] cells of `target`'s side.
+pub fn frame_at_target_edge(frame: Rect, target: Rect, edge: Edge) -> bool {
+    if frame.is_empty() || target.is_empty() {
+        return false;
+    }
+    let (frame_side, target_side) = match edge {
+        Edge::Left => (frame.x, target.x),
+        Edge::Right => (frame.right(), target.right()),
+        Edge::Top => (frame.y, target.y),
+        Edge::Bottom => (frame.bottom(), target.bottom()),
     };
-    within_snap.then_some(edge)
+    frame_side.abs_diff(target_side) <= DOCK_SNAP
+}
+
+/// Candidate dock edges for `pointer` inside `target`, ordered primary then secondary.
+///
+/// The quadrant is computed on doubled, aspect-normalized coordinates so wide or tall panes
+/// still split along the axis nearest the cursor: `dx2 = 2*col + 1 - (2*x + w)`,
+/// `dy2 = 2*row + 1 - (2*y + h)`. Horizontal dominates when `|dx2| * h >= |dy2| * w`.
+/// An exact pane-center pointer defaults to [`Edge::Left`] then [`Edge::Top`].
+pub fn pane_drop_edges(target: Rect, pointer: Pos) -> [Edge; 2] {
+    if target.is_empty() {
+        return [Edge::Left, Edge::Top];
+    }
+    let x = i64::from(target.x);
+    let y = i64::from(target.y);
+    let w = i64::from(target.w);
+    let h = i64::from(target.h);
+    let dx2 = 2 * i64::from(pointer.x) + 1 - (2 * x + w);
+    let dy2 = 2 * i64::from(pointer.y) + 1 - (2 * y + h);
+    let horizontal = dx2.abs().saturating_mul(h) >= dy2.abs().saturating_mul(w);
+    if horizontal {
+        let primary = if dx2 > 0 { Edge::Right } else { Edge::Left };
+        let secondary = if dy2 <= 0 { Edge::Top } else { Edge::Bottom };
+        [primary, secondary]
+    } else {
+        let primary = if dy2 > 0 { Edge::Bottom } else { Edge::Top };
+        let secondary = if dx2 > 0 { Edge::Right } else { Edge::Left };
+        [primary, secondary]
+    }
 }
 
 /// Simulated post-dock tiled geometry: the destination rect of the incoming pane and the final
@@ -258,6 +227,44 @@ pub fn dock_edge(workspace: Rect, floating: Rect, motion: Option<FloatMoveDir>) 
 pub struct DockPreviewLayout {
     pub rect: Rect,
     pub panes: Vec<PaneLayout>,
+}
+
+/// Fresh pane id not present in `root`, used as the simulated incoming pane in previews.
+fn preview_sentinel(root: &SplitNode) -> Option<PaneId> {
+    let mut used = Vec::new();
+    root.pane_ids(&mut used);
+    if !used.contains(&0) {
+        Some(0)
+    } else {
+        used.iter().copied().max().unwrap_or(0).checked_add(1)
+    }
+}
+
+fn preview_from_tree(
+    simulated: &SplitNode,
+    workspace: Rect,
+    min_outer: (u16, u16),
+    sentinel: PaneId,
+) -> Option<DockPreviewLayout> {
+    let mut layout_panes = Vec::new();
+    let mut dividers = Vec::new();
+    compute_tiled(
+        simulated,
+        workspace,
+        min_outer,
+        &mut SplitPath::default(),
+        &mut layout_panes,
+        &mut dividers,
+    );
+    let rect = layout_panes
+        .iter()
+        .find(|pane| pane.pane == sentinel)
+        .map(|pane| pane.outer)?;
+    let panes = layout_panes
+        .into_iter()
+        .filter(|pane| pane.pane != sentinel)
+        .collect();
+    Some(DockPreviewLayout { rect, panes })
 }
 
 /// Lays out the whole tiled tree as it will look after docking a pane at `edge`.
@@ -275,36 +282,133 @@ pub fn dock_preview_layout(
     if workspace.is_empty() {
         return None;
     }
-    let mut used = Vec::new();
-    root.pane_ids(&mut used);
-    let sentinel = if !used.contains(&0) {
-        0
-    } else {
-        used.iter().copied().max().unwrap_or(0).checked_add(1)?
-    };
+    let sentinel = preview_sentinel(root)?;
     let mut simulated = root.clone();
     if !split_tree_insert_at_edge(&mut simulated, sentinel, edge) {
         return None;
     }
-    let mut layout_panes = Vec::new();
-    let mut dividers = Vec::new();
-    compute_tiled(
-        &simulated,
-        workspace,
-        min_outer,
-        &mut SplitPath::default(),
-        &mut layout_panes,
-        &mut dividers,
-    );
-    let rect = layout_panes
+    preview_from_tree(&simulated, workspace, min_outer, sentinel)
+}
+
+/// Lays out the tiled tree as it will look after splitting `target` at `edge` for a new pane.
+///
+/// Simulates the same leaf split at [`crate::model::RATIO_EVEN`] that
+/// [`crate::model::ops::tile_back_at_pane`] performs, so the returned destination rect and the
+/// existing panes' post-dock geometry match the real post-drop layout exactly.
+pub fn dock_preview_at_pane(
+    root: &SplitNode,
+    workspace: Rect,
+    min_outer: (u16, u16),
+    target: PaneId,
+    edge: Edge,
+) -> Option<DockPreviewLayout> {
+    if workspace.is_empty() {
+        return None;
+    }
+    let sentinel = preview_sentinel(root)?;
+    let mut simulated = root.clone();
+    if !split_leaf_at_edge(&mut simulated, target, sentinel, edge) {
+        return None;
+    }
+    preview_from_tree(&simulated, workspace, min_outer, sentinel)
+}
+
+/// Distance from `pointer` to the boundary cell of `edge` on `workspace`.
+fn workspace_edge_distance(workspace: Rect, pointer: Pos, edge: Edge) -> u16 {
+    match edge {
+        Edge::Left => pointer.x.abs_diff(workspace.x),
+        Edge::Right => pointer.x.abs_diff(workspace.right().saturating_sub(1)),
+        Edge::Top => pointer.y.abs_diff(workspace.y),
+        Edge::Bottom => pointer.y.abs_diff(workspace.bottom().saturating_sub(1)),
+    }
+}
+
+/// Whether a pane-relative preview keeps every resulting pane non-empty and at least the
+/// effective minimum outer size, and retains every existing tiled pane.
+fn pane_preview_is_valid(
+    root: &SplitNode,
+    workspace: Rect,
+    min_outer: (u16, u16),
+    preview: &DockPreviewLayout,
+) -> bool {
+    let min_w = min_outer.0.min(workspace.w);
+    let min_h = min_outer.1.min(workspace.h);
+    let fits = |rect: Rect| !rect.is_empty() && rect.w >= min_w && rect.h >= min_h;
+    if !fits(preview.rect) || !preview.panes.iter().all(|pane| fits(pane.outer)) {
+        return false;
+    }
+    let mut existing = Vec::new();
+    root.pane_ids(&mut existing);
+    existing
         .iter()
-        .find(|pane| pane.pane == sentinel)
-        .map(|pane| pane.outer)?;
-    let panes = layout_panes
-        .into_iter()
-        .filter(|pane| pane.pane != sentinel)
-        .collect();
-    Some(DockPreviewLayout { rect, panes })
+        .all(|id| preview.panes.iter().any(|pane| pane.pane == *id))
+}
+
+/// Resolves the docking destination for a dragged floating frame at `floating_outer`.
+///
+/// The pointer selects where the pane wants to dock while the frame's own outer border must be
+/// within [`DOCK_SNAP`] cells of the matching target boundary. A pointer over a tiled pane tries
+/// that pane's [`pane_drop_edges`] in order (primary then secondary) before falling back to the
+/// workspace edges whose outer band contains the pointer, nearest boundary first. Workspace-edge
+/// placement keeps the permissive root-wrap behavior; pane-relative placement rejects layouts
+/// where the incoming or any existing pane would be empty or below the effective minimum size.
+pub fn resolve_dock(
+    root: &SplitNode,
+    workspace: Rect,
+    min_outer: (u16, u16),
+    floating_outer: Rect,
+    pointer: Pos,
+    tiled: &[(PaneId, Rect)],
+) -> Option<ResolvedDock> {
+    if workspace.is_empty() || floating_outer.is_empty() {
+        return None;
+    }
+    if let Some((target, target_rect)) = tiled
+        .iter()
+        .copied()
+        .find(|(_, rect)| rect.contains(pointer.x, pointer.y))
+    {
+        for edge in pane_drop_edges(target_rect, pointer) {
+            if !frame_at_target_edge(floating_outer, target_rect, edge) {
+                continue;
+            }
+            let Some(preview) = dock_preview_at_pane(root, workspace, min_outer, target, edge)
+            else {
+                continue;
+            };
+            if !pane_preview_is_valid(root, workspace, min_outer, &preview) {
+                continue;
+            }
+            return Some(ResolvedDock {
+                placement: DockPlacement::PaneEdge { pane: target, edge },
+                preview,
+            });
+        }
+    }
+    let mut candidates = Vec::new();
+    for (index, edge) in WORKSPACE_EDGE_ORDER.into_iter().enumerate() {
+        if pointer_at_workspace_edge(workspace, pointer, edge) {
+            candidates.push((
+                workspace_edge_distance(workspace, pointer, edge),
+                index,
+                edge,
+            ));
+        }
+    }
+    candidates.sort_by_key(|(distance, index, _)| (*distance, *index));
+    for (_, _, edge) in candidates {
+        if !frame_at_target_edge(floating_outer, workspace, edge) {
+            continue;
+        }
+        let Some(preview) = dock_preview_layout(root, workspace, min_outer, edge) else {
+            continue;
+        };
+        return Some(ResolvedDock {
+            placement: DockPlacement::WorkspaceEdge(edge),
+            preview,
+        });
+    }
+    None
 }
 
 /// Outer rectangle where a floating pane lands when tiled back into `root` at `edge`.
@@ -372,6 +476,8 @@ pub fn resize_rect(
 
 #[cfg(test)]
 mod tests {
+    use crate::model::{Axis, RATIO_EVEN};
+
     use super::*;
 
     const WS: Rect = Rect::new(10, 2, 80, 24);
@@ -539,196 +645,558 @@ mod tests {
         );
     }
 
+    fn tiled_layout(root: &SplitNode, workspace: Rect, min_outer: (u16, u16)) -> Vec<PaneLayout> {
+        let mut panes = Vec::new();
+        let mut dividers = Vec::new();
+        compute_tiled(
+            root,
+            workspace,
+            min_outer,
+            &mut SplitPath::default(),
+            &mut panes,
+            &mut dividers,
+        );
+        panes
+    }
+
+    fn tiled_pairs(
+        root: &SplitNode,
+        workspace: Rect,
+        min_outer: (u16, u16),
+    ) -> Vec<(PaneId, Rect)> {
+        tiled_layout(root, workspace, min_outer)
+            .into_iter()
+            .map(|pane| (pane.pane, pane.outer))
+            .collect()
+    }
+
     #[test]
-    fn dock_edge_uses_direction_and_pane_edge_proximity() {
+    fn frame_at_target_edge_allows_one_cell_gap_and_rejects_two() {
+        let target = Rect::new(10, 5, 20, 10);
+        // Left: flush x=10, one-cell gap x=11 allowed, two-cell gap x=12 rejected.
+        assert!(frame_at_target_edge(
+            Rect::new(10, 5, 5, 5),
+            target,
+            Edge::Left
+        ));
+        assert!(frame_at_target_edge(
+            Rect::new(11, 5, 5, 5),
+            target,
+            Edge::Left
+        ));
+        assert!(!frame_at_target_edge(
+            Rect::new(12, 5, 5, 5),
+            target,
+            Edge::Left
+        ));
+        // Right: target right is 30; frame right 30/29 allowed, 28 rejected.
+        assert!(frame_at_target_edge(
+            Rect::new(25, 5, 5, 5),
+            target,
+            Edge::Right
+        ));
+        assert!(frame_at_target_edge(
+            Rect::new(24, 5, 5, 5),
+            target,
+            Edge::Right
+        ));
+        assert!(!frame_at_target_edge(
+            Rect::new(23, 5, 5, 5),
+            target,
+            Edge::Right
+        ));
+        // Top: target top is 5.
+        assert!(frame_at_target_edge(
+            Rect::new(10, 5, 5, 5),
+            target,
+            Edge::Top
+        ));
+        assert!(frame_at_target_edge(
+            Rect::new(10, 6, 5, 5),
+            target,
+            Edge::Top
+        ));
+        assert!(!frame_at_target_edge(
+            Rect::new(10, 7, 5, 5),
+            target,
+            Edge::Top
+        ));
+        // Bottom: target bottom is 15.
+        assert!(frame_at_target_edge(
+            Rect::new(10, 10, 5, 5),
+            target,
+            Edge::Bottom
+        ));
+        assert!(frame_at_target_edge(
+            Rect::new(10, 9, 5, 5),
+            target,
+            Edge::Bottom
+        ));
+        assert!(!frame_at_target_edge(
+            Rect::new(10, 8, 5, 5),
+            target,
+            Edge::Bottom
+        ));
+        // A frame one cell past the boundary is still within the snap distance.
+        assert!(frame_at_target_edge(
+            Rect::new(26, 5, 5, 5),
+            target,
+            Edge::Right
+        ));
+        // Empty rectangles never dock.
+        assert!(!frame_at_target_edge(
+            Rect::new(10, 5, 0, 5),
+            target,
+            Edge::Left
+        ));
+        assert!(!frame_at_target_edge(
+            Rect::new(10, 5, 5, 5),
+            Rect::new(0, 0, 0, 0),
+            Edge::Left
+        ));
+    }
+
+    #[test]
+    fn pointer_at_workspace_edge_uses_one_cell_band_including_outside() {
+        let ws = Rect::new(10, 5, 20, 10);
+        assert!(pointer_at_workspace_edge(
+            ws,
+            Pos { x: 10, y: 10 },
+            Edge::Left
+        ));
+        assert!(pointer_at_workspace_edge(
+            ws,
+            Pos { x: 0, y: 10 },
+            Edge::Left
+        ));
+        assert!(!pointer_at_workspace_edge(
+            ws,
+            Pos { x: 11, y: 10 },
+            Edge::Left
+        ));
+        assert!(pointer_at_workspace_edge(
+            ws,
+            Pos { x: 29, y: 10 },
+            Edge::Right
+        ));
+        assert!(pointer_at_workspace_edge(
+            ws,
+            Pos { x: 500, y: 10 },
+            Edge::Right
+        ));
+        assert!(!pointer_at_workspace_edge(
+            ws,
+            Pos { x: 28, y: 10 },
+            Edge::Right
+        ));
+        assert!(pointer_at_workspace_edge(
+            ws,
+            Pos { x: 20, y: 5 },
+            Edge::Top
+        ));
+        assert!(pointer_at_workspace_edge(
+            ws,
+            Pos { x: 20, y: 0 },
+            Edge::Top
+        ));
+        assert!(!pointer_at_workspace_edge(
+            ws,
+            Pos { x: 20, y: 6 },
+            Edge::Top
+        ));
+        assert!(pointer_at_workspace_edge(
+            ws,
+            Pos { x: 20, y: 14 },
+            Edge::Bottom
+        ));
+        assert!(pointer_at_workspace_edge(
+            ws,
+            Pos { x: 20, y: 99 },
+            Edge::Bottom
+        ));
+        assert!(!pointer_at_workspace_edge(
+            ws,
+            Pos { x: 20, y: 13 },
+            Edge::Bottom
+        ));
+        assert!(!pointer_at_workspace_edge(
+            Rect::new(0, 0, 0, 0),
+            Pos { x: 0, y: 0 },
+            Edge::Left
+        ));
+    }
+
+    #[test]
+    fn pane_drop_edges_use_aspect_normalized_quadrants_and_center_default() {
+        let wide = Rect::new(0, 0, 20, 10);
+        // Upper-left area: left primary, top secondary.
+        assert_eq!(
+            pane_drop_edges(wide, Pos { x: 2, y: 2 }),
+            [Edge::Left, Edge::Top]
+        );
+        // Lower-right area: right primary, bottom secondary.
+        assert_eq!(
+            pane_drop_edges(wide, Pos { x: 18, y: 7 }),
+            [Edge::Right, Edge::Bottom]
+        );
+        // Top-center area: top primary, right secondary.
+        assert_eq!(
+            pane_drop_edges(wide, Pos { x: 10, y: 1 }),
+            [Edge::Top, Edge::Right]
+        );
+        // Bottom-center-left area: bottom primary, left secondary.
+        assert_eq!(
+            pane_drop_edges(wide, Pos { x: 9, y: 8 }),
+            [Edge::Bottom, Edge::Left]
+        );
+        // Aspect ratio normalization: a wide pane's top edge wins near the top center, while a
+        // very wide point near the right edge switches to right; a tall pane mirrors this.
+        let very_wide = Rect::new(0, 0, 40, 10);
+        assert_eq!(
+            pane_drop_edges(very_wide, Pos { x: 30, y: 1 }),
+            [Edge::Top, Edge::Right]
+        );
+        assert_eq!(
+            pane_drop_edges(very_wide, Pos { x: 38, y: 1 }),
+            [Edge::Right, Edge::Top]
+        );
+        let tall = Rect::new(0, 0, 10, 40);
+        assert_eq!(
+            pane_drop_edges(tall, Pos { x: 1, y: 19 }),
+            [Edge::Left, Edge::Top]
+        );
+        // Exact center of an odd-sized pane defaults to Left then Top.
+        let odd = Rect::new(0, 0, 5, 5);
+        assert_eq!(
+            pane_drop_edges(odd, Pos { x: 2, y: 2 }),
+            [Edge::Left, Edge::Top]
+        );
+        assert_eq!(
+            pane_drop_edges(Rect::new(0, 0, 0, 0), Pos { x: 0, y: 0 }),
+            [Edge::Left, Edge::Top]
+        );
+    }
+
+    #[test]
+    fn resolve_dock_requires_frame_proximity_and_switches_side_with_pointer() {
+        let ws = Rect::new(0, 0, 100, 30);
+        let root = SplitNode::leaf(1);
+        let tiled = tiled_pairs(&root, ws, MIN);
+        // Free floating mid-workspace over the only pane previews nothing.
+        assert_eq!(
+            resolve_dock(
+                &root,
+                ws,
+                MIN,
+                Rect::new(30, 10, 20, 10),
+                Pos { x: 40, y: 15 },
+                &tiled
+            ),
+            None
+        );
+        // Frame one cell from the left boundary docks; two cells away does not.
+        let near = resolve_dock(
+            &root,
+            ws,
+            MIN,
+            Rect::new(1, 5, 20, 10),
+            Pos { x: 2, y: 8 },
+            &tiled,
+        )
+        .expect("one-cell gap docks left");
+        assert_eq!(
+            near.placement,
+            DockPlacement::PaneEdge {
+                pane: 1,
+                edge: Edge::Left
+            }
+        );
+        assert_eq!(
+            resolve_dock(
+                &root,
+                ws,
+                MIN,
+                Rect::new(2, 5, 20, 10),
+                Pos { x: 2, y: 8 },
+                &tiled
+            ),
+            None
+        );
+
+        // Same clamped top-left frame, pointer selects Left, Top and Bottom live.
+        let frame = Rect::new(0, 0, 20, 30);
+        let left = resolve_dock(&root, ws, MIN, frame, Pos { x: 1, y: 1 }, &tiled)
+            .expect("upper-left resolves left");
+        assert_eq!(
+            left.placement,
+            DockPlacement::PaneEdge {
+                pane: 1,
+                edge: Edge::Left
+            }
+        );
+        let top = resolve_dock(&root, ws, MIN, frame, Pos { x: 50, y: 1 }, &tiled)
+            .expect("top-center resolves top");
+        assert_eq!(
+            top.placement,
+            DockPlacement::PaneEdge {
+                pane: 1,
+                edge: Edge::Top
+            }
+        );
+        let bottom = resolve_dock(&root, ws, MIN, frame, Pos { x: 50, y: 28 }, &tiled)
+            .expect("bottom-center resolves bottom");
+        assert_eq!(
+            bottom.placement,
+            DockPlacement::PaneEdge {
+                pane: 1,
+                edge: Edge::Bottom
+            }
+        );
+        assert_eq!(
+            top.preview,
+            dock_preview_at_pane(&root, ws, MIN, 1, Edge::Top).expect("top preview")
+        );
+    }
+
+    #[test]
+    fn resolve_dock_pane_split_restores_two_by_two_slot_and_matches_ops() {
+        let ws = Rect::new(0, 0, 100, 30);
+        let right_column = SplitNode::Split {
+            axis: Axis::Vertical,
+            ratio: RATIO_EVEN,
+            first: Box::new(SplitNode::leaf(2)),
+            second: Box::new(SplitNode::leaf(4)),
+        };
+        let remaining = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: RATIO_EVEN,
+            first: Box::new(SplitNode::leaf(1)),
+            second: Box::new(right_column),
+        };
+        let tiled = tiled_pairs(&remaining, ws, MIN);
+        assert_eq!(
+            tiled,
+            vec![
+                (1, Rect::new(0, 0, 50, 30)),
+                (2, Rect::new(50, 0, 50, 15)),
+                (4, Rect::new(50, 15, 50, 15)),
+            ]
+        );
+
+        // Upper area of the remaining full-height column previews Top of pane 1.
+        let top = resolve_dock(
+            &remaining,
+            ws,
+            MIN,
+            Rect::new(0, 0, 30, 10),
+            Pos { x: 10, y: 5 },
+            &tiled,
+        )
+        .expect("top preview");
+        assert_eq!(
+            top.placement,
+            DockPlacement::PaneEdge {
+                pane: 1,
+                edge: Edge::Top
+            }
+        );
+        assert_eq!(top.preview.rect, Rect::new(0, 0, 50, 15));
+
+        // Lower area with the frame bottom clamped to the workspace bottom previews Bottom.
+        let frame = Rect::new(0, 20, 30, 10);
+        let bottom = resolve_dock(&remaining, ws, MIN, frame, Pos { x: 10, y: 25 }, &tiled)
+            .expect("bottom preview");
+        assert_eq!(
+            bottom.placement,
+            DockPlacement::PaneEdge {
+                pane: 1,
+                edge: Edge::Bottom
+            }
+        );
+        assert_eq!(bottom.preview.rect, Rect::new(0, 15, 50, 15));
+
+        // Applying the real pane-relative tile-back produces exactly the previewed layout.
+        let mut tab = crate::model::Tab {
+            id: 1,
+            title: None,
+            root: remaining,
+            floating: vec![crate::model::FloatingPane {
+                pane: 3,
+                x: 0,
+                y: 20,
+                w: 30,
+                h: 10,
+                z: 1,
+                minimized: false,
+            }],
+            panes: std::collections::BTreeMap::new(),
+            active_pane: Some(3),
+        };
+        assert!(crate::model::ops::tile_back_at_pane(
+            &mut tab,
+            3,
+            1,
+            Edge::Bottom
+        ));
+        assert!(tab.floating.is_empty());
+        assert_eq!(tab.active_pane, Some(3));
+        let actual = tiled_layout(&tab.root, ws, MIN);
+        assert_eq!(
+            actual.iter().map(|pane| pane.pane).collect::<Vec<_>>(),
+            vec![1, 3, 2, 4]
+        );
+        assert_eq!(
+            actual
+                .iter()
+                .find(|pane| pane.pane == 3)
+                .map(|pane| pane.outer),
+            Some(bottom.preview.rect)
+        );
+        let expected_existing: Vec<PaneLayout> =
+            actual.into_iter().filter(|pane| pane.pane != 3).collect();
+        assert_eq!(bottom.preview.panes, expected_existing);
+    }
+
+    #[test]
+    fn resolve_dock_falls_back_to_secondary_edge_on_min_size_failure() {
+        let ws = Rect::new(0, 0, 60, 30);
+        let root = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: RATIO_EVEN,
+            first: Box::new(SplitNode::leaf(1)),
+            second: Box::new(SplitNode::leaf(2)),
+        };
+        let tiled = tiled_pairs(&root, ws, MIN);
+        assert_eq!(
+            tiled,
+            vec![(1, Rect::new(0, 0, 30, 30)), (2, Rect::new(30, 0, 30, 30)),]
+        );
+        // Pointer over the upper-left of the narrow left pane: primary Left needs 44 columns of
+        // minimum width in the 60-column workspace, so the resulting halves shrink to 15 (below
+        // MIN width 22); the eligible secondary Top splits the pane vertically and stays valid.
+        let frame = Rect::new(0, 0, 20, 10);
+        let resolved = resolve_dock(&root, ws, MIN, frame, Pos { x: 2, y: 2 }, &tiled)
+            .expect("secondary top is valid");
+        assert_eq!(
+            resolved.placement,
+            DockPlacement::PaneEdge {
+                pane: 1,
+                edge: Edge::Top
+            }
+        );
+        assert_eq!(resolved.preview.rect, Rect::new(0, 0, 30, 15));
+        assert_eq!(
+            resolved.preview.panes,
+            vec![
+                preview_pane_layout(1, Rect::new(0, 15, 30, 15)),
+                preview_pane_layout(2, Rect::new(30, 0, 30, 30)),
+            ]
+        );
+    }
+
+    fn preview_pane_layout(pane: PaneId, outer: Rect) -> PaneLayout {
+        PaneLayout {
+            pane,
+            outer,
+            content: outer.shrink(1),
+            floating: false,
+            z: 0,
+            buttons: None,
+        }
+    }
+
+    #[test]
+    fn resolve_dock_invalid_pane_splits_fall_back_or_return_none() {
+        let ws = Rect::new(0, 0, 40, 12);
+        let root = SplitNode::leaf(1);
+        let tiled = tiled_pairs(&root, ws, MIN);
+        let frame = Rect::new(0, 0, 20, 10);
+        // Pointer away from workspace bands: primary Left (20-wide halves) and secondary Top
+        // (6-high halves) are both below the effective minimum, so no docking is offered.
+        assert_eq!(
+            resolve_dock(&root, ws, MIN, frame, Pos { x: 5, y: 2 }, &tiled),
+            None
+        );
+        // Pointer at the workspace corner is still in the left/top band, so the workspace-edge
+        // fallback succeeds (permissive, no min-size rejection).
+        let fallback = resolve_dock(&root, ws, MIN, frame, Pos { x: 0, y: 0 }, &tiled)
+            .expect("workspace fallback");
+        assert_eq!(fallback.placement, DockPlacement::WorkspaceEdge(Edge::Left));
+        assert_eq!(
+            fallback.preview,
+            dock_preview_layout(&root, ws, MIN, Edge::Left).expect("workspace preview")
+        );
+    }
+
+    #[test]
+    fn resolve_dock_workspace_edges_sort_by_pointer_distance_then_fixed_order() {
+        let ws = Rect::new(10, 10, 20, 10);
+        let root = SplitNode::leaf(1);
+        let tiled = tiled_pairs(&root, ws, MIN);
+        let frame = Rect::new(10, 10, 5, 5);
+        // Both top and left are in the outer band; the pointer row is exactly on the top boundary
+        // (distance 0) while the left boundary is one cell away (distance 1).
+        let top = resolve_dock(&root, ws, MIN, frame, Pos { x: 9, y: 10 }, &tiled)
+            .expect("top is nearer");
+        assert_eq!(top.placement, DockPlacement::WorkspaceEdge(Edge::Top));
+        // Mirrored: left is on the boundary and top is one cell away.
+        let left = resolve_dock(&root, ws, MIN, frame, Pos { x: 10, y: 9 }, &tiled)
+            .expect("left is nearer");
+        assert_eq!(left.placement, DockPlacement::WorkspaceEdge(Edge::Left));
+        // Equal distance tie resolves by the fixed Left, Right, Top, Bottom order.
+        let tie = resolve_dock(&root, ws, MIN, frame, Pos { x: 9, y: 9 }, &tiled)
+            .expect("tie picks left");
+        assert_eq!(tie.placement, DockPlacement::WorkspaceEdge(Edge::Left));
+    }
+
+    #[test]
+    fn resolve_dock_workspace_edge_preview_matches_dock_preview_layout() {
         let ws = Rect::new(20, 2, 80, 27);
-        // Pane flush at the top; a rightward drag inside the workspace never docks Top.
-        let top_mid = Rect::new(35, 2, 56, 18);
-        assert_eq!(dock_edge(ws, top_mid, Some(FloatMoveDir::Right)), None);
+        let root = SplitNode::leaf(1);
+        let tiled = tiled_pairs(&root, ws, MIN);
+        // Pointer outside the workspace on the left side, frame flush with the left boundary.
+        let frame = Rect::new(20, 5, 20, 10);
+        let resolved = resolve_dock(&root, ws, MIN, frame, Pos { x: 19, y: 10 }, &tiled)
+            .expect("left workspace edge");
+        assert_eq!(resolved.placement, DockPlacement::WorkspaceEdge(Edge::Left));
         assert_eq!(
-            dock_edge(ws, top_mid, Some(FloatMoveDir::Up)),
-            Some(Edge::Top)
+            Some(&resolved.preview),
+            dock_preview_layout(&root, ws, MIN, Edge::Left).as_ref()
         );
-        // Flush at the left boundary but moving right (away from it) never docks Left.
-        let top_left = Rect::new(20, 2, 56, 18);
-        assert_eq!(dock_edge(ws, top_left, Some(FloatMoveDir::Right)), None);
+        assert_eq!(resolved.preview.rect, Rect::new(20, 2, 40, 27));
+    }
 
-        // Right edge flush with the workspace: rightward motion docks Right only.
-        let flush_right = Rect::new(44, 2, 56, 18);
-        assert_eq!(flush_right.right(), ws.right());
+    #[test]
+    fn resolve_dock_handles_empty_root_and_empty_workspace() {
+        let ws = Rect::new(0, 0, 40, 12);
+        let frame = Rect::new(0, 0, 20, 10);
+        let resolved = resolve_dock(&SplitNode::Empty, ws, MIN, frame, Pos { x: 0, y: 5 }, &[])
+            .expect("workspace edge still previews with an empty root");
+        assert_eq!(resolved.placement, DockPlacement::WorkspaceEdge(Edge::Left));
+        assert_eq!(resolved.preview.rect, ws);
+        assert!(resolved.preview.panes.is_empty());
         assert_eq!(
-            dock_edge(ws, flush_right, Some(FloatMoveDir::Right)),
-            Some(Edge::Right)
-        );
-        assert_eq!(dock_edge(ws, flush_right, Some(FloatMoveDir::Left)), None);
-        // Within the snap threshold (2 cells) docks; 3 cells away does not.
-        let near_right = Rect::new(42, 2, 56, 18);
-        assert_eq!(near_right.right(), ws.right() - DOCK_SNAP);
-        assert_eq!(
-            dock_edge(ws, near_right, Some(FloatMoveDir::Right)),
-            Some(Edge::Right)
-        );
-        let far_right = Rect::new(41, 2, 56, 18);
-        assert_eq!(dock_edge(ws, far_right, Some(FloatMoveDir::Right)), None);
-
-        // Left edge proximity with leftward motion.
-        let flush_left = Rect::new(20, 8, 56, 18);
-        assert_eq!(
-            dock_edge(ws, flush_left, Some(FloatMoveDir::Left)),
-            Some(Edge::Left)
-        );
-        let near_left = Rect::new(22, 8, 56, 18);
-        assert_eq!(
-            dock_edge(ws, near_left, Some(FloatMoveDir::Left)),
-            Some(Edge::Left)
-        );
-        let far_left = Rect::new(23, 8, 56, 18);
-        assert_eq!(dock_edge(ws, far_left, Some(FloatMoveDir::Left)), None);
-
-        // Vertical motion only matches its own boundary.
-        let flush_bottom = Rect::new(30, 11, 56, 18);
-        assert_eq!(flush_bottom.bottom(), ws.bottom());
-        assert_eq!(
-            dock_edge(ws, flush_bottom, Some(FloatMoveDir::Down)),
-            Some(Edge::Bottom)
-        );
-        assert_eq!(dock_edge(ws, flush_bottom, Some(FloatMoveDir::Right)), None);
-        let flush_top = Rect::new(30, 2, 56, 18);
-        assert_eq!(
-            dock_edge(ws, flush_top, Some(FloatMoveDir::Up)),
-            Some(Edge::Top)
-        );
-        assert_eq!(dock_edge(ws, flush_top, Some(FloatMoveDir::Down)), None);
-
-        // No motion never docks (clicks and resize drags stay floating).
-        assert_eq!(dock_edge(ws, flush_top, None), None);
-        // Moving vertically while flush right does not dock Top away from the top boundary.
-        let right_mid_rows = Rect::new(44, 12, 56, 13);
-        assert_eq!(right_mid_rows.right(), ws.right());
-        assert_eq!(dock_edge(ws, right_mid_rows, Some(FloatMoveDir::Up)), None);
-
-        // Corner flush on three sides: the movement direction picks the edge deterministically.
-        let corner = Rect::new(44, 2, 56, 27);
-        assert_eq!(
-            dock_edge(ws, corner, Some(FloatMoveDir::Right)),
-            Some(Edge::Right)
-        );
-        assert_eq!(
-            dock_edge(ws, corner, Some(FloatMoveDir::Up)),
-            Some(Edge::Top)
-        );
-        assert_eq!(
-            dock_edge(ws, corner, Some(FloatMoveDir::Down)),
-            Some(Edge::Bottom)
-        );
-
-        // Empty rects and panes completely outside the workspace never dock.
-        assert_eq!(
-            dock_edge(Rect::new(0, 0, 0, 0), corner, Some(FloatMoveDir::Right)),
+            resolve_dock(
+                &SplitNode::Empty,
+                Rect::new(0, 0, 0, 0),
+                MIN,
+                frame,
+                Pos { x: 0, y: 0 },
+                &[]
+            ),
             None
         );
         assert_eq!(
-            dock_edge(ws, Rect::new(0, 0, 0, 0), Some(FloatMoveDir::Right)),
+            resolve_dock(
+                &SplitNode::Empty,
+                ws,
+                MIN,
+                Rect::new(0, 0, 0, 0),
+                Pos { x: 0, y: 0 },
+                &[]
+            ),
             None
         );
-        assert_eq!(
-            dock_edge(ws, Rect::new(20, 29, 56, 18), Some(FloatMoveDir::Up)),
-            None
-        );
-    }
-
-    #[test]
-    fn float_move_intent_locks_initial_direction() {
-        let mut idle = FloatMoveIntent::default();
-        assert_eq!(idle.update(0, 0), None);
-
-        let mut right = FloatMoveIntent::default();
-        assert_eq!(right.update(3, 0), Some(FloatMoveDir::Right));
-
-        // An exact diagonal ties toward the horizontal axis.
-        let mut diagonal = FloatMoveIntent::default();
-        assert_eq!(diagonal.update(-4, 4), Some(FloatMoveDir::Left));
-
-        let mut down = FloatMoveIntent::default();
-        assert_eq!(down.update(-1, 3), Some(FloatMoveDir::Down));
-
-        let mut up = FloatMoveIntent::default();
-        assert_eq!(up.update(0, -2), Some(FloatMoveDir::Up));
-    }
-
-    #[test]
-    fn float_move_intent_horizontal_buffer_keeps_left_through_vertical_jitter() {
-        let mut intent = FloatMoveIntent::default();
-        assert_eq!(intent.update(-4, 0), Some(FloatMoveDir::Left));
-        assert_eq!(intent.update(0, -1), Some(FloatMoveDir::Left));
-        assert_eq!(intent.update(0, 1), Some(FloatMoveDir::Left));
-        assert_eq!(intent.update(0, 0), Some(FloatMoveDir::Left));
-        assert_eq!(intent.update(0, 1), Some(FloatMoveDir::Left));
-        assert_eq!(intent.update(0, -1), Some(FloatMoveDir::Left));
-        // Exactly two net cells perpendicular switch to vertical.
-        assert_eq!(intent.update(0, -2), Some(FloatMoveDir::Up));
-
-        // Two single-cell steps accumulate to the same switch.
-        let mut stepped = FloatMoveIntent::default();
-        assert_eq!(stepped.update(-4, 0), Some(FloatMoveDir::Left));
-        assert_eq!(stepped.update(0, -1), Some(FloatMoveDir::Left));
-        assert_eq!(stepped.update(0, -1), Some(FloatMoveDir::Up));
-    }
-
-    #[test]
-    fn float_move_intent_vertical_buffer_keeps_up_through_horizontal_jitter() {
-        let mut intent = FloatMoveIntent::default();
-        assert_eq!(intent.update(0, -3), Some(FloatMoveDir::Up));
-        assert_eq!(intent.update(-1, 0), Some(FloatMoveDir::Up));
-        assert_eq!(intent.update(1, 0), Some(FloatMoveDir::Up));
-        assert_eq!(intent.update(0, 0), Some(FloatMoveDir::Up));
-        assert_eq!(intent.update(1, 0), Some(FloatMoveDir::Up));
-        assert_eq!(intent.update(-1, 0), Some(FloatMoveDir::Up));
-        assert_eq!(intent.update(2, 0), Some(FloatMoveDir::Right));
-
-        let mut left = FloatMoveIntent::default();
-        assert_eq!(left.update(0, -3), Some(FloatMoveDir::Up));
-        assert_eq!(left.update(-1, 0), Some(FloatMoveDir::Up));
-        assert_eq!(left.update(-1, 0), Some(FloatMoveDir::Left));
-
-        let mut left_one_event = FloatMoveIntent::default();
-        assert_eq!(left_one_event.update(0, -3), Some(FloatMoveDir::Up));
-        assert_eq!(left_one_event.update(-2, 0), Some(FloatMoveDir::Left));
-    }
-
-    #[test]
-    fn float_move_intent_reverses_along_axis_and_resets_buffer_on_axis_switch() {
-        let mut intent = FloatMoveIntent::default();
-        assert_eq!(intent.update(-5, 0), Some(FloatMoveDir::Left));
-        assert_eq!(intent.update(4, 0), Some(FloatMoveDir::Right));
-        assert_eq!(intent.update(0, 1), Some(FloatMoveDir::Right));
-        assert_eq!(intent.update(0, 1), Some(FloatMoveDir::Down));
-        // The new vertical axis starts with a clean perpendicular buffer.
-        assert_eq!(intent.update(-1, 0), Some(FloatMoveDir::Down));
-        assert_eq!(intent.update(-1, 0), Some(FloatMoveDir::Left));
-        // Switching back to horizontal resets the vertical-axis buffer too.
-        assert_eq!(intent.update(0, 1), Some(FloatMoveDir::Left));
-        assert_eq!(intent.update(0, 1), Some(FloatMoveDir::Down));
-        assert_eq!(intent.update(2, 0), Some(FloatMoveDir::Right));
-        assert_eq!(intent.update(0, 1), Some(FloatMoveDir::Right));
-    }
-
-    #[test]
-    fn float_move_intent_diagonal_motion_keeps_locked_axis() {
-        let mut intent = FloatMoveIntent::default();
-        assert_eq!(intent.update(-4, 0), Some(FloatMoveDir::Left));
-        // Horizontal-dominant diagonals stay horizontal and use the horizontal sign.
-        assert_eq!(intent.update(-3, -1), Some(FloatMoveDir::Left));
-        assert_eq!(intent.update(-2, 2), Some(FloatMoveDir::Left));
-        assert_eq!(intent.update(1, -1), Some(FloatMoveDir::Right));
-        // A clearly dominant perpendicular event beyond the buffer switches axis.
-        assert_eq!(intent.update(1, -3), Some(FloatMoveDir::Up));
-
-        let mut vertical = FloatMoveIntent::default();
-        assert_eq!(vertical.update(0, -4), Some(FloatMoveDir::Up));
-        assert_eq!(vertical.update(-1, -3), Some(FloatMoveDir::Up));
-        assert_eq!(vertical.update(2, -2), Some(FloatMoveDir::Up));
-        assert_eq!(vertical.update(-3, 1), Some(FloatMoveDir::Left));
     }
 
     fn mask(edges: &[Edge]) -> EdgeMask {
