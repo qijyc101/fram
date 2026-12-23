@@ -473,7 +473,7 @@ impl ClientApp {
     }
 
     /// Contextual hints for the current view state, omitting shortcuts that are no-ops here
-    /// (zoom for a floating pane or single-pane tab).
+    /// (zoom for a single-pane tab or minimized floating pane).
     pub fn context_hints(&self, context: HintContext) -> Vec<Hint> {
         let prefix = crate::input::prefix_display(&self.view.config.prefix);
         let lang = self.lang();
@@ -1298,7 +1298,9 @@ impl ClientApp {
             _ => false,
         };
         let zoom_available = match kind {
-            MenuKind::PaneBorder { pane } => pane_can_zoom(&self.view, *pane),
+            MenuKind::PaneBorder { pane } | MenuKind::FloatingPane { pane } => {
+                pane_can_zoom(&self.view, *pane)
+            }
             _ => false,
         };
         let (tab_can_move_left, tab_can_move_right) = match kind {
@@ -2621,14 +2623,14 @@ pub fn active_tab_panes(view: &SessionView) -> BTreeSet<PaneId> {
 }
 
 /// Finds pane metadata (tiled or floating) in any workspace and tab of `view`.
-/// Whether `pane` can toggle transient zoom: it must be a tiled pane in the active tab when the
-/// active tab has more than one pane.
+/// Whether `pane` can toggle transient zoom: it must be a visible tiled or floating pane in the
+/// active tab when the active tab has more than one pane.
 fn pane_can_zoom(view: &SessionView, pane: PaneId) -> bool {
     view.state.active_tab().is_some_and(|tab| {
         tab.panes.contains_key(&pane)
             && tab.pane_ids().len() > 1
-            && !tab.is_floating(pane)
-            && crate::model::ops::tiled_panes(&tab.root).contains(&pane)
+            && !tab.is_minimized(pane)
+            && (tab.is_floating(pane) || crate::model::ops::tiled_panes(&tab.root).contains(&pane))
     })
 }
 
@@ -6616,7 +6618,7 @@ mod tests {
         let app = app_with_vertical_split(&transport);
         assert!(has_zoom(&app));
 
-        // Floating panes cannot zoom.
+        // A floating pane in a tab with a tiled pane can zoom too.
         let app = app_with_floating(&transport);
         let floating = app
             .view
@@ -6628,6 +6630,17 @@ mod tests {
             .pane;
         let mut app = app;
         app.view.focused = Some(floating);
+        assert!(has_zoom(&app));
+
+        // A minimized floating pane cannot take focus or zoom.
+        let tab = app.view.state.active_tab_mut().expect("tab");
+        tab.floating
+            .iter_mut()
+            .find(|entry| entry.pane == floating)
+            .expect("floating entry")
+            .minimized = true;
+        app.view.layout =
+            layout::compute_layout(&app.view.state, &app.view.config, TEST_SIZE.0, TEST_SIZE.1);
         assert!(!has_zoom(&app));
     }
 
@@ -6735,6 +6748,116 @@ mod tests {
         assert_eq!(zoom_item.label, "Unzoom pane");
         app.menu = None;
 
+        // The floating pane menu offers the same zoom action and sends it for its target.
+        let transport = RecordingTransport::default();
+        let mut app = app_with_floating(&transport);
+        let floating_pane = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .pane;
+        app.view.focused = Some(floating_pane);
+        let floating_header = app
+            .view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .outer;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                floating_header.x + 2,
+                floating_header.y,
+            ),
+        );
+        let menu = app.menu.clone().expect("floating menu");
+        assert_eq!(
+            menu.kind,
+            MenuKind::FloatingPane {
+                pane: floating_pane
+            }
+        );
+        let zoom_index = menu
+            .entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    MenuEntry::Item(item)
+                        if item.action
+                            == MenuAction::Command(Command::ZoomPane { pane: floating_pane })
+                )
+            })
+            .expect("floating zoom menu item");
+        let zoom_item = menu.entries[zoom_index].as_item().expect("zoom item");
+        assert_eq!(zoom_item.label, "Zoom pane");
+        assert_eq!(zoom_item.hint.as_deref(), Some("Ctrl+b z"));
+        let row = menu.item_rect(zoom_index);
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                row.x + 1,
+                row.y,
+            ),
+        );
+        assert!(app.menu.is_none());
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Command(Command::ZoomPane {
+                pane: floating_pane
+            }))
+        );
+
+        // While zoomed, the floating menu item is labelled "Unzoom pane".
+        app.view.layout = layout::compute_layout_with(
+            &app.view.state,
+            &app.view.config,
+            TEST_SIZE.0,
+            TEST_SIZE.1,
+            Some(floating_pane),
+            None,
+        );
+        let zoomed = app.view.layout.panes[0].outer;
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Right),
+                zoomed.x + 2,
+                zoomed.y,
+            ),
+        );
+        let menu = app.menu.as_ref().expect("zoomed floating menu");
+        assert_eq!(
+            menu.kind,
+            MenuKind::FloatingPane {
+                pane: floating_pane
+            }
+        );
+        let zoom_item = menu
+            .entries
+            .iter()
+            .filter_map(MenuEntry::as_item)
+            .find(|item| {
+                item.action
+                    == MenuAction::Command(Command::ZoomPane {
+                        pane: floating_pane,
+                    })
+            })
+            .expect("floating unzoom item");
+        assert_eq!(zoom_item.label, "Unzoom pane");
+        assert_eq!(zoom_item.hint.as_deref(), Some("Ctrl+b z"));
+        app.menu = None;
+
         // A minimized chip's right-click menu offers Restore and sends the minimize command.
         let transport = RecordingTransport::default();
         let mut app = app_with_floating(&transport);
@@ -6778,6 +6901,7 @@ mod tests {
             vec![
                 "Tile back",
                 "Restore",
+                "Zoom pane",
                 "Rename…",
                 "Set startup command…",
                 "Restart shell",
@@ -6792,12 +6916,13 @@ mod tests {
             .filter_map(MenuEntry::as_item)
             .map(|item| item.hint.as_deref())
             .collect();
-        // The minimized chip was not focused by the right click, so pane shortcuts that act on
-        // the focused pane are not advertised for Tile back or Close pane.
+        // The minimized chip was not focused by the right click (and cannot zoom), so pane
+        // shortcuts that act on the focused pane are not advertised.
         assert_eq!(hints[0], None);
-        assert_eq!(hints[5], None);
-        assert_eq!(hints[6], Some("Ctrl+b s"));
-        assert_eq!(hints[7], Some("Ctrl+Click"));
+        assert_eq!(hints[2], None);
+        assert_eq!(hints[6], None);
+        assert_eq!(hints[7], Some("Ctrl+b s"));
+        assert_eq!(hints[8], Some("Ctrl+Click"));
         // First item is Tile back; Down selects Restore and Enter sends the command.
         app.handle_term(Event::Key(key_event(KeyCode::Down, KeyModifiers::NONE)));
         app.handle_term(Event::Key(key_event(KeyCode::Enter, KeyModifiers::NONE)));
@@ -6842,6 +6967,7 @@ mod tests {
             vec![
                 "Tile back",
                 "Minimize",
+                "Zoom pane",
                 "Rename…",
                 "Set startup command…",
                 "Restart shell",
@@ -6864,21 +6990,26 @@ mod tests {
             })
         );
         assert_eq!(
-            actions[3],
-            &MenuAction::OpenDialog(DialogKind::StartupCommand(floating))
+            actions[2],
+            &MenuAction::Command(Command::ZoomPane { pane: floating })
         );
         assert_eq!(
             actions[4],
+            &MenuAction::OpenDialog(DialogKind::StartupCommand(floating))
+        );
+        assert_eq!(
+            actions[5],
             &MenuAction::Command(Command::RestartPane {
                 pane: floating,
                 skip_startup: false
             })
         );
         assert_eq!(
-            actions[5],
+            actions[6],
             &MenuAction::Command(Command::ClosePane { pane: floating })
         );
-        assert_eq!((menu.rect.x, menu.rect.y), (header.0, header.1));
+        // The taller menu flips upward and stays inside the 16-row test screen.
+        assert_eq!((menu.rect.x, menu.rect.y), (header.0, 0));
         assert!(menu.rect.x + menu.rect.width <= TEST_SIZE.0);
         assert!(menu.rect.y + menu.rect.height <= TEST_SIZE.1);
         // Enter activates "Tile back".

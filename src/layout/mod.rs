@@ -177,7 +177,8 @@ pub struct LayoutSnapshot {
     /// Destination preview for the floating pane currently being docked, if any.
     #[serde(default)]
     pub dock_preview: Option<DockPreview>,
-    /// Tiled pane temporarily zoomed to fill the workspace (transient, not persisted).
+    /// Pane (tiled or floating) temporarily zoomed to fill the workspace (transient, not
+    /// persisted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zoomed_pane: Option<PaneId>,
 }
@@ -207,8 +208,8 @@ pub fn compute_layout(
     compute_layout_with(state, config, cols, rows, None, None)
 }
 
-/// Computes the layout with a transiently zoomed tiled pane and optional runtime pane titles
-/// (used for compact minimized-floating-pane labels on the server).
+/// Computes the layout with a transiently zoomed tiled or floating pane and optional runtime
+/// pane titles (used for compact minimized-floating-pane labels on the server).
 pub fn compute_layout_with(
     state: &PersistedState,
     config: &Config,
@@ -267,8 +268,8 @@ pub fn compute_layout_with(
         active_tab.is_some_and(|tab| {
             !workspace.is_empty()
                 && tab.pane_ids().len() > 1
-                && !tab.is_floating(*pane)
-                && tiled_panes(&tab.root).contains(pane)
+                && !tab.is_minimized(*pane)
+                && (tab.is_floating(*pane) || tiled_panes(&tab.root).contains(pane))
         })
     });
 
@@ -278,13 +279,24 @@ pub fn compute_layout_with(
         && !workspace.is_empty()
     {
         if let Some(pane) = zoomed_pane {
+            let floating = tab.is_floating(pane);
+            let z = tab
+                .floating
+                .iter()
+                .find(|entry| entry.pane == pane)
+                .map_or(0, |entry| entry.z);
+            let buttons = if floating {
+                floating_buttons(workspace)
+            } else {
+                None
+            };
             panes.push(PaneLayout {
                 pane,
                 outer: workspace,
                 content: workspace.shrink(BORDER),
-                floating: false,
-                z: 0,
-                buttons: None,
+                floating,
+                z,
+                buttons,
             });
         } else {
             let min_outer = (
@@ -1864,8 +1876,23 @@ mod tests {
         assert!(zoomed.minimized_panes.is_empty());
         assert!(!normal.minimized_panes.is_empty());
 
-        // Floating panes and single-pane tabs cannot be zoomed.
-        let ignored = compute_layout_with(&state, &config, 80, 24, Some(floating), None);
+        // A visible floating pane zooms to fill the workspace and keeps floating controls.
+        let zoomed_floating = compute_layout_with(&state, &config, 80, 24, Some(floating), None);
+        assert_eq!(zoomed_floating.zoomed_pane, Some(floating));
+        assert_eq!(zoomed_floating.workspace, normal.workspace);
+        assert_eq!(zoomed_floating.panes.len(), 1);
+        let pane = &zoomed_floating.panes[0];
+        assert_eq!(pane.pane, floating);
+        assert_eq!(pane.outer, zoomed_floating.workspace);
+        assert_eq!(pane.content, zoomed_floating.workspace.shrink(BORDER));
+        assert!(pane.floating);
+        assert_eq!(pane.z, 1);
+        assert_eq!(pane.buttons, floating_buttons(zoomed_floating.workspace));
+        assert!(zoomed_floating.dividers.is_empty());
+        assert!(zoomed_floating.minimized_panes.is_empty());
+
+        // Minimized floating panes and single-pane tabs cannot be zoomed.
+        let ignored = compute_layout_with(&state, &config, 80, 24, Some(minimized), None);
         assert_eq!(ignored.zoomed_pane, None);
         assert_eq!(ignored.panes, normal.panes);
         assert_eq!(ignored.dividers, normal.dividers);

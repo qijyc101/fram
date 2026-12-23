@@ -88,9 +88,9 @@ pub struct MenuContext {
     pub prefix_display: String,
     /// At least one pane targeted by the restart action has a saved command.
     pub has_startup_command: bool,
-    /// Tiled pane currently zoomed to fill the workspace, if any.
+    /// Pane (tiled or floating) currently zoomed to fill the workspace, if any.
     pub zoomed_pane: Option<PaneId>,
-    /// The pane menu's target tiled pane can toggle zoom (its tab has more than one pane).
+    /// The pane menu's target can toggle zoom (its tab has more than one pane and it is visible).
     pub zoom_available: bool,
     /// Target floating pane is currently minimized (its menu offers Restore instead of Minimize).
     pub floating_minimized: bool,
@@ -289,6 +289,19 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
                     pane: *pane,
                     minimized: !ctx.floating_minimized,
                 }),
+            ),
+            item(
+                if ctx.zoomed_pane == Some(*pane) {
+                    "menu.pane.unzoom"
+                } else {
+                    "menu.pane.zoom"
+                },
+                if ctx.zoomed_pane == Some(*pane) || ctx.zoom_available {
+                    pane_binding("z", *pane)
+                } else {
+                    None
+                },
+                MenuAction::Command(Command::ZoomPane { pane: *pane }),
             ),
             separator(),
             item(
@@ -877,6 +890,7 @@ mod tests {
             vec![
                 Some("Tile back"),
                 Some("Minimize"),
+                Some("Zoom pane"),
                 None,
                 Some("Rename…"),
                 Some("Set startup command…"),
@@ -892,6 +906,7 @@ mod tests {
             vec![
                 Some("Ctrl+b f"),
                 None,
+                Some("Ctrl+b z"),
                 None,
                 None,
                 None,
@@ -912,19 +927,49 @@ mod tests {
             })
         );
         assert_eq!(
-            items[3].action,
-            MenuAction::OpenDialog(DialogKind::StartupCommand(4))
+            items[2].action,
+            MenuAction::Command(Command::ZoomPane { pane: 4 })
         );
         assert_eq!(
             items[4].action,
+            MenuAction::OpenDialog(DialogKind::StartupCommand(4))
+        );
+        assert_eq!(
+            items[5].action,
             MenuAction::Command(Command::RestartPane {
                 pane: 4,
                 skip_startup: false
             })
         );
-        assert_eq!(items[3].hint, None);
-        assert_eq!(items[4].hint.as_deref(), Some("Ctrl+Click"));
-        assert_eq!(items[7].label, "Exit");
+        assert_eq!(items[4].hint, None);
+        assert_eq!(items[5].hint.as_deref(), Some("Ctrl+Click"));
+        assert_eq!(items[8].label, "Exit");
+
+        // A zoomed floating pane swaps in the unzoom action.
+        let zoomed = MenuContext {
+            zoomed_pane: Some(4),
+            ..focused.clone()
+        };
+        let (_, zoomed_entries) =
+            build_menu(&MenuKind::FloatingPane { pane: 4 }, Lang::En, &zoomed);
+        let zoomed_items: Vec<&MenuItem> = zoomed_entries
+            .iter()
+            .filter_map(MenuEntry::as_item)
+            .collect();
+        assert_eq!(zoomed_items[2].label, "Unzoom pane");
+        assert_eq!(
+            zoomed_items[2].action,
+            MenuAction::Command(Command::ZoomPane { pane: 4 })
+        );
+
+        // A minimized floating pane cannot zoom, so its menu omits the zoom shortcut hint.
+        let no_zoom = MenuContext {
+            zoom_available: false,
+            ..focused.clone()
+        };
+        let (_, no_zoom_entries) =
+            build_menu(&MenuKind::FloatingPane { pane: 4 }, Lang::En, &no_zoom);
+        assert_eq!(hints(&no_zoom_entries)[2], None);
 
         let (ru_title, ru) = build_menu(&MenuKind::FloatingPane { pane: 4 }, Lang::Ru, &focused);
         assert_eq!(ru_title, "Плавающая панель");
@@ -938,9 +983,10 @@ mod tests {
         }
         assert_eq!(ru_items[0].label, "Вернуть в тайлинг");
         assert_eq!(ru_items[1].label, "Свернуть");
-        assert_eq!(ru_items[3].label, "Задать команду запуска…");
-        assert_eq!(ru_items[4].label, "Перезапустить оболочку");
-        assert_eq!(ru_items[5].label, "Закрыть панель");
+        assert_eq!(ru_items[2].label, "Зумировать панель");
+        assert_eq!(ru_items[4].label, "Задать команду запуска…");
+        assert_eq!(ru_items[5].label, "Перезапустить оболочку");
+        assert_eq!(ru_items[6].label, "Закрыть панель");
 
         // A minimized floating pane's menu offers Restore instead of Minimize.
         let minimized = MenuContext {
@@ -951,12 +997,14 @@ mod tests {
         let restored_items: Vec<&MenuItem> =
             restored.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(restored_items[1].label, "Restore");
+        assert_eq!(restored_items[2].label, "Zoom pane");
         // A minimized chip opened without focusing its pane hides shortcuts that target the
         // focused pane (`prefix f` tiles the focused floating pane, not this chip).
         assert_eq!(restored_items[0].hint, None);
-        assert_eq!(restored_items[5].hint, None);
-        assert_eq!(restored_items[6].hint.as_deref(), Some("Ctrl+b s"));
-        assert_eq!(restored_items[7].hint.as_deref(), Some("Ctrl+Click"));
+        assert_eq!(restored_items[2].hint, None);
+        assert_eq!(restored_items[6].hint, None);
+        assert_eq!(restored_items[7].hint.as_deref(), Some("Ctrl+b s"));
+        assert_eq!(restored_items[8].hint.as_deref(), Some("Ctrl+Click"));
         assert_eq!(
             restored_items[1].action,
             MenuAction::Command(Command::SetFloatingMinimized {
@@ -969,6 +1017,7 @@ mod tests {
         let ru_restored_items: Vec<&MenuItem> =
             ru_restored.iter().filter_map(MenuEntry::as_item).collect();
         assert_eq!(ru_restored_items[1].label, "Восстановить");
+        assert_eq!(ru_restored_items[2].label, "Зумировать панель");
     }
 
     #[test]

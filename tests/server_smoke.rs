@@ -3811,6 +3811,71 @@ fn m5_zoom_pane_and_compact_minimized_commands_roundtrip() {
             && floating_entry(view, floating).is_some_and(|entry| !entry.minimized)
     });
     assert_eq!(status_pane(&paths, floating).pid, pid_before);
+
+    // Zooming a floating pane fills the workspace with the floating frame and controls,
+    // preserves its shell, and leaves its persisted geometry untouched.
+    let restored_floating = floating_entry(&client.view, floating).expect("floating entry");
+    let restored_geometry = (
+        restored_floating.x,
+        restored_floating.y,
+        restored_floating.w,
+        restored_floating.h,
+    );
+    client.command(Command::ZoomPane { pane: floating });
+    client.wait_view(FRAME_TIMEOUT, "zoom floating pane", |view| {
+        view.layout.zoomed_pane == Some(floating)
+            && view.focused == Some(floating)
+            && view.layout.panes.len() == 1
+            && view.layout.panes[0].pane == floating
+            && view.layout.panes[0].floating
+            && view.layout.panes[0].outer == view.layout.workspace
+            && view.layout.panes[0].buttons.is_some()
+            && view.layout.dividers.is_empty()
+            && view.layout.minimized_panes.is_empty()
+    });
+    let workspace = client.view.layout.workspace;
+    client.wait_screen_geometry(floating, workspace.w - 2, workspace.h - 2);
+    assert_eq!(status_pane(&paths, floating).pid, pid_before);
+    assert_eq!(
+        floating_entry(&client.view, floating).map(|entry| (entry.x, entry.y, entry.w, entry.h)),
+        Some(restored_geometry)
+    );
+
+    // Double-clicking the zoomed floating title restores the tiled and floating layout.
+    for _ in 0..2 {
+        client.mouse(
+            MouseKindDto::Down,
+            Some(MouseButtonDto::Left),
+            workspace.x + 2,
+            workspace.y,
+        );
+        client.mouse(
+            MouseKindDto::Up,
+            Some(MouseButtonDto::Left),
+            workspace.x + 2,
+            workspace.y,
+        );
+    }
+    client.wait_view(FRAME_TIMEOUT, "double-click unzoom floating pane", |view| {
+        view.layout.zoomed_pane.is_none()
+            && view.focused == Some(floating)
+            && view
+                .layout
+                .panes
+                .iter()
+                .any(|pane| pane.pane == left && !pane.floating)
+            && view
+                .layout
+                .panes
+                .iter()
+                .any(|pane| pane.pane == right && !pane.floating)
+            && view
+                .layout
+                .panes
+                .iter()
+                .any(|pane| pane.pane == floating && pane.floating)
+    });
+    assert_eq!(status_pane(&paths, floating).pid, pid_before);
 }
 
 #[test]

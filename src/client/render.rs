@@ -548,13 +548,20 @@ fn draw_pane(
     draw_box(buf, outer, border, app.theme.border_style);
 
     // A zoomed pane carries a localized badge on the right end of its top border so the
-    // temporary single-pane view is never mistaken for a tab with only one pane.
-    let zoomed = !floating && app.view.layout.zoomed_pane == Some(pane.pane);
+    // temporary single-pane view is never mistaken for a tab with only one pane. Floating
+    // panes place it left of their title-bar buttons.
+    let zoomed = app.view.layout.zoomed_pane == Some(pane.pane);
     let zoom_badge = if zoomed {
         let text = i18n::t(lang, "pane.zoomed_badge");
         let width = u16::try_from(layout::display_width(text)).unwrap_or(u16::MAX);
-        if full_outer.width >= width.saturating_add(8) {
-            let x = full_outer.right().saturating_sub(2).saturating_sub(width);
+        let anchor_right = match &pane.buttons {
+            Some(buttons) => buttons.left().saturating_sub(1),
+            None => full_outer.right().saturating_sub(2),
+        };
+        if full_outer.width >= width.saturating_add(8)
+            && anchor_right >= full_outer.x.saturating_add(width).saturating_add(2)
+        {
+            let x = anchor_right.saturating_sub(width);
             Some((Rect::new(x, full_outer.y, width, 1), text))
         } else {
             None
@@ -2276,6 +2283,68 @@ mod tests {
             // The zoomed pane fills the workspace and no other pane frame is drawn.
             assert_eq!(buf[(outer.x, outer.y)].symbol(), "╭");
             assert_eq!(outer, zoomed.workspace);
+        }
+    }
+
+    #[test]
+    fn zoomed_floating_pane_fills_workspace_with_badge_and_controls() {
+        let size = (90, 24);
+        for (lang, badge_text) in [(Lang::En, " ZOOM "), (Lang::Ru, " ЗУМ ")] {
+            let (mut view, _) = floating_sample(size);
+            view.config.language = lang;
+            let pane = view
+                .layout
+                .panes
+                .iter()
+                .find(|pane| pane.floating)
+                .expect("floating pane")
+                .pane;
+            let zoomed = layout::compute_layout_with(
+                &view.state,
+                &view.config,
+                size.0,
+                size.1,
+                Some(pane),
+                None,
+            );
+            assert_eq!(zoomed.zoomed_pane, Some(pane));
+            assert_eq!(zoomed.panes.len(), 1);
+            let zoomed_pane = zoomed.panes[0].clone();
+            assert!(zoomed_pane.floating);
+            assert_eq!(zoomed_pane.outer, zoomed.workspace);
+            let buttons = zoomed_pane.buttons.as_ref().expect("floating buttons");
+            let content = zoomed_pane.content;
+            let delta = pane_delta(pane, content.w.max(2), content.h.max(1), "zoomed");
+            view.layout = zoomed.clone();
+            view.focused = Some(pane);
+            let app = ClientApp::new(view, vec![delta], Box::new(NoopTransport), size);
+            let buf = render(&app, size);
+            let outer = zoomed_pane.outer;
+            let top = row_string(&buf, outer.y, size.0);
+            assert!(
+                top.contains(badge_text),
+                "badge ({lang:?}) missing from top border: {top:?}"
+            );
+            let title = if lang == Lang::En {
+                "Shell"
+            } else {
+                "Оболочка"
+            };
+            assert!(top.contains(title), "title missing: {top:?}");
+            assert!(
+                top.contains(FLOAT_MINIMIZE_LABEL),
+                "minimize missing: {top:?}"
+            );
+            assert!(top.contains(FLOAT_CLOSE_LABEL), "close missing: {top:?}");
+            let badge_width = layout::display_width(badge_text) as u16;
+            let badge_x = buttons.left() - 1 - badge_width;
+            let badge = &buf[(badge_x, outer.y)];
+            assert_eq!(badge.fg, app.theme.text_accent);
+            assert!(badge.modifier.contains(Modifier::BOLD));
+            // The badge stops one cell left of the title-bar buttons and never overlaps them.
+            assert_eq!(buf[(buttons.left() - 1, outer.y)].symbol(), "─");
+            assert_eq!(buf[(outer.x, outer.y)].symbol(), "╭");
+            assert_eq!(buf[(outer.right() - 1, outer.y)].symbol(), "╮");
         }
     }
 
