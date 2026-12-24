@@ -170,6 +170,9 @@ pub(super) fn finish_save(state: &mut ServerState, revision: u64, result: Result
             );
             toast_error(state, message);
         }
+        (Save::State(_), Ok(())) if state.shutdown && state.saves.state_due.is_none() => {
+            tracing::info!(revision, "state saved on shutdown");
+        }
         (_, Ok(())) => tracing::debug!(revision, "save complete"),
     }
     start_save(state, !was_state);

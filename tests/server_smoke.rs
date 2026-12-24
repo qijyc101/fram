@@ -999,7 +999,8 @@ fn m1_layout_input_tabs_workspaces_and_mouse() {
     // Drag the divider to 700 per mille: 80 columns -> 56 + 24.
     let divider = client.view.layout.dividers[0].clone();
     let drag_row = divider.band.y + 4;
-    let drag_col = 20 + 56;
+    // Grab the left cell of the band, one column before the right pane starts.
+    let drag_col = 20 + 56 - 1;
     client.mouse(
         MouseKindDto::Down,
         Some(MouseButtonDto::Left),
@@ -4038,7 +4039,8 @@ fn m3_dock_release_requires_ctrl_held() {
 
 #[test]
 fn m3_dock_preview_reflows_multipane_tree_and_matches_post_dock_layout() {
-    let server = TestServer::start_with_config("sidebar_width = 20\n");
+    // Even after reflow, three columns of 26 content cells plus borders cannot fit in 80.
+    let server = TestServer::start_with_config("sidebar_width = 20\nmin_pane_width = 26\n");
     let paths = server.paths.clone();
     let mut client = TestClient::attach(&paths, 100, 30);
     let pane0 = client.view.focused.expect("initial pane");
@@ -4093,8 +4095,7 @@ fn m3_dock_preview_reflows_multipane_tree_and_matches_post_dock_layout() {
         grab_col,
         grab_row,
     );
-    // With Ctrl held over the right pane, primary Right would split its 40 columns below the
-    // minimum width, so the secondary Top splits only the right pane.
+    // Primary Right cannot fit, so the secondary Top splits only the right pane.
     let right_preview = DockPreview {
         edge: Edge::Top,
         rect: Rect::new(60, 2, 40, 13),
@@ -4105,8 +4106,12 @@ fn m3_dock_preview_reflows_multipane_tree_and_matches_post_dock_layout() {
     };
     client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 93, grab_row);
     client.wait_view(FRAME_TIMEOUT, "right-pane top preview reflow", |view| {
-        view.layout.dock_preview.as_ref() == Some(&right_preview)
+        view.layout.dock_preview.is_some()
     });
+    assert_eq!(
+        client.view.layout.dock_preview.as_ref(),
+        Some(&right_preview)
+    );
     // The server's own layout keeps the pre-dock tiled geometry while previewing.
     assert_eq!(tiled_layouts(&client.view), before_tiled);
     assert!(
@@ -5427,6 +5432,53 @@ fn m2_on_close_detach_keeps_server_and_quit_stops_it() {
 }
 
 #[test]
+fn protected_state_survives_real_server_detach_and_quit() {
+    for (original, block_backup) in [
+        (r#"{"schema_version":2,"future":true}"#, false),
+        ("{", true),
+    ] {
+        let dir = temp_config_dir("fram-protected-");
+        let paths = Paths::from_config_dir(dir.path().to_path_buf());
+        paths.ensure_dirs().expect("create config dirs");
+        let file = paths.state_file();
+        let backup = file.with_file_name("state.json.bak");
+        std::fs::write(&file, original).unwrap();
+        if block_backup {
+            std::fs::create_dir(&backup).unwrap();
+        }
+
+        let mut server = ServerChild::spawn(&paths);
+        server.wait_ready();
+        let mut client = TestClient::attach(&paths, 80, 24);
+        client.wait_toast(FRAME_TIMEOUT, "protected state warning", |toast| {
+            toast.level == ToastLevel::Warn
+                && toast.message == i18n::t(Lang::En, "toast.state_read_only")
+        });
+        client.command(Command::RenameWorkspace {
+            workspace: client.view.state.workspaces[0].id,
+            name: "temporary".into(),
+        });
+        client.wait_view(FRAME_TIMEOUT, "in-memory rename", |view| {
+            view.state.workspaces[0].name == "temporary"
+        });
+        client.command(Command::Detach);
+        client.conn.recv_until(FRAME_TIMEOUT, |msg| {
+            matches!(msg, ServerMsg::Detached { .. })
+        });
+        drop(client);
+        assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
+
+        let client = TestClient::attach(&paths, 80, 24);
+        assert_eq!(client.view.state.workspaces[0].name, "temporary");
+        client.command(Command::Quit);
+        assert!(server.wait_exit(EXIT_TIMEOUT).success());
+        assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
+        assert_eq!(backup.exists(), block_backup);
+        assert!(!server.log().contains("state saved on shutdown"));
+    }
+}
+
+#[test]
 fn m2_corrupt_old_and_repaired_state_start_safely() {
     // ---- 1) Corrupt JSON: moved aside to state.json.bak, clean default state, warning toast.
     let dir = temp_config_dir("fram-m2-corrupt-");
@@ -6484,7 +6536,7 @@ fn m5_title_text_drag_detaches_and_non_title_lower_border_resizes_split() {
         "non-title border drag must not detach the pane"
     );
 
-    // Layout after resize: top height 7, bottom outer y = 9 and still full width.
+    // The grabbed top border of the lower pane stays on the release row.
     let layout = &client.view.layout;
     let top = layout
         .panes
@@ -6498,8 +6550,8 @@ fn m5_title_text_drag_detaches_and_non_title_lower_border_resizes_split() {
         .find(|pane| pane.pane == bottom_pane)
         .expect("bottom layout")
         .clone();
-    assert_eq!(top.outer, Rect::new(20, 2, 80, 7));
-    assert_eq!(bottom.outer, Rect::new(20, 9, 80, 20));
+    assert_eq!(top.outer, Rect::new(20, 2, 80, 8));
+    assert_eq!(bottom.outer, Rect::new(20, 10, 80, 19));
 
     // Plain click on the title text focuses the inactive lower pane without detaching.
     client.command(Command::FocusPane {
