@@ -78,6 +78,22 @@ impl InstanceLock {
     }
 }
 
+/// Keeps the console input handle in raw VT input mode with the UTF-8 input code page until
+/// dropped.
+///
+/// Dropping the guard restores the original console input mode and input code page. On Unix the
+/// terminal is already configured for raw UTF-8 input through termios, so the guard is a no-op.
+pub struct VtInputGuard {
+    /// Platform handle; dropping it restores the console input mode and code page.
+    _inner: imp::VtInputGuard,
+}
+
+impl VtInputGuard {
+    fn new(inner: imp::VtInputGuard) -> VtInputGuard {
+        VtInputGuard { _inner: inner }
+    }
+}
+
 impl fmt::Debug for InstanceLock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InstanceLock").finish_non_exhaustive()
@@ -157,6 +173,15 @@ pub fn pane_uses_vt_input(pid: Option<u32>) -> bool {
 /// Terminates the process tree of a pane (SIGHUP to its process group on Unix, `kill` wrapper).
 pub fn terminate_pane(killer: &mut dyn ChildKiller, pid: Option<u32>) {
     imp::terminate_pane(killer, pid);
+}
+
+/// Switches the process console input handle to raw VT input mode
+/// (`ENABLE_VIRTUAL_TERMINAL_INPUT` and the UTF-8 input code page on Windows) until the returned
+/// guard is dropped.
+///
+/// On Unix the terminal is already in raw UTF-8 mode, so this is a no-op.
+pub fn enter_vt_input() -> io::Result<VtInputGuard> {
+    imp::enter_vt_input().map(VtInputGuard::new)
 }
 
 /// Returns whether Control is currently held when the platform cannot deliver lone modifier

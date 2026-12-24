@@ -8,6 +8,7 @@
 pub mod core;
 pub mod persist;
 pub mod session;
+pub mod startup;
 pub mod status;
 
 use std::collections::BTreeMap;

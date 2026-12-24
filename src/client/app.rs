@@ -42,7 +42,7 @@ use super::menu::{
 };
 use super::overlays::{rect_contains, toast_layout};
 #[cfg(windows)]
-use super::paste::{clipboard_has_image_without_text, paste_text_for_key};
+use super::paste::paste_text_for_key;
 use super::scrollbar::{scrollbar_drag_offset, scrollbar_drag_update, scrollbar_thumb};
 use super::settings::{self, SettingsForm, SettingsValue};
 
@@ -56,7 +56,7 @@ pub const TOAST_TTL: Duration = Duration::from_secs(4);
 pub const TOAST_ERROR_TTL: Duration = Duration::from_secs(8);
 /// Cursor blink half-period (visible and hidden phases).
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
-/// Duration of each brightness step of the sidebar active-workspace indicator pulse.
+/// Duration of each brightness step of the sidebar running-workspace indicator pulse.
 pub const WORKSPACE_PULSE_STEP: Duration = Duration::from_millis(200);
 /// Number of brightness steps in one full sidebar indicator pulse cycle.
 pub const WORKSPACE_PULSE_CYCLE_STEPS: usize = 16;
@@ -321,15 +321,10 @@ pub struct ClientApp {
     pub blink_visible: bool,
     /// When the blink phase last toggled (or was reset by input).
     blink_last_toggle: Instant,
-    /// Current brightness level of the sidebar active-workspace indicator pulse.
+    /// Current brightness level of the sidebar running-workspace indicator pulse.
     pub workspace_pulse_level: u8,
-    /// When the sidebar active-workspace indicator pulse cycle started.
+    /// When the sidebar running-workspace indicator pulse cycle started.
     workspace_pulse_started: Instant,
-    /// Character keys whose press was seen but whose release has not arrived yet. Used on
-    /// Windows to detect a `Ctrl+V` press consumed by the outer terminal paste action: only
-    /// the matching key release reaches the client, with no preceding press.
-    #[cfg(windows)]
-    pressed_chars: BTreeSet<char>,
     /// Last non-empty `SessionView.config_warning` surfaced as a toast.
     last_config_warning: Option<String>,
     transport: Box<dyn ClientTransport>,
@@ -385,8 +380,6 @@ impl ClientApp {
             blink_last_toggle: Instant::now(),
             workspace_pulse_level: WORKSPACE_PULSE_LEVELS[0],
             workspace_pulse_started: Instant::now(),
-            #[cfg(windows)]
-            pressed_chars: BTreeSet::new(),
             last_config_warning: None,
             transport,
         };
@@ -397,12 +390,13 @@ impl ClientApp {
     /// Advances the sidebar indicator pulse and cursor blink timers.
     ///
     /// The pulse phase always advances so it stays continuous across workspace switches, but the
-    /// app is marked dirty only on a brightness step while the active running workspace's dot is
-    /// visible. The cursor blink marks the app dirty only when the phase toggles and a blinking
-    /// cursor or cursor preview is actually present: a blinking cursor-style setting preview in an
-    /// open settings dialog, an active text input with a blinking configured cursor style, or
-    /// (with no dialog) the focused pane's visible app cursor. Static styles and static previews
-    /// never cause tick redraws.
+    /// app is marked dirty only on a brightness step while at least one visible running
+    /// workspace indicator is shown (active workspaces use the full-brightness ramp, inactive
+    /// running workspaces the 70%-brightness ramp). The cursor blink marks the app dirty only
+    /// when the phase toggles and a blinking cursor or cursor preview is actually present: a
+    /// blinking cursor-style setting preview in an open settings dialog, an active text input
+    /// with a blinking configured cursor style, or (with no dialog) the focused pane's visible
+    /// app cursor. Static styles and static previews never cause tick redraws.
     pub fn tick(&mut self, now: Instant) {
         if let Some(DialogState::Settings(form)) = self.dialog.as_mut()
             && form.tick_tooltip(now)
@@ -435,22 +429,19 @@ impl ClientApp {
         }
     }
 
+    /// Whether any running workspace currently shows a visible sidebar indicator. Every visible
+    /// running workspace pulses (active at full brightness, inactive at 70% brightness), so any
+    /// one of them makes pulse step redraws meaningful.
     fn has_visible_pulsing_indicator(&self) -> bool {
-        let Some(active) = self.view.state.active_workspace() else {
-            return false;
-        };
-        if !self.view.running_workspaces.contains(&active.id)
-            || self.view.state.sidebar_collapsed
+        if self.view.state.sidebar_collapsed
             || self.view.layout.sidebar.is_empty()
             || self.view.layout.sidebar_items.is_empty()
         {
             return false;
         }
-        self.view
-            .layout
-            .sidebar_items
-            .iter()
-            .any(|item| item.workspace == active.id && !item.rect.is_empty())
+        self.view.layout.sidebar_items.iter().any(|item| {
+            !item.rect.is_empty() && self.view.running_workspaces.contains(&item.workspace)
+        })
     }
 
     fn has_blinking_cursor(&self) -> bool {
@@ -831,13 +822,7 @@ impl ClientApp {
                     return;
                 }
                 if key.kind == KeyEventKind::Release {
-                    #[cfg(windows)]
-                    self.handle_key_release(key);
                     return;
-                }
-                #[cfg(windows)]
-                if let KeyCode::Char(c) = key.code {
-                    self.pressed_chars.insert(lowercase_key(c));
                 }
                 if self.set_control_held(key.modifiers.contains(KeyModifiers::CONTROL)) {
                     self.sync_drag_modifiers();
@@ -912,8 +897,6 @@ impl ClientApp {
             }
             Event::FocusLost => {
                 self.window_focused = false;
-                #[cfg(windows)]
-                self.pressed_chars.clear();
                 let control_changed = self.set_control_held(false);
                 if control_changed {
                     // Clear a docking preview while the drag flag is still set, then drop the
@@ -1010,54 +993,6 @@ impl ClientApp {
         key
     }
 
-    /// Handles a key release event.
-    ///
-    /// On Windows the outer terminal (for example Windows Terminal) consumes the press of a
-    /// bound `Ctrl+V` and only the release reaches the client when the clipboard carries an
-    /// image without text. That unmatched release triggers an image paste request for panes
-    /// that enabled bracketed paste. The released character depends on the active keyboard
-    /// layout (for example `v` on US or `м` on Russian), so matching is by press/release pairing
-    /// rather than by a fixed letter.
-    #[cfg(windows)]
-    fn handle_key_release(&mut self, key: KeyEvent) {
-        let KeyCode::Char(c) = key.code else {
-            return;
-        };
-        let c = lowercase_key(c);
-        if self.pressed_chars.remove(&c) {
-            return;
-        }
-        // The outer terminal consumed the press; the released character varies with the active
-        // keyboard layout (v on US, м on Russian) and may carry Control or not depending on
-        // which key the user released first, so any unmatched character release is a candidate.
-        self.request_image_paste();
-    }
-
-    #[cfg(windows)]
-    fn request_image_paste(&mut self) {
-        if self.dialog.is_some() || self.menu.is_some() {
-            return;
-        }
-        let Some(pane) = self.view.focused else {
-            return;
-        };
-        let bracketed = self
-            .viewports
-            .get(&pane)
-            .is_some_and(|viewport| viewport.modes.bracketed_paste);
-        if !bracketed || !clipboard_has_image_without_text() {
-            return;
-        }
-        self.reset_blink();
-        tracing::debug!(
-            pane,
-            "forwarding image-only clipboard paste as empty bracketed paste"
-        );
-        self.send(ClientMsg::Input(InputEvent::Paste {
-            text: String::new(),
-        }));
-    }
-
     /// Forwards pasted clipboard text to the focused pane.
     fn handle_paste(&mut self, text: String) {
         if self.dialog.is_some() || self.menu.is_some() {
@@ -1085,7 +1020,9 @@ impl ClientApp {
                 let _ = pane;
                 // Legacy Windows consoles (conhost raw mode) deliver `Ctrl+V` as a key chord.
                 // For bracketed-paste panes forward the system clipboard text as a paste;
-                // otherwise keep forwarding the chord unchanged.
+                // otherwise keep forwarding the chord unchanged. Windows Terminal delivers
+                // bracketed paste (including empty image-only packets) via raw VT input
+                // parsing instead.
                 #[cfg(windows)]
                 {
                     let bracketed = self
@@ -2928,11 +2865,6 @@ impl ClientApp {
         }
         self.dirty = true;
     }
-}
-
-#[cfg(windows)]
-fn lowercase_key(c: char) -> char {
-    c.to_lowercase().next().unwrap_or(c)
 }
 
 /// Pane ids belonging to the active tab of `view` (pane map keys plus tree/floating ids).
@@ -4838,6 +4770,44 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn translate_hotkeys_controls_cyrillic_paste_fallback_key() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+
+        // Bracketed paste is disabled on the test viewport, so the legacy paste fallback never
+        // touches the clipboard and the forwarded chord shows whether translation ran first.
+        press_key(&mut app, KeyCode::Char('м'), KeyModifiers::CONTROL);
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Input(InputEvent::Key(KeyChord {
+                code: KeyCodeDto::Char('м'),
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            })))
+        );
+
+        // With translate_hotkeys enabled, Ctrl+м becomes Ctrl+v before handle_key, so the
+        // paste-key fallback path sees the Latin chord (and forwards it unchanged here because
+        // bracketed paste is disabled).
+        app.view.config.translate_hotkeys = true;
+        transport.sent.borrow_mut().clear();
+        press_key(&mut app, KeyCode::Char('м'), KeyModifiers::CONTROL);
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Input(InputEvent::Key(KeyChord {
+                code: KeyCodeDto::Char('v'),
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            })))
+        );
+    }
+
     #[test]
     fn terminal_title_tracks_the_active_workspace_name() {
         let transport = RecordingTransport::default();
@@ -5120,7 +5090,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_pulse_tick_dirties_only_on_visible_active_running_steps() {
+    fn workspace_pulse_tick_dirties_only_on_visible_running_steps() {
         let transport = RecordingTransport::default();
         let (mut app, start) = pulse_test_app(&transport);
         assert!(app.has_visible_pulsing_indicator());
@@ -5139,7 +5109,7 @@ mod tests {
         assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
         assert!(!app.dirty, "same brightness step does not redraw");
 
-        // Without a visible active running workspace the phase still advances without redraws.
+        // Without a visible running workspace the phase still advances without redraws.
         app.view.running_workspaces.clear();
         app.dirty = false;
         app.tick(start + WORKSPACE_PULSE_STEP * 2);
@@ -5159,7 +5129,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_pulse_ignores_inactive_running_workspaces() {
+    fn workspace_pulse_animates_visible_inactive_running_workspaces() {
         let transport = RecordingTransport::default();
         let (mut app, start) = pulse_test_app(&transport);
         let active = app.view.state.active_workspace().expect("ws").id;
@@ -5176,16 +5146,19 @@ mod tests {
                 .any(|item| item.workspace == other && !item.rect.is_empty()),
             "the inactive workspace must be visible in the sidebar"
         );
+        // The active workspace is not running; only the visible inactive running workspace
+        // pulses.
         app.view.running_workspaces = vec![other];
         app.dirty = false;
-        assert!(!app.has_visible_pulsing_indicator());
+        assert!(app.has_visible_pulsing_indicator());
         app.tick(start + WORKSPACE_PULSE_STEP);
         assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
-        assert!(!app.dirty, "inactive running workspace does not pulse");
+        assert!(app.dirty, "visible inactive running workspace pulses");
 
+        app.dirty = false;
         app.tick(start + WORKSPACE_PULSE_STEP * 2);
         assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[2]);
-        assert!(!app.dirty, "phase still advances without redraw");
+        assert!(app.dirty, "inactive running pulse keeps requesting redraws");
     }
 
     #[test]
@@ -5224,7 +5197,8 @@ mod tests {
         assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
         assert!(!app.dirty, "hidden sidebar suppresses pulse redraws");
 
-        // An active running workspace scrolled out of the visible sidebar window does not dirty.
+        // A running workspace scrolled out of the visible sidebar window does not dirty, while
+        // the active workspace is visible and non-running.
         let mut app = app_with(&transport);
         for index in 0..8 {
             let pane = ops::alloc_id(&mut app.view.state);
@@ -5247,32 +5221,26 @@ mod tests {
                 .iter()
                 .all(|item| item.workspace != hidden)
         );
-        app.view.state.active_workspace = Some(hidden);
         app.view.running_workspaces = vec![hidden];
         let hidden_start = Instant::now();
         app.workspace_pulse_started = hidden_start;
         app.workspace_pulse_level = WORKSPACE_PULSE_LEVELS[0];
         app.dirty = false;
-        assert!(!app.has_visible_pulsing_indicator());
         app.tick(hidden_start + WORKSPACE_PULSE_STEP);
         assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
         assert!(
             !app.dirty,
-            "offscreen active running workspace suppresses pulse redraws"
+            "offscreen running workspace suppresses pulse redraws"
         );
 
-        // Switching to a visible active running workspace resumes redraws on the next step using
+        // Switching to a visible running workspace resumes redraws on the next step using
         // the phase that kept advancing while hidden.
-        app.view.state.active_workspace = Some(visible);
         app.view.running_workspaces = vec![visible];
         assert!(app.has_visible_pulsing_indicator());
         app.dirty = false;
         app.tick(hidden_start + WORKSPACE_PULSE_STEP * 2);
         assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[2]);
-        assert!(
-            app.dirty,
-            "visible active running workspace resumes redraws"
-        );
+        assert!(app.dirty, "visible running workspace resumes redraws");
     }
 
     #[test]

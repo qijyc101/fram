@@ -49,6 +49,7 @@ use crate::terminal::{
 
 use super::persist::{DEFAULT_DEBOUNCE, PersistScheduler};
 use super::session::ConnId;
+use super::startup::{ShellStartupPlan, plan_shell_startup};
 use super::status::build_status_info;
 
 /// Capacity of the pane outbox (server → attached client).
@@ -1226,7 +1227,18 @@ fn spawn_saved_pane(state: &mut ServerState, pane_id: PaneId, ws_path: &Path, la
         }
     }
 
-    let (program, args) = default_shell_command(&state.config);
+    let skip_startup = matches!(launch, PaneLaunch::Restart { skip_startup: true });
+    let (program, base_args) = default_shell_command(&state.config);
+    let ShellStartupPlan {
+        args,
+        injected_command,
+    } = plan_shell_startup(
+        &program,
+        &base_args,
+        startup_command,
+        startup_delay_ms,
+        skip_startup,
+    );
     if let Err(error) = try_spawn_runtime(state, pane_id, program, args, resolved_cwd, target) {
         let message = format!(
             "{}: {error}",
@@ -1236,8 +1248,8 @@ fn spawn_saved_pane(state: &mut ServerState, pane_id: PaneId, ws_path: &Path, la
         tracing::error!(pane = pane_id, "pane has no runtime after its shell failed");
         return;
     }
-    if !matches!(launch, PaneLaunch::Restart { skip_startup: true }) {
-        schedule_startup_command(state, pane_id, startup_command, startup_delay_ms);
+    if let Some(command) = injected_command {
+        schedule_startup_command(state, pane_id, Some(command), startup_delay_ms);
     }
 }
 

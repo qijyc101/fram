@@ -23,7 +23,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Console::{
-    AttachConsole, ENABLE_VIRTUAL_TERMINAL_INPUT, FreeConsole, GetConsoleMode, GetConsoleWindow,
+    AttachConsole, ENABLE_VIRTUAL_TERMINAL_INPUT, FreeConsole, GetConsoleCP, GetConsoleMode,
+    GetConsoleWindow, GetStdHandle, STD_INPUT_HANDLE, SetConsoleCP, SetConsoleMode,
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
@@ -48,6 +49,9 @@ const NO_LOGO_ARG: &str = "-NoLogo";
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// UTF-8 console code page (`CP_UTF8`). Raw VT input text bytes use the console input code page,
+/// so the client switches it to UTF-8 while raw console input is active.
+const UTF8_CONSOLE_CODE_PAGE: u32 = 65001;
 
 /// Holds the `Local\fram-server-<user>` mutex handle.
 #[derive(Debug)]
@@ -69,6 +73,98 @@ impl Drop for InstanceLock {
             }
         }
     }
+}
+
+/// Holds the console input handle with `ENABLE_VIRTUAL_TERMINAL_INPUT` and the UTF-8 input code
+/// page enabled.
+///
+/// Dropping the guard restores the console mode and input code page captured before enabling raw
+/// VT input.
+#[derive(Debug)]
+pub struct VtInputGuard {
+    handle: HANDLE,
+    original_mode: u32,
+    original_code_page: u32,
+}
+
+impl Drop for VtInputGuard {
+    fn drop(&mut self) {
+        // SAFETY: `handle` is the console input handle obtained from GetStdHandle and remains
+        // valid for the guard's lifetime; `original_mode` is the mode returned by GetConsoleMode.
+        let restored = unsafe { SetConsoleMode(self.handle, self.original_mode) };
+        if restored == 0 {
+            tracing::debug!(
+                error = %io::Error::last_os_error(),
+                "failed to restore console input mode"
+            );
+        }
+        // SAFETY: `original_code_page` is the code page returned by GetConsoleCP.
+        let restored_code_page = unsafe { SetConsoleCP(self.original_code_page) };
+        if restored_code_page == 0 {
+            tracing::debug!(
+                error = %io::Error::last_os_error(),
+                "failed to restore console input code page"
+            );
+        }
+    }
+}
+
+/// Enables `ENABLE_VIRTUAL_TERMINAL_INPUT` and the UTF-8 console input code page.
+///
+/// The outer terminal then delivers raw UTF-8 VT input bytes (key sequences, SGR mouse reports,
+/// focus events and bracketed paste markers, including non-ASCII clipboard text) through `ReadFile`
+/// instead of synthetic console input records. The returned guard restores the previous console
+/// mode and input code page on drop.
+pub fn enter_vt_input() -> io::Result<VtInputGuard> {
+    // SAFETY: GetStdHandle has no pointer preconditions and returns the process stdin handle.
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::other(
+            "standard input is not a console input handle",
+        ));
+    }
+    let mut original_mode = 0u32;
+    // SAFETY: `handle` is a valid console input handle and `original_mode` is writable.
+    if unsafe { GetConsoleMode(handle, &mut original_mode) } == 0 {
+        return Err(io::Error::other(format!(
+            "failed to read console input mode: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: GetConsoleCP has no pointer preconditions and returns the input code page.
+    let original_code_page = unsafe { GetConsoleCP() };
+    if original_code_page == 0 {
+        return Err(io::Error::other(format!(
+            "failed to read console input code page: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: UTF8_CONSOLE_CODE_PAGE is a valid code page identifier.
+    if unsafe { SetConsoleCP(UTF8_CONSOLE_CODE_PAGE) } == 0 {
+        return Err(io::Error::other(format!(
+            "failed to enable UTF-8 console input code page: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `handle` is a valid console input handle.
+    if unsafe { SetConsoleMode(handle, original_mode | ENABLE_VIRTUAL_TERMINAL_INPUT) } == 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: `original_code_page` is the code page returned by GetConsoleCP.
+        if unsafe { SetConsoleCP(original_code_page) } == 0 {
+            tracing::debug!(
+                error = %io::Error::last_os_error(),
+                "failed to restore console input code page"
+            );
+        }
+        return Err(io::Error::other(format!(
+            "failed to enable virtual terminal input: {error}"
+        )));
+    }
+    Ok(VtInputGuard {
+        handle,
+        original_mode,
+        original_code_page,
+    })
 }
 
 fn wide(value: &str) -> Vec<u16> {

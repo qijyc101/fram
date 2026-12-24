@@ -1,9 +1,14 @@
 //! Background input and network threads feeding the client event loop.
+//!
+//! On Windows the input thread reads raw console VT bytes through [`super::win_input`]; on Unix
+//! it blocks in crossterm's event reader.
 
 use std::sync::mpsc::SyncSender;
 use std::thread::JoinHandle;
 
-use crossterm::event::{self, Event};
+#[cfg(not(windows))]
+use crossterm::event;
+use crossterm::event::Event;
 
 use crate::protocol::{FrameError, ServerMsg, read_frame_sync};
 
@@ -22,28 +27,41 @@ pub enum ClientEvent {
     InputFailed(String),
 }
 
-/// Spawns the blocking crossterm input reader thread.
+/// Spawns the blocking terminal input reader thread.
 ///
-/// Sends block when the bounded event queue is full, providing natural backpressure.
+/// On Windows raw console VT input is read and parsed by [`super::win_input`]. On Unix the
+/// thread blocks in `crossterm::event::read()`. Sends block when the bounded event queue is
+/// full, providing natural backpressure.
 pub fn spawn_input_thread(tx: SyncSender<ClientEvent>) -> Option<JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("fram-input".to_string())
-        .spawn(move || {
-            loop {
-                match event::read() {
-                    Ok(event) => {
-                        if tx.send(ClientEvent::Term(event)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        let _ = tx.send(ClientEvent::InputFailed(error.to_string()));
-                        break;
-                    }
+    #[cfg(windows)]
+    {
+        super::win_input::spawn_input_thread(tx)
+    }
+    #[cfg(not(windows))]
+    {
+        std::thread::Builder::new()
+            .name("fram-input".to_string())
+            .spawn(move || input_thread_loop(&tx))
+            .ok()
+    }
+}
+
+/// Reads events until the channel closes or reading fails.
+#[cfg(not(windows))]
+fn input_thread_loop(tx: &SyncSender<ClientEvent>) {
+    loop {
+        match event::read() {
+            Ok(event) => {
+                if tx.send(ClientEvent::Term(event)).is_err() {
+                    break;
                 }
             }
-        })
-        .ok()
+            Err(error) => {
+                let _ = tx.send(ClientEvent::InputFailed(error.to_string()));
+                break;
+            }
+        }
+    }
 }
 
 /// Spawns the blocking frame reader thread owning `reader` (which may already hold buffered

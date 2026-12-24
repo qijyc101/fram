@@ -232,6 +232,14 @@ pub fn terminate_pane(killer: &mut dyn ChildKiller, pid: Option<u32>) {
     }
 }
 
+/// No-op guard: Unix terminals already deliver raw VT input through termios raw mode.
+#[derive(Debug)]
+pub struct VtInputGuard;
+
+pub fn enter_vt_input() -> io::Result<VtInputGuard> {
+    Ok(VtInputGuard)
+}
+
 pub fn polled_control_key() -> Option<bool> {
     None
 }

@@ -36,14 +36,16 @@ on every OS.
   left of the tab bar; click the mirrored `›` expand button to bring it back to the standard
   width (`24` columns, saved to `config.toml`). A one-cell session dot sits immediately left of
   every workspace name (the name/path shifts 2 cells right, truncation reserves the slot and hit
-  targets stay unchanged): the active workspace, when it has at least one running shell
-  (including the first-launch active workspace), shows a slow pulsing dot cycling nine
-  theme-derived accent brightness levels (200 ms per level, a sixteen-step 3.2 s breathing
-  cycle), while inactive workspaces with at least one running shell show a static accent dot and
-  unloaded or unvisited workspaces show a static dim gray dot. Shells that have exited do not
-  keep the dot lit. The pulse redraws only when a visible brightness step changes and the active
-  running workspace's dot is actually shown (not while the sidebar is collapsed, hidden or
-  narrow), leaving cursor blinking unaffected.
+  targets stay unchanged): every workspace with at least one running shell (including the
+  first-launch active workspace) shows an animated dot sharing one global slow breathing pulse
+  through nine theme-derived brightness levels (200 ms per level, a sixteen-step 3.2 s cycle) —
+  the active running workspace pulses at full accent brightness, while inactive running
+  workspaces pulse at 70% of those brightness levels (a per-channel 7/10 scaling of the accent
+  pulse). Non-running workspaces (unloaded, unvisited or stopped) show a static dim gray dot.
+  Shells that have exited do not keep the dot lit. The pulse redraws only when the brightness
+  step changes while at least one running workspace's dot is actually shown (not while the
+  sidebar is collapsed, hidden or narrow, and only for visible workspace items), leaving
+  cursor blinking unaffected.
 * **Tabs** — per workspace, renameable, close button (`✕`, bold, 3-cell clickable area) / middle
   click, reorderable within the active workspace by dragging or from the tab menu (**Move left** /
   **Move right**; tabs never move between workspaces), `+` menu. Tabs are wider 2-row bordered
@@ -59,7 +61,8 @@ on every OS.
 * **Appearance and theme tokens** — the whole UI is derived from three user-configurable base
   colors (`text_color`, `border_color`, `accent_color`; defaults white, gray, cyan) in
   `src/theme.rs`; every other token (dim/disabled text, subtle hover borders, error/accent
-  text, dialogs, menus, tabs, toasts, cursor, selection highlight, etc.) is computed
+  text, dialogs, menus, tabs, toasts, cursor, selection highlight, workspace indicator pulses
+  and idle dot, etc.) is computed
   deterministically from those three bases, so no unrelated hues or hardcoded colors appear in
   the client. Shortcut key chords use the base **text** color, not accent, in the bottom hint
   bar, dialog hint line and dropdown hints; right-aligned menu shortcut hints use a slightly
@@ -225,8 +228,9 @@ on every OS.
   **Yes** / **No** confirmation and then terminates every session across all tabs and panes
   (tiled and floating) of that workspace, removing PTYs, terminal emulators and transient
   dirty/timers/selection state from memory, clearing a transient zoom if the zoomed pane was in
-  that workspace, and turning the workspace's dot static gray. The saved workspace/tab/pane
-  layout and metadata stay unchanged (no `state.json` write or schema change). A stopped
+  that workspace, and turning the workspace's dot back to the static dim gray idle dot. The
+  saved workspace/tab/pane layout and metadata stay unchanged (no `state.json` write or schema
+  change). A stopped
   workspace becomes dormant and transiently stays unloaded: if it was the active workspace its
   panes stay unloaded and do not auto-respawn while displayed; on a later real visit (selecting
   the workspace, selecting/clicking one of its tabs, closing the active tab or removing the
@@ -237,8 +241,8 @@ on every OS.
   is transient and resets on server restart. Over the protocol,
   `SessionView.running_workspaces` lists workspaces with at least one live pane runtime
   (`exited` shells excluded; the additive field is omitted when empty and defaults to empty for
-  legacy frames) and drives the active pulse predicate, the static lit indicator and the
-  disabled state; raw
+  legacy frames) and drives the running-workspace pulse animation (active full-brightness and
+  inactive 70%-brightness indicators) and the disabled state; raw
   `Command::StopWorkspaceSessions { workspace }` (`stop_workspace_sessions`) executes
   immediately server-side without confirmation, unloads all runtimes including exited ones,
   is idempotent and reports a missing workspace with the localized not-found toast.
@@ -268,12 +272,23 @@ on every OS.
 * **Clipboard paste, copy and titles** — bracketed paste is negotiated with the outer terminal
   and forwarded to the focused pane, including empty bracketed-paste packets (image-only
   clipboard pastes: opencode in a pane reads the clipboard image itself on `Ctrl+V`). On
-  Windows, pane applications copy through OSC 52 stores, which the server writes to the system
-  clipboard (OSC 52 load stays disabled), and `Ctrl+V` / `Ctrl+Shift+V` arriving as a key chord
-  in a legacy console is forwarded as clipboard text for bracketed-paste panes. Clipboard text
-  is never logged; Unix keeps OSC 52 disabled and never reads clipboard text. The outer terminal
+  Windows the client enables console raw VT input (`ENABLE_VIRTUAL_TERMINAL_INPUT`), switches
+  the console input code page to UTF-8 (`CP_UTF8`) and writes Win32 input mode
+  (`ESC [ ? 9001 h`) to the outer terminal, so the terminal itself delivers real VT input:
+  bracketed paste arrives as raw `ESC [ 200 ~` … `ESC [ 201 ~` bytes with UTF-8 text inside
+  (newlines normalized to `\n`, Tab kept as `\t`, empty pastes delivered), non-ASCII text
+  stays readable, multiline `Ctrl+V` arrives as
+  one paste instead of separate keys/Enter, and an image-only clipboard produces an empty
+  bracketed-paste packet naturally — no `Win+V` handling, clipboard inspection or hardcoded
+  keyboard-layout lists are involved. `Win+V` remains the outer terminal's clipboard history.
+  Pane applications copy through
+  OSC 52 stores on Windows, which the server writes to the system clipboard (OSC 52 load stays
+  disabled), and `Ctrl+V` / `Ctrl+Shift+V` arriving as a key chord in a legacy console is
+  forwarded as clipboard text for bracketed-paste panes. Clipboard text is never logged; Unix
+  keeps OSC 52 disabled and never reads clipboard text. The outer terminal
   tab/window title follows the active workspace name, and `translate_hotkeys` maps
-  Russian-layout shortcut chords to their Latin equivalents (`Ctrl+ч` → `Ctrl+x`).
+  Russian-layout shortcut chords to their Latin equivalents (`Ctrl+ч` → `Ctrl+x`; it is the
+  only layout-translation mechanism).
 * **Context menus everywhere** — panes, floating panes, minimized-pane chips, tabs, sidebar and
   empty workspace; the tiled and floating pane menus include **Set startup command…** and
   **Restart shell**. Both tiled and floating pane menus toggle **Zoom pane** / **Unzoom pane**;
@@ -302,9 +317,19 @@ on every OS.
   `state.json` (mode `0600` on Unix). Different panes can have different delays. Setting or
   clearing a command on a live pane, or detaching and reattaching a client without a server
   restart, never runs it. After a server restart, the first display of a tab starts its tiled
-  and floating panes together. Each shell runs its saved command after its own delay. An
-  explicit `argv` takes precedence during restore when it starts successfully.
-  **Restart shell** starts a fresh shell and runs the saved command again. **Restart all**
+  and floating panes together. Each shell runs its saved command after its own delay.
+  Commands are kept out of shell history where the shell offers a safe startup path:
+  PowerShell (`pwsh`/`powershell`) receives the command and delay through
+  `-NoExit -EncodedCommand` startup arguments (existing arguments preserved, profiles still
+  loading, no `-NoProfile`; the script sleeps for the delay and runs the command before the
+  prompt appears), so the command does not enter PSReadLine history; zsh starts with
+  `-o HIST_IGNORE_SPACE` and fish spawns with unchanged arguments, both receiving the command
+  after the delay prefixed with one leading space (excluded from history under their rules
+  unless user rc/config changes them). `cmd.exe`, bash, sh and unknown/custom shells keep the
+  existing post-delay PTY injection with no history guarantee. An explicit `argv` takes
+  precedence during restore when it starts successfully.
+  **Restart shell** starts a fresh shell and runs the saved command again through the same
+  shell-aware plan. **Restart all**
   in a tab's context menu does the same for every pane in that tab. Hold `Ctrl` (not
   `Shift`) when selecting either action to skip commands once; the menu shows a
   **Ctrl+Click** hint when a targeted pane has a startup command, and while Ctrl is held
@@ -531,9 +556,9 @@ info toast.
 
 With `translate_hotkeys = true` in the settings, chords containing Ctrl, Alt or Super are
 translated from the Russian (ЙЦУКЕН) keyboard layout to the Latin keys on the same physical
-keys (for example `Ctrl+ч` → `Ctrl+x`, `Ctrl+с` → `Ctrl+c`) before prefix matching and terminal
-forwarding. Plain Cyrillic typing and Shift-only input are never translated. The setting is
-off by default.
+keys (for example `Ctrl+ч` → `Ctrl+x`, `Ctrl+с` → `Ctrl+c`) before prefix matching, terminal
+forwarding and the legacy Windows `Ctrl+V` paste fallback. Plain Cyrillic typing and
+Shift-only input are never translated. The setting is off by default.
 
 When the inner application enables kitty keyboard protocol disambiguation (the client requests
 keyboard disambiguation, event types, alternate keys and all-key reporting from the outer terminal
@@ -547,18 +572,25 @@ as `ESC [ 27 ; <modifier> u`). ConPTY delivers a lone raw ESC byte there as an u
 input record that such parsers can swallow instead of treating it as the Escape key. Legacy
 console panes keep the raw ESC byte.
 
-Bracketed paste is enabled on the outer terminal. Pasted text is forwarded to the focused pane
-(wrapped in `ESC [ 200 ~` … `ESC [ 201 ~` when the inner application enabled bracketed paste,
-otherwise as raw text). On Windows, where the outer terminal consumes `Ctrl+V` for an image-only
-clipboard, the client detects the unmatched key release and sends an empty bracketed-paste
-packet so bracketed-paste-aware applications (such as opencode) can read the image from the
-system clipboard themselves. In a legacy Windows console (raw input mode, where the terminal
-does not send a paste event), `Ctrl+V` or `Ctrl+Shift+V` arrives as a key chord: when the focused
-pane enabled bracketed paste and the clipboard holds non-empty text, the client forwards that
-text as a paste instead of the key chord; otherwise the chord is forwarded unchanged. Pane
-applications copy text through OSC 52 stores on Windows, which the server writes to the system
-clipboard; OSC 52 load stays disabled on every platform, and Unix keeps OSC 52 fully disabled.
-Clipboard text is never logged.
+Bracketed paste is enabled on the outer terminal. Pasted text is forwarded only to the focused
+pane and is dropped while a dialog or context menu is open (wrapped in
+`ESC [ 200 ~` … `ESC [ 201 ~` when the inner application enabled bracketed paste, otherwise as
+raw text). On Windows the client enables console raw VT input (`ENABLE_VIRTUAL_TERMINAL_INPUT`),
+switches the console input code page to UTF-8 (`CP_UTF8`) and enables Win32 input mode
+(`ESC [ ? 9001 h`) and parses raw VT bytes itself: real bracketed-paste markers arrive from the
+outer terminal with UTF-8 body text (including an empty `ESC [ 200 ~` `ESC [ 201 ~` packet
+for an image-only clipboard), pasted Win32 input records for Enter/Tab inside the body are
+mapped to `\r`/`\t`, and line endings are normalized to `\n` before paste gating. Paste bodies have no short timeout; ambiguous incomplete prefixes outside
+a paste (a lone `Esc`, partial UTF-8 or partial CSI/SS3 sequence) wait 20 ms before being
+flushed as literal input. Unix keeps relying on crossterm `Event::Paste`. In a legacy Windows
+console (raw input mode, where the terminal does not send a paste event), `Ctrl+V` or
+`Ctrl+Shift+V` arriving as a key chord is forwarded as clipboard text when the focused pane
+enabled bracketed paste and the clipboard holds non-empty text (the chord is recognized after
+`translate_hotkeys` translation, so only Latin `Ctrl+V`/`Ctrl+Shift+V` qualifies and
+`translate_hotkeys` alone decides Russian-layout shortcut translation); otherwise the chord is
+forwarded unchanged. Pane applications copy text through OSC 52 stores on Windows, which the
+server writes to the system clipboard; OSC 52 load stays disabled on every platform, and Unix
+keeps OSC 52 fully disabled. Clipboard text is never logged.
 
 ### Mouse
 
@@ -704,16 +736,35 @@ application, but only when that pane is focused:
   reaches the application. Right click on an inactive pane's content opens that pane's menu
   instead (without focusing or forwarding). Horizontal wheel and pointer motion outside `1003`
   are not sent to applications.
-* **Clipboard paste / OSC 52**: bracketed paste is negotiated with the outer terminal and pasted
-  text is forwarded to the focused pane (wrapped in `ESC [ 200 ~` … `ESC [ 201 ~` when the inner
-  application enabled bracketed paste, otherwise as raw text). On Windows, an image-only clipboard
-  paste consumed by the outer terminal is detected from the unmatched key release and sent as an
-  empty bracketed-paste packet so the application can read the clipboard image itself. Also on
-  Windows, `Ctrl+V` / `Ctrl+Shift+V` received as a key chord (legacy console raw mode) for a
-  bracketed-paste pane reads the system clipboard text and forwards it as a paste when non-empty;
-  otherwise the chord is forwarded unchanged. Pane applications copy through OSC 52 stores on
-  Windows and the server writes the text to the system clipboard; OSC 52 load is ignored on every
-  platform, and Unix keeps OSC 52 stores ignored too. Clipboard text is never logged.
+* **Clipboard paste / OSC 52**: bracketed paste is negotiated with the outer terminal, and only
+  the focused pane receives pasted text; paste is dropped while a dialog or context menu is
+  open (wrapped in `ESC [ 200 ~` … `ESC [ 201 ~` when the inner application enabled bracketed
+  paste, otherwise as raw text). On Windows the client enables console raw VT input
+  (`ENABLE_VIRTUAL_TERMINAL_INPUT`), switches the console input code page to UTF-8 (`CP_UTF8`)
+  and enables Win32 input mode (`ESC [ ? 9001 h`), and parses raw VT bytes itself. Bracketed
+  paste arrives from the outer terminal as real `ESC [ 200 ~` … `ESC [ 201 ~` markers with
+  UTF-8 text in between (including an empty packet for an image-only clipboard, so
+  bracketed-paste-aware applications such as opencode can read the clipboard image themselves);
+  Win32 input records for pasted Enter/Tab inside the body are
+  mapped to `\r`/`\t`, line endings are normalized to `\n`, literal `Esc` bytes inside the body
+  are preserved unless they complete the end marker, and no paste markers leak into key
+  events. Paste bodies have no short timeout; an incomplete ambiguous prefix outside a paste
+  (lone `Esc`, partial UTF-8 or partial CSI/SS3) waits 20 ms before being flushed as literal
+  input. The same parser handles text/control bytes, legacy CSI/SS3 key sequences with
+  modifier parameters, Win32 input mode key records (`ESC [ Vk;Sc;Uc;Kd;Cs;Rc _`: decimal
+  fields, key releases ignored, repeat counts capped at 32, Ctrl+letter codes mapped from the
+  virtual key, Unicode/layout characters taken from Uc, UTF-16 surrogate pairs combined,
+  AltGr as Alt+Ctrl; no hardcoded keyboard-layout tables), SGR 1006 mouse reports and focus
+  events. Unix keeps relying on crossterm `Event::Paste`. Pastes then pass the normal client
+  paste gating (dropped while a dialog or context menu is open; a focused pane is required)
+  and the server's `InputEvent::Paste` handling. `Win+V` is handled entirely by the outer
+  terminal's clipboard history. In a legacy Windows console (raw input mode), `Ctrl+V` /
+  `Ctrl+Shift+V` received as a key chord for a bracketed-paste pane reads the system clipboard
+  text and forwards it as a paste when non-empty; otherwise the chord is forwarded unchanged,
+  and only Latin `v`/`V` matches after optional `translate_hotkeys` translation. Pane
+  applications copy through OSC 52 stores on Windows and the server writes the text to the
+  system clipboard; OSC 52 load is ignored on every platform, and Unix keeps OSC 52 stores
+  ignored too. Clipboard text is never logged.
 * **Focus events**: when the application enabled `DECSET 1004`, client focus gained/lost sends
   `ESC [ I` / `ESC [ O` to the focused pane (focus changes are not reported while a dialog is
   open). Bracketed-paste mode (`DECSET 2004`) is tracked in pane modes to wrap forwarded pastes.
@@ -769,7 +820,7 @@ The settings dialog fits 80×24 (22 rows including borders, 23 with an inline er
 cleanly on smaller screens;
 the settings hint line is centered and drawn outside the dialog, directly below its bottom
 border (the bottom hint bar stays empty while a dialog is open).
-Clipboard paste is not available in dialogs either.
+Clipboard paste is not available in dialogs or while a context menu is open.
 
 A confirmation dialog titled **Confirmation** / **Подтверждение** guards the irreversible
 actions: closing a pane with configured metadata (non-empty startup command, non-zero startup
@@ -817,7 +868,10 @@ and **Restart all** take effect immediately. If any targeted pane has a startup 
 the menu shows a **Ctrl+Click** hint. Hold `Ctrl` (not `Shift`) during activation—by
 clicking or pressing `Enter`—to skip all targeted startup commands for that restart once; while
 Ctrl is held the menu labels read **Restart shell without command** / **Restart all without
-command**.
+command**. On restore or restart, PowerShell, zsh and fish keep the saved command out of shell
+history through the shell-aware startup plan (see
+[Startup commands and restarting a shell](#startup-commands-and-restarting-a-shell));
+`cmd.exe`, bash, sh and unknown/custom shells keep the existing post-delay PTY injection.
 
 The settings screen (`prefix s`, for example `Ctrl+b s`, or the **Settings** context-menu item)
 edits fields grouped into three sections (separated by a blank row on tall screens). Moving the
@@ -900,20 +954,30 @@ and settings rows share the brighter-accent bold row highlight.
   Removing the last workspace creates a default one
   in the home directory. Each workspace item starts with a one-cell dot directly left of its
   name (the name/path starts 2 cells in, truncation reserves the dot cell and the item's hit
-  target is unchanged). The active workspace's dot pulses slowly through nine theme-derived
-  accent brightness levels (200 ms per level, a sixteen-step 3.2 s breathing cycle) when the
-  workspace has at least one runtime whose shell has not exited — including the first-launch
-  active workspace — while inactive workspaces with at least one live runtime show a static
-  accent dot. Non-running workspaces (unloaded or never visited) show a static dim gray dot;
-  exited shells do not keep the dot lit. Pulse redraws occur only on visible brightness steps
-  while the active running workspace's dot is actually visible (not collapsed, hidden or
-  narrow), never affecting cursor blinking.
+  target is unchanged). Every workspace with at least one live runtime whose shell has not
+  exited (including the first-launch active workspace) animates its dot through the shared
+  global breathing cycle: nine brightness levels, 200 ms per level, a sixteen-step 3.2 s cycle
+  with the same phase for every indicator. The active running workspace uses the full
+  accent-derived pulse ramp (`sidebar_indicator_pulse`, nine levels); inactive running
+  workspaces use a derived 70%-brightness pulse ramp (`sidebar_indicator_inactive_pulse`):
+  each full-ramp color scaled per channel to 7/10 with per-channel rounding, nine monotonic
+  levels. At the dim pulse steps an inactive running dot can therefore be darker than a
+  non-running idle dot. Non-running workspaces (unloaded, never visited or stopped) show a
+  static dim gray dot (`sidebar_indicator_idle`, derived from the disabled text color). Exited
+  shells do not keep the dot lit. The client advances the pulse phase on every tick; pulse
+  redraws are triggered only when the brightness step changes and at least one running
+  workspace's indicator is actually visible (the sidebar is not collapsed, hidden or narrow,
+  the workspace item has a non-empty visible rect and the workspace is in
+  `running_workspaces`), never affecting cursor blinking. Indicator rendering maps non-running
+  workspaces to the idle dot, active running workspaces to the full pulse, and inactive running
+  workspaces to the 70% pulse with the pulse level clamped to `0..=8`.
   The workspace item menu's **Stop all sessions** (disabled while the workspace has no running
   sessions) asks for the standard confirmation and then terminates every session across all
   tabs and panes (tiled and floating) of that workspace, removing PTYs, terminal emulators and
   transient dirty/timers/selection state from memory, clearing transient zoom if the zoomed pane
-  belonged to that workspace, and turning the dot static gray; layout and workspace/tab/pane
-  metadata are persisted unchanged (no `state.json` write or schema change). The stopped
+  belonged to that workspace, and turning the dot back to the static dim gray idle dot; layout
+  and workspace/tab/pane metadata are persisted unchanged (no `state.json` write or schema
+  change). The stopped
   workspace is dormant: if active, its panes stay unloaded and do not auto-respawn while
   displayed; on a later real visit (selecting the workspace, selecting/clicking its tab, closing
   the active tab or removing the active workspace to fall back to it, or reattaching the client)
@@ -926,8 +990,8 @@ and settings rows share the brighter-accent bold row highlight.
   runtime still present in the list keeps its display. Over the wire,
   `SessionView.running_workspaces` is the server-computed list of workspaces with at least one
   live pane runtime (`exited` shells excluded): the additive field is omitted when empty and
-  defaults to empty for legacy frames, and it drives the active pulse predicate, the static lit
-  indicator and the disabled menu item. Raw
+  defaults to empty for legacy frames, and it drives the running-workspace pulse animation for
+  active and inactive running dots and the disabled menu item. Raw
   `Command::StopWorkspaceSessions { workspace }` (`stop_workspace_sessions`)
   bypasses confirmation, unloads all runtimes including exited ones, is idempotent and reports
   a missing workspace with the existing localized not-found toast.
@@ -1117,7 +1181,7 @@ screen writes `0` for a disabled axis and validates other values as positive int
 | Key | Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `language` | `"en"` or `"ru"` | `"en"` | interface language, applied immediately after saving |
-| `default_shell` | program string; `""` = platform default | `""` | shell used for new and restored panes (no extra arguments are added for a configured shell) |
+| `default_shell` | program string; `""` = platform default | `""` | shell used for new and restored panes; the value carries no arguments, while the shell-aware startup plan may add its own flags for recognized shells (PowerShell `-NoExit -EncodedCommand`, zsh `-o HIST_IGNORE_SPACE`) when a startup command is configured |
 | `prefix` | chord, e.g. `"C-b"`, `"C-a"`, `"A-Space"` | `"C-b"` | prefix key |
 | `min_pane_width` | integer `4..=200` (cells) | `20` | minimum width of a terminal pane |
 | `min_pane_height` | integer `2..=100` (cells) | `5` | minimum height of a terminal pane |
@@ -1148,8 +1212,12 @@ separated by `-`, followed by one character (`b`, `,`, `%`, …) or a key name: 
 token is derived deterministically from them (dim/disabled/hover text, three-quarter-strength
 menu shortcut hints, brighter-accent highlighted rows, focus-aware border hover
 steps — focused accent lightened and inactive border lightened independently, persistent
-`border_drag_hover` drag highlights, error text, dialog/menu/tab/toast/cursor tokens) so the UI
-never introduces unrelated hues.
+`border_drag_hover` drag highlights, error text, dialog/menu/tab/toast/cursor tokens, sidebar
+workspace-indicator pulse ramps and idle dot) so the UI
+never introduces unrelated hues. Sidebar workspace indicators derive from these bases too: the
+active running pulse is a nine-level ramp from `accent_color`, the inactive running pulse is a
+separate nine-level ramp scaling each active level per channel to 70% (`7/10`, rounded per
+channel), and the idle dot comes from the disabled text color.
 Shortcut key chords use the text base (except the dimmer menu shortcut hints), menu/settings
 row highlights use the brighter accent step, and inactive pane borders use the border base;
 focused panes and active tabs stay accent-colored. `border_style` selects the corner glyphs for every
@@ -1211,7 +1279,10 @@ offscreen geometry of minimized panes round-trip; restoring clamps a pane inside
 workspace near its nearest edge, and layout sync/attach auto-minimizes any non-minimized pane
 left fully outside. The optional pane `startup_command` is omitted from `state.json` when
 unset and `startup_command_delay_ms` is omitted when `0`; older schema-v1 files without either
-key load cleanly as `None` / `0` without warnings. The transient pane zoom is never written to
+key load cleanly as `None` / `0` without warnings. The shell-aware startup plan adds no
+persisted fields or protocol changes: `state.json` keeps only the plaintext optional command
+and delay, and shell history suppression is applied at spawn time. The transient pane zoom is
+never written to
 `state.json` (and is omitted from layout snapshots while off); it resets on server restart and
 on tab/workspace switches or structural changes. Layout snapshots keep the existing
 `PaneLayout.outer`/`content` fields as the visible intersection clipped to the workspace and
@@ -1287,23 +1358,53 @@ repair with text-free warnings, and delays above `60000` are clamped to `60000` 
 warning; the command text is never echoed in those warnings or logs.
 
 A startup command runs when the pane is first displayed after a server restart, when a dormant
-workspace's pane is restored on a real visit, and on manual restart unless skipped. The delay starts when the shell starts. After spawning
-the fresh interactive shell, the server waits that pane's saved `startup_command_delay_ms` (or
-injects immediately when `0`), then queues the command plus a carriage return into the pane's
-PTY input; when the command finishes, the shell remains interactive at its prompt. This
-injection has a limitation: a shell rc file or startup script that reads stdin or auto-launches
-a full-screen program can consume (part of) the injected command before the prompt appears.
-Delayed commands are generation-checked and skipped if the pane's runtime is replaced, removed
-or its shell exits before the delay elapses. An explicit non-empty pane `argv` takes precedence
-when it starts successfully and skips the startup command; if spawning that `argv` fails, the
-server clears `argv`, falls back to the configured/default interactive shell and runs the
-startup command there after the pane's delay. Explicit startup commands are not filtered for
-`exit` or similar: a restored command like `exit` can end the pane's shell and leave the pane
-exited, so choose such commands knowingly.
+workspace's pane is restored on a real visit, and on manual restart unless skipped. A
+shell-aware startup plan (`plan_shell_startup`) chooses how the fresh shell receives its saved
+command and delay, based on the shell program's basename (case-insensitive, ignoring any path
+and `.exe` suffix). The saved values, state schema, protocol and triggers are unchanged; the
+command text and the generated encoded script/arguments are never logged:
+
+* **PowerShell** (`pwsh` or `powershell`): the shell spawns with its existing arguments plus
+  `-NoExit -EncodedCommand <base64 UTF-16LE script>`; the script is the command itself when the
+  delay is `0`, otherwise `[System.Threading.Thread]::Sleep(<delay_ms>); <command>`. Normal
+  PowerShell profiles still load (no `-NoProfile` is added). Because the command comes from
+  startup arguments instead of typed PSReadLine input, it does not enter PSReadLine history.
+  `-NoExit` keeps the interactive shell after the script, and the prompt appears only after the
+  delay and startup command finish (a blocking interactive program such as opencode runs until
+  it exits, then the prompt appears). Base64 here is encoding, not encryption: `state.json`
+  still stores the plaintext command unencrypted.
+* **zsh** (basename `zsh`): the shell spawns with the added option `-o HIST_IGNORE_SPACE`, and
+  after the configured delay the server injects the command into the PTY with one leading
+  space; zsh then omits that command from history while the option is in effect. If user rc
+  files or later commands unset or override that option or history settings, suppression can be
+  lost; the option is passed for that shell session and fram does not re-enable it.
+* **fish** (basename `fish`): arguments are unchanged and, after the configured delay, the
+  command is injected with one leading space, which fish ignores in its history by default;
+  user fish configuration can change that rule.
+* **cmd.exe, bash, sh and unknown/custom shells**: unchanged PTY injection after the configured
+  delay, with no history guarantee. `cmd.exe` has no persistent history file across sessions,
+  though the injected command may appear in that session's recall (F7/`doskey`); bash and
+  custom shells may record it. Unknown shell syntax is never guessed.
+
+For those PTY-injection shells (`zsh`, `fish`, `cmd.exe`, `bash`, `sh` and custom/unknown
+shells), the delay starts when the shell starts: after spawning the fresh interactive shell,
+the server waits the pane's saved `startup_command_delay_ms` (injecting immediately when `0`),
+then queues the command plus a carriage return into the pane's PTY input; the prompt appears
+first and the command runs there. This injection has a limitation: a shell rc file or startup
+script that reads stdin or auto-launches a full-screen program can consume (part of) the
+injected command before the prompt appears. Delayed injected commands are generation-checked
+and skipped if the pane's runtime is replaced, removed or its shell exits before the delay
+elapses. An explicit non-empty pane `argv` takes precedence when it starts successfully and
+skips the startup command; if spawning that `argv` fails, the server clears `argv`, falls back
+to the configured/default interactive shell and applies the shell-aware startup plan (command
+and delay) there. Explicit startup commands are not filtered for `exit` or similar: a restored
+command like `exit` can end the pane's shell and leave the pane exited, so choose such
+commands knowingly.
 
 **Restart shell** (`Command::RestartPane`) replaces the process with a fresh configured or
-default shell, clears the screen and scrollback, then runs the saved command after its delay.
-The pane keeps its id, layout, focus, saved `cwd`, title, command, delay and floating geometry.
+default shell, clears the screen and scrollback, then applies the same shell-aware startup plan
+with the pane's saved command and delay. The pane keeps its id, layout, focus, saved `cwd`,
+title, command, delay and floating geometry.
 Manual restart preserves explicit `argv` for future restores. **Stop all sessions** in the
 workspace item menu is different: it unloads every session in all tabs/panes of that workspace
 (including exited runtimes) and leaves the workspace dormant so panes restore fresh only on a
@@ -1402,9 +1503,10 @@ in `src/platform/` differ:
   (1-based coordinates capped at 223, release code 3). SGR is preferred whenever 1006 is on;
   1005 is used only when 1006 is off.
 * **Out-of-screen mouse drags**: dragging can leave the terminal grid; wrapped unsigned
-  coordinates above `i16::MAX` (for example Windows console mouse events mapping `-1` to
-  `65535`) are interpreted as signed negatives for floating-pane drag movement, docking,
-  release and title detach, while positive beyond-grid coordinates are handled as-is.
+  coordinates above `i16::MAX` (for example offscreen positions reported as negative values
+  wrapped to `65535`) are interpreted as signed negatives for floating-pane drag movement,
+  docking, release and title detach, while positive beyond-grid coordinates are handled as-is.
+  The Windows raw VT parser saturates SGR coordinates to `u16::MAX`.
 * **Kitty keyboard protocol**: the client requests disambiguation, event types, alternate keys
   and all-key reporting from the outer terminal on Unix so modified keys, shifted characters
   (for example `Shift+=` arrives as `+` rather than `=`) and lone Ctrl press/release events
@@ -1413,19 +1515,43 @@ in `src/platform/` differ:
   carry modifier state or on the next key chord, and active title-drag docking previews update
   on the next drag event). On Windows, console input cannot deliver lone modifier events
   either, so while a context menu is open or a floating title drag is active the client polls
-  the Ctrl key state at ~16 ms intervals and refreshes the active title-drag preview at the
-  last pointer position when Ctrl changes. The inner emulator
+  the physical Ctrl key state (`GetAsyncKeyState` high bit) at ~16 ms intervals and refreshes
+  the active title-drag preview at the last pointer position when Ctrl changes. On Windows the
+  raw console VT input parser (`src/client/win_input.rs`) also converts legacy CSI/SS3 key
+  sequences and Win32 input mode records (`ESC [ Vk;Sc;Uc;Kd;Cs;Rc _`) into key events, SGR
+  1006 mouse reports into mouse events, focus reports (`ESC [ I` / `ESC [ O`) into focus events
+  and bracketed paste markers into paste events (see **Clipboard** below); window size is
+  polled from `crossterm::terminal::size()` each main-loop iteration because raw VT input
+  delivers no console resize records. The inner emulator
   tracks applications' kitty keyboard push/pop flags, and modified Enter (`Shift+Enter`,
   `Alt+Enter`, `Ctrl+Enter`) is emitted as `CSI u` while the application enabled disambiguation;
   other keys use classic xterm encodings and modifyOtherKeys reporting is not used.
 * **Single client per server**: a second `fram attach` while a client is attached is rejected
   with a localized `Another client is already attached` error; detach first or run `fram ls`.
-* **Clipboard**: fram forwards bracketed paste and can send empty bracketed-paste packets for
-  image-only clipboard pastes on Windows. On Windows, pane OSC 52 stores write the system
-  clipboard (load remains ignored), and the client reads the system clipboard only when a
-  `Ctrl+V` / `Ctrl+Shift+V` key chord reaches a bracketed-paste pane (legacy console raw mode)
-  and forwards it as a paste; clipboard text is never logged. Unix ignores OSC 52 stores/loads
-  and never reads clipboard text. fram has no copy commands or menus of its own.
+* **Clipboard**: fram forwards bracketed paste only from the focused pane and drops it while a
+  dialog or context menu is open (wrapped for panes with bracketed paste enabled, raw text
+  otherwise), including empty bracketed-paste packets for image-only clipboard pastes. On
+  Windows the client enables `ENABLE_VIRTUAL_TERMINAL_INPUT`, switches the console input code
+  page to UTF-8 (`CP_UTF8`) so non-ASCII typed and pasted text arrives as UTF-8 bytes, writes
+  Win32 input mode (`ESC [ ? 9001 h`, restoring the original console mode and code page on
+  exit) and parses raw VT input itself (`src/client/win_input.rs`): text and control bytes,
+  legacy CSI/SS3 keys with modifier parameters, Win32 input mode records
+  (`ESC [ Vk;Sc;Uc;Kd;Cs;Rc _`, key releases ignored, repeat counts bounded at 32, Ctrl+letter
+  from `Uc` 1..=26 / virtual key, layout characters from `Uc`, UTF-16 surrogate pairs
+  combined, AltGr as Alt+Ctrl, no hardcoded keyboard layouts), SGR 1006 mouse reports, focus
+  events and bracketed paste markers (`ESC [ 200 ~` … `ESC [ 201 ~`, empty packets delivered,
+  body Win32 Enter/Tab records mapped to `\r`/`\t`, line endings normalized to `\n`, literal
+  `Esc` preserved unless it completes the end marker, no short timeout for paste bodies,
+  20 ms ambiguity flush for lone `Esc`/partial UTF-8/partial CSI/SS3 outside a paste, and
+  handling of arbitrary chunk splits) before client paste gating and server
+  `InputEvent::Paste` wrapping/raw forwarding. `Win+V` is handled entirely by the outer
+  terminal's clipboard history; the client has no Win+V detection, no image-only clipboard
+  inspection, no key-release heuristics and no Cyrillic paste-letter list. On Windows, pane
+  OSC 52 stores write the system clipboard (load remains ignored), and in legacy console raw
+  mode the client reads the system clipboard only when a Latin `Ctrl+V` / `Ctrl+Shift+V` key
+  chord reaches a bracketed-paste pane (after optional `translate_hotkeys` translation) and
+  forwards it as a paste; clipboard text is never logged. Unix ignores OSC 52 stores/loads and
+  never reads clipboard text. fram has no copy commands or menus of its own.
 * **OSC 7 shell integration is opt-in** (snippets above); without it cwd tracking only follows
   what programs report.
 * **macOS Option key**: Alt-click/drag is the mouse override; some terminal emulators use Option
@@ -1440,8 +1566,11 @@ in `src/platform/` differ:
   WASM, web client, network/remote sessions, built-in editor, agent detection, or languages other
   than English and Russian.
 * **Config `default_shell`** is a program path/name only; extra arguments are not supported and
-  any control character makes the value reset to the platform default. A pane's explicit `argv`
-  (persisted state) is run as-is.
+  any control character makes the value reset to the platform default. The shell-aware startup
+  command plan may append its own flags for recognized shells (`-NoExit -EncodedCommand` for
+  PowerShell with startup command/delay arguments, `-o HIST_IGNORE_SPACE` for zsh) when a
+  startup command is configured. A pane's explicit `argv` (persisted state) is run as-is and
+  skips the startup command when it starts successfully.
 * **Protocol and screen limits**: NDJSON frames are capped at 64 KiB for the client `Hello`,
   1 MiB for later client → server frames and 32 MiB for server → client frames; oversized frames
   are rejected before buffering, and at most 64 connections are served concurrently. Client
@@ -1460,8 +1589,8 @@ Module map (roughly):
 | `src/protocol/` | versioned NDJSON framing and wire types (snapshot, views, pane deltas, commands, input events) |
 | `src/input/` | key chords, xterm key encoding, prefix state machine, mouse conversion + mouse-report encoding, routing |
 | `src/terminal/` | PTY runtime, grapheme-cluster input for Windows ConPTY, `alacritty_terminal` extraction (cells, cursor, modes, selection highlight, deltas), OSC 7 sniffer |
-| `src/server/` | core actor: connections, commands, input routing, mouse/selection handling, persistence scheduler, status |
-| `src/client/` | TUI: app state, rendering, terminal view, dialogs, settings, menus, overlays, hint bar |
+| `src/server/` | core actor: connections, commands, input routing, mouse/selection handling, shell startup planning, persistence scheduler, status |
+| `src/client/` | TUI: app state, rendering, terminal view, dialogs, settings, menus, overlays, hint bar, clipboard paste gating, Windows raw VT input parsing |
 | `src/platform/` | thin Unix/Windows adapters (see above) |
 | `src/config.rs`, `src/i18n.rs`, `src/theme.rs`, `src/paths.rs`, `src/cli.rs` | configuration, en/ru dictionaries, color parsing + the built-in theme token palette, paths, CLI |
 
@@ -1510,7 +1639,12 @@ Tests:
   persistence/migration/repair (including signed offscreen floating coordinates, minimized
   geometry round-trip, legacy positive decode, optional `startup_command` validation, omission
   and text-free repair warnings, and per-pane `startup_command_delay_ms` validation, zero-delay
-  omission, clamping and legacy decoding), tab/workspace reorder ops and
+  omission, clamping and legacy decoding), shell-aware startup planning
+  (`plan_shell_startup`: PowerShell `-NoExit -EncodedCommand` base64 UTF-16LE command and
+  delay-sleep scripts with existing arguments preserved and no `-NoProfile`, UTF-16LE base64
+  vectors and Windows command-line length bound, zsh `-o HIST_IGNORE_SPACE`, zsh/fish
+  leading-space injection, unchanged fallback injection for `cmd.exe`/bash/sh/unknown, and
+  skipped startup leaving args unchanged with no injection), tab/workspace reorder ops and
   `Command::MoveTab`/`Command::MoveWorkspace` validation/wire shapes, tab/workspace click-on-release
   and live drag reordering (including truncated strip/window edge stepping, boundary no-ops and
   stale/unknown drag releases), config parsing/sanitizing/comment-preserving saves,
@@ -1521,12 +1655,33 @@ Tests:
   (SGR/UTF-8/X10, buttons,
   modifiers, coordinates, reporting-mode filtering, alternate-scroll arrows), kitty keyboard
   modified-Enter encoding and terminal kitty-mode tracking, input routing
-  (including Alt override), terminal extraction (cursor, modes, scrollback, wide chars,
+  (including Alt override), paste-key gating (Latin `v`/`V` only, `Ctrl`/`Ctrl+Shift`
+  accepted, `Alt`/`Super` and Cyrillic layout rejected without translation, clipboard text
+  fallback consulted only for bracketed-paste panes), `translate_hotkeys` applied before
+  prefix/menu/dialog/paste-fallback key handling (`Ctrl+м` → `Ctrl+v`), Windows raw VT input
+  parsing (streaming ASCII/UTF-8 and split scalars, C0 controls, Alt prefixes, standalone Esc
+  and incomplete-sequence ambiguity flush, legacy CSI/SS3 arrows/Home/End/Insert/Delete/
+  PageUp/PageDown/F1..F20 with modifier parameters, Win32 input mode key records covering
+  letters/Unicode layout characters, named keys with modifiers, Ctrl+letter codes, AltGr,
+  modifier state bits, ignored key releases, bounded repeat counts, UTF-16 surrogate pairs,
+  ignored modifier keys and malformed records, SGR mouse press/release/motion/drag/wheel/
+  modifiers/saturated coordinates, focus events distinct from SS3 keys, bracketed paste
+  markers/body/Enter-Tab Win32 records/newline normalization/empty and long and literal-Esc
+  bodies/partial-marker waits, byte-by-byte and split chunk boundaries), server
+  `InputEvent::Paste` bracketed wrapping/raw fallback (including empty bracketed packets),
+  terminal extraction (cursor, modes, scrollback, wide chars,
   grapheme clusters, synchronized updates, selection highlight), grapheme-cluster input width
   and Handler forwarding for Windows ConPTY, auto-focus hover transitions, sidebar
   collapse/expand toggle layout and rendering, sidebar session indicator dot placement/truncation
-  and hit-target independence, active-only running pulse brightness cycle/step redraw gating
-  (inactive running dots stay static accent) and hidden/collapsed/narrow/offscreen suppression,
+  and hit-target independence, running-workspace pulse brightness cycles (nine levels, 200 ms
+  steps, shared sixteen-step 3.2 s global phase), active full-brightness
+  `sidebar_indicator_pulse` versus inactive 70%-brightness `sidebar_indicator_inactive_pulse`
+  derivation (per-channel 7/10 scaling with rounding, nine monotonic levels) and idle dot
+  derivation, indicator mapping/clamping (non-running idle, active running full pulse, inactive
+  running 70% pulse, pulse level clamped `0..=8`), phase advancing every tick with redraw gating
+  only on visible brightness-step changes when any visible running workspace indicator exists
+  (not requiring the active workspace to be running, and suppressing hidden/collapsed/narrow/
+  offscreen items) without affecting cursor blinking,
   `SessionView.running_workspaces` encoding/omission/legacy
   default and running predicate (`exited.is_none()`), server-side stop-all-sessions/dormant
   lifecycle (all tabs/panes including floating and metadata-only, no state write, sleep/wake on
@@ -1606,8 +1761,10 @@ Tests:
   replacement, preserved metadata/focus/cwd and one-time startup command skip), explicit `argv`
   precedence over startup commands, sidebar collapse/expand toggle clicks,
   kitty-aware `Shift+Enter` forwarding, and ignored OSC 52 stores. Automated tests cover
-  paste-key detection and terminal OSC 52 event forwarding, but do not access the real system
-  clipboard.
+  Latin-only paste-key gating, `translate_hotkeys` ordering around the paste fallback, the
+  Windows raw VT input parser (keys, Win32 input records, SGR mouse, focus, bracketed paste
+  and chunk boundaries), shell-aware startup planning, and terminal OSC 52 event forwarding,
+  but never access the real system clipboard or log clipboard text.
 * **Socket and filesystem security tests** (`tests/net_security.rs`, Unix only) cover the
   `fram.lock` instance lock, stale-socket cleanup, refusing to remove non-socket, symlink or
   foreign paths, and `0700`/`0600` directory/file permissions.

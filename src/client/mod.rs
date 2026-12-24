@@ -2,7 +2,8 @@
 //!
 //! Threads:
 //! * main thread — event loop, frame drawing, protocol writes;
-//! * input thread — blocking `crossterm::event::read()`;
+//! * input thread — raw console VT input parsing on Windows ([`win_input`]), blocking
+//!   `crossterm::event::read()` on Unix;
 //! * network reader thread — blocking `read_frame_sync` on the connection.
 
 pub mod app;
@@ -20,10 +21,14 @@ pub mod scrollbar;
 pub mod settings;
 pub mod terminal_view;
 pub mod tui;
+#[cfg(windows)]
+pub mod win_input;
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use crossterm::event::Event;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
@@ -122,6 +127,11 @@ fn run_attach_inner(paths: &Paths) -> Result<(), String> {
     let mut first_frame = true;
     let mut last_title: Option<String> = None;
     let exit_reason: Option<ExitReason> = loop {
+        // Raw VT input on Windows does not deliver console resize records, so poll the terminal
+        // size each iteration and route changes through the normal resize handler.
+        #[cfg(windows)]
+        poll_terminal_resize(&mut app);
+
         let polled_control = crate::platform::polled_control_key();
         if let Some(held) = polled_control {
             app.sync_polled_control(held);
@@ -171,8 +181,8 @@ fn run_attach_inner(paths: &Paths) -> Result<(), String> {
         }
     };
 
-    // Restore the terminal before anything is printed. The input thread is still blocked in
-    // `crossterm::event::read()`; the process exits right after this function returns.
+    // Restore the terminal before anything is printed. The input thread is still blocked reading
+    // terminal input; the process exits right after this function returns.
     guard.finish();
     drop(input_thread);
     drop(net_thread);
@@ -245,6 +255,18 @@ fn drain_pending_events(
         }
     }
     applied
+}
+
+/// Polls the console terminal size on Windows and routes changes through the resize handler.
+#[cfg(windows)]
+fn poll_terminal_resize(app: &mut ClientApp) {
+    let Ok((cols, rows)) = crossterm::terminal::size() else {
+        return;
+    };
+    let size = (cols.max(MIN_COLS), rows.max(MIN_ROWS));
+    if size != app.size {
+        app.handle_term(Event::Resize(size.0, size.1));
+    }
 }
 
 fn apply_event(app: &mut ClientApp, event: ClientEvent) {

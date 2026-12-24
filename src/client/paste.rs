@@ -1,28 +1,33 @@
-//! Client clipboard access for paste handling on Windows.
+//! Client clipboard paste fallback for legacy Windows consoles.
 //!
-//! Windows Terminal consumes `Ctrl+V` before the application sees the key press. When the
-//! clipboard contains an image and no text, the terminal only lets the matching key release
-//! reach the client. The client then checks the clipboard itself and sends an empty
-//! bracketed-paste packet to the focused pane, which is how bracketed-paste-aware applications
-//! (for example opencode) know to read an image from the system clipboard.
+//! Windows Terminal (and other terminals that honor `ENABLE_VIRTUAL_TERMINAL_INPUT` and Win32
+//! input mode) delivers bracketed paste as raw VT bytes, including an empty `ESC [ 200 ~` ...
+//! `ESC [ 201 ~` packet when the clipboard holds an image without text; [`super::win_input`]
+//! parses those markers into ordinary [`crossterm::event::Event::Paste`] events, so image-only
+//! pastes reach bracketed-paste-aware applications (for example opencode) without any clipboard
+//! inspection here.
 //!
-//! In a legacy console (for example PowerShell in conhost with raw input mode), `Ctrl+V` is not
-//! consumed by the terminal and arrives as a key chord. For bracketed-paste panes the client
-//! then reads the system clipboard text and sends it as a paste; clipboard text is never written
-//! to logs.
+//! In a legacy Windows console (raw input mode on conhost) `Ctrl+V` is not consumed by the
+//! terminal and arrives as a key chord. For bracketed-paste panes the client then reads the
+//! system clipboard text and forwards it as a paste; otherwise the chord is forwarded unchanged.
+//! Clipboard text is never written to logs. Shortcut-layout translation is controlled solely by
+//! the `translate_hotkeys` setting in [`super::app`] before the chord reaches this fallback.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-/// Returns `true` when `key` is a Windows console paste chord forwarded as a key event:
-/// `Ctrl+V` or `Ctrl+Shift+V` without Alt or Super. Cyrillic `м`/`М` is accepted too so the
-/// shortcut works on a Russian layout even when `translate_hotkeys` is disabled.
+/// Returns `true` when `key` is a paste chord forwarded as a key event by a legacy console:
+/// `Ctrl+V` or `Ctrl+Shift+V` without Alt or Super.
+///
+/// Only the Latin `v`/`V` chord is matched here. When `translate_hotkeys` is enabled the client
+/// translates a Ctrl+Russian-layout chord to its Latin equivalent before this check; when it is
+/// disabled the chord is forwarded unchanged like in a normal terminal.
 pub fn is_paste_key(key: &KeyEvent) -> bool {
     let modifiers = key.modifiers;
     let allowed = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
     if !modifiers.contains(KeyModifiers::CONTROL) || !modifiers.difference(allowed).is_empty() {
         return false;
     }
-    matches!(key.code, KeyCode::Char('v' | 'V' | 'м' | 'М'))
+    matches!(key.code, KeyCode::Char('v' | 'V'))
 }
 
 /// Decides whether a key forwarded to the focused pane should become a clipboard text paste.
@@ -42,97 +47,6 @@ pub fn paste_text_for_key(
     if text.is_empty() { None } else { Some(text) }
 }
 
-/// Returns `true` when the system clipboard contains an image (bitmap/DIB/PNG) and no
-/// non-empty text representation.
-///
-/// On non-Windows platforms this always returns `false`; outer terminals there deliver a
-/// regular paste event instead.
-pub fn clipboard_has_image_without_text() -> bool {
-    #[cfg(windows)]
-    {
-        windows_clipboard::has_image_without_text()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-#[cfg(windows)]
-mod windows_clipboard {
-    use std::ptr;
-
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-        RegisterClipboardFormatW,
-    };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-
-    const CF_TEXT: u32 = 1;
-    const CF_BITMAP: u32 = 2;
-    const CF_DIB: u32 = 8;
-    const CF_UNICODETEXT: u32 = 13;
-    const CF_DIBV5: u32 = 17;
-    const PNG_FORMAT_NAME: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
-
-    /// Returns `true` when the clipboard format `format` is present and holds non-empty text.
-    ///
-    /// # Safety
-    /// The clipboard must be open on the calling thread.
-    unsafe fn has_nonempty_text(format: u32, wide: bool) -> bool {
-        if unsafe { IsClipboardFormatAvailable(format) } == 0 {
-            return false;
-        }
-        let handle = unsafe { GetClipboardData(format) };
-        if handle.is_null() {
-            return false;
-        }
-        let pointer = unsafe { GlobalLock(handle) };
-        if pointer.is_null() {
-            return false;
-        }
-        let size = unsafe { GlobalSize(handle) };
-        let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size) };
-        let (wide_units, _) = bytes.as_chunks::<2>();
-        let has_text = if wide {
-            wide_units
-                .iter()
-                .map(|pair| u16::from_le_bytes(*pair))
-                .take_while(|&unit| unit != 0)
-                .any(|unit| unit != 0)
-        } else {
-            bytes
-                .iter()
-                .copied()
-                .take_while(|&byte| byte != 0)
-                .any(|byte| byte != 0)
-        };
-        unsafe {
-            GlobalUnlock(handle);
-        }
-        has_text
-    }
-
-    pub(super) fn has_image_without_text() -> bool {
-        let png = unsafe { RegisterClipboardFormatW(PNG_FORMAT_NAME.as_ptr()) };
-        if unsafe { OpenClipboard(ptr::null_mut()) } == 0 {
-            return false;
-        }
-        let result = unsafe {
-            let has_text =
-                has_nonempty_text(CF_UNICODETEXT, true) || has_nonempty_text(CF_TEXT, false);
-            !has_text
-                && [CF_DIB, CF_DIBV5, CF_BITMAP, png]
-                    .into_iter()
-                    .any(|format| format != 0 && IsClipboardFormatAvailable(format) != 0)
-        };
-        unsafe {
-            CloseClipboard();
-        }
-        result
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,18 +56,26 @@ mod tests {
     }
 
     #[test]
-    fn paste_key_accepts_ctrl_v_and_ctrl_shift_v_in_both_layouts() {
-        for c in ['v', 'V', 'м', 'М'] {
+    fn paste_key_accepts_ctrl_v_and_ctrl_shift_v_in_latin_layout() {
+        for c in ['v', 'V'] {
             assert!(is_paste_key(&key(KeyCode::Char(c), KeyModifiers::CONTROL)));
             assert!(is_paste_key(&key(
                 KeyCode::Char(c),
                 KeyModifiers::CONTROL | KeyModifiers::SHIFT
             )));
         }
-        assert!(is_paste_key(&key(
-            KeyCode::Char('v'),
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT
-        )));
+    }
+
+    #[test]
+    fn paste_key_ignores_cyrillic_layout_without_hotkey_translation() {
+        // Layout translation is the `translate_hotkeys` setting's job, not a hardcoded list.
+        for c in ['м', 'М'] {
+            assert!(!is_paste_key(&key(KeyCode::Char(c), KeyModifiers::CONTROL)));
+            assert!(!is_paste_key(&key(
+                KeyCode::Char(c),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            )));
+        }
     }
 
     #[test]
@@ -195,14 +117,10 @@ mod tests {
         );
         // No clipboard call happens when the chord or pane does not qualify.
         let mut called = false;
-        let mut tracking_read = || {
-            called = true;
-            Some("unused".to_string())
-        };
         assert_eq!(
             paste_text_for_key(&paste, false, || {
-                tracking_read();
-                None
+                called = true;
+                Some("unused".to_string())
             }),
             None
         );
@@ -211,8 +129,8 @@ mod tests {
                 &key(KeyCode::Char('x'), KeyModifiers::CONTROL),
                 true,
                 || {
-                    tracking_read();
-                    None
+                    called = true;
+                    Some("unused".to_string())
                 }
             ),
             None
