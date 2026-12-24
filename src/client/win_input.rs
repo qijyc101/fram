@@ -99,18 +99,22 @@ enum Utf8Step {
     Invalid,
 }
 
+const MAX_PASTE_BYTES: usize = crate::protocol::MAX_CLIENT_FRAME_BYTES;
+
 /// Parser mode; bracketed paste bodies are collected separately from pending escape bytes.
 #[derive(Debug, Default)]
 enum InputMode {
     #[default]
     Ground,
     Paste(String),
+    DiscardPaste,
 }
 
 /// Mutable parser state moved through the step functions.
 #[derive(Debug, Default)]
 struct ParserState {
     mode: InputMode,
+    rejected_pastes: usize,
     /// High UTF-16 surrogate from a Win32 input record awaiting its low surrogate.
     pending_surrogate: Option<u16>,
 }
@@ -174,7 +178,7 @@ impl VtInputParser {
         let mut state = std::mem::take(&mut self.state);
         let mut start = 0usize;
         while start < pending.len() {
-            let in_paste = matches!(&state.mode, InputMode::Paste(_));
+            let in_paste = !matches!(&state.mode, InputMode::Ground);
             let step = if in_paste {
                 parse_paste_step(&mut state, &pending[start..], out)
             } else {
@@ -246,6 +250,11 @@ fn run_input_thread(tx: SyncSender<ClientEvent>) {
         match received {
             RawInput::Data(bytes) => {
                 parser.feed(&bytes, &mut events);
+                for _ in 0..std::mem::take(&mut parser.state.rejected_pastes) {
+                    if tx.send(ClientEvent::PasteTooLarge).is_err() {
+                        return;
+                    }
+                }
                 if !forward_events(&tx, &mut events) {
                     break;
                 }
@@ -585,27 +594,10 @@ fn tilde_key_code(code: u32) -> Option<KeyCode> {
         4 | 8 => Some(KeyCode::End),
         5 => Some(KeyCode::PageUp),
         6 => Some(KeyCode::PageDown),
-        11 => Some(KeyCode::F(1)),
-        12 => Some(KeyCode::F(2)),
-        13 => Some(KeyCode::F(3)),
-        14 => Some(KeyCode::F(4)),
-        15 => Some(KeyCode::F(5)),
-        17 => Some(KeyCode::F(6)),
-        18 => Some(KeyCode::F(7)),
-        19 => Some(KeyCode::F(8)),
-        20 => Some(KeyCode::F(9)),
-        21 => Some(KeyCode::F(10)),
-        23 => Some(KeyCode::F(11)),
-        24 => Some(KeyCode::F(12)),
-        25 => Some(KeyCode::F(13)),
-        26 => Some(KeyCode::F(14)),
-        28 => Some(KeyCode::F(15)),
-        29 => Some(KeyCode::F(16)),
-        31 => Some(KeyCode::F(17)),
-        32 => Some(KeyCode::F(18)),
-        33 => Some(KeyCode::F(19)),
-        34 => Some(KeyCode::F(20)),
-        _ => None,
+        _ => crate::input::keys::FUNCTION_TILDE_CODES
+            .iter()
+            .position(|&value| u32::from(value) == code)
+            .map(|index| KeyCode::F((index + 1) as u8)),
     }
 }
 
@@ -928,6 +920,22 @@ fn combine_surrogates(high: u16, low: u16) -> Option<char> {
 }
 
 fn parse_paste_step(state: &mut ParserState, bytes: &[u8], out: &mut Vec<Event>) -> Step {
+    if matches!(&state.mode, InputMode::DiscardPaste) {
+        // Keep only a potential marker prefix. Never interpret discarded bytes as keys.
+        if bytes.starts_with(PASTE_END_MARKER) {
+            state.mode = InputMode::Ground;
+            return Step::Consumed(PASTE_END_MARKER.len());
+        }
+        if PASTE_END_MARKER.starts_with(bytes) {
+            return Step::NeedMore;
+        }
+        return Step::Consumed(
+            bytes[1..]
+                .iter()
+                .position(|&b| b == ESC)
+                .map_or(bytes.len(), |i| i + 1),
+        );
+    }
     if !matches!(&state.mode, InputMode::Paste(_)) {
         return parse_ground_step(state, bytes, out);
     }
@@ -1040,13 +1048,17 @@ fn apply_paste_record(state: &mut ParserState, record: &Win32Record) {
 }
 
 fn append_paste_char(state: &mut ParserState, ch: char) {
-    if let InputMode::Paste(text) = &mut state.mode {
-        text.push(ch);
-    }
+    append_paste_char_repeated(state, ch, 1);
 }
 
 fn append_paste_char_repeated(state: &mut ParserState, ch: char, repeat: u32) {
     if let InputMode::Paste(text) = &mut state.mode {
+        if repeat as usize > (MAX_PASTE_BYTES - text.len()) / ch.len_utf8() {
+            state.mode = InputMode::DiscardPaste;
+            state.pending_surrogate = None;
+            state.rejected_pastes += 1;
+            return;
+        }
         for _ in 0..repeat {
             text.push(ch);
         }
@@ -1072,6 +1084,42 @@ fn normalize_paste_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_paste_discards_until_fragmented_end_and_resumes_keys() {
+        let mut parser = VtInputParser::new();
+        let mut out = Vec::new();
+        parser.feed(b"\x1b[200~", &mut out);
+        parser.feed(&vec![b'a'; MAX_PASTE_BYTES - 4], &mut out);
+        parser.feed(b"\x1b[0;0;1072;1;0;2_", &mut out);
+        assert!(matches!(&parser.state.mode, InputMode::Paste(s) if s.len() == MAX_PASTE_BYTES));
+        parser.feed("🙂".as_bytes(), &mut out);
+        for _ in 0..128 {
+            parser.feed(&[b'x'; 16384], &mut out);
+            parser.feed(b"\x1b[200~\r\x03", &mut out);
+            assert!(matches!(parser.state.mode, InputMode::DiscardPaste));
+            assert!(parser.pending.is_empty());
+        }
+        for byte in PASTE_END_MARKER {
+            parser.feed(&[*byte], &mut out);
+            assert!(!parser.has_ambiguous_prefix());
+        }
+        assert_eq!(parser.state.rejected_pastes, 1);
+        assert!(out.is_empty());
+        parser.feed(b"k", &mut out);
+        assert_eq!(out, vec![key_event(KeyCode::Char('k'), KeyModifiers::NONE)]);
+    }
+
+    #[test]
+    fn repeat_crossing_utf8_limit_rejects_whole_paste() {
+        let mut parser = VtInputParser::new();
+        parser.state.mode = InputMode::Paste("x".repeat(MAX_PASTE_BYTES - 3));
+        let mut out = Vec::new();
+        parser.feed(b"\x1b[0;0;1072;1;0;2_\x1b[201~", &mut out);
+        assert!(out.is_empty());
+        assert_eq!(parser.state.rejected_pastes, 1);
+        assert!(matches!(parser.state.mode, InputMode::Ground));
+    }
 
     fn parse_bytes(bytes: &[u8]) -> Vec<Event> {
         let mut parser = VtInputParser::new();
@@ -1331,6 +1379,10 @@ mod tests {
             (32, 18),
             (33, 19),
             (34, 20),
+            (42, 21),
+            (43, 22),
+            (44, 23),
+            (45, 24),
         ];
         for (code, number) in tilde {
             let bytes = format!("\x1b[{code}~");
@@ -1346,7 +1398,7 @@ mod tests {
 
     #[test]
     fn modified_csi_and_ss3_keys_map_modifiers() {
-        let cases: [(&[u8], Event); 9] = [
+        let cases: [(&[u8], Event); 10] = [
             (b"\x1b[1;2A", key(KeyCode::Up, KeyModifiers::SHIFT)),
             (b"\x1b[1;3B", key(KeyCode::Down, KeyModifiers::ALT)),
             (b"\x1b[1;5C", key(KeyCode::Right, KeyModifiers::CONTROL)),
@@ -1357,6 +1409,7 @@ mod tests {
             ),
             (b"\x1b[1;5P", key(KeyCode::F(1), KeyModifiers::CONTROL)),
             (b"\x1b[24;2~", key(KeyCode::F(12), KeyModifiers::SHIFT)),
+            (b"\x1b[45;5~", key(KeyCode::F(24), KeyModifiers::CONTROL)),
             (b"\x1b[Z", key(KeyCode::BackTab, KeyModifiers::SHIFT)),
             (
                 b"\x1b[1;6Z",

@@ -101,12 +101,31 @@ fn frame_error_to_io(error: FrameError) -> io::Error {
 
 /// Encodes `value` as a single NDJSON frame (compact JSON + `\n`).
 pub fn encode_frame<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, FrameError> {
+    encode_limited(value, MAX_FRAME_BYTES)
+}
+
+fn encode_limited<T: Serialize + ?Sized>(value: &T, limit: usize) -> Result<Vec<u8>, FrameError> {
     let mut out = serde_json::to_vec(value).map_err(FrameError::Json)?;
     out.push(b'\n');
-    if out.len() > MAX_FRAME_BYTES {
+    if out.len() > limit {
         return Err(FrameError::TooLarge);
     }
     Ok(out)
+}
+
+/// Validate the full wire representation before touching the connection.
+pub fn write_client_frame(writer: &mut impl Write, message: &ClientMsg) -> Result<(), FrameError> {
+    let limit = match message {
+        ClientMsg::Hello(_) => MAX_HANDSHAKE_FRAME_BYTES,
+        ClientMsg::Input(InputEvent::Paste { text }) if text.len() >= MAX_CLIENT_FRAME_BYTES => {
+            return Err(FrameError::TooLarge);
+        }
+        _ => MAX_CLIENT_FRAME_BYTES,
+    };
+    let frame = encode_limited(message, limit)?;
+    writer.write_all(&frame)?;
+    writer.flush()?;
+    Ok(())
 }
 
 /// Decodes one frame from `line` (a trailing `\n`/`\r` is ignored).
@@ -122,49 +141,34 @@ pub fn decode_frame<T: DeserializeOwned>(line: &[u8]) -> Result<T, FrameError> {
     serde_json::from_slice(trimmed).map_err(FrameError::Json)
 }
 
-enum ReadStep {
-    Eof,
-    TooLarge,
-    Found(usize),
-    More(usize),
+struct ReadStep {
+    consumed: usize,
+    complete: bool,
 }
 
 /// Scans the next buffered chunk into `buf` and decides what the reader loop should do.
 ///
 /// This pure helper is shared by the blocking and async readers so both enforce identical limit
 /// semantics: a frame whose bytes (including the trailing newline) exceed `max_bytes` is rejected
-/// before more input is buffered. `saw_any` records whether a non-empty chunk was seen, which
-/// distinguishes a clean EOF between frames from an unterminated final frame.
+/// before more input is buffered. EOF completes a nonempty unterminated frame.
 fn scan_chunk(
     buf: &mut Vec<u8>,
     available: &[u8],
     max_bytes: usize,
-    saw_any: &mut bool,
-) -> ReadStep {
-    if available.is_empty() {
-        return ReadStep::Eof;
+) -> Result<ReadStep, FrameError> {
+    if available.is_empty() && buf.is_empty() {
+        return Err(FrameError::Eof);
     }
-    *saw_any = true;
-
-    match available.iter().position(|&b| b == b'\n') {
-        Some(pos) => {
-            let frame_len = pos.saturating_add(1);
-            if buf.len().saturating_add(frame_len) > max_bytes {
-                ReadStep::TooLarge
-            } else {
-                buf.extend_from_slice(&available[..=pos]);
-                ReadStep::Found(frame_len)
-            }
-        }
-        None => {
-            if buf.len().saturating_add(available.len()) > max_bytes {
-                ReadStep::TooLarge
-            } else {
-                buf.extend_from_slice(available);
-                ReadStep::More(available.len())
-            }
-        }
+    let newline = available.iter().position(|&b| b == b'\n');
+    let consumed = newline.map_or(available.len(), |pos| pos + 1);
+    if consumed > max_bytes.saturating_sub(buf.len()) {
+        return Err(FrameError::TooLarge);
     }
+    buf.extend_from_slice(&available[..consumed]);
+    Ok(ReadStep {
+        consumed,
+        complete: newline.is_some() || available.is_empty(),
+    })
 }
 
 /// Reads one frame from a blocking buffered reader using the default
@@ -184,7 +188,6 @@ where
     T: DeserializeOwned,
 {
     let mut buf: Vec<u8> = Vec::new();
-    let mut saw_any = false;
 
     loop {
         let step = {
@@ -193,22 +196,11 @@ where
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(FrameError::Io(error)),
             };
-            scan_chunk(&mut buf, available, max_bytes, &mut saw_any)
+            scan_chunk(&mut buf, available, max_bytes)?
         };
-
-        match step {
-            ReadStep::Eof => {
-                if !saw_any {
-                    return Err(FrameError::Eof);
-                }
-                return decode_frame(&buf);
-            }
-            ReadStep::TooLarge => return Err(FrameError::TooLarge),
-            ReadStep::Found(consumed) => {
-                reader.consume(consumed);
-                return decode_frame(&buf);
-            }
-            ReadStep::More(consumed) => reader.consume(consumed),
+        reader.consume(step.consumed);
+        if step.complete {
+            return decode_frame(&buf);
         }
     }
 }
@@ -243,7 +235,6 @@ where
     T: DeserializeOwned,
 {
     let mut buf: Vec<u8> = Vec::new();
-    let mut saw_any = false;
 
     loop {
         let step = {
@@ -252,22 +243,11 @@ where
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(FrameError::Io(error)),
             };
-            scan_chunk(&mut buf, available, max_bytes, &mut saw_any)
+            scan_chunk(&mut buf, available, max_bytes)?
         };
-
-        match step {
-            ReadStep::Eof => {
-                if !saw_any {
-                    return Err(FrameError::Eof);
-                }
-                return decode_frame(&buf);
-            }
-            ReadStep::TooLarge => return Err(FrameError::TooLarge),
-            ReadStep::Found(consumed) => {
-                reader.consume(consumed);
-                return decode_frame(&buf);
-            }
-            ReadStep::More(consumed) => reader.consume(consumed),
+        reader.consume(step.consumed);
+        if step.complete {
+            return decode_frame(&buf);
         }
     }
 }
@@ -826,6 +806,42 @@ mod tests {
         let msg: ClientMsg = read_frame_sync(&mut reader).expect("decode");
 
         assert_eq!(msg, ClientMsg::Detach);
+    }
+
+    #[test]
+    fn client_writer_checks_escaped_frames_before_writing() {
+        for limit in [MAX_HANDSHAKE_FRAME_BYTES, MAX_CLIENT_FRAME_BYTES] {
+            let message = |padding| {
+                let text = format!("🦀Я\"\n{}", "a".repeat(padding));
+                if limit == MAX_HANDSHAKE_FRAME_BYTES {
+                    ClientMsg::Hello(Hello {
+                        protocol: PROTOCOL_VERSION,
+                        version: text,
+                        pid: 42,
+                        kind: ClientKind::Status,
+                    })
+                } else {
+                    ClientMsg::Input(InputEvent::Paste { text })
+                }
+            };
+            let overhead = encode_frame(&message(0)).unwrap().len();
+            for size in [limit - 1, limit, limit + 1] {
+                let mut wire = Vec::new();
+                let msg = message(size - overhead);
+                let result = write_client_frame(&mut wire, &msg);
+                if size > limit {
+                    assert!(matches!(result, Err(FrameError::TooLarge)));
+                    assert!(wire.is_empty());
+                    write_client_frame(&mut wire, &ClientMsg::Detach).unwrap();
+                    assert_eq!(decode_frame::<ClientMsg>(&wire).unwrap(), ClientMsg::Detach);
+                } else {
+                    result.unwrap();
+                    assert_eq!(wire.len(), size);
+                    assert_eq!(wire.last(), Some(&b'\n'));
+                    assert_eq!(decode_frame::<ClientMsg>(&wire).unwrap(), msg);
+                }
+            }
+        }
     }
 
     #[test]

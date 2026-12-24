@@ -117,7 +117,9 @@ on every OS.
   resizes the split; on the lower pane's top border, pressing on the rendered title glyph cells
   starts a title drag, while pressing on any non-title border cell starts resizing the shared
   horizontal divider upward instead (it never detaches the pane). Shared dividers are
-  resizable, and a left drag at an internal divider junction groups every genuinely incident
+  resizable from either side of the two-cell band. The grabbed cell follows the pointer
+  subject to minimum sizes and the split ratio limits. Above 1000 cells, the nearest
+  representable boundary is used. A left drag at an internal divider junction groups every genuinely incident
   perpendicular divider: at a T junction (for example three panes) both perpendicular bands are
   grouped across the junction neighborhood so the wider pane's side approaches both bands; at
   the center of an aligned four-pane 2x2 grid all incident bands are grouped and dragging resizes
@@ -565,6 +567,9 @@ keyboard disambiguation, event types, alternate keys and all-key reporting from 
 on Unix), modified Enter chords are forwarded unambiguously: `Shift+Enter` becomes `ESC [ 13 ; 2 u`, `Alt+Enter` `ESC [ 13 ; 3 u` and
 `Ctrl+Enter` `ESC [ 13 ; 5 u`; plain `Enter` stays `CR`. Without the inner protocol request the
 classic `CR` / `ESC CR` encodings are kept.
+
+On Windows, VT input accepts F1 through F24, including `CSI 42~` through `CSI 45~`
+for F21 through F24. Unmodified F1 through F4 are sent to panes as SS3 sequences.
 
 On Windows, when a pane's console application enabled virtual terminal input (for example
 lazygit/tcell), a plain `Escape` is forwarded as the kitty sequence `ESC [ 27 u` (modified Escape
@@ -1119,8 +1124,9 @@ and settings rows share the brighter-accent bold row highlight.
 screen edits the interactive UI keys and writes the file atomically (temp file in the same
 directory, sync, rename) while preserving comments (header, inline, trailing), key order and
 unknown keys. Keys missing from an existing file are appended; a missing or syntactically invalid
-file is created/replaced from the built-in commented template, and an unreadable or invalid
-existing file is first backed up best-effort to `config.toml.bak`. Invalid values are sanitized
+file is created/replaced from the built-in commented template. Invalid TOML or non-UTF-8 data
+is first copied atomically to `config.toml.bak`. Read and backup errors abort the save and
+leave the original intact. Invalid values are sanitized
 (clamped numbers, invalid colors/chords reset to defaults; a shell containing any control
 character resets to the platform default) with warnings logged, shown in the session view's
 configuration warning and surfaced once per distinct warning as a localized warning toast.
@@ -1243,9 +1249,9 @@ No `~/Library/Application Support`, no `%APPDATA%`.
 | Path | Purpose |
 | --- | --- |
 | `~/.config/fram/config.toml` | configuration (optional; atomic, comment-preserving saves from the settings screen; mode `0600` on Unix) |
-| `~/.config/fram/config.toml.bak` | previous unusable `config.toml` (invalid TOML or unreadable) moved aside before rewriting from the template |
+| `~/.config/fram/config.toml.bak` | copy of invalid TOML or non-UTF-8 data before rewriting from the template |
 | `~/.config/fram/state.json` | persisted layout, panes (including optional `startup_command` and `startup_command_delay_ms`), signed floating geometry (including offscreen positions), minimized flags and z-order, sidebar collapsed flag and active workspace/tab/pane (atomic, debounced writes; mode `0600` on Unix) |
-| `~/.config/fram/state.json.bak` | previous `state.json` moved aside (atomic rename where possible) when it was corrupt, unreadable or had an unsupported schema version |
+| `~/.config/fram/state.json.bak` | atomic copy of corrupt or older-schema state before replacement |
 | `~/.config/fram/logs/fram-server.log` | server log (`tracing`) |
 | `~/.config/fram/logs/fram-client.log` | client log (`tracing`) |
 | `~/.config/fram/fram.sock` | Unix socket (macOS), mode `0600` |
@@ -1294,9 +1300,15 @@ version stays `1` with unchanged fields and backward compatibility. Stopping all
 workspace writes nothing to `state.json` and adds no persisted fields: the dormant (stopped)
 workspace state and the sidebar running/idle predicate are transient and reset on server restart.
 Every mutation marks the state dirty and schedules an atomic write (temp file in the same
-directory, sync, rename) after a ~500 ms debounce. Detach and shutdown flush pending state
-immediately; a clean shutdown writes it before terminating the shells. A failed debounced write
-keeps the state dirty, logs and toasts the error, and retries after 5 seconds.
+directory, sync, rename) after ~500 ms of quiet time. Continuous changes can postpone the
+scheduled write for at most 2 seconds from the first edit. A failed write keeps the state
+dirty, logs and toasts the error, and delays background retries for at least 5 seconds,
+even if more edits arrive. Detach and shutdown bypass both delays for writable state.
+The server serializes snapshots and writes both files in the background, one write at a time.
+If the disk is busy, the next state write uses the latest layout. Detach requests a flush
+without waiting for disk I/O. Graceful shutdown waits for outstanding writes and the final
+state save before terminating shells. Settings take effect after a successful save; dragging
+the sidebar still previews its width immediately.
 
 Two levels of survival:
 
@@ -1323,10 +1335,13 @@ Two levels of survival:
    restore path on a later real visit, while newly created tabs/splits/floating panes in it
    start immediately. Dormant state itself is not persisted and is forgotten on server restart.
 
-Corrupt, unreadable or outdated state never crashes the server: invalid JSON, a read error or an
-unsupported `schema_version` moves the file aside to `state.json.bak` (atomic rename where
-possible), starts a clean default single-workspace state, logs a warning and shows a localized
-warning toast on attach. Repairable invariant violations (duplicate/out-of-range ids, invalid
+For corrupt or older-schema state, the server copies the original bytes atomically to
+`state.json.bak` before allowing a fresh layout to replace the file. A read error, failed
+backup or newer `schema_version` starts a temporary workspace with a warning on attach.
+Layout changes in that session are never saved, including on detach and shutdown. Stop the
+server, resolve the file error or use a compatible version, then restart to restore saving.
+
+Repairable invariant violations (duplicate/out-of-range ids, invalid
 active selections, missing pane references, empty split nodes, tabs with no tiled pane (a fresh
 tiled pane is added while floating panes, metadata, focus and z-order are preserved),
 undersized floating pane dimensions or non-normalized floating z-order (signed `x`/`y`
@@ -1337,6 +1352,16 @@ cleared with text-free repair warnings that never echo the command text), out-of
 repaired in place,
 logged and reported with a localized warning toast, and the repaired state is persisted again (no
 backup is made for repairable states).
+
+Pane IDs are unique across all tabs and workspaces. When a saved tab was copied, the first
+occurrence keeps its pane ID. Later occurrences receive fresh IDs with their own working
+directory, startup command and focus. Within a tab, a floating entry takes precedence over a
+duplicate tiled leaf. The metadata key determines the pane ID. Repairs run before PTYs start.
+
+On load, an exhausted counter is recalculated from occupied IDs. If the remaining range
+cannot cover repairs, IDs are compacted together with their references. Creating a workspace,
+tab or pane reserves all required IDs up front. If a reservation fails, the server reports
+the error and leaves the layout unchanged. The state schema remains version 1.
 
 ### Startup commands and restarting a shell
 
@@ -1572,9 +1597,16 @@ in `src/platform/` differ:
   startup command is configured. A pane's explicit `argv` (persisted state) is run as-is and
   skips the startup command when it starts successfully.
 * **Protocol and screen limits**: NDJSON frames are capped at 64 KiB for the client `Hello`,
-  1 MiB for later client → server frames and 32 MiB for server → client frames; oversized frames
-  are rejected before buffering, and at most 64 connections are served concurrently. Client
+  1 MiB for later client → server frames and 32 MiB for server → client frames. The client
+  checks the encoded JSON including escapes and the final LF before writing. An oversized
+  paste is rejected in full with a notification; the connection stays open. Windows also
+  limits unfinished bracketed paste to 1 MiB of UTF-8 before newline normalization and
+  discards the rest through the closing marker. At most 64 connections are served concurrently. Client
   screen dimensions are clamped to at most 1024 columns × 512 rows.
+* **PTY input**: each pane accepts up to 1024 queued packets and 4 MiB of payload including
+  the packet being written. If the queue fills or closes, the server reports rejected input
+  and groups repeated warnings. Check the command line before pressing Enter. A queued
+  startup command can still fail during writing; fram never automatically retries that write.
 * **CLI output** (`fram ls`, errors before the TUI starts) is English; all TUI strings are
   localized.
 

@@ -2376,38 +2376,42 @@ mod tests {
         }
 
         // Invalid input shows the localized inline error below the fields.
-        let dialog = DialogState::StartupCommand(StartupCommandDialog {
-            pane: 7,
-            input: TextInput::new("x".repeat(4097)),
-            delay_input: TextInput::new("0"),
-            active_field: STARTUP_COMMAND_FIELD,
-            error: Some(i18n::t(Lang::En, "error.startup_command_too_long").to_string()),
-        });
-        let layout = dialog_layout(&dialog, Lang::En, screen);
-        let error_rect = layout.error.expect("error row");
-        let delay = layout.field_startup_delay.expect("delay field");
-        assert!(error_rect.y > delay.y);
-        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
-        draw_dialog(
-            &mut buf,
-            &dialog,
-            Lang::En,
-            screen,
-            &theme,
-            None,
-            block_cursor(),
-        );
-        let error_row = row_text(&buf, error_rect.y, 80);
-        assert!(
-            error_row.contains("Command is too long (maximum 4096 bytes)"),
-            "error row: {error_row:?}"
-        );
-        assert_eq!(buf[(error_rect.x, error_rect.y)].fg, theme.dialog_error);
-        // Buttons remain visible and on the screen below the error.
-        let buttons = row_text(&buf, layout.save.y, 80);
-        assert!(buttons.contains("Save") && buttons.contains("Cancel"));
-        assert!(layout.rect.y + layout.rect.height <= screen.1);
-        assert!(layout.hint.y <= screen.1);
+        for lang in [Lang::En, Lang::Ru] {
+            let error =
+                i18n::startup_command_error(lang, crate::model::StartupCommandError::TooLong);
+            assert!(error.contains(&crate::model::STARTUP_COMMAND_MAX_BYTES.to_string()));
+            let dialog = DialogState::StartupCommand(StartupCommandDialog {
+                pane: 7,
+                input: TextInput::new("x".repeat(crate::model::STARTUP_COMMAND_MAX_BYTES + 1)),
+                delay_input: TextInput::new("0"),
+                active_field: STARTUP_COMMAND_FIELD,
+                error: Some(error.clone()),
+            });
+            let layout = dialog_layout(&dialog, lang, screen);
+            let error_rect = layout.error.expect("error row");
+            let delay = layout.field_startup_delay.expect("delay field");
+            assert!(error_rect.y > delay.y);
+            let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+            draw_dialog(
+                &mut buf,
+                &dialog,
+                lang,
+                screen,
+                &theme,
+                None,
+                block_cursor(),
+            );
+            let error_row = row_text(&buf, error_rect.y, 80);
+            assert!(error_row.contains(&error), "error row: {error_row:?}");
+            assert_eq!(buf[(error_rect.x, error_rect.y)].fg, theme.dialog_error);
+            // Buttons remain visible and on the screen below the error.
+            let buttons = row_text(&buf, layout.save.y, 80);
+            if lang == Lang::En {
+                assert!(buttons.contains("Save") && buttons.contains("Cancel"));
+            }
+            assert!(layout.rect.y + layout.rect.height <= screen.1);
+            assert!(layout.hint.y <= screen.1);
+        }
     }
 
     #[test]

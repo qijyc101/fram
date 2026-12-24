@@ -1267,7 +1267,7 @@ mod tests {
 
     fn split_state(axis: Axis) -> crate::model::PersistedState {
         let mut state = test_state();
-        let pane_id = crate::model::ops::alloc_id(&mut state);
+        let pane_id = crate::model::ops::alloc_id(&mut state).unwrap();
         let tab = state.active_tab_mut().expect("active tab");
         tab.panes.insert(
             pane_id,
@@ -1325,7 +1325,7 @@ mod tests {
         axis: Axis,
         ratio: u16,
     ) -> PaneId {
-        let pane = crate::model::ops::alloc_id(state);
+        let pane = crate::model::ops::alloc_id(state).unwrap();
         add_pane_meta(state, pane);
         let tab = state.active_tab_mut().expect("active tab");
         assert!(crate::model::ops::split_leaf(

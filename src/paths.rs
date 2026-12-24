@@ -154,6 +154,13 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Save the exact bytes we inspected. Keep the original until its replacement is ready.
+pub(crate) fn backup_unusable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let backup = backup_path(path);
+    write_atomic(&backup, bytes)
+        .map_err(|error| format!("failed to write backup {}: {error}", backup.display()))
+}
+
 fn parent_directory(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -297,6 +304,25 @@ mod tests {
         assert!(
             display.contains("fram"),
             "unexpected socket display: {display}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_is_private_and_replaces_a_symlink_without_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let backup = backup_path(&path);
+        fs::write(&path, b"original").unwrap();
+        std::os::unix::fs::symlink(&path, &backup).unwrap();
+
+        backup_unusable(&path, b"snapshot").unwrap();
+
+        assert_eq!(fs::read(path).unwrap(), b"original");
+        assert_eq!(fs::read(&backup).unwrap(), b"snapshot");
+        assert_eq!(
+            fs::metadata(backup).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 

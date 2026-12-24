@@ -1,6 +1,6 @@
 //! Split-tree helpers: focus movement, pointer-to-ratio math and edge insertion.
 
-use crate::model::{Axis, Dir, Edge, PaneId, RATIO_EVEN, RATIO_MAX, RATIO_MIN, SplitNode};
+use crate::model::{Axis, Dir, Edge, PaneId, RATIO_EVEN, SplitNode, state::split_ratio};
 
 use super::rect::Rect;
 
@@ -81,18 +81,10 @@ pub fn find_neighbor(rects: &[(PaneId, Rect)], from: PaneId, dir: Dir) -> Option
 
 /// Converts a pointer position inside (or beyond) `split_rect` into a clamped split ratio.
 pub fn ratio_from_pointer(split_rect: Rect, axis: Axis, col: u16, row: u16) -> u16 {
-    let (offset, total) = match axis {
-        Axis::Horizontal => (
-            u32::from(col.saturating_sub(split_rect.x)),
-            u32::from(split_rect.w),
-        ),
-        Axis::Vertical => (
-            u32::from(row.saturating_sub(split_rect.y)),
-            u32::from(split_rect.h),
-        ),
-    };
-    let ratio = offset.saturating_mul(1000) / total.max(1);
-    ratio.clamp(u32::from(RATIO_MIN), u32::from(RATIO_MAX)) as u16
+    match axis {
+        Axis::Horizontal => split_ratio(split_rect.w, col.saturating_sub(split_rect.x)),
+        Axis::Vertical => split_ratio(split_rect.h, row.saturating_sub(split_rect.y)),
+    }
 }
 
 /// Inserts `pane` at the given edge of the whole tree (used when tiling a floating pane back).
@@ -134,6 +126,7 @@ pub fn split_tree_insert_at_edge(root: &mut SplitNode, pane: PaneId, edge: Edge)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{RATIO_MAX, RATIO_MIN};
 
     fn grid() -> Vec<(PaneId, Rect)> {
         // 2x2 grid of panes, ids 1..=4.

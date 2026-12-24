@@ -25,8 +25,8 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{Config as TermConfig, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, Rgb};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::model::PaneId;
 use crate::protocol::{CursorView, ExitInfo, MouseInput, PaneModes};
@@ -47,6 +47,7 @@ pub const DEFAULT_ROWS: u16 = 24;
 pub const PANE_EVENT_QUEUE_CAPACITY: usize = 256;
 /// Capacity of a pane's bounded PTY input queue.
 pub const PTY_INPUT_QUEUE_CAPACITY: usize = 1024;
+const PTY_INPUT_BYTES: usize = 4 * 1024 * 1024;
 
 const SCROLLBACK_LINES: usize = 10_000;
 const READ_BUFFER_BYTES: usize = 32 * 1024;
@@ -285,7 +286,7 @@ pub struct PaneRuntime {
     pub master: Box<dyn MasterPty + Send>,
     pub killer: Box<dyn ChildKiller + Send + Sync>,
     pub pid: Option<u32>,
-    pub writer_tx: mpsc::Sender<Vec<u8>>,
+    writer_tx: InputQueue,
     /// Current `(cols, rows)`.
     pub size: (u16, u16),
     pub sent_rev: u64,
@@ -363,8 +364,8 @@ impl ConptyWheel {
 
 impl PaneRuntime {
     /// Queues input bytes for the PTY writer thread.
-    pub fn write_input(&self, bytes: &[u8]) {
-        queue_pty_input(&self.writer_tx, self.pane, bytes);
+    pub fn write_input(&self, bytes: &[u8]) -> Result<(), InputError> {
+        self.writer_tx.enqueue(bytes)
     }
 
     /// Resizes both the terminal emulator and the PTY.
@@ -527,20 +528,56 @@ impl PaneRuntime {
     }
 }
 
-/// Queues input bytes for a pane's PTY writer thread without blocking; drops the bytes (with a
-/// log line) when the bounded queue is full or the writer thread is gone.
-fn queue_pty_input(tx: &mpsc::Sender<Vec<u8>>, pane: PaneId, bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputError {
+    Full,
+    Closed,
+    ByteLimit,
+}
+
+struct InputPacket {
+    bytes: Vec<u8>,
+    // Keep the reservation through write and flush, including when the PTY stalls.
+    _budget: OwnedSemaphorePermit,
+}
+
+#[derive(Clone)]
+struct InputQueue {
+    tx: mpsc::Sender<InputPacket>,
+    budget: Arc<Semaphore>,
+}
+
+impl InputQueue {
+    fn new(capacity: usize, byte_limit: usize) -> (Self, mpsc::Receiver<InputPacket>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (
+            Self {
+                tx,
+                budget: Arc::new(Semaphore::new(byte_limit)),
+            },
+            rx,
+        )
     }
-    match tx.try_send(bytes.to_vec()) {
-        Ok(()) => {}
-        Err(TrySendError::Full(_)) => {
-            tracing::warn!(pane, "pty input queue is full; input dropped");
+
+    fn enqueue(&self, bytes: &[u8]) -> Result<(), InputError> {
+        if bytes.is_empty() {
+            return Ok(());
         }
-        Err(TrySendError::Closed(_)) => {
-            tracing::warn!(pane, "pty writer is closed; input dropped");
-        }
+        let slot = self.tx.try_reserve().map_err(|error| match error {
+            TrySendError::Full(_) => InputError::Full,
+            TrySendError::Closed(_) => InputError::Closed,
+        })?;
+        let count = u32::try_from(bytes.len()).map_err(|_| InputError::ByteLimit)?;
+        let budget = self
+            .budget
+            .clone()
+            .try_acquire_many_owned(count)
+            .map_err(|_| InputError::ByteLimit)?;
+        slot.send(InputPacket {
+            bytes: bytes.to_vec(),
+            _budget: budget,
+        });
+        Ok(())
     }
 }
 
@@ -615,7 +652,7 @@ pub fn spawn_pane(
 
     let pane = spec.pane;
 
-    let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(PTY_INPUT_QUEUE_CAPACITY);
+    let (writer_tx, mut writer_rx) = InputQueue::new(PTY_INPUT_QUEUE_CAPACITY, PTY_INPUT_BYTES);
     #[cfg(windows)]
     let mut initial_writer = Some(writer_tx.clone());
 
@@ -638,7 +675,13 @@ pub fn spawn_pane(
                         let output = match (initial_writer.take(), output.strip_prefix(b"\x1b[6n"))
                         {
                             (Some(tx), Some(rest)) => {
-                                queue_pty_input(&tx, pane, b"\x1b[1;1R");
+                                if let Err(reason) = tx.enqueue(b"\x1b[1;1R") {
+                                    tracing::warn!(
+                                        pane,
+                                        ?reason,
+                                        "could not queue initial cursor reply"
+                                    );
+                                }
                                 rest
                             }
                             _ => output,
@@ -678,9 +721,13 @@ pub fn spawn_pane(
     if let Err(e) = std::thread::Builder::new()
         .name(writer_name)
         .spawn(move || {
-            while let Some(bytes) = writer_rx.blocking_recv() {
-                let result = writer.write_all(&bytes).and_then(|()| writer.flush());
+            while let Some(packet) = writer_rx.blocking_recv() {
+                let result = writer
+                    .write_all(&packet.bytes)
+                    .and_then(|()| writer.flush());
+                drop(packet);
                 if let Err(e) = result {
+                    drop(writer_rx);
                     let _ = writer_events.blocking_send(PaneEvent::WriteFailed {
                         pane,
                         generation,
@@ -968,16 +1015,23 @@ mod tests {
     }
 
     #[test]
-    fn pty_input_queue_drops_full_and_closed_without_panicking() {
-        let (tx, mut rx) = mpsc::channel(1);
-        queue_pty_input(&tx, 1, b"first");
-        queue_pty_input(&tx, 1, b"dropped when full");
-        queue_pty_input(&tx, 1, b"");
-
-        assert_eq!(rx.try_recv().as_deref(), Ok(&b"first"[..]));
-
+    fn pty_input_queue_reserves_slots_and_bytes_per_runtime() {
+        let (tx, mut rx) = InputQueue::new(1, 5);
+        let (other, mut other_rx) = InputQueue::new(1, 5);
+        assert_eq!(tx.enqueue(b"first"), Ok(()));
+        assert_eq!(tx.enqueue(b"x"), Err(InputError::Full));
+        assert_eq!(tx.enqueue(b""), Ok(()));
+        assert_eq!(other.enqueue(b"other"), Ok(()));
+        assert_eq!(other_rx.try_recv().unwrap().bytes, b"other");
+        let writing = rx.try_recv().unwrap();
+        assert_eq!(writing.bytes, b"first");
+        assert_eq!(tx.clone().enqueue(b"x"), Err(InputError::ByteLimit));
+        drop(writing);
+        assert_eq!(tx.enqueue(b"123456"), Err(InputError::ByteLimit));
+        assert_eq!(tx.enqueue(b"again"), Ok(()));
         drop(rx);
-        queue_pty_input(&tx, 1, b"dropped when closed");
+        assert_eq!(tx.budget.available_permits(), 5);
+        assert_eq!(tx.enqueue(b"x"), Err(InputError::Closed));
     }
 
     #[test]

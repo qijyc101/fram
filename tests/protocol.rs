@@ -1109,6 +1109,22 @@ fn limited_sync_reader_enforces_exact_and_smaller_limits() {
 }
 
 #[tokio::test]
+async fn limited_readers_leave_the_next_frame_in_the_buffer() {
+    let frame = encode_frame(&ClientMsg::Detach).unwrap();
+    let bytes = frame.repeat(2);
+    let mut sync = &bytes[..];
+    let mut asynchronous = tokio::io::BufReader::new(&bytes[..]);
+    for _ in 0..2 {
+        let a: ClientMsg = read_frame_sync_limited(&mut sync, frame.len()).unwrap();
+        let b: ClientMsg = read_frame_async_limited(&mut asynchronous, frame.len())
+            .await
+            .unwrap();
+        assert_eq!(a, ClientMsg::Detach);
+        assert_eq!(b, ClientMsg::Detach);
+    }
+}
+
+#[tokio::test]
 async fn limited_async_reader_enforces_exact_and_smaller_limits() {
     let frame = limited_sample_frame();
     assert!(frame.len() > 64);

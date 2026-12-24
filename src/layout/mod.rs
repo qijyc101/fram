@@ -818,7 +818,7 @@ pub(super) fn compute_tiled(
             let req_first = u32::from(required_along(first, *axis, min_outer));
             let req_second = u32::from(required_along(second, *axis, min_outer));
             let total_u32 = u32::from(total);
-            let ideal = total_u32.saturating_mul(u32::from(*ratio)) / 1000;
+            let ideal = crate::model::state::split_offset(total, *ratio);
             let first_size = if total_u32 >= req_first.saturating_add(req_second) {
                 ideal.clamp(req_first, total_u32 - req_second)
             } else {
@@ -967,7 +967,7 @@ pub(crate) fn computed_layout_for_tests(cols: u16, rows: u16) -> LayoutSnapshot 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ops;
+    use crate::model::ops::fixtures as ops;
     use std::path::PathBuf;
 
     fn state_with_workspaces(count: usize) -> PersistedState {
@@ -1314,6 +1314,52 @@ mod tests {
         assert_eq!(pane.z, 0);
         assert!(pane.buttons.is_none());
         assert!(layout.dividers.is_empty());
+    }
+
+    #[test]
+    fn pointer_places_the_rendered_boundary_on_the_nearest_allowed_cell() {
+        for (total, target, min, expected) in [
+            (80, 41, 1, 41),
+            (81, 41, 1, 41),
+            (120, 61, 1, 61),
+            (80, 10, 20, 20),
+            (81, 70, 20, 61),
+            (120, 61, 70, 61),
+            (3000, 1501, 1, 1500),
+            (3000, 1502, 1, 1503),
+            (3000, 1502, 1499, 1501),
+        ] {
+            for axis in [Axis::Horizontal, Axis::Vertical] {
+                let rect = Rect::new(3, 5, total, total);
+                let ratio = ratio_from_pointer(rect, axis, rect.x + target, rect.y + target);
+                let tree = SplitNode::Split {
+                    axis,
+                    ratio,
+                    first: Box::new(SplitNode::leaf(1)),
+                    second: Box::new(SplitNode::leaf(2)),
+                };
+                let mut panes = Vec::new();
+                compute_tiled(
+                    &tree,
+                    rect,
+                    (min, min),
+                    &mut SplitPath(vec![]),
+                    &mut panes,
+                    &mut Vec::new(),
+                );
+                let (first, second) = (panes[0].outer, panes[1].outer);
+                match axis {
+                    Axis::Horizontal => assert_eq!(
+                        (first.w, second.x, second.w),
+                        (expected, rect.x + expected, total - expected)
+                    ),
+                    Axis::Vertical => assert_eq!(
+                        (first.h, second.y, second.h),
+                        (expected, rect.y + expected, total - expected)
+                    ),
+                }
+            }
+        }
     }
 
     #[test]

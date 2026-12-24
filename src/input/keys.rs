@@ -238,6 +238,12 @@ pub fn encode_key_with_kitty(
     }
 }
 
+/// CSI n ~ for F1..F24. F1..F4 also accept these codes on input, but use SS3
+/// (or modified CSI with a final letter) on output.
+pub(crate) const FUNCTION_TILDE_CODES: [u8; 24] = [
+    11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 23, 24, 25, 26, 28, 29, 31, 32, 33, 34, 42, 43, 44, 45,
+];
+
 fn encode_function_key(number: u8, modified: bool, param: u8) -> Option<Vec<u8>> {
     if (1..=4).contains(&number) {
         let final_byte = b'P' + (number - 1);
@@ -253,29 +259,7 @@ fn encode_function_key(number: u8, modified: bool, param: u8) -> Option<Vec<u8>>
         return Some(out);
     }
 
-    let code: u8 = match number {
-        5 => 15,
-        6 => 17,
-        7 => 18,
-        8 => 19,
-        9 => 20,
-        10 => 21,
-        11 => 23,
-        12 => 24,
-        13 => 25,
-        14 => 26,
-        15 => 28,
-        16 => 29,
-        17 => 31,
-        18 => 32,
-        19 => 33,
-        20 => 34,
-        21 => 42,
-        22 => 43,
-        23 => 44,
-        24 => 45,
-        _ => return None,
-    };
+    let code = *FUNCTION_TILDE_CODES.get(usize::from(number.checked_sub(1)?))?;
     Some(tilde_key(code, modified, param))
 }
 
@@ -711,6 +695,19 @@ mod tests {
             (plain(KeyCodeDto::F(10)), b"\x1b[21~"),
             (plain(KeyCodeDto::F(11)), b"\x1b[23~"),
             (plain(KeyCodeDto::F(12)), b"\x1b[24~"),
+            (plain(KeyCodeDto::F(13)), b"\x1b[25~"),
+            (plain(KeyCodeDto::F(14)), b"\x1b[26~"),
+            (plain(KeyCodeDto::F(15)), b"\x1b[28~"),
+            (plain(KeyCodeDto::F(16)), b"\x1b[29~"),
+            (plain(KeyCodeDto::F(17)), b"\x1b[31~"),
+            (plain(KeyCodeDto::F(18)), b"\x1b[32~"),
+            (plain(KeyCodeDto::F(19)), b"\x1b[33~"),
+            (plain(KeyCodeDto::F(20)), b"\x1b[34~"),
+            (plain(KeyCodeDto::F(21)), b"\x1b[42~"),
+            (plain(KeyCodeDto::F(22)), b"\x1b[43~"),
+            (plain(KeyCodeDto::F(23)), b"\x1b[44~"),
+            (plain(KeyCodeDto::F(24)), b"\x1b[45~"),
+            (chord(KeyCodeDto::F(24), false, true, false), b"\x1b[45;5~"),
             (chord(KeyCodeDto::F(5), false, true, false), b"\x1b[15;5~"),
             (chord(KeyCodeDto::F(12), false, false, true), b"\x1b[24;3~"),
         ];

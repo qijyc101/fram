@@ -9,17 +9,42 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::ids::{IdGen, PaneId, TabId, WorkspaceId};
+use super::ids::{FIRST_ID, PaneId, TabId, WorkspaceId};
 
 /// Schema version written into `state.json`.
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 
+/// Denominator of persisted split ratios.
+pub const RATIO_SCALE: u32 = 1000;
 /// Smallest ratio (per mille) a split node may carry.
 pub const RATIO_MIN: u16 = 100;
 /// Largest ratio (per mille) a split node may carry.
 pub const RATIO_MAX: u16 = 900;
 /// Even split (50%).
 pub const RATIO_EVEN: u16 = 500;
+
+/// Keep the floor convention used by existing state files.
+pub(crate) fn split_offset(total: u16, ratio: u16) -> u32 {
+    u32::from(total) * u32::from(ratio) / RATIO_SCALE
+}
+
+/// First ratio reaching the requested cell, or the closer neighbour if a large
+/// split skips that cell. Ties favour the upper boundary.
+pub(crate) fn split_ratio(total: u16, offset: u16) -> u16 {
+    let target = u32::from(offset);
+    let upper = (target * RATIO_SCALE)
+        .div_ceil(u32::from(total).max(1))
+        .clamp(u32::from(RATIO_MIN), u32::from(RATIO_MAX)) as u16;
+    if upper > RATIO_MIN
+        && split_offset(total, upper - 1).abs_diff(target)
+            < split_offset(total, upper).abs_diff(target)
+    {
+        upper - 1
+    } else {
+        upper
+    }
+}
+
 /// Smallest width a persisted floating pane is clamped to.
 pub const FLOATING_MIN_WIDTH: u16 = 4;
 /// Smallest height a persisted floating pane is clamped to.
@@ -309,10 +334,9 @@ impl PersistedState {
         workspace_path: &Path,
         cwd: &Path,
     ) -> (PersistedState, PaneId) {
-        let mut ids = IdGen::default();
-        let workspace_id = ids.alloc();
-        let tab_id = ids.alloc();
-        let pane_id = ids.alloc();
+        let workspace_id = FIRST_ID;
+        let tab_id = workspace_id + 1;
+        let pane_id = tab_id + 1;
 
         let pane = Pane {
             id: pane_id,
@@ -343,7 +367,7 @@ impl PersistedState {
 
         let state = PersistedState {
             schema_version: STATE_SCHEMA_VERSION,
-            next_id: ids.peek(),
+            next_id: pane_id + 1,
             workspaces: vec![workspace],
             active_workspace: Some(workspace_id),
             sidebar_collapsed: false,

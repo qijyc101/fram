@@ -272,6 +272,8 @@ fn poll_terminal_resize(app: &mut ClientApp) {
 fn apply_event(app: &mut ClientApp, event: ClientEvent) {
     match event {
         ClientEvent::Term(event) => app.handle_term(event),
+        #[cfg(windows)]
+        ClientEvent::PasteTooLarge => app.input_too_large(),
         ClientEvent::Server(message) => app.handle_server(message),
         ClientEvent::ConnLost(detail) => {
             if app.should_quit.is_none() {

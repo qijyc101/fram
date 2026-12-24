@@ -7,6 +7,15 @@
 use std::sync::Mutex;
 
 use crate::config::Lang;
+use crate::model::{STARTUP_COMMAND_MAX_BYTES, StartupCommandError};
+
+pub(crate) fn startup_command_error(lang: Lang, error: StartupCommandError) -> String {
+    match error {
+        StartupCommandError::ControlCharacter => t(lang, "error.startup_command_control").into(),
+        StartupCommandError::TooLong => t(lang, "error.startup_command_too_long")
+            .replace("{limit}", &STARTUP_COMMAND_MAX_BYTES.to_string()),
+    }
+}
 
 /// English dictionary, sorted by key.
 pub static EN: &[(&str, &str)] = &[
@@ -60,6 +69,14 @@ pub static EN: &[(&str, &str)] = &[
     ),
     ("error.config_save_failed", "Failed to save configuration"),
     ("error.fatal", "Server error"),
+    (
+        "error.id_exhausted",
+        "No more IDs available. Restart the server to recover.",
+    ),
+    (
+        "error.input_too_large",
+        "Input exceeds the 1 MiB message limit. Nothing was sent.",
+    ),
     ("error.last_pane", "At least one tiled pane must remain"),
     ("error.last_tab", "Cannot close the last tab"),
     ("error.name_empty", "Name cannot be empty"),
@@ -88,7 +105,7 @@ pub static EN: &[(&str, &str)] = &[
     ),
     (
         "error.startup_command_too_long",
-        "Command is too long (maximum 4096 bytes)",
+        "Command is too long (maximum {limit} bytes)",
     ),
     ("error.state_save_failed", "Failed to save state"),
     ("error.tab_not_found", "Tab not found"),
@@ -331,8 +348,24 @@ pub static EN: &[(&str, &str)] = &[
     ("toast.config_saved", "Settings saved"),
     ("toast.config_warning", "Configuration adjusted"),
     ("toast.pane_exited", "Shell exited"),
+    (
+        "toast.pty_closed",
+        "Terminal input is closed. Input was lost.",
+    ),
+    (
+        "toast.pty_full",
+        "Terminal input queue is full. Check your last input.",
+    ),
     ("toast.pty_write_failed", "Terminal write failed"),
     ("toast.resize_failed", "Terminal resize failed"),
+    (
+        "toast.startup_rejected",
+        "Could not queue the startup command.",
+    ),
+    (
+        "toast.state_read_only",
+        "Could not safely restore state. Layout changes will not be saved.",
+    ),
     ("toast.state_repaired", "Saved state was repaired"),
     (
         "toast.state_reset",
@@ -397,6 +430,14 @@ pub static RU: &[(&str, &str)] = &[
     ("error.config_save_failed", "Не удалось сохранить настройки"),
     ("error.fatal", "Ошибка сервера"),
     (
+        "error.id_exhausted",
+        "Идентификаторы закончились. Перезапустите сервер для восстановления.",
+    ),
+    (
+        "error.input_too_large",
+        "Сообщение превышает 1 МиБ. Ввод не отправлен.",
+    ),
+    (
         "error.last_pane",
         "Должна остаться хотя бы одна обычная панель",
     ),
@@ -430,7 +471,7 @@ pub static RU: &[(&str, &str)] = &[
     ),
     (
         "error.startup_command_too_long",
-        "Слишком длинная команда (максимум 4096 байт)",
+        "Слишком длинная команда (максимум {limit} байт)",
     ),
     ("error.state_save_failed", "Не удалось сохранить состояние"),
     ("error.tab_not_found", "Вкладка не найдена"),
@@ -673,8 +714,24 @@ pub static RU: &[(&str, &str)] = &[
     ("toast.config_saved", "Настройки сохранены"),
     ("toast.config_warning", "Конфигурация исправлена"),
     ("toast.pane_exited", "Оболочка завершена"),
+    (
+        "toast.pty_closed",
+        "Ввод в терминал закрыт. Данные не отправлены.",
+    ),
+    (
+        "toast.pty_full",
+        "Очередь терминала заполнена. Проверьте последний ввод.",
+    ),
     ("toast.pty_write_failed", "Ошибка записи в терминал"),
     ("toast.resize_failed", "Ошибка изменения размера терминала"),
+    (
+        "toast.startup_rejected",
+        "Не удалось поставить стартовую команду в очередь.",
+    ),
+    (
+        "toast.state_read_only",
+        "Не удалось безопасно восстановить состояние. Изменения раскладки не сохранятся.",
+    ),
     ("toast.state_repaired", "Сохранённое состояние исправлено"),
     (
         "toast.state_reset",
@@ -820,8 +877,8 @@ mod tests {
             ),
             (
                 "error.startup_command_too_long",
-                "Command is too long (maximum 4096 bytes)",
-                "Слишком длинная команда (максимум 4096 байт)",
+                "Command is too long (maximum {limit} bytes)",
+                "Слишком длинная команда (максимум {limit} байт)",
             ),
             (
                 "menu.pane.restart_shell",

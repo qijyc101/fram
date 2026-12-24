@@ -1,8 +1,8 @@
 //! Persistence of [`PersistedState`] (`state.json`).
 //!
-//! Loading is tolerant: a missing file yields a fresh single-pane state, while an unreadable,
-//! malformed or outdated file is moved aside to `<name>.bak` and replaced by a fresh state with
-//! warnings. Valid states are passed through [`ops::validate_and_repair`]. Saving is atomic:
+//! A missing file yields a fresh single-pane state. Malformed or outdated files require a
+//! backup before replacement. Read errors, failed backups and newer schemas disable saving.
+//! Valid states are passed through [`ops::validate_and_repair`]. Saving is atomic:
 //! the pretty-printed JSON is written to `<name>.tmp` in the same directory, synced and renamed
 //! over the target.
 
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Lang;
 use crate::i18n;
-use crate::paths::{backup_path as shared_backup_path, write_atomic};
+use crate::paths::{backup_path as shared_backup_path, backup_unusable, write_atomic};
 
 use super::ops;
 use super::state::{PersistedState, STATE_SCHEMA_VERSION};
@@ -27,7 +27,7 @@ pub fn state_was_reset(warnings: &[String]) -> bool {
         .any(|warning| warning.starts_with(RESET_WARNING_PREFIX))
 }
 
-/// Backup location used when the state file is unreadable, malformed or of an unknown schema:
+/// Backup location used when the state file is malformed or outdated:
 /// `<path>.bak` (`state.json.bak`).
 pub fn backup_path(path: &Path) -> PathBuf {
     shared_backup_path(path)
@@ -44,99 +44,66 @@ fn default_state(fallback_cwd: &Path) -> PersistedState {
     state
 }
 
-/// Moves an unusable state file aside (best effort). Failures are only logged.
-fn backup_state_file(path: &Path) {
-    let backup = backup_path(path);
-    match fs::rename(path, &backup) {
-        Ok(()) => {}
-        Err(rename_error) => match fs::copy(path, &backup) {
-            Ok(_) => {
-                if let Err(error) = fs::remove_file(path) {
-                    tracing::debug!(
-                        path = %path.display(),
-                        error = %error,
-                        "failed to remove backed-up state file"
-                    );
-                }
-            }
-            Err(copy_error) => tracing::debug!(
-                path = %path.display(),
-                backup = %backup.display(),
-                error = %copy_error,
-                rename_error = %rename_error,
-                "failed to back up unusable state file"
-            ),
-        },
-    }
+pub(crate) struct LoadedState {
+    pub state: PersistedState,
+    pub warnings: Vec<String>,
+    pub read_only: bool,
 }
 
-/// Loads `path`, falling back to a fresh single-pane state in `fallback_cwd`.
-///
-/// * Missing file: fresh default state, no warnings.
-/// * Unreadable / non-UTF-8 / malformed JSON / unsupported `schema_version`: logged, the file is
-///   moved aside to `<path>.bak` (best effort) and a fresh default state is returned with a
-///   warning starting with [`RESET_WARNING_PREFIX`].
-/// * Valid state: repaired with [`ops::validate_and_repair`]; every repair becomes a warning.
-///   An empty workspace list is replaced by the default state.
+/// Compatibility reader for callers that only need the model and recovery warnings.
 pub fn load_or_default(path: &Path, fallback_cwd: PathBuf) -> (PersistedState, Vec<String>) {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
+    let loaded = load_for_server(path, fallback_cwd);
+    (loaded.state, loaded.warnings)
+}
+
+pub(crate) fn load_for_server(path: &Path, fallback_cwd: PathBuf) -> LoadedState {
+    let reset = |reason: String, read_only| LoadedState {
+        state: default_state(&fallback_cwd),
+        warnings: vec![format!(
+            "{RESET_WARNING_PREFIX} {}: {reason}",
+            path.display()
+        )],
+        read_only,
+    };
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return (default_state(&fallback_cwd), Vec::new());
+            return LoadedState {
+                state: default_state(&fallback_cwd),
+                warnings: Vec::new(),
+                read_only: false,
+            };
         }
-        Err(error) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %error,
-                "failed to read state file; starting fresh"
-            );
-            backup_state_file(path);
-            return (
-                default_state(&fallback_cwd),
-                vec![format!(
-                    "{RESET_WARNING_PREFIX} failed to read {}: {error}",
-                    path.display()
-                )],
-            );
-        }
+        Err(error) => return reset(format!("read failed: {error}"), true),
     };
 
-    let mut state: PersistedState = match serde_json::from_str(&text) {
-        Ok(state) => state,
-        Err(error) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %error,
-                "state file is not valid JSON; starting fresh"
-            );
-            backup_state_file(path);
-            return (
-                default_state(&fallback_cwd),
-                vec![format!(
-                    "{RESET_WARNING_PREFIX} invalid JSON in {}: {error}",
-                    path.display()
-                )],
-            );
+    let mut state = match serde_json::from_slice::<PersistedState>(&bytes) {
+        Ok(state) if state.schema_version == STATE_SCHEMA_VERSION => state,
+        _ => {
+            // Future layouts may no longer deserialize as a v1 model.
+            #[derive(serde::Deserialize)]
+            struct Header {
+                schema_version: u64,
+            }
+            let reason = match serde_json::from_slice::<Header>(&bytes) {
+                Ok(Header { schema_version })
+                    if schema_version > u64::from(STATE_SCHEMA_VERSION) =>
+                {
+                    return reset(format!("newer schema_version {schema_version}"), true);
+                }
+                Ok(Header { schema_version })
+                    if schema_version < u64::from(STATE_SCHEMA_VERSION) =>
+                {
+                    format!("obsolete schema_version {schema_version}")
+                }
+                _ => "invalid state data".to_string(),
+            };
+            return match backup_unusable(path, &bytes) {
+                Ok(()) => reset(reason, false),
+                Err(error) => reset(format!("{reason}; {error}"), true),
+            };
         }
     };
-
-    if state.schema_version != STATE_SCHEMA_VERSION {
-        tracing::warn!(
-            path = %path.display(),
-            found = state.schema_version,
-            expected = STATE_SCHEMA_VERSION,
-            "state schema version is not supported; starting fresh"
-        );
-        backup_state_file(path);
-        return (
-            default_state(&fallback_cwd),
-            vec![format!(
-                "{RESET_WARNING_PREFIX} unsupported schema_version {} in {} (expected {STATE_SCHEMA_VERSION})",
-                state.schema_version,
-                path.display()
-            )],
-        );
-    }
 
     let mut warnings = ops::validate_and_repair(&mut state);
     if state.workspaces.is_empty() {
@@ -157,7 +124,11 @@ pub fn load_or_default(path: &Path, fallback_cwd: PathBuf) -> (PersistedState, V
         }
     }
 
-    (state, warnings)
+    LoadedState {
+        state,
+        warnings,
+        read_only: false,
+    }
 }
 
 /// Serializes `state` and atomically replaces `path` (`<path>.tmp` -> rename).
@@ -173,7 +144,7 @@ pub fn save_atomic(path: &Path, state: &PersistedState) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ops;
+    use crate::model::ops::fixtures as ops;
     use crate::model::{Axis, STATE_SCHEMA_VERSION, SplitNode};
     use crate::paths::tmp_path;
 
@@ -253,20 +224,21 @@ mod tests {
     }
 
     #[test]
-    fn backup_state_file_renames_over_previous_backup() {
+    fn backup_replaces_previous_backup_and_preserves_original_until_save() {
         let dir = tmp_dir();
         let path = dir.path().join("state.json");
         let backup = backup_path(&path);
         fs::write(&backup, "older backup").expect("write old backup");
         fs::write(&path, "new broken state").expect("write state");
 
-        backup_state_file(&path);
+        let loaded = load_for_server(&path, dir.path().into());
+        assert!(!loaded.read_only);
 
         assert_eq!(
             fs::read_to_string(&backup).expect("read backup"),
             "new broken state"
         );
-        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(path).unwrap(), "new broken state");
     }
 
     #[test]
@@ -287,7 +259,7 @@ mod tests {
             fs::read_to_string(&backup).expect("backup exists"),
             "{ definitely not valid state"
         );
-        assert!(!path.exists(), "unusable state was moved aside");
+        assert_eq!(fs::read(&path).unwrap(), fs::read(backup).unwrap());
     }
 
     #[test]
@@ -301,11 +273,14 @@ mod tests {
         assert!(state_was_reset(&warnings));
         assert_eq!(state.workspaces[0].path, PathBuf::from("/work/fresh"));
         assert!(backup_path(&path).exists());
-        assert!(!path.exists());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            fs::read(backup_path(&path)).unwrap()
+        );
     }
 
     #[test]
-    fn unsupported_schema_version_is_backed_up_and_replaced_by_default() {
+    fn newer_schema_version_is_preserved_in_place() {
         let dir = tmp_dir();
         let path = dir.path().join("state.json");
         let mut state = sample_state();
@@ -318,8 +293,22 @@ mod tests {
         assert!(state_was_reset(&warnings));
         assert_eq!(loaded.schema_version, STATE_SCHEMA_VERSION);
         assert_eq!(loaded.workspaces[0].name, "fresh");
-        assert!(backup_path(&path).exists());
-        assert!(!path.exists());
+        assert!(!backup_path(&path).exists());
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            serde_json::to_string(&state).unwrap()
+        );
+    }
+
+    #[test]
+    fn read_failure_disables_writes_without_moving_the_path() {
+        let dir = tmp_dir();
+        let path = dir.path().join("state.json");
+        fs::create_dir(&path).unwrap();
+        let loaded = load_for_server(&path, dir.path().into());
+        assert!(loaded.read_only);
+        assert!(path.is_dir());
+        assert!(!backup_path(&path).exists());
     }
 
     #[test]

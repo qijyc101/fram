@@ -10,7 +10,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::input::parse_chord;
-use crate::paths::{backup_path, write_atomic};
+use crate::paths::{backup_unusable, write_atomic};
 
 pub const DEFAULT_PREFIX: &str = "C-b";
 pub const DEFAULT_TEXT_COLOR: &str = "white";
@@ -327,41 +327,32 @@ impl Config {
     /// Writes every known key to `path` while preserving comments, key order and unknown keys.
     ///
     /// The file is parsed with `toml_edit`; if it does not exist or is not valid TOML, the
-    /// commented [`CONFIG_TEMPLATE`] is used as the starting document (a warning is logged and
-    /// the call still succeeds). An unreadable or invalid existing file is first backed up on a
-    /// best-effort basis to `<name>.bak`. Existing values keep their surrounding inline comments;
+    /// commented [`CONFIG_TEMPLATE`] is used as the starting document. Invalid bytes must be
+    /// backed up to `<name>.bak` first. Read or backup errors abort the save.
+    /// Existing values keep their surrounding inline comments;
     /// keys missing from the document are appended with the current value. The write itself is
     /// atomic: the rendered document goes to `<name>.tmp` in the same directory, is synced, and
     /// renamed over `path`.
     pub fn save_preserving(&self, path: &Path) -> Result<(), String> {
-        let mut document = match fs::read_to_string(path) {
-            Ok(text) => match parse_document_preserving(&text) {
-                Ok(document) => document,
-                Err(error) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %error,
-                        "existing config is not valid TOML; rewriting from the template"
-                    );
-                    backup_config_file(path);
-                    parse_document_preserving(CONFIG_TEMPLATE)
-                        .map_err(|e| format!("failed to parse the built-in config template: {e}"))?
+        let template = || {
+            parse_document_preserving(CONFIG_TEMPLATE)
+                .map_err(|e| format!("failed to parse the built-in config template: {e}"))
+        };
+        let mut document = match fs::read(path) {
+            Ok(bytes) => {
+                if let Some(document) = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| parse_document_preserving(text).ok())
+                {
+                    document
+                } else {
+                    backup_unusable(path, &bytes)?;
+                    tracing::warn!(path = %path.display(), "backed up invalid config");
+                    template()?
                 }
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                parse_document_preserving(CONFIG_TEMPLATE)
-                    .map_err(|e| format!("failed to parse the built-in config template: {e}"))?
             }
-            Err(error) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %error,
-                    "failed to read existing config; rewriting from the template"
-                );
-                backup_config_file(path);
-                parse_document_preserving(CONFIG_TEMPLATE)
-                    .map_err(|e| format!("failed to parse the built-in config template: {e}"))?
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => template()?,
+            Err(error) => return Err(format!("failed to read config {}: {error}", path.display())),
         };
 
         // Comments in a document without (or after its) keys live in the document's trailing
@@ -488,48 +479,6 @@ impl Config {
         let rendered = document.to_string();
         write_atomic(path, rendered.as_bytes())
             .map_err(|error| format!("failed to write config {}: {error}", path.display()))
-    }
-}
-
-/// Best-effort backup of an invalid or unreadable config before replacing it with the template.
-///
-/// Prefers an atomic rename (which replaces an older `.bak`); falls back to copy + remove when
-/// rename fails. Backup failures are logged and do not prevent the rewrite.
-fn backup_config_file(path: &Path) {
-    let backup = backup_path(path);
-    match fs::rename(path, &backup) {
-        Ok(()) => {
-            tracing::warn!(
-                path = %path.display(),
-                backup = %backup.display(),
-                "backed up unusable config file"
-            );
-        }
-        Err(rename_error) => match fs::copy(path, &backup) {
-            Ok(_) => {
-                if let Err(error) = fs::remove_file(path) {
-                    tracing::debug!(
-                        path = %path.display(),
-                        error = %error,
-                        "failed to remove backed-up config file"
-                    );
-                }
-                tracing::warn!(
-                    path = %path.display(),
-                    backup = %backup.display(),
-                    "backed up unusable config file"
-                );
-            }
-            Err(copy_error) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    backup = %backup.display(),
-                    error = %rename_error,
-                    copy_error = %copy_error,
-                    "failed to back up unusable config file; replacing it anyway"
-                );
-            }
-        },
     }
 }
 
@@ -1051,6 +1000,18 @@ language = \"en\" # language note
         assert!(find("custom_key =") < find("language ="));
         assert!(find("language =") < find("min_pane_width ="));
         assert_document_has_values(&text, &config);
+    }
+
+    #[test]
+    fn failed_backup_preserves_invalid_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        fs::create_dir(dir.path().join("config.toml.bak")).unwrap();
+        for bytes in [b"language = [".as_slice(), &[0xff]] {
+            fs::write(&path, bytes).unwrap();
+            assert!(sample_config().save_preserving(&path).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]

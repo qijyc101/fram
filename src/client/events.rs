@@ -19,6 +19,8 @@ use super::connect::FrameReader;
 pub enum ClientEvent {
     /// A terminal event (key, resize, focus, mouse).
     Term(Event),
+    #[cfg(windows)]
+    PasteTooLarge,
     /// A frame received from the server.
     Server(ServerMsg),
     /// The connection to the server ended.

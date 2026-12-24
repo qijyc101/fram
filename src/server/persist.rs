@@ -2,8 +2,9 @@
 //!
 //! Pure time logic: callers feed `Instant::now()` values, which keeps the scheduler testable
 //! without sleeping. The first [`PersistScheduler::mark`] makes the scheduler dirty and sets a
-//! deadline `debounce` in the future; every further mark pushes the deadline out again
-//! (debouncing). [`PersistScheduler::is_due`] only reports that a save should be attempted;
+//! deadline `debounce` in the future. Further edits can delay it only up to the maximum
+//! dirty interval and cannot shorten the retry delay. [`PersistScheduler::is_due`] only
+//! reports that a save should be attempted;
 //! the scheduler stays dirty until the caller confirms success with
 //! [`PersistScheduler::mark_clean`] or postpones a failed save with [`PersistScheduler::defer`].
 
@@ -11,12 +12,15 @@ use std::time::{Duration, Instant};
 
 /// Debounce window between a state mutation and the `state.json` write.
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Limit the crash-loss window during continuous edits to four normal debounce periods.
+pub const MAX_WAIT: Duration = Duration::from_secs(2);
 
 /// Debounced dirty/deadline tracker for one persisted state file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistScheduler {
     pub debounce: Duration,
     dirty_since: Option<Instant>,
+    retry_not_before: Option<Instant>,
     deadline: Option<Instant>,
 }
 
@@ -25,16 +29,16 @@ impl PersistScheduler {
         PersistScheduler {
             debounce,
             dirty_since: None,
+            retry_not_before: None,
             deadline: None,
         }
     }
 
-    /// Marks the state dirty at `now`, extending the save deadline to `now + debounce`.
+    /// Delay for quiet time, bounded by the first dirty edit and any failed write.
     pub fn mark(&mut self, now: Instant) {
-        if self.dirty_since.is_none() {
-            self.dirty_since = Some(now);
-        }
-        self.deadline = Some(now + self.debounce);
+        let first = *self.dirty_since.get_or_insert(now);
+        let due = (now + self.debounce).min(first + MAX_WAIT);
+        self.deadline = Some(self.retry_not_before.map_or(due, |retry| retry.max(due)));
     }
 
     /// Deadline of the pending save, if the state is dirty.
@@ -62,6 +66,10 @@ impl PersistScheduler {
             return;
         }
         let candidate = now + delay;
+        self.retry_not_before = Some(
+            self.retry_not_before
+                .map_or(candidate, |old| old.max(candidate)),
+        );
         self.deadline = Some(
             self.deadline
                 .map_or(candidate, |current| current.max(candidate)),
@@ -71,6 +79,7 @@ impl PersistScheduler {
     /// Clears the dirty flag and any pending deadline (call after a successful save).
     pub fn mark_clean(&mut self) {
         self.dirty_since = None;
+        self.retry_not_before = None;
         self.deadline = None;
     }
 
@@ -89,6 +98,27 @@ impl Default for PersistScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuous_edits_stop_postponing_and_cannot_bypass_retry() {
+        let base = Instant::now();
+        let mut scheduler = PersistScheduler::default();
+        for i in 0..=20 {
+            scheduler.mark(base + Duration::from_millis(100 * i));
+        }
+        let failed = base + MAX_WAIT;
+        assert!(scheduler.is_due(failed));
+        scheduler.defer(failed, Duration::from_secs(5));
+        scheduler.mark(failed + Duration::from_millis(100));
+        assert!(!scheduler.is_due(failed + Duration::from_millis(4999)));
+        assert!(scheduler.is_due(failed + Duration::from_secs(5)));
+        scheduler.mark_clean();
+        scheduler.mark(failed + Duration::from_millis(200));
+        assert_eq!(
+            scheduler.deadline(),
+            Some(failed + Duration::from_millis(700))
+        );
+    }
 
     #[test]
     fn new_scheduler_is_clean() {

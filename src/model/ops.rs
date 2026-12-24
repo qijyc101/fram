@@ -13,12 +13,17 @@ use super::state::{
     SplitNode, SplitPath, Tab, Workspace, normalize_startup_command,
 };
 
-/// Allocates a fresh global id from the persisted counter.
-pub fn alloc_id(state: &mut PersistedState) -> u64 {
+/// Reserve all identifiers for a mutation of a validated model before editing it.
+pub fn reserve_ids<const N: usize>(state: &mut PersistedState) -> Option<[u64; N]> {
     let mut ids = IdGen::new(state.next_id);
-    let id = ids.alloc();
+    let reserved = ids.reserve()?;
     state.next_id = ids.peek();
-    id
+    Some(reserved)
+}
+
+pub fn alloc_id(state: &mut PersistedState) -> Option<u64> {
+    let [id] = reserve_ids(state)?;
+    Some(id)
 }
 
 fn build_tab(id: TabId, title: Option<String>, first_pane: PaneId, cwd: PathBuf) -> Tab {
@@ -49,9 +54,22 @@ pub fn new_workspace(
     name: String,
     path: PathBuf,
     first_pane: PaneId,
+) -> Option<WorkspaceId> {
+    let [workspace_id, tab_id] = reserve_ids(state)?;
+    Some(insert_workspace(
+        state,
+        name,
+        path,
+        [first_pane, workspace_id, tab_id],
+    ))
+}
+
+pub(crate) fn insert_workspace(
+    state: &mut PersistedState,
+    name: String,
+    path: PathBuf,
+    [first_pane, workspace_id, tab_id]: [u64; 3],
 ) -> WorkspaceId {
-    let workspace_id = alloc_id(state);
-    let tab_id = alloc_id(state);
     let tab = build_tab(tab_id, None, first_pane, path.clone());
     let workspace = Workspace {
         id: workspace_id,
@@ -63,14 +81,6 @@ pub fn new_workspace(
     state.workspaces.push(workspace);
     state.active_workspace = Some(workspace_id);
     workspace_id
-}
-
-/// Allocates a fresh global id from an explicit persisted counter.
-fn alloc_from(next_id: &mut u64) -> u64 {
-    let mut ids = IdGen::new(*next_id);
-    let id = ids.alloc();
-    *next_id = ids.peek();
-    id
 }
 
 /// Adds a new single-pane tab with the globally allocated `id` to `ws` and makes it active.
@@ -522,34 +532,128 @@ pub fn remove_pane_everywhere(tab: &mut Tab, pane: PaneId) -> bool {
     removed
 }
 
-fn max_tree_pane_id(node: &SplitNode) -> Option<PaneId> {
+fn scan_leaves(node: &SplitNode, max: &mut u64) -> u64 {
     match node {
-        SplitNode::Empty => None,
-        SplitNode::Leaf { pane } => Some(*pane),
+        SplitNode::Empty => 0,
+        SplitNode::Leaf { pane } => {
+            *max = (*max).max(*pane);
+            1
+        }
         SplitNode::Split { first, second, .. } => {
-            max_tree_pane_id(first).max(max_tree_pane_id(second))
+            scan_leaves(first, max) + scan_leaves(second, max)
         }
     }
 }
 
-fn max_used_id(state: &PersistedState) -> u64 {
+/// Bound the number of fresh IDs needed even if every entity is a duplicate.
+/// A missing tab needs a tab and a pane; an empty tree needs one leaf.
+fn repair_bounds(state: &PersistedState) -> (u64, u64) {
     let mut max = 0u64;
+    let mut budget = 0;
     for ws in &state.workspaces {
         max = max.max(ws.id);
+        budget += if ws.tabs.is_empty() { 3 } else { 1 };
         for tab in &ws.tabs {
             max = max.max(tab.id);
             for pane in tab.panes.keys() {
                 max = max.max(*pane);
             }
-            if let Some(pane) = max_tree_pane_id(&tab.root) {
-                max = max.max(pane);
-            }
+            budget += 1 + scan_leaves(&tab.root, &mut max).max(1) + tab.floating.len() as u64;
             for floating in &tab.floating {
                 max = max.max(floating.pane);
             }
         }
     }
-    max
+    (max, budget.max(3))
+}
+
+fn remap_tree(node: &mut SplitNode, ids: &BTreeMap<PaneId, PaneId>) {
+    match node {
+        SplitNode::Empty => {}
+        SplitNode::Leaf { pane } => {
+            if let Some(&new) = ids.get(pane) {
+                *pane = new;
+            }
+        }
+        SplitNode::Split { first, second, .. } => {
+            remap_tree(first, ids);
+            remap_tree(second, ids);
+        }
+    }
+}
+
+fn remap_panes(tab: &mut Tab, ids: &BTreeMap<PaneId, PaneId>) {
+    if ids.is_empty() {
+        return;
+    }
+    let replace = |id| ids.get(&id).copied().unwrap_or(id);
+    remap_tree(&mut tab.root, ids);
+    for floating in &mut tab.floating {
+        floating.pane = replace(floating.pane);
+    }
+    tab.active_pane = tab.active_pane.map(replace);
+    tab.panes = std::mem::take(&mut tab.panes)
+        .into_iter()
+        .map(|(key, mut pane)| {
+            pane.id = replace(key);
+            (pane.id, pane)
+        })
+        .collect();
+}
+
+/// Only used for extreme hand-edited IDs. Include dangling references so compaction
+/// cannot turn an invalid selection into a reference to an unrelated entity.
+fn compact_ids(state: &mut PersistedState) {
+    let mut used = BTreeSet::new();
+    used.extend(state.active_workspace);
+    for ws in &state.workspaces {
+        used.insert(ws.id);
+        used.extend(ws.active_tab);
+        for tab in &ws.tabs {
+            used.insert(tab.id);
+            used.extend(tab.active_pane);
+            used.extend(tab.panes.keys().copied());
+            used.extend(tab.pane_ids());
+        }
+    }
+    let ids: BTreeMap<_, _> = used.into_iter().zip(FIRST_ID..).collect();
+    let replace = |id| ids.get(&id).copied().unwrap_or(id);
+    state.active_workspace = state.active_workspace.map(replace);
+    for ws in &mut state.workspaces {
+        ws.id = replace(ws.id);
+        ws.active_tab = ws.active_tab.map(replace);
+        for tab in &mut ws.tabs {
+            tab.id = replace(tab.id);
+            remap_panes(tab, &ids);
+        }
+    }
+    state.next_id = FIRST_ID + ids.len() as u64;
+}
+
+fn prepare_repair_ids(state: &mut PersistedState, issues: &mut Vec<String>) -> u64 {
+    let (max_used, budget) = repair_bounds(state);
+    if let Some(next) = max_used
+        .checked_add(1)
+        .filter(|n| n.checked_add(budget).is_some())
+    {
+        if state.next_id < next || state.next_id.checked_add(budget).is_none() {
+            issues.push(format!("next_id {} corrected to {next}", state.next_id));
+            state.next_id = next;
+        }
+    } else {
+        compact_ids(state);
+        issues.push(format!(
+            "compacted ids near exhaustion (maximum {max_used})"
+        ));
+    }
+    budget
+}
+
+/// Draw from the range checked by `prepare_repair_ids`.
+fn repair_id(next: &mut u64) -> u64 {
+    let id = *next;
+    *next += 1;
+    id
 }
 
 /// Checks the state invariants and repairs every violation it can find.
@@ -567,22 +671,14 @@ pub fn validate_and_repair(state: &mut PersistedState) -> Vec<String> {
         state.schema_version = STATE_SCHEMA_VERSION;
     }
 
-    let max_used = max_used_id(state);
-    let min_next = max_used.saturating_add(1).max(FIRST_ID);
-    if state.next_id < min_next {
-        issues.push(format!(
-            "next_id {} is not above all ids in use; bumped to {min_next}",
-            state.next_id
-        ));
-        state.next_id = min_next;
-    }
+    let budget = prepare_repair_ids(state, &mut issues);
 
     // Duplicate workspace ids: the first occurrence keeps its id.
     let mut seen_workspaces = BTreeSet::new();
     for index in 0..state.workspaces.len() {
         let id = state.workspaces[index].id;
         if !seen_workspaces.insert(id) {
-            let new_id = alloc_id(state);
+            let new_id = repair_id(&mut state.next_id);
             issues.push(format!(
                 "duplicate workspace id {id}; reassigned to {new_id}"
             ));
@@ -605,6 +701,7 @@ pub fn validate_and_repair(state: &mut PersistedState) -> Vec<String> {
 
     // Tab ids are globally unique across all workspaces.
     let mut seen_tabs = BTreeSet::new();
+    let mut seen_panes = BTreeSet::new();
     for ws_index in 0..state.workspaces.len() {
         let ws_id = state.workspaces[ws_index].id;
         let ws_path = state.workspaces[ws_index].path.clone();
@@ -613,8 +710,8 @@ pub fn validate_and_repair(state: &mut PersistedState) -> Vec<String> {
             issues.push(format!(
                 "workspace {ws_id} has no tabs; created a default tab"
             ));
-            let tab_id = alloc_id(state);
-            let pane_id = alloc_id(state);
+            let tab_id = repair_id(&mut state.next_id);
+            let pane_id = repair_id(&mut state.next_id);
             let tab = build_tab(tab_id, None, pane_id, ws_path.clone());
             state.workspaces[ws_index].tabs.push(tab);
             state.workspaces[ws_index].active_tab = Some(tab_id);
@@ -625,7 +722,10 @@ pub fn validate_and_repair(state: &mut PersistedState) -> Vec<String> {
         for tab_index in 0..ws.tabs.len() {
             let id = ws.tabs[tab_index].id;
             if !seen_tabs.insert(id) {
-                let new_id = alloc_from(&mut state.next_id);
+                let new_id = repair_id(&mut state.next_id);
+                if ws.active_tab == Some(id) && !ws_tabs.contains(&id) {
+                    ws.active_tab = Some(new_id);
+                }
                 issues.push(format!(
                     "workspace {ws_id} has duplicate tab id {id}; reassigned to {new_id}"
                 ));
@@ -647,20 +747,30 @@ pub fn validate_and_repair(state: &mut PersistedState) -> Vec<String> {
         }
 
         let next_id = &mut state.next_id;
-        let ws = &mut state.workspaces[ws_index];
-        for tab_index in 0..ws.tabs.len() {
-            repair_tab(&mut ws.tabs[tab_index], &ws_path, next_id, &mut issues);
+        for tab in &mut ws.tabs {
+            repair_tab(tab, &ws_path, next_id, &mut issues);
+            // Local floating/tiled conflicts have already been resolved. Keep the
+            // first tab's IDs and move each later tab's own metadata with its panes.
+            let mut replacements = BTreeMap::new();
+            for id in tab.pane_ids() {
+                if !seen_panes.insert(id) {
+                    let new = repair_id(next_id);
+                    issues.push(format!(
+                        "tab {} duplicate pane id {id}; reassigned to {new}",
+                        tab.id
+                    ));
+                    replacements.insert(id, new);
+                    seen_panes.insert(new);
+                }
+            }
+            remap_panes(tab, &replacements);
         }
     }
 
-    let max_used_after = max_used_id(state);
-    let min_next_after = max_used_after.saturating_add(1).max(FIRST_ID);
-    if state.next_id < min_next_after {
-        issues.push(format!(
-            "next_id {} is not above all ids in use; bumped to {min_next_after}",
-            state.next_id
-        ));
-        state.next_id = min_next_after;
+    // A repair may have consumed the last available IDs. Leave the resulting
+    // model ready for another load without a second round of renumbering.
+    if state.next_id.checked_add(budget).is_none() {
+        prepare_repair_ids(state, &mut issues);
     }
 
     issues
@@ -739,7 +849,7 @@ fn repair_tab(tab: &mut Tab, ws_path: &Path, next_id: &mut u64, issues: &mut Vec
     // Every tab must keep at least one tiled pane, even when it only has floating panes:
     // otherwise the close/float guards would see an empty tiling.
     if tab.root == SplitNode::Empty {
-        let new_pane = alloc_from(next_id);
+        let new_pane = repair_id(next_id);
         issues.push(format!(
             "tab {tab_id} has no tiled panes; created pane {new_pane}"
         ));
@@ -802,6 +912,13 @@ fn repair_tab(tab: &mut Tab, ws_path: &Path, next_id: &mut u64, issues: &mut Vec
 
     // Normalize or clear persisted startup commands, never logging their contents.
     for (&pane_id, pane) in &mut tab.panes {
+        if pane.id != pane_id {
+            issues.push(format!(
+                "tab {tab_id} corrected pane metadata id {} to {pane_id}",
+                pane.id
+            ));
+            pane.id = pane_id;
+        }
         if pane.startup_command_delay_ms > STARTUP_COMMAND_DELAY_MAX_MS {
             let raw = pane.startup_command_delay_ms;
             pane.startup_command_delay_ms = STARTUP_COMMAND_DELAY_MAX_MS;
@@ -913,8 +1030,26 @@ fn repair_node(
 }
 
 #[cfg(test)]
+pub(crate) mod fixtures {
+    pub(crate) use super::*;
+
+    pub(crate) fn alloc_id(state: &mut PersistedState) -> u64 {
+        super::alloc_id(state).expect("fixture id")
+    }
+
+    pub(crate) fn new_workspace(
+        state: &mut PersistedState,
+        name: String,
+        path: PathBuf,
+        first_pane: PaneId,
+    ) -> WorkspaceId {
+        super::new_workspace(state, name, path, first_pane).expect("fixture workspace")
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use super::fixtures::*;
     use crate::model::state::{STARTUP_COMMAND_MAX_BYTES, Workspace};
 
     fn empty_state() -> PersistedState {
@@ -1600,6 +1735,87 @@ mod tests {
         let mut tab = empty_tab(root, Vec::new());
         assert!(remove_pane_everywhere(&mut tab, 1));
         assert_eq!(tree_ids(&tab.root), vec![2]);
+    }
+
+    #[test]
+    fn extreme_counters_recover_without_changing_normal_ids() {
+        for counter in [u64::MAX - 1, u64::MAX] {
+            let (mut state, _, _) = single_workspace();
+            let expected = state.clone();
+            state.next_id = counter;
+            assert!(!validate_and_repair(&mut state).is_empty());
+            assert_eq!(state, expected);
+            assert_eq!(reserve_ids::<3>(&mut state), Some([4, 5, 6]));
+        }
+    }
+
+    #[test]
+    fn large_usable_ids_are_stable_but_final_repairs_leave_headroom() {
+        let (mut state, _, _) = single_workspace();
+        let high = u64::MAX - 100;
+        state.workspaces[0].id = high;
+        state.active_workspace = Some(high);
+        state.next_id = high + 1;
+        assert!(validate_and_repair(&mut state).is_empty());
+        assert_eq!(state.active_workspace, Some(high));
+
+        state.workspaces.push(state.workspaces[0].clone());
+        state.next_id = u64::MAX - 6;
+        assert!(!validate_and_repair(&mut state).is_empty());
+        assert!(state.next_id.checked_add(6).is_some());
+        assert!(validate_and_repair(&mut state).is_empty());
+    }
+
+    #[test]
+    fn occupied_maximum_is_renumbered_with_all_references() {
+        let (mut state, pane, _) = single_workspace();
+        let ws = &mut state.workspaces[0];
+        ws.id = u64::MAX - 2;
+        state.active_workspace = Some(ws.id);
+        let tab = &mut ws.tabs[0];
+        tab.id = u64::MAX - 1;
+        ws.active_tab = Some(tab.id);
+        let mut meta = tab.panes.remove(&pane).unwrap();
+        meta.id = u64::MAX;
+        tab.panes.insert(meta.id, meta);
+        tab.root = SplitNode::leaf(u64::MAX);
+        tab.active_pane = Some(u64::MAX);
+        state.next_id = u64::MAX;
+
+        assert!(!validate_and_repair(&mut state).is_empty());
+        let tab = state.active_tab().unwrap();
+        let id = tab.active_pane.unwrap();
+        assert_eq!(tab.root.as_leaf(), Some(id));
+        assert_eq!(tab.panes[&id].id, id);
+        assert!(state.next_id > repair_bounds(&state).0);
+        assert!(validate_and_repair(&mut state).is_empty());
+    }
+
+    #[test]
+    fn copied_tiled_pane_does_not_take_a_later_unregistered_leaf_id() {
+        let (mut state, pane, _) = single_workspace();
+        let ws = &mut state.workspaces[0];
+        let mut copied = ws.tabs[0].clone();
+        copied.id = 4;
+        copied.panes.get_mut(&pane).unwrap().id = 91;
+        ws.tabs.push(copied);
+        let mut later = ws.tabs[0].clone();
+        later.id = 5;
+        later.root = SplitNode::leaf(6);
+        later.panes.clear();
+        later.active_pane = Some(6);
+        ws.tabs.push(later);
+        state.next_id = 6;
+
+        let issues = validate_and_repair(&mut state);
+        assert!(issues.iter().any(|issue| issue.contains("metadata id 91")));
+        let tabs = &state.workspaces[0].tabs;
+        assert_eq!(tabs[0].root.as_leaf(), Some(pane));
+        assert_eq!(tabs[1].root.as_leaf(), Some(7));
+        assert_eq!(tabs[1].active_pane, Some(7));
+        assert_eq!(tabs[1].panes[&7].id, 7);
+        assert_eq!(tabs[2].panes[&6].id, 6);
+        assert!(validate_and_repair(&mut state).is_empty());
     }
 
     #[test]

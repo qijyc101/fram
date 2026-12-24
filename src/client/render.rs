@@ -1244,7 +1244,7 @@ mod tests {
     use crate::client::app::{ClientApp, ToastEntry};
     use crate::config::{Config, Lang};
     use crate::layout::compute_layout;
-    use crate::model::ops;
+    use crate::model::ops::fixtures as ops;
     use crate::model::{PersistedState, TabId};
     use crate::protocol::{
         CellWire, ClientMsg, CursorView, DEFAULT_COLOR, DeltaBody, LineView, PaneDelta, PaneModes,
@@ -1260,7 +1260,7 @@ mod tests {
     struct NoopTransport;
 
     impl super::super::app::ClientTransport for NoopTransport {
-        fn send_message(&self, _message: &ClientMsg) -> Result<(), String> {
+        fn send_message(&self, _message: &ClientMsg) -> Result<(), crate::protocol::FrameError> {
             Ok(())
         }
     }

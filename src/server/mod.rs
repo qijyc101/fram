@@ -99,10 +99,10 @@ pub async fn run_server(paths: Paths) -> Result<(), String> {
     );
 
     let fallback_cwd = current_dir_or_home();
-    let (mut state, state_warnings) =
-        state_persist::load_or_default(&paths.state_file(), fallback_cwd);
+    let loaded = state_persist::load_for_server(&paths.state_file(), fallback_cwd);
+    let mut state = loaded.state;
     if state.workspaces.is_empty() {
-        // Defensive: `load_or_default` already substitutes a default state, but never start
+        // Defensive: `load_for_server` already substitutes a default state, but never start
         // without a workspace.
         let (workspace_name, workspace_path, cwd) = initial_location(config.language);
         let (fresh, _pane) = PersistedState::single_pane(&workspace_name, &workspace_path, &cwd);
@@ -125,7 +125,8 @@ pub async fn run_server(paths: Paths) -> Result<(), String> {
         core_tx.clone(),
         pane_tx,
     );
-    core::initialize_runtime(&mut server_state, state_warnings);
+    server_state.state_read_only = loaded.read_only;
+    core::initialize_runtime(&mut server_state, loaded.warnings);
 
     let pane_forwarder = tokio::spawn({
         let tx = core_tx.clone();

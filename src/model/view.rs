@@ -122,7 +122,7 @@ pub fn pane_owner(state: &PersistedState, pane: PaneId) -> Option<(WorkspaceId, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ops;
+    use crate::model::ops::fixtures as ops;
     use std::path::PathBuf;
 
     #[test]

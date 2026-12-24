@@ -187,6 +187,54 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
     };
     let separator = || MenuEntry::Separator;
 
+    let pane_actions = |pane: &PaneId| {
+        [
+            item(
+                if ctx.zoomed_pane == Some(*pane) {
+                    "menu.pane.unzoom"
+                } else {
+                    "menu.pane.zoom"
+                },
+                if ctx.zoomed_pane == Some(*pane) || ctx.zoom_available {
+                    pane_binding("z", *pane)
+                } else {
+                    None
+                },
+                MenuAction::Command(Command::ZoomPane { pane: *pane }),
+            ),
+            separator(),
+            item(
+                "menu.pane.rename",
+                None,
+                MenuAction::OpenDialog(DialogKind::RenamePane(*pane)),
+            ),
+            item(
+                "menu.pane.set_startup_command",
+                None,
+                MenuAction::OpenDialog(DialogKind::StartupCommand(*pane)),
+            ),
+            item(
+                if ctx.control_held {
+                    "menu.pane.restart_shell_without_command"
+                } else {
+                    "menu.pane.restart_shell"
+                },
+                restart_hint(),
+                MenuAction::Command(Command::RestartPane {
+                    pane: *pane,
+                    skip_startup: false,
+                }),
+            ),
+            item(
+                "menu.pane.close",
+                pane_binding("x", *pane),
+                MenuAction::Command(Command::ClosePane { pane: *pane }),
+            ),
+            separator(),
+            settings(),
+            exit(),
+        ]
+    };
     let title_key = match kind {
         MenuKind::PaneBorder { .. } => "menu.title.pane",
         MenuKind::FloatingPane { .. } => "menu.title.floating",
@@ -199,145 +247,65 @@ pub fn build_menu(kind: &MenuKind, lang: Lang, ctx: &MenuContext) -> (String, Ve
     let title = i18n::t(lang, title_key).to_string();
 
     let entries = match kind {
-        MenuKind::PaneBorder { pane } => vec![
-            item(
-                "menu.pane.split_right",
-                pane_binding("%", *pane),
-                MenuAction::Command(Command::SplitPane {
-                    pane: Some(*pane),
-                    axis: Axis::Horizontal,
-                    cwd: None,
-                }),
-            ),
-            item(
-                "menu.pane.split_down",
-                pane_binding("\"", *pane),
-                MenuAction::Command(Command::SplitPane {
-                    pane: Some(*pane),
-                    axis: Axis::Vertical,
-                    cwd: None,
-                }),
-            ),
-            separator(),
-            item(
-                "menu.pane.make_floating",
-                pane_binding("f", *pane),
-                MenuAction::Command(Command::MakeFloating {
-                    pane: *pane,
-                    at: None,
-                }),
-            ),
-            item(
-                if ctx.zoomed_pane == Some(*pane) {
-                    "menu.pane.unzoom"
-                } else {
-                    "menu.pane.zoom"
-                },
-                if ctx.zoomed_pane == Some(*pane) || ctx.zoom_available {
-                    pane_binding("z", *pane)
-                } else {
-                    None
-                },
-                MenuAction::Command(Command::ZoomPane { pane: *pane }),
-            ),
-            separator(),
-            item(
-                "menu.pane.rename",
-                None,
-                MenuAction::OpenDialog(DialogKind::RenamePane(*pane)),
-            ),
-            item(
-                "menu.pane.set_startup_command",
-                None,
-                MenuAction::OpenDialog(DialogKind::StartupCommand(*pane)),
-            ),
-            item(
-                if ctx.control_held {
-                    "menu.pane.restart_shell_without_command"
-                } else {
-                    "menu.pane.restart_shell"
-                },
-                restart_hint(),
-                MenuAction::Command(Command::RestartPane {
-                    pane: *pane,
-                    skip_startup: false,
-                }),
-            ),
-            item(
-                "menu.pane.close",
-                pane_binding("x", *pane),
-                MenuAction::Command(Command::ClosePane { pane: *pane }),
-            ),
-            separator(),
-            settings(),
-            exit(),
-        ],
-        MenuKind::FloatingPane { pane } => vec![
-            item(
-                "menu.pane.tile_back",
-                pane_binding("f", *pane),
-                MenuAction::Command(Command::TileBack {
-                    pane: *pane,
-                    zone: None,
-                }),
-            ),
-            item(
-                if ctx.floating_minimized {
-                    "menu.pane.restore"
-                } else {
-                    "menu.pane.minimize"
-                },
-                pane_binding("m", *pane),
-                MenuAction::Command(Command::SetFloatingMinimized {
-                    pane: *pane,
-                    minimized: !ctx.floating_minimized,
-                }),
-            ),
-            item(
-                if ctx.zoomed_pane == Some(*pane) {
-                    "menu.pane.unzoom"
-                } else {
-                    "menu.pane.zoom"
-                },
-                if ctx.zoomed_pane == Some(*pane) || ctx.zoom_available {
-                    pane_binding("z", *pane)
-                } else {
-                    None
-                },
-                MenuAction::Command(Command::ZoomPane { pane: *pane }),
-            ),
-            separator(),
-            item(
-                "menu.pane.rename",
-                None,
-                MenuAction::OpenDialog(DialogKind::RenamePane(*pane)),
-            ),
-            item(
-                "menu.pane.set_startup_command",
-                None,
-                MenuAction::OpenDialog(DialogKind::StartupCommand(*pane)),
-            ),
-            item(
-                if ctx.control_held {
-                    "menu.pane.restart_shell_without_command"
-                } else {
-                    "menu.pane.restart_shell"
-                },
-                restart_hint(),
-                MenuAction::Command(Command::RestartPane {
-                    pane: *pane,
-                    skip_startup: false,
-                }),
-            ),
-            item(
-                "menu.pane.close",
-                pane_binding("x", *pane),
-                MenuAction::Command(Command::ClosePane { pane: *pane }),
-            ),
-            separator(),
-            settings(),
-            exit(),
-        ],
+        MenuKind::PaneBorder { pane } => {
+            let mut entries = vec![
+                item(
+                    "menu.pane.split_right",
+                    pane_binding("%", *pane),
+                    MenuAction::Command(Command::SplitPane {
+                        pane: Some(*pane),
+                        axis: Axis::Horizontal,
+                        cwd: None,
+                    }),
+                ),
+                item(
+                    "menu.pane.split_down",
+                    pane_binding("\"", *pane),
+                    MenuAction::Command(Command::SplitPane {
+                        pane: Some(*pane),
+                        axis: Axis::Vertical,
+                        cwd: None,
+                    }),
+                ),
+                separator(),
+                item(
+                    "menu.pane.make_floating",
+                    pane_binding("f", *pane),
+                    MenuAction::Command(Command::MakeFloating {
+                        pane: *pane,
+                        at: None,
+                    }),
+                ),
+            ];
+            entries.extend(pane_actions(pane));
+            entries
+        }
+        MenuKind::FloatingPane { pane } => {
+            let mut entries = vec![
+                item(
+                    "menu.pane.tile_back",
+                    pane_binding("f", *pane),
+                    MenuAction::Command(Command::TileBack {
+                        pane: *pane,
+                        zone: None,
+                    }),
+                ),
+                item(
+                    if ctx.floating_minimized {
+                        "menu.pane.restore"
+                    } else {
+                        "menu.pane.minimize"
+                    },
+                    pane_binding("m", *pane),
+                    MenuAction::Command(Command::SetFloatingMinimized {
+                        pane: *pane,
+                        minimized: !ctx.floating_minimized,
+                    }),
+                ),
+            ];
+            entries.extend(pane_actions(pane));
+            entries
+        }
         MenuKind::Tab { tab } => vec![
             item(
                 "menu.tab.rename",
@@ -698,6 +666,39 @@ mod tests {
                 && item.hint.as_deref() == Some("Ctrl+Click")
                 && item.enabled
         )
+    }
+
+    #[test]
+    fn both_pane_menus_share_actions_including_control_labels_and_bindings() {
+        for control_held in [false, true] {
+            for focused_pane in [None, Some(7)] {
+                let context = MenuContext {
+                    control_held,
+                    focused_pane,
+                    has_startup_command: true,
+                    ..ctx()
+                };
+                let (_, tiled) = build_menu(&MenuKind::PaneBorder { pane: 7 }, Lang::En, &context);
+                let (_, floating) =
+                    build_menu(&MenuKind::FloatingPane { pane: 7 }, Lang::En, &context);
+                assert_eq!(&tiled[4..], &floating[2..]);
+                let restart = tiled[8].as_item().unwrap();
+                let key = if control_held {
+                    "menu.pane.restart_shell_without_command"
+                } else {
+                    "menu.pane.restart_shell"
+                };
+                assert_eq!(restart.label, i18n::t(Lang::En, key));
+                assert!(restart.enabled);
+                assert_eq!(
+                    restart.action,
+                    MenuAction::Command(Command::RestartPane {
+                        pane: 7,
+                        skip_startup: false
+                    })
+                );
+            }
+        }
     }
 
     #[test]

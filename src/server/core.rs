@@ -5,6 +5,14 @@
 //! bounded queue, which removes the need for locks around state, PTYs and the terminal
 //! emulators.
 
+mod events;
+mod panes;
+mod saves;
+use events::*;
+pub use panes::initialize_runtime;
+use panes::*;
+use saves::*;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -32,8 +40,8 @@ use crate::model::persist as state_persist;
 use crate::model::view::{find_tab_mut, pane_display_title, pane_owner, pane_title_custom};
 use crate::model::{
     Axis, Dir, Edge, FloatingPane, Pane, PaneId, PersistedState, Pos, RATIO_EVEN,
-    STARTUP_COMMAND_DELAY_MAX_MS, SplitNode, SplitPath, StartupCommandError, Tab, TabId,
-    WorkspaceId, normalize_startup_command,
+    STARTUP_COMMAND_DELAY_MAX_MS, SplitNode, SplitPath, Tab, TabId, WorkspaceId,
+    normalize_startup_command,
 };
 use crate::paths::Paths;
 use crate::platform;
@@ -44,7 +52,7 @@ use crate::protocol::{
 };
 use crate::terminal::extract;
 use crate::terminal::{
-    DEFAULT_COLS, DEFAULT_ROWS, PaneEvent, PaneRuntime, SpawnSpec, clamp_screen_size,
+    DEFAULT_COLS, DEFAULT_ROWS, InputError, PaneEvent, PaneRuntime, SpawnSpec, clamp_screen_size,
 };
 
 use super::persist::{DEFAULT_DEBOUNCE, PersistScheduler};
@@ -210,7 +218,37 @@ pub enum ServerEvent {
     PersistTick {
         generation: u64,
     },
+    SaveFinished {
+        revision: u64,
+        result: Result<(), String>,
+    },
     Shutdown,
+}
+
+#[derive(Default)]
+struct Saves {
+    revision: u64,
+    active: Option<Save>,
+    state_due: Option<SaveReason>,
+    settings: Option<Box<Config>>,
+    sidebar: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveReason {
+    Timer,
+    Flush,
+}
+
+enum Save {
+    State(PersistScheduler),
+    Settings {
+        config: Box<Config>,
+        warning: Option<String>,
+        previous_width: u16,
+        replaces_sidebar: bool,
+    },
+    Sidebar,
 }
 
 /// Currently attached TUI client.
@@ -263,6 +301,8 @@ pub struct ServerState {
     /// Sorted-update deadline for which a timer is already scheduled, per pane.
     pub sync_scheduled: BTreeMap<PaneId, Instant>,
     pub drag: DragState,
+    /// Targets grabbed on the first pane's side of their two-cell band.
+    leading_grabs: Vec<SplitPath>,
     /// Transient docking destination for the floating pane being dragged (not persisted).
     dock_candidate: Option<DockCandidate>,
     /// Set after a consumed left press; suppress its drag and release.
@@ -279,12 +319,16 @@ pub struct ServerState {
     pub pane_tx: mpsc::Sender<PaneEvent>,
     /// Debounced persistence scheduler for `state.json`.
     pub persist: PersistScheduler,
+    saves: Saves,
+    /// Protect an unrecoverable original for the entire server lifetime.
+    pub(super) state_read_only: bool,
     /// Generation of the scheduled [`ServerEvent::PersistTick`] timer.
     pub persist_generation: u64,
     /// Deadline for which a persistence timer is currently scheduled.
     pub persist_timer_scheduled: Option<Instant>,
     /// Toasts queued while no client is attached; delivered after the next snapshot.
     pub pending_toasts: Vec<Toast>,
+    last_input_warning: Option<(&'static str, Instant)>,
 }
 
 impl ServerState {
@@ -320,6 +364,7 @@ impl ServerState {
             core_tx,
             sync_scheduled: BTreeMap::new(),
             drag: DragState::None,
+            leading_grabs: Vec::new(),
             dock_candidate: None,
             focus_click_suppress: false,
             zoomed_pane: None,
@@ -328,9 +373,12 @@ impl ServerState {
             selection_drag: None,
             pane_tx,
             persist: PersistScheduler::new(DEFAULT_DEBOUNCE),
+            saves: Saves::default(),
+            state_read_only: false,
             persist_generation: 0,
             persist_timer_scheduled: None,
             pending_toasts: Vec::new(),
+            last_input_warning: None,
         }
     }
 }
@@ -810,472 +858,6 @@ fn build_snapshot(state: &mut ServerState) -> Snapshot {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Pane spawning and removal
-// ---------------------------------------------------------------------------------------------
-
-fn home_dir_or_dot() -> PathBuf {
-    match platform::home_dir() {
-        Ok(home) => home,
-        Err(error) => {
-            tracing::warn!(error = %error, "cannot determine home directory; using current directory");
-            PathBuf::from(".")
-        }
-    }
-}
-
-fn dir_name_or_default(path: &Path, default: &str) -> String {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or(default)
-        .to_string()
-}
-
-fn workspace_fallback_cwd(ws_path: &Path) -> PathBuf {
-    if ws_path.is_dir() {
-        ws_path.to_path_buf()
-    } else {
-        home_dir_or_dot()
-    }
-}
-
-/// Resolves the working directory for a new pane.
-///
-/// A valid explicit `requested` directory wins. Otherwise the target pane's `base_cwd` (when it
-/// still exists), then the workspace path, then the home directory are tried.
-fn resolve_pane_cwd(requested: Option<&str>, base_cwd: Option<&Path>, ws_path: &Path) -> PathBuf {
-    let fallback = || {
-        base_cwd
-            .filter(|path| path.is_dir())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| workspace_fallback_cwd(ws_path))
-    };
-    match requested.map(str::trim).filter(|text| !text.is_empty()) {
-        Some(text) => {
-            let path = PathBuf::from(text);
-            if path.is_dir() {
-                path
-            } else {
-                tracing::warn!(
-                    path = text,
-                    "requested working directory is not usable; using fallback"
-                );
-                fallback()
-            }
-        }
-        None => fallback(),
-    }
-}
-
-fn layout_target_size(state: &ServerState, pane: PaneId) -> (u16, u16) {
-    state
-        .layout
-        .panes
-        .iter()
-        .find(|layout| layout.pane == pane)
-        .map(|layout| {
-            let (content_w, content_h) = layout.content_size();
-            clamp_screen_size(content_w, content_h)
-        })
-        .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS))
-}
-
-/// Shell program and arguments used when a pane has no explicit `argv`: the configured
-/// `default_shell` (one program, no extra arguments) or the platform shell (with its flags).
-fn default_shell_command(config: &Config) -> (String, Vec<String>) {
-    let shell = platform::default_shell();
-    let configured = config.default_shell.trim();
-    let program = if configured.is_empty() {
-        shell.program
-    } else {
-        configured.to_string()
-    };
-    (program, shell.args)
-}
-
-/// Starts `program` for `pane_id` in `cwd` and registers its runtime under a fresh generation.
-fn try_spawn_runtime(
-    state: &mut ServerState,
-    pane_id: PaneId,
-    program: String,
-    args: Vec<String>,
-    cwd: PathBuf,
-    target: (u16, u16),
-) -> Result<(), String> {
-    let generation = state.generation_counter;
-    state.generation_counter = state.generation_counter.saturating_add(1);
-    let spec = SpawnSpec {
-        pane: pane_id,
-        program: program.clone(),
-        args,
-        cwd,
-    };
-    match crate::terminal::spawn_pane(spec, target, generation, state.pane_tx.clone()) {
-        Ok(rt) => {
-            tracing::info!(
-                pane = pane_id,
-                pid = ?rt.pid,
-                program = %program,
-                "pane shell started"
-            );
-            state.runtime.insert(pane_id, rt);
-            state.dirty_panes.insert(pane_id);
-            state.force_full.insert(pane_id);
-            state.view_dirty = true;
-            Ok(())
-        }
-        Err(error) => {
-            tracing::error!(
-                pane = pane_id,
-                error = %error,
-                program = %program,
-                "failed to start pane shell"
-            );
-            Err(error.to_string())
-        }
-    }
-}
-
-/// Starts a shell for `pane_id` in `cwd` (or the explicit `argv` program) and registers its
-/// runtime. Returns `false` after showing a toast when spawning failed.
-fn spawn_pane_for(
-    state: &mut ServerState,
-    pane_id: PaneId,
-    cwd: PathBuf,
-    argv: &[String],
-    target: (u16, u16),
-) -> bool {
-    let (program, args) = if let Some((first, rest)) = argv.split_first() {
-        (first.clone(), rest.to_vec())
-    } else {
-        default_shell_command(&state.config)
-    };
-
-    match try_spawn_runtime(state, pane_id, program, args, cwd, target) {
-        Ok(()) => true,
-        Err(error) => {
-            let message = format!(
-                "{}: {error}",
-                i18n::t(state.config.language, "error.spawn_failed")
-            );
-            enqueue_toast(state, ToastLevel::Error, message);
-            false
-        }
-    }
-}
-
-/// Spawns a pane whose layout position has just been added to the state.
-fn spawn_new_pane(state: &mut ServerState, pane_id: PaneId, cwd: PathBuf, argv: &[String]) -> bool {
-    state.layout_dirty = true;
-    sync_layout(state);
-    let target = layout_target_size(state, pane_id);
-    spawn_pane_for(state, pane_id, cwd, argv, target)
-}
-
-/// Mutates the persisted metadata of `pane` in any workspace/tab. Returns `true` if found.
-fn with_pane_meta(
-    state: &mut PersistedState,
-    pane: PaneId,
-    update: impl FnOnce(&mut Pane),
-) -> bool {
-    for ws in &mut state.workspaces {
-        for tab in &mut ws.tabs {
-            if let Some(meta) = tab.panes.get_mut(&pane) {
-                update(meta);
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn pane_spawn_info(
-    state: &PersistedState,
-    pane: PaneId,
-) -> Option<(PathBuf, Vec<String>, Option<String>, u32)> {
-    for ws in &state.workspaces {
-        for tab in &ws.tabs {
-            if let Some(meta) = tab.panes.get(&pane) {
-                let startup_command = meta
-                    .startup_command
-                    .as_deref()
-                    .and_then(|raw| normalize_startup_command(raw).ok().flatten());
-                let delay_ms = meta
-                    .startup_command_delay_ms
-                    .min(STARTUP_COMMAND_DELAY_MAX_MS);
-                return Some((
-                    meta.cwd.clone(),
-                    meta.argv.clone(),
-                    startup_command,
-                    delay_ms,
-                ));
-            }
-        }
-    }
-    None
-}
-
-/// Resolves the working directory of a pane restored from saved state or restarted by the
-/// user. A missing saved directory falls back to the owning workspace path, then home.
-fn resolve_restored_cwd(pane: PaneId, saved_cwd: &Path, ws_path: &Path) -> PathBuf {
-    if saved_cwd.is_dir() {
-        saved_cwd.to_path_buf()
-    } else if ws_path.is_dir() {
-        tracing::warn!(
-            pane,
-            saved = %saved_cwd.display(),
-            fallback = %ws_path.display(),
-            "saved pane cwd is missing; using the workspace directory"
-        );
-        ws_path.to_path_buf()
-    } else {
-        let home = home_dir_or_dot();
-        tracing::warn!(
-            pane,
-            saved = %saved_cwd.display(),
-            fallback = %home.display(),
-            "saved pane and workspace directories are missing; using home"
-        );
-        home
-    }
-}
-
-fn write_startup_command(state: &ServerState, pane: PaneId, generation: u64, command: String) {
-    let Some(rt) = state.runtime.get(&pane) else {
-        tracing::debug!(pane, "startup command dropped: pane runtime is gone");
-        return;
-    };
-    if rt.generation != generation {
-        tracing::debug!(pane, "startup command dropped: pane runtime was replaced");
-        return;
-    }
-    if rt.exited.is_some() {
-        tracing::debug!(pane, "startup command dropped: pane shell already exited");
-        return;
-    }
-    let mut bytes = command.into_bytes();
-    bytes.push(b'\r');
-    rt.write_input(&bytes);
-    tracing::info!(pane, "queued pane startup command");
-}
-
-/// Schedules a pane's startup command after its configured per-pane delay. A delay of
-/// zero queues it immediately; otherwise a timer event injects it only if the same pane runtime
-/// generation is still alive.
-fn schedule_startup_command(
-    state: &ServerState,
-    pane: PaneId,
-    command: Option<String>,
-    delay_ms: u32,
-) {
-    let Some(command) = command else {
-        return;
-    };
-    let Some(rt) = state.runtime.get(&pane) else {
-        return;
-    };
-    let generation = rt.generation;
-    if delay_ms == 0 {
-        write_startup_command(state, pane, generation, command);
-        return;
-    }
-    tracing::debug!(pane, delay_ms, "scheduled pane startup command");
-    let tx = state.core_tx.clone();
-    let delay = Duration::from_millis(u64::from(delay_ms));
-    tokio::spawn(async move {
-        tokio::time::sleep(delay).await;
-        let _ = tx
-            .send(ServerEvent::StartupCommand {
-                pane,
-                generation,
-                command,
-            })
-            .await;
-    });
-}
-
-/// Queue recovery notices and defer each saved pane until its tab is first shown.
-pub fn initialize_runtime(state: &mut ServerState, warnings: Vec<String>) {
-    let lang = state.config.language;
-    if !warnings.is_empty() {
-        let reset = state_persist::state_was_reset(&warnings);
-        let key = if reset {
-            "toast.state_reset"
-        } else {
-            "toast.state_repaired"
-        };
-        for warning in &warnings {
-            tracing::warn!(warning = %warning, "state recovery notice");
-        }
-        queue_pending_toast(state, ToastLevel::Warn, i18n::t(lang, key).to_string());
-    }
-
-    state.pending_restore = state
-        .state
-        .workspaces
-        .iter()
-        .flat_map(|ws| &ws.tabs)
-        .flat_map(|tab| tab.panes.keys().copied())
-        .filter(|id| !state.runtime.contains_key(id))
-        .collect();
-
-    state.layout_dirty = true;
-    state.view_dirty = true;
-    // Persist the recovered state (cwd/argv fixes, a first state.json), debounced.
-    mark_state_dirty(state);
-}
-
-/// All persisted pane ids of a workspace across every tab (tiled, floating and metadata-only).
-fn workspace_pane_ids(state: &PersistedState, workspace: WorkspaceId) -> Vec<PaneId> {
-    state
-        .workspaces
-        .iter()
-        .find(|ws| ws.id == workspace)
-        .map(|ws| {
-            ws.tabs
-                .iter()
-                .flat_map(|tab| tab.panes.keys().copied())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Clears the transient dormant marker of the currently active workspace.
-fn wake_active_workspace(state: &mut ServerState) {
-    if let Some(workspace) = state.state.active_workspace {
-        state.dormant_workspaces.remove(&workspace);
-    }
-}
-
-fn restore_active_tab(state: &mut ServerState) {
-    if state
-        .state
-        .active_workspace
-        .is_some_and(|workspace| state.dormant_workspaces.contains(&workspace))
-    {
-        return;
-    }
-    let Some(ws) = state.state.active_workspace() else {
-        return;
-    };
-    let Some(tab) = ws.active_tab() else { return };
-    let panes: Vec<_> = tab
-        .panes
-        .keys()
-        .copied()
-        .filter(|id| state.pending_restore.remove(id))
-        .collect();
-    if panes.is_empty() {
-        return;
-    }
-    let path = ws.path.clone();
-    for pane in panes {
-        spawn_saved_pane(state, pane, &path, PaneLaunch::Restore);
-    }
-}
-
-#[derive(Clone, Copy)]
-enum PaneLaunch {
-    Restore,
-    Restart { skip_startup: bool },
-}
-
-/// Only automatic restore attempts explicit argv. A manual restart always opens a shell.
-fn spawn_saved_pane(state: &mut ServerState, pane_id: PaneId, ws_path: &Path, launch: PaneLaunch) {
-    let Some((saved_cwd, argv, startup_command, startup_delay_ms)) =
-        pane_spawn_info(&state.state, pane_id)
-    else {
-        return;
-    };
-
-    let resolved_cwd = resolve_restored_cwd(pane_id, &saved_cwd, ws_path);
-    if resolved_cwd != saved_cwd
-        && with_pane_meta(&mut state.state, pane_id, |meta| {
-            meta.cwd = resolved_cwd.clone();
-        })
-    {
-        mark_state_dirty(state);
-    }
-
-    let target = layout_target_size(state, pane_id);
-    if matches!(launch, PaneLaunch::Restore)
-        && let Some((first, rest)) = argv.split_first()
-    {
-        let error = match try_spawn_runtime(
-            state,
-            pane_id,
-            first.clone(),
-            rest.to_vec(),
-            resolved_cwd.clone(),
-            target,
-        ) {
-            // The explicit program takes precedence over the pane startup command.
-            Ok(()) => return,
-            Err(error) => error,
-        };
-        let message = format!(
-            "{}: {error}",
-            i18n::t(state.config.language, "error.spawn_failed")
-        );
-        queue_pending_toast(state, ToastLevel::Error, message);
-        tracing::warn!(
-            pane = pane_id,
-            "explicit pane argv failed; falling back to the default shell"
-        );
-        if with_pane_meta(&mut state.state, pane_id, |meta| meta.argv.clear()) {
-            mark_state_dirty(state);
-        }
-    }
-
-    let skip_startup = matches!(launch, PaneLaunch::Restart { skip_startup: true });
-    let (program, base_args) = default_shell_command(&state.config);
-    let ShellStartupPlan {
-        args,
-        injected_command,
-    } = plan_shell_startup(
-        &program,
-        &base_args,
-        startup_command,
-        startup_delay_ms,
-        skip_startup,
-    );
-    if let Err(error) = try_spawn_runtime(state, pane_id, program, args, resolved_cwd, target) {
-        let message = format!(
-            "{}: {error}",
-            i18n::t(state.config.language, "error.spawn_failed")
-        );
-        queue_pending_toast(state, ToastLevel::Error, message);
-        tracing::error!(pane = pane_id, "pane has no runtime after its shell failed");
-        return;
-    }
-    if let Some(command) = injected_command {
-        schedule_startup_command(state, pane_id, Some(command), startup_delay_ms);
-    }
-}
-
-fn kill_runtime(state: &mut ServerState, pane: PaneId) {
-    state.pending_restore.remove(&pane);
-    if let Some(mut rt) = state.runtime.remove(&pane) {
-        rt.flush_sync();
-        if rt.exited.is_none() {
-            tracing::info!(pane, pid = ?rt.pid, "terminating pane");
-            platform::terminate_pane(rt.killer.as_mut(), rt.pid);
-        } else {
-            tracing::debug!(pane, "pane already exited; skipping termination signal");
-        }
-    }
-    state.dirty_panes.remove(&pane);
-    state.force_full.remove(&pane);
-    state.sync_scheduled.remove(&pane);
-    if state
-        .selection_drag
-        .is_some_and(|anchor| anchor.pane == pane)
-    {
-        state.selection_drag = None;
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
 // Toasts and event helpers
 // ---------------------------------------------------------------------------------------------
 
@@ -1331,439 +913,6 @@ fn queue_pending_toast(state: &mut ServerState, level: ToastLevel, message: Stri
 }
 
 // ---------------------------------------------------------------------------------------------
-// State persistence
-// ---------------------------------------------------------------------------------------------
-
-/// Marks `state.json` dirty and arms the debounced save timer when none is scheduled (or when
-/// the new deadline is earlier than the pending timer, for example after a failed save retry).
-fn mark_state_dirty(state: &mut ServerState) {
-    state.persist.mark(Instant::now());
-    if let Some(deadline) = state.persist.deadline()
-        && state
-            .persist_timer_scheduled
-            .is_none_or(|scheduled| deadline < scheduled)
-    {
-        schedule_persist_tick(state, deadline);
-    }
-}
-
-fn schedule_persist_tick(state: &mut ServerState, deadline: Instant) {
-    state.persist_generation = state.persist_generation.wrapping_add(1);
-    let generation = state.persist_generation;
-    state.persist_timer_scheduled = Some(deadline);
-    let tx = state.core_tx.clone();
-    let when = tokio::time::Instant::from_std(deadline);
-    tokio::spawn(async move {
-        tokio::time::sleep_until(when).await;
-        let _ = tx.send(ServerEvent::PersistTick { generation }).await;
-    });
-}
-
-/// Writes `state.json` now. Returns `true` on success; on failure the scheduler stays dirty
-/// (retried by the next mutation, detach or shutdown) and an error toast is queued.
-fn save_state_now(state: &mut ServerState) -> bool {
-    let path = state.paths.state_file();
-    match state_persist::save_atomic(&path, &state.state) {
-        Ok(()) => {
-            state.persist.mark_clean();
-            state.persist_timer_scheduled = None;
-            tracing::debug!(path = %path.display(), "state saved");
-            true
-        }
-        Err(error) => {
-            tracing::error!(error = %error, "failed to save state file");
-            let message = format!(
-                "{}: {error}",
-                i18n::t(state.config.language, "error.state_save_failed")
-            );
-            enqueue_toast(state, ToastLevel::Error, message);
-            false
-        }
-    }
-}
-
-/// Saves pending changes immediately (client detach). Pending timer ticks become no-ops.
-fn flush_state_now(state: &mut ServerState) {
-    if !state.persist.is_dirty() {
-        return;
-    }
-    state.persist_generation = state.persist_generation.wrapping_add(1);
-    state.persist_timer_scheduled = None;
-    if !save_state_now(state) {
-        tracing::warn!("state flush failed; changes remain dirty for the next save");
-        schedule_persist_retry(state, Instant::now());
-    }
-}
-
-/// Postpones a failed save by [`PERSIST_RETRY_DELAY`] and arms the retry timer.
-fn schedule_persist_retry(state: &mut ServerState, now: Instant) {
-    state.persist.defer(now, PERSIST_RETRY_DELAY);
-    if let Some(deadline) = state.persist.deadline() {
-        schedule_persist_tick(state, deadline);
-    }
-}
-
-/// Final state save during graceful shutdown (always writes, even when clean).
-fn final_state_save(state: &mut ServerState) {
-    let path = state.paths.state_file();
-    match state_persist::save_atomic(&path, &state.state) {
-        Ok(()) => {
-            state.persist.mark_clean();
-            state.persist_timer_scheduled = None;
-            tracing::info!(path = %path.display(), "state saved on shutdown");
-        }
-        Err(error) => tracing::error!(error = %error, "failed to save state on shutdown"),
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Event handling
-// ---------------------------------------------------------------------------------------------
-
-async fn handle_event(state: &mut ServerState, event: ServerEvent) {
-    match event {
-        ServerEvent::Connect {
-            conn,
-            hello,
-            tx,
-            closed,
-        } => match hello.kind {
-            crate::protocol::ClientKind::Attach { cols, rows } => {
-                handle_attach(state, conn, hello, cols, rows, tx, closed).await;
-            }
-            _ => {
-                tracing::warn!(conn, "unexpected control connection through Connect");
-                let _ = send_now(
-                    &tx,
-                    ServerMsg::Fatal {
-                        code: ErrorCode::BadRequest,
-                        message: "unexpected client kind".to_string(),
-                    },
-                    CLOSE_SEND_TIMEOUT,
-                )
-                .await;
-            }
-        },
-        ServerEvent::Input { conn, event } => {
-            if is_attached_conn(state, conn) {
-                handle_input(state, event);
-            }
-        }
-        ServerEvent::Resize { conn, cols, rows } => {
-            let Some(attached) = state.attached.as_mut() else {
-                return;
-            };
-            if attached.conn != conn {
-                return;
-            }
-            let (cols, rows) = clamp_screen_size(cols, rows);
-            attached.cols = cols;
-            attached.rows = rows;
-            state.layout_dirty = true;
-            state.view_dirty = true;
-            tracing::debug!(conn, cols, rows, "client resized");
-        }
-        ServerEvent::Command { conn, cmd } => {
-            if !is_attached_conn(state, conn) {
-                return;
-            }
-            match cmd {
-                Command::Quit => {
-                    tracing::info!(conn, "quit requested by client");
-                    begin_shutdown(state).await;
-                }
-                Command::Detach => {
-                    tracing::info!(conn, "detach requested by client menu");
-                    close_attached(state, DetachReason::ClientRequest).await;
-                    flush_state_now(state);
-                }
-                other => handle_command(state, other),
-            }
-        }
-        ServerEvent::SetConfig { conn, config } => {
-            if is_attached_conn(state, conn) {
-                handle_set_config(state, *config);
-            }
-        }
-        ServerEvent::ResyncPane { conn, pane } => {
-            if !is_attached_conn(state, conn) {
-                return;
-            }
-            sync_layout(state);
-            if !pane_visible(state, pane) {
-                tracing::debug!(pane, "resync requested for a non-visible pane");
-                return;
-            }
-            let Some(rt) = state.runtime.get_mut(&pane) else {
-                tracing::debug!(pane, "resync requested for unknown pane");
-                return;
-            };
-            let delta = extract::full_delta(rt);
-            let Some(tx) = state.attached.as_ref().map(|client| client.tx.clone()) else {
-                return;
-            };
-            if let Err(error) = tx.try_send(ServerMsg::Pane(Box::new(delta))) {
-                if matches!(error, mpsc::error::TrySendError::Full(_)) {
-                    if let Some(rt) = state.runtime.get_mut(&pane) {
-                        rt.force_full = true;
-                    }
-                    state.force_full.insert(pane);
-                    state.dirty_panes.insert(pane);
-                } else {
-                    tracing::debug!(pane, "resync delta dropped: client outbox closed");
-                }
-            } else {
-                state.force_full.remove(&pane);
-            }
-        }
-        ServerEvent::DetachRequest { conn } => {
-            if !is_attached_conn(state, conn) {
-                return;
-            }
-            tracing::info!(conn, "client requested detach");
-            close_attached(state, DetachReason::ClientRequest).await;
-            if state.config.on_close == OnClose::Quit {
-                begin_shutdown(state).await;
-            } else {
-                flush_state_now(state);
-            }
-        }
-        ServerEvent::Disconnected { conn } => {
-            if !is_attached_conn(state, conn) {
-                return;
-            }
-            tracing::info!(conn, "client disconnected");
-            close_attached(state, DetachReason::ClientRequest).await;
-            if state.config.on_close == OnClose::Quit {
-                begin_shutdown(state).await;
-            } else {
-                flush_state_now(state);
-            }
-        }
-        ServerEvent::StatusRequest { reply } => {
-            let info = build_status_info(state);
-            if reply.send(info).is_err() {
-                tracing::debug!("status requester went away");
-            }
-        }
-        ServerEvent::KillRequest { reply } => {
-            tracing::info!("kill requested by client");
-            state.shutdown = true;
-            close_attached(state, DetachReason::Killed).await;
-            if reply.send(()).is_err() {
-                tracing::debug!("kill requester went away");
-            }
-        }
-        ServerEvent::Pane(event) => handle_pane_event(state, event),
-        ServerEvent::StartupCommand {
-            pane,
-            generation,
-            command,
-        } => write_startup_command(state, pane, generation, command),
-        ServerEvent::SyncFlush {
-            pane,
-            generation,
-            deadline,
-        } => {
-            if state.sync_scheduled.get(&pane) != Some(&deadline) {
-                return;
-            }
-            state.sync_scheduled.remove(&pane);
-            let flushed = {
-                let Some(rt) = state.runtime.get_mut(&pane) else {
-                    return;
-                };
-                if rt.generation != generation {
-                    return;
-                }
-                if rt.sync_pending() {
-                    rt.flush_sync();
-                    tracing::trace!(pane, "synchronized update flushed by timer");
-                    true
-                } else {
-                    false
-                }
-            };
-            if flushed && state.attached.is_some() && pane_visible(state, pane) {
-                state.dirty_panes.insert(pane);
-            }
-        }
-        ServerEvent::PersistTick { generation } => {
-            if generation != state.persist_generation {
-                return;
-            }
-            state.persist_timer_scheduled = None;
-            let now = Instant::now();
-            if state.persist.is_due(now) {
-                if !save_state_now(state) {
-                    tracing::warn!(
-                        retry_in_ms = PERSIST_RETRY_DELAY.as_millis(),
-                        "debounced state save failed; retrying later"
-                    );
-                    schedule_persist_retry(state, now);
-                }
-            } else if let Some(deadline) = state.persist.deadline() {
-                // A newer mutation extended the debounce window while this timer was sleeping.
-                schedule_persist_tick(state, deadline);
-            }
-        }
-        ServerEvent::Shutdown => {
-            tracing::info!("shutdown requested by signal");
-            begin_shutdown(state).await;
-        }
-    }
-}
-
-/// Applies a client-provided configuration: sanitize, write `config.toml` preserving comments
-/// and only switch the live configuration when the write succeeded.
-fn handle_set_config(state: &mut ServerState, mut config: Config) {
-    let warnings = config.sanitize();
-    for warning in &warnings {
-        tracing::warn!(warning = %warning, "configuration value was adjusted");
-    }
-    if let Err(error) = config.save_preserving(&state.paths.config_file()) {
-        tracing::error!(error = %error, "failed to save configuration");
-        let message = format!(
-            "{}: {error}",
-            i18n::t(state.config.language, "error.config_save_failed")
-        );
-        toast_error(state, message);
-        return;
-    }
-
-    state.config = config;
-    state.config_warning = if warnings.is_empty() {
-        None
-    } else {
-        Some(warnings.join("; "))
-    };
-    state.layout_dirty = true;
-    state.view_dirty = true;
-    // Delivered by `flush` right after the View carrying the new configuration.
-    let message = i18n::t(state.config.language, "toast.config_saved").to_string();
-    queue_pending_toast(state, ToastLevel::Info, message);
-}
-
-async fn handle_attach(
-    state: &mut ServerState,
-    conn: ConnId,
-    hello: Hello,
-    cols: u16,
-    rows: u16,
-    tx: mpsc::Sender<ServerMsg>,
-    closed: oneshot::Receiver<()>,
-) {
-    if hello.protocol != crate::protocol::PROTOCOL_VERSION {
-        let message = format!(
-            "{} (client {}, server {})",
-            i18n::t(crate::config::Lang::En, "error.protocol_mismatch"),
-            hello.protocol,
-            crate::protocol::PROTOCOL_VERSION
-        );
-        let _ = send_now(
-            &tx,
-            ServerMsg::Fatal {
-                code: ErrorCode::ProtocolMismatch,
-                message,
-            },
-            CLOSE_SEND_TIMEOUT,
-        )
-        .await;
-        return;
-    }
-
-    if let Some(existing) = &state.attached {
-        tracing::info!(
-            conn,
-            pid = hello.pid,
-            existing_conn = existing.conn,
-            "rejecting attach: another client is already attached"
-        );
-        let message = i18n::t(state.config.language, "error.already_attached").to_string();
-        let _ = send_now(
-            &tx,
-            ServerMsg::Fatal {
-                code: ErrorCode::AlreadyAttached,
-                message,
-            },
-            CLOSE_SEND_TIMEOUT,
-        )
-        .await;
-        return;
-    }
-
-    let (cols, rows) = clamp_screen_size(cols, rows);
-    state.session_id = state.session_id.wrapping_add(1);
-    let session = state.session_id;
-    state.attached = Some(AttachedClient {
-        conn,
-        pid: hello.pid,
-        cols,
-        rows,
-        version: hello.version.clone(),
-        tx: tx.clone(),
-        closed: Some(closed),
-    });
-    state.layout_dirty = true;
-    reset_drags(state);
-    // Reattaching counts as visiting the active workspace, so its dormant tab starts fresh.
-    wake_active_workspace(state);
-    tracing::info!(
-        conn,
-        pid = hello.pid,
-        version = %hello.version,
-        cols,
-        rows,
-        session,
-        "client attached"
-    );
-
-    // Compute the layout for the client size and resize every visible pane before snapshotting.
-    sync_layout(state);
-
-    let welcome = ServerMsg::Welcome {
-        protocol: crate::protocol::PROTOCOL_VERSION,
-        version: VERSION.to_string(),
-        session,
-    };
-    if !send_now(&tx, welcome, CLOSE_SEND_TIMEOUT).await {
-        tracing::warn!(conn, "failed to send welcome message");
-        rollback_attach(state, conn);
-        return;
-    }
-
-    let snapshot = build_snapshot(state);
-    if !send_now(
-        &tx,
-        ServerMsg::Snapshot(Box::new(snapshot)),
-        CLOSE_SEND_TIMEOUT,
-    )
-    .await
-    {
-        tracing::warn!(conn, "failed to send snapshot");
-        rollback_attach(state, conn);
-    }
-}
-
-/// Reverts a tentative attach whose handshake frames could not be delivered so a later client
-/// can still attach. Pending toasts and configuration are preserved; the next attach recomputes
-/// the layout and sends a fresh full snapshot.
-fn rollback_attach(state: &mut ServerState, conn: ConnId) {
-    if state
-        .attached
-        .as_ref()
-        .is_some_and(|client| client.conn == conn)
-    {
-        state.attached = None;
-    }
-    reset_drags(state);
-    state.dirty_panes.clear();
-    state.force_full.clear();
-    state.view_dirty = false;
-    state.layout_dirty = true;
-}
-
-// ---------------------------------------------------------------------------------------------
 // Input
 // ---------------------------------------------------------------------------------------------
 
@@ -1788,8 +937,9 @@ fn handle_input(state: &mut ServerState, event: InputEvent) {
                 rt.app_cursor(),
                 rt.keyboard_disambiguate(),
                 vt_input,
-            ) {
-                rt.write_input(&bytes);
+            ) && let Err(reason) = rt.write_input(&bytes)
+            {
+                report_input_loss(state, pane, reason);
             }
         }
         InputEvent::Focus { focused } => {
@@ -1801,7 +951,9 @@ fn handle_input(state: &mut ServerState, event: InputEvent) {
             };
             if rt.focus_events() {
                 let sequence: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
-                rt.write_input(sequence);
+                if let Err(reason) = rt.write_input(sequence) {
+                    report_input_loss(state, pane, reason);
+                }
             }
         }
         InputEvent::Mouse(mouse) => handle_mouse(state, mouse),
@@ -1817,8 +969,8 @@ fn handle_input(state: &mut ServerState, event: InputEvent) {
                 state.force_full.insert(pane);
             }
             let bytes = encode_paste(&text, rt.bracketed_paste());
-            if !bytes.is_empty() {
-                rt.write_input(&bytes);
+            if let Err(reason) = rt.write_input(&bytes) {
+                report_input_loss(state, pane, reason);
             }
         }
     }
@@ -1917,6 +1069,7 @@ fn update_active_drag(state: &mut ServerState) {
 /// Ends any mouse gesture in progress (application drags and text selection drags).
 fn reset_drags(state: &mut ServerState) {
     state.drag = DragState::None;
+    state.leading_grabs.clear();
     update_active_drag(state);
     state.selection_drag = None;
     state.focus_click_suppress = false;
@@ -2127,6 +1280,27 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
             return;
         }
     }
+
+    // The lower row is hit-tested as a border to keep titles interactive. Its remaining
+    // cells must still resize on the first press, even if the lower pane lacks focus.
+    let hit = if left_down
+        && tiled_title.is_none()
+        && matches!(
+            hit,
+            Hit::PaneBorder {
+                floating: false,
+                ..
+            }
+        )
+        && let Some(divider) = adjacent_vertical_divider(&state.layout, m.col, m.row)
+    {
+        Hit::Divider {
+            path: divider.path.clone(),
+            axis: divider.axis,
+        }
+    } else {
+        hit
+    };
 
     // Clicks focus the hit pane and raise floating panes. Consume a focus-only click, except on
     // rendered floating and tiled titles: they also start a move or a double-click zoom.
@@ -2391,8 +1565,9 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
                 && let Some(pane_modes) = modes.as_ref()
                 && let Some(rt) = state.runtime.get(&pane)
                 && let Some(bytes) = encode_mouse(&m, col, row, pane_modes)
+                && let Err(reason) = rt.write_input(&bytes)
             {
-                rt.write_input(&bytes);
+                report_input_loss(state, pane, reason);
             }
         }
         Route::TerminalLocal => {
@@ -2410,14 +1585,11 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
 
 /// Saves `config.toml` preserving comments; logs and shows a localized error toast on failure.
 fn persist_config_or_toast(state: &mut ServerState) {
-    if let Err(error) = state.config.save_preserving(&state.paths.config_file()) {
-        tracing::error!(error = %error, "failed to save configuration");
-        let message = format!(
-            "{}: {error}",
-            i18n::t(state.config.language, "error.config_save_failed")
-        );
-        toast_error(state, message);
+    if let Some(config) = &mut state.saves.settings {
+        config.sidebar_width = state.config.sidebar_width;
     }
+    state.saves.sidebar = true;
+    start_save(state, false);
 }
 
 /// Detaches a tiled pane into a floating pane once the title drag passes the threshold.
@@ -2597,7 +1769,9 @@ fn local_wheel(state: &mut ServerState, pane: PaneId, scroll_up: bool) {
     if modes.alt_screen {
         if modes.alternate_scroll {
             let bytes = wheel_arrow_bytes(scroll_up, ALT_SCROLL_ARROWS, modes.app_cursor);
-            rt.write_input(&bytes);
+            if let Err(reason) = rt.write_input(&bytes) {
+                report_input_loss(state, pane, reason);
+            }
         }
         return;
     }
@@ -2694,17 +1868,35 @@ fn finish_selection(state: &mut ServerState, anchor: SelectionAnchor, col: u16, 
     state.force_full.insert(anchor.pane);
 }
 
+fn begin_divider_drag(state: &mut ServerState, drag: DragState, m: &MouseInput) {
+    state.leading_grabs = state
+        .layout
+        .dividers
+        .iter()
+        .filter(|divider| match divider.axis {
+            Axis::Horizontal => m.col == divider.band.x,
+            Axis::Vertical => m.row == divider.band.y,
+        })
+        .map(|divider| divider.path.clone())
+        .collect();
+    state.drag = drag;
+    update_active_drag(state);
+}
+
 fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
     let left_down = m.kind == MouseKindDto::Down && m.button == Some(MouseButtonDto::Left);
     let pointer = SignedPos::from_wire(m.col, m.row);
     match hit {
         Hit::Divider { path, axis } => {
             if left_down {
-                state.drag = DragState::Divider {
-                    path: path.clone(),
-                    axis: *axis,
-                };
-                update_active_drag(state);
+                begin_divider_drag(
+                    state,
+                    DragState::Divider {
+                        path: path.clone(),
+                        axis: *axis,
+                    },
+                    m,
+                );
             }
         }
         Hit::DividerJunction { dividers } => {
@@ -2727,12 +1919,16 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
                         grab_dy: i32::from(m.row) - i32::from(outer.y),
                         moved: false,
                     };
+                    update_active_drag(state);
                 } else {
-                    state.drag = DragState::DividerJunction {
-                        dividers: dividers.clone(),
-                    };
+                    begin_divider_drag(
+                        state,
+                        DragState::DividerJunction {
+                            dividers: dividers.clone(),
+                        },
+                        m,
+                    );
                 }
-                update_active_drag(state);
             }
         }
         Hit::Tab(tab) => handle_tab_mouse(state, *tab, m),
@@ -2855,24 +2051,15 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
                 }
                 let on_title = pane_title_span_for(state, *pane, outer)
                     .is_some_and(|span| span.contains(m.col, m.row));
-                if on_title {
-                    if tiled_title_interactive(state, *pane) {
-                        state.drag = DragState::PaneTitleDrag {
-                            pane: *pane,
-                            start_col: m.col,
-                            start_row: m.row,
-                            grab_dx: i32::from(m.col) - i32::from(outer.x),
-                            grab_dy: i32::from(m.row) - i32::from(outer.y),
-                            moved: false,
-                        };
-                        update_active_drag(state);
-                    }
-                } else if let Some((path, axis)) =
-                    adjacent_vertical_divider(&state.layout, m.col, m.row)
-                        .map(|divider| (divider.path.clone(), divider.axis))
-                {
-                    // Non-title top border of a lower pane in a vertical split resizes the split.
-                    state.drag = DragState::Divider { path, axis };
+                if on_title && tiled_title_interactive(state, *pane) {
+                    state.drag = DragState::PaneTitleDrag {
+                        pane: *pane,
+                        start_col: m.col,
+                        start_row: m.row,
+                        grab_dx: i32::from(m.col) - i32::from(outer.x),
+                        grab_dy: i32::from(m.row) - i32::from(outer.y),
+                        moved: false,
+                    };
                     update_active_drag(state);
                 }
             }
@@ -3074,6 +2261,20 @@ fn drag_dividers(state: &mut ServerState, targets: &[DividerTarget], col: u16, r
                 .dividers
                 .iter()
                 .find(|divider| divider.path == target.path && divider.axis == target.axis)?;
+            let shift = u16::from(state.leading_grabs.contains(&target.path));
+            let (col, row, unchanged) = match target.axis {
+                Axis::Horizontal => {
+                    let x = col.saturating_add(shift);
+                    (x, row, x == divider.band.x.saturating_add(1))
+                }
+                Axis::Vertical => {
+                    let y = row.saturating_add(shift);
+                    (col, y, y == divider.band.y.saturating_add(1))
+                }
+            };
+            if unchanged {
+                return None;
+            }
             Some((
                 target.path.clone(),
                 ratio_from_pointer(divider.split_rect, target.axis, col, row),
@@ -3409,6 +2610,13 @@ fn handle_command(state: &mut ServerState, cmd: Command) {
     }
 }
 
+fn reserve_ids<const N: usize>(state: &mut ServerState) -> Option<[u64; N]> {
+    ops::reserve_ids(&mut state.state).or_else(|| {
+        toast_key(state, ToastLevel::Error, "error.id_exhausted");
+        None
+    })
+}
+
 fn cmd_add_workspace(state: &mut ServerState, name: Option<String>, path: String) {
     let lang = state.config.language;
     let raw = path.trim();
@@ -3453,8 +2661,10 @@ fn cmd_add_workspace(state: &mut ServerState, name: Option<String>, path: String
         .map(str::to_string)
         .unwrap_or_else(|| dir_name_or_default(&resolved, i18n::t(lang, "workspace.default_name")));
 
-    let pane_id = ops::alloc_id(&mut state.state);
-    ops::new_workspace(&mut state.state, workspace_name, resolved.clone(), pane_id);
+    let Some(ids @ [pane_id, _, _]) = reserve_ids(state) else {
+        return;
+    };
+    ops::insert_workspace(&mut state.state, workspace_name, resolved.clone(), ids);
     reset_drags(state);
     clear_zoom(state);
     mark_state_dirty(state);
@@ -3506,6 +2716,14 @@ fn cmd_remove_workspace(state: &mut ServerState, workspace: WorkspaceId) {
         toast_key(state, ToastLevel::Error, "error.workspace_not_found");
         return;
     }
+    let replacement = if state.state.workspaces.len() == 1 {
+        let Some(ids) = reserve_ids(state) else {
+            return;
+        };
+        Some(ids)
+    } else {
+        None
+    };
     let was_active = state.state.active_workspace == Some(workspace);
     state.dormant_workspaces.remove(&workspace);
     let panes = ops::close_workspace(&mut state.state, workspace);
@@ -3518,11 +2736,10 @@ fn cmd_remove_workspace(state: &mut ServerState, workspace: WorkspaceId) {
         clear_zoom(state);
     }
     state.layout_dirty = true;
-    if state.state.workspaces.is_empty() {
+    if let Some(ids @ [pane_id, _, _]) = replacement {
         let home = home_dir_or_dot();
         let name = dir_name_or_default(&home, i18n::t(lang, "workspace.default_name"));
-        let pane_id = ops::alloc_id(&mut state.state);
-        ops::new_workspace(&mut state.state, name, home.clone(), pane_id);
+        ops::insert_workspace(&mut state.state, name, home.clone(), ids);
         spawn_new_pane(state, pane_id, home, &[]);
     } else {
         refresh_visible(state);
@@ -3598,12 +2815,13 @@ fn cmd_new_tab(state: &mut ServerState, workspace: Option<WorkspaceId>, cwd: Opt
     let ws_path = ws.path.clone();
     let pane_cwd = resolve_pane_cwd(cwd.as_deref(), None, &ws_path);
 
+    let Some([pane_id, tab_id]) = reserve_ids(state) else {
+        return;
+    };
     if state.state.active_workspace != Some(ws_id) {
         clear_active_focus(state);
         state.state.active_workspace = Some(ws_id);
     }
-    let pane_id = ops::alloc_id(&mut state.state);
-    let tab_id = ops::alloc_id(&mut state.state);
     let Some(ws) = state.state.workspaces.iter_mut().find(|ws| ws.id == ws_id) else {
         return;
     };
@@ -3763,6 +2981,12 @@ fn cmd_split_pane(state: &mut ServerState, pane: Option<PaneId>, axis: Axis, cwd
             .map(|meta| meta.cwd.clone());
         (target, target_cwd)
     };
+    // Layout synchronization below may clear zoom and minimize floating panes.
+    // Check capacity first, but consume the ID only once the split fits.
+    if state.state.next_id == u64::MAX {
+        toast_key(state, ToastLevel::Error, "error.id_exhausted");
+        return;
+    }
     clear_zoom(state);
     sync_layout(state);
     let available = match target {
@@ -3786,7 +3010,9 @@ fn cmd_split_pane(state: &mut ServerState, pane: Option<PaneId>, axis: Axis, cwd
     }
 
     let pane_cwd = resolve_pane_cwd(cwd.as_deref(), target_cwd.as_deref(), &ws_path);
-    let new_pane = ops::alloc_id(&mut state.state);
+    let Some([new_pane]) = reserve_ids(state) else {
+        return;
+    };
     let ws = &mut state.state.workspaces[ws_idx];
     let tab = &mut ws.tabs[tab_idx];
     tab.panes.insert(
@@ -3922,11 +3148,13 @@ fn cmd_new_floating(
         toast_key(state, ToastLevel::Error, "error.workspace_not_found");
         return;
     };
+    let Some([pane_id]) = reserve_ids(state) else {
+        return;
+    };
     let ws_rect = workspace_rect(state);
     let min_outer = min_outer_size(state);
     let configured = (state.config.floating_width, state.config.floating_height);
     let pane_cwd = resolve_pane_cwd(cwd.as_deref(), None, &ws_path);
-    let pane_id = ops::alloc_id(&mut state.state);
     let Some(tab) = state.state.active_tab_mut() else {
         return;
     };
@@ -4197,12 +3425,11 @@ fn cmd_set_startup_command(
         None => None,
         Some(raw) => match normalize_startup_command(&raw) {
             Ok(value) => value,
-            Err(StartupCommandError::ControlCharacter) => {
-                toast_key(state, ToastLevel::Error, "error.startup_command_control");
-                return;
-            }
-            Err(StartupCommandError::TooLong) => {
-                toast_key(state, ToastLevel::Error, "error.startup_command_too_long");
+            Err(error) => {
+                toast_error(
+                    state,
+                    i18n::startup_command_error(state.config.language, error),
+                );
                 return;
             }
         },
@@ -4388,7 +3615,9 @@ fn handle_pane_event(state: &mut ServerState, event: PaneEvent) {
             if rt.generation != generation {
                 return;
             }
-            rt.write_input(&bytes);
+            if let Err(reason) = rt.write_input(&bytes) {
+                report_input_loss(state, pane, reason);
+            }
         }
         PaneEvent::ClipboardStore {
             pane,
@@ -4475,7 +3704,24 @@ async fn close_attached(state: &mut ServerState, reason: DetachReason) {
 }
 
 async fn shutdown_cleanup(state: &mut ServerState, rx: &mut mpsc::Receiver<ServerEvent>) {
-    final_state_save(state);
+    state.shutdown = true;
+    if !state.state_read_only {
+        state.persist.mark(Instant::now());
+        flush_state_now(state);
+    }
+    // Keep draining the bounded inbox: a worker may be waiting for a free slot.
+    while state.saves.active.is_some() {
+        match rx.recv().await {
+            Some(ServerEvent::SaveFinished { revision, result }) => {
+                finish_save(state, revision, result)
+            }
+            Some(ServerEvent::Pane(event @ PaneEvent::Exited { .. })) => {
+                handle_pane_event(state, event)
+            }
+            Some(_) => (),
+            None => break,
+        }
+    }
     close_attached(state, DetachReason::Shutdown).await;
 
     let pane_ids: Vec<PaneId> = state.runtime.keys().copied().collect();
@@ -4536,6 +3782,7 @@ async fn shutdown_cleanup(state: &mut ServerState, rx: &mut mpsc::Receiver<Serve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ops::fixtures as ops;
     use crate::model::{RATIO_MAX, RATIO_MIN};
     use crate::protocol::{ClientKind, ErrorCode, Hello, Mods, PROTOCOL_VERSION};
 
@@ -4557,6 +3804,158 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "local disk timing; run with --release --ignored --nocapture"]
+    fn measure_persistence_latency() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state(dir.path());
+        let (tx, mut rx) = mpsc::channel(1);
+        for count in [1, 100, 1000] {
+            while state.state.workspaces.len() < count {
+                let pane = ops::alloc_id(&mut state.state);
+                ops::new_workspace(&mut state.state, "project".into(), dir.path().into(), pane);
+            }
+            let mut samples = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            for _ in 0..50 {
+                let (reply, _result) = oneshot::channel();
+                let start = Instant::now();
+                tx.try_send(ServerEvent::StatusRequest { reply }).unwrap();
+                let mut bytes = serde_json::to_vec_pretty(&state.state).unwrap();
+                bytes.push(b'\n');
+                let serialized = Instant::now();
+                crate::paths::write_atomic(&state.paths.state_file(), &bytes).unwrap();
+                let written = Instant::now();
+                let _event = rx.try_recv().unwrap();
+                samples[0].push(serialized - start);
+                samples[1].push(written - serialized);
+                samples[2].push(start.elapsed());
+                let start = Instant::now();
+                state
+                    .config
+                    .save_preserving(&state.paths.config_file())
+                    .unwrap();
+                samples[3].push(start.elapsed());
+            }
+            for (name, mut times) in ["serialize", "write", "queued event", "config"]
+                .into_iter()
+                .zip(samples)
+            {
+                times.sort();
+                eprintln!(
+                    "{count} workspaces, {name}: median {:?}, p95 {:?}, max {:?}",
+                    times[24], times[47], times[49]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exhausted_tab_and_workspace_reservations_leave_model_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state(dir.path());
+        let original_workspace = state.state.workspaces[0].id;
+        state.state.next_id = u64::MAX - 2;
+        let before = state.state.clone();
+        cmd_remove_workspace(&mut state, original_workspace);
+        assert_eq!(state.state, before);
+        cmd_add_workspace(&mut state, None, dir.path().to_string_lossy().into_owned());
+        assert_eq!(state.state, before);
+
+        state.state.next_id = 4;
+        add_test_workspace(&mut state, "other");
+        state.state.next_id = u64::MAX - 1;
+        let before = state.state.clone();
+        cmd_new_tab(&mut state, Some(original_workspace), None);
+        assert_eq!(state.state, before);
+        assert!(!state.persist.is_dirty());
+
+        state.state.next_id = u64::MAX;
+        let before = state.state.clone();
+        let focused = state.state.active_tab().unwrap().active_pane;
+        state.zoomed_pane = focused;
+        cmd_split_pane(&mut state, None, Axis::Horizontal, None);
+        assert_eq!(state.zoomed_pane, focused);
+        cmd_new_floating(&mut state, None, None, None);
+        assert_eq!(state.state, before);
+        assert_eq!(state.zoomed_pane, focused);
+    }
+
+    #[test]
+    fn restored_duplicate_panes_keep_their_own_spawn_info_and_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let (mut model, common) = PersistedState::single_pane("one", dir.path(), dir.path());
+        let first = &mut model.workspaces[0].tabs[0];
+        first.panes.get_mut(&common).unwrap().startup_command = Some("private-first".into());
+        let other_dir = dir.path().join("two");
+        let mut other = model.workspaces[0].clone();
+        other.id = 4;
+        other.path = other_dir.clone();
+        other.active_tab = Some(5);
+        let second = &mut other.tabs[0];
+        second.id = 5;
+        let meta = second.panes.get_mut(&common).unwrap();
+        meta.id = 123;
+        meta.cwd = other_dir.clone();
+        meta.startup_command = Some("private-second".into());
+        second.floating.push(FloatingPane {
+            pane: common,
+            x: 1,
+            y: 1,
+            w: 12,
+            h: 6,
+            z: 1,
+            minimized: false,
+        });
+        model.workspaces.push(other);
+        model.next_id = u64::MAX;
+        state_persist::save_atomic(&path, &model).unwrap();
+
+        let (mut loaded, warnings) = state_persist::load_or_default(&path, dir.path().into());
+        assert!(warnings.iter().any(|w| w.contains("duplicate pane id")));
+        assert!(warnings.iter().all(|w| !w.contains("private-")));
+        let second = &loaded.workspaces[1].tabs[0];
+        let floating = second.floating[0].pane;
+        assert_ne!(floating, common);
+        assert_ne!(second.root.as_leaf(), Some(floating));
+        assert_eq!(second.active_pane, Some(floating));
+        assert_eq!(second.panes[&floating].id, floating);
+        assert!(!second.panes.contains_key(&common));
+        assert_eq!(
+            pane_spawn_info(&loaded, common),
+            Some((dir.path().into(), vec![], Some("private-first".into()), 0))
+        );
+        assert_eq!(
+            pane_spawn_info(&loaded, floating),
+            Some((other_dir, vec![], Some("private-second".into()), 0))
+        );
+
+        let repaired = loaded.clone();
+        assert!(ops::validate_and_repair(&mut loaded).is_empty());
+        assert_eq!(loaded, repaired);
+        state_persist::save_atomic(&path, &loaded).unwrap();
+        assert_eq!(
+            state_persist::load_or_default(&path, dir.path().into()),
+            (repaired, vec![])
+        );
+    }
+
+    #[test]
+    fn pty_overload_coalesces_warnings_but_reports_closed_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state(dir.path());
+        for reason in [InputError::Full, InputError::ByteLimit, InputError::Full] {
+            report_input_loss(&mut state, 3, reason);
+        }
+        assert_eq!(state.pending_toasts.len(), 1);
+        report_input_loss(&mut state, 3, InputError::Closed);
+        assert_eq!(state.pending_toasts.len(), 2);
+        assert_ne!(
+            state.pending_toasts[0].message,
+            state.pending_toasts[1].message
+        );
+    }
+
+    #[test]
     fn encode_paste_wraps_bracketed_paste_and_keeps_empty_packets() {
         assert_eq!(encode_paste("hi", false), b"hi".to_vec());
         assert_eq!(encode_paste("hi", true), b"\x1b[200~hi\x1b[201~".to_vec());
@@ -4566,24 +3965,196 @@ mod tests {
         assert!(encode_paste("", false).is_empty());
     }
 
-    #[test]
-    fn failed_save_keeps_state_dirty_until_a_later_save_succeeds() {
+    #[tokio::test]
+    async fn protected_state_survives_edits_detach_and_shutdown() {
+        for original in ["{broken", r#"{"schema_version":2,"new_layout":[]}"#] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut state = test_state(temp.path());
+            let path = state.paths.state_file();
+            std::fs::write(&path, original).unwrap();
+            if original == "{broken" {
+                std::fs::create_dir(state_persist::backup_path(&path)).unwrap();
+            }
+            let loaded = state_persist::load_for_server(&path, temp.path().into());
+            state.state = loaded.state;
+            state.state_read_only = loaded.read_only;
+            initialize_runtime(&mut state, loaded.warnings);
+            assert!(state.state_read_only);
+            mark_state_dirty(&mut state);
+            assert!(!state.persist.is_dirty());
+            flush_state_now(&mut state);
+            let (tx, mut rx) = mpsc::channel(1);
+            state.core_tx = tx;
+            shutdown_cleanup(&mut state, &mut rx).await;
+            assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        }
+    }
+
+    async fn receive_save(state: &mut ServerState, rx: &mut mpsc::Receiver<ServerEvent>) {
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event, ServerEvent::SaveFinished { .. }));
+        handle_event(state, event).await;
+    }
+
+    #[tokio::test]
+    async fn blocked_write_allows_status_and_coalesces_later_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = test_state(temp.path());
+        let (tx, mut rx) = mpsc::channel(1);
+        state.core_tx = tx;
+        let path = state.paths.state_file();
+        let first = state.state.clone();
+        let (release, gate) = std::sync::mpsc::channel();
+        let mut saving = PersistScheduler::default();
+        saving.mark(Instant::now());
+        launch_save(&mut state, Save::State(saving), move || {
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            state_persist::save_atomic(&path, &first)
+        });
+        let revision = state.saves.revision;
+        for name in ["B", "C"] {
+            state.state.workspaces[0].name = name.into();
+            mark_state_dirty(&mut state);
+            flush_state_now(&mut state);
+        }
+        let (reply, result) = oneshot::channel();
+        handle_event(&mut state, ServerEvent::StatusRequest { reply }).await;
+        result.await.unwrap();
+        assert!(!state.paths.state_file().exists());
+        release.send(()).unwrap();
+        receive_save(&mut state, &mut rx).await;
+        assert_eq!(state.saves.revision, revision + 1);
+        finish_save(&mut state, revision, Ok(()));
+        assert!(state.saves.active.is_some());
+        receive_save(&mut state, &mut rx).await;
+        assert!(state.saves.active.is_none());
+        let (saved, warnings) =
+            state_persist::load_or_default(&state.paths.state_file(), temp.path().into());
+        assert!(warnings.is_empty());
+        assert_eq!(saved.workspaces[0].name, "C");
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_full_inbox_and_waits_for_config_and_latest_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = test_state(temp.path());
+        let (tx, mut rx) = mpsc::channel(1);
+        state.core_tx = tx;
+        state.core_tx.try_send(ServerEvent::Shutdown).unwrap();
+        let mut config = state.config.clone();
+        config.translate_hotkeys = !config.translate_hotkeys;
+        handle_set_config(&mut state, config.clone());
+        assert_ne!(state.config, config);
+        assert!(state.pending_toasts.is_empty());
+        state.config.sidebar_width += 1;
+        config.sidebar_width = state.config.sidebar_width;
+        persist_config_or_toast(&mut state);
+        state.state.sidebar_collapsed = true;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            shutdown_cleanup(&mut state, &mut rx),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.config, config);
+        assert_eq!(Config::load(&state.paths.config_file()).0, config);
+        assert_eq!(state.pending_toasts.len(), 1);
+        let (saved, warnings) =
+            state_persist::load_or_default(&state.paths.state_file(), temp.path().into());
+        assert!(warnings.is_empty());
+        assert!(saved.sidebar_collapsed);
+    }
+
+    #[tokio::test]
+    async fn failed_inflight_save_respects_backoff_except_for_explicit_flush() {
+        for reason in [SaveReason::Timer, SaveReason::Flush] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut state = test_state(temp.path());
+            let (tx, mut rx) = mpsc::channel(1);
+            state.core_tx = tx;
+            let mut saving = PersistScheduler::default();
+            saving.mark(Instant::now());
+            launch_save(&mut state, Save::State(saving), || Err("disk busy".into()));
+            state.state.sidebar_collapsed = true;
+            mark_state_dirty(&mut state);
+            request_state_save(&mut state, reason);
+            let before = Instant::now();
+            receive_save(&mut state, &mut rx).await;
+            if reason == SaveReason::Timer {
+                mark_state_dirty(&mut state);
+                assert!(state.persist.deadline().unwrap() >= before + PERSIST_RETRY_DELAY);
+                assert!(state.saves.active.is_none());
+                assert!(!state.paths.state_file().exists());
+            } else {
+                receive_save(&mut state, &mut rx).await;
+                assert!(state.paths.state_file().exists());
+                assert!(!state.persist.is_dirty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_config_write_keeps_live_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = test_state(temp.path());
+        let (tx, mut rx) = mpsc::channel(1);
+        state.core_tx = tx;
+        std::fs::create_dir(state.paths.config_file()).unwrap();
+        let before = state.config.clone();
+        let mut config = before.clone();
+        config.sidebar_width += 1;
+        handle_set_config(&mut state, config);
+        receive_save(&mut state, &mut rx).await;
+        assert_eq!(state.config, before);
+        assert!(
+            !state
+                .pending_toasts
+                .iter()
+                .any(|toast| toast.level == ToastLevel::Info)
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_save_keeps_state_dirty_until_a_later_save_succeeds() {
         let temp = tempfile::tempdir().expect("temp dir");
         let blocker = temp.path().join("not-a-directory");
         std::fs::write(&blocker, b"x").expect("write blocker file");
         let mut state = test_state(&blocker);
         state.persist.mark(Instant::now());
 
-        assert!(!save_state_now(&mut state));
+        let (tx, mut rx) = mpsc::channel(1);
+        state.core_tx = tx;
+        flush_state_now(&mut state);
+        receive_save(&mut state, &mut rx).await;
         assert!(state.persist.is_dirty());
         assert!(state.persist.deadline().is_some());
 
         std::fs::remove_file(&blocker).expect("remove blocker");
         std::fs::create_dir_all(&blocker).expect("create config dir");
-        assert!(save_state_now(&mut state));
+        flush_state_now(&mut state);
+        receive_save(&mut state, &mut rx).await;
         assert!(!state.persist.is_dirty());
         assert_eq!(state.persist.deadline(), None);
         assert!(state.paths.state_file().exists());
+    }
+
+    #[tokio::test]
+    async fn stale_persist_tick_cannot_replace_the_current_timer() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = test_state(temp.path());
+        let generation = state.persist_generation;
+        mark_state_dirty(&mut state);
+        let current = state.persist_generation;
+        let deadline = state.persist_timer_scheduled;
+        handle_event(&mut state, ServerEvent::PersistTick { generation }).await;
+        assert_ne!(generation, current);
+        assert_eq!(state.persist_generation, current);
+        assert_eq!(state.persist_timer_scheduled, deadline);
+        assert!(state.persist.is_dirty());
+        assert!(!state.paths.state_file().exists());
     }
 
     #[tokio::test]
@@ -4595,8 +4166,11 @@ mod tests {
         state.persist = PersistScheduler::new(Duration::ZERO);
         state.persist.mark(Instant::now());
 
+        let (tx, mut rx) = mpsc::channel(1);
+        state.core_tx = tx;
         let generation = state.persist_generation;
         handle_event(&mut state, ServerEvent::PersistTick { generation }).await;
+        receive_save(&mut state, &mut rx).await;
 
         assert!(state.persist.is_dirty());
         let retry_deadline = state
@@ -4609,7 +4183,8 @@ mod tests {
 
         std::fs::remove_file(&blocker).expect("remove blocker");
         std::fs::create_dir_all(&blocker).expect("create config dir");
-        assert!(save_state_now(&mut state));
+        flush_state_now(&mut state);
+        receive_save(&mut state, &mut rx).await;
         assert!(!state.persist.is_dirty());
         assert_eq!(state.persist_timer_scheduled, None);
     }
@@ -6235,7 +5810,10 @@ mod tests {
         assert_eq!(toast.level, ToastLevel::Error);
         assert_eq!(
             toast.message,
-            i18n::t(state.config.language, "error.startup_command_too_long")
+            i18n::startup_command_error(
+                state.config.language,
+                crate::model::StartupCommandError::TooLong
+            )
         );
     }
 
@@ -6527,6 +6105,45 @@ mod tests {
 
     fn configure_test_shell(state: &mut ServerState) {
         state.config.default_shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn conpty_restart_accepts_paste_and_ignores_stale_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = test_state(temp.path());
+        configure_test_shell(&mut state);
+        let (tx, mut rx) = mpsc::channel(128);
+        state.pane_tx = tx;
+        let pane = single_pane_id(&state);
+        let argv = vec!["cmd.exe".into(), "/D".into(), "/Q".into()];
+        pane_meta_mut(&mut state, pane).argv = argv.clone();
+        assert!(spawn_new_pane(&mut state, pane, temp.path().into(), &argv));
+        let old = state.runtime[&pane].generation;
+        cmd_restart_pane(&mut state, pane, true);
+        assert_ne!(state.runtime[&pane].generation, old);
+        write_startup_command(&mut state, pane, old, "echo stale>stale.txt".into());
+        handle_input(
+            &mut state,
+            InputEvent::Paste {
+                text: "echo fram-ok>result.txt & exit\r".into(),
+            },
+        );
+        let exited = tokio::time::timeout(Duration::from_secs(8), async {
+            while state.runtime[&pane].exited.is_none() {
+                handle_pane_event(&mut state, rx.recv().await.unwrap());
+            }
+        })
+        .await;
+        kill_runtime(&mut state, pane);
+        exited.unwrap();
+        assert!(!temp.path().join("stale.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("result.txt"))
+                .unwrap()
+                .trim(),
+            "fram-ok"
+        );
     }
 
     #[tokio::test]
@@ -8100,6 +7717,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn either_side_of_a_divider_follows_the_pointer_without_jumping() {
+        let temp = tempfile::tempdir().unwrap();
+        for axis in [Axis::Horizontal, Axis::Vertical] {
+            for side in [0, 1] {
+                let (mut state, _rx) = attach_layout_state(temp.path());
+                let first = single_pane_id(&state);
+                let second = split_test_pane(&mut state, first, axis);
+                sync_layout(&mut state);
+                let band = state.layout.dividers[0].band;
+                let before = pane_outer(&state, second);
+                let (x, y, dx, dy) = match axis {
+                    Axis::Horizontal => (band.x + side, band.y + 3, 1, 0),
+                    Axis::Vertical => (band.x + 20, band.y + side, 0, 1),
+                };
+                mouse_left(&mut state, MouseKindDto::Down, x, y);
+                mouse_left(&mut state, MouseKindDto::Drag, x, y);
+                sync_layout(&mut state);
+                assert_eq!(pane_outer(&state, second), before);
+                mouse_left(&mut state, MouseKindDto::Drag, x + dx, y + dy);
+                sync_layout(&mut state);
+                let after = pane_outer(&state, second);
+                assert_eq!(
+                    (after.x, after.y),
+                    (before.x + dx, before.y + dy),
+                    "{axis:?} {side} {:?}",
+                    state.drag
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn tiled_title_drag_detaches_and_lower_border_resizes_split() {
         let temp = tempfile::tempdir().expect("temp dir");
         let (mut state, _rx) = attach_layout_state(temp.path());
@@ -8141,8 +7790,7 @@ mod tests {
         assert!(state.view_dirty);
         let drag_row = border_row - 1;
         mouse_left(&mut state, MouseKindDto::Drag, border_col, drag_row);
-        let expected_ratio =
-            ratio_from_pointer(divider.split_rect, Axis::Vertical, border_col, drag_row);
+        let expected_ratio = 429; // 9 of 21 rows
         assert_ne!(expected_ratio, RATIO_EVEN);
         match state.state.active_tab().expect("tab").root {
             SplitNode::Split { ratio, .. } => assert_eq!(ratio, expected_ratio),
@@ -8161,7 +7809,7 @@ mod tests {
         let resized_top = pane_outer(&state, top);
         let resized_bottom = pane_outer(&state, bottom);
         assert!(resized_top.h < top_outer.h, "divider moved upward");
-        assert!(resized_bottom.y < bottom_outer.y);
+        assert_eq!(resized_bottom.y, drag_row);
         assert!(resized_top.h >= min_outer.1);
         assert!(resized_bottom.h >= min_outer.1);
 
@@ -8391,18 +8039,8 @@ mod tests {
         let workspace = state.layout.workspace;
         let target_col = workspace.x + 14;
         let target_row = workspace.y + 6;
-        let expected_column = ratio_from_pointer(
-            column_divider.split_rect,
-            Axis::Horizontal,
-            target_col,
-            target_row,
-        );
-        let expected_row = ratio_from_pointer(
-            row_divider.split_rect,
-            Axis::Vertical,
-            target_col,
-            target_row,
-        );
+        let expected_column = 250; // 14 of 56 columns
+        let expected_row = 334; // upper band cell: 7 of 21 rows
         assert_ne!(expected_column, RATIO_EVEN);
         assert_ne!(expected_row, RATIO_EVEN);
         mouse_left(&mut state, MouseKindDto::Drag, target_col, target_row);
@@ -8430,12 +8068,7 @@ mod tests {
 
         // Changing only the row moves only the nested row ratio.
         let target_row = workspace.y + 12;
-        let expected_row2 = ratio_from_pointer(
-            row_divider.split_rect,
-            Axis::Vertical,
-            target_col,
-            target_row,
-        );
+        let expected_row2 = 620; // 13 of 21 rows
         mouse_left(&mut state, MouseKindDto::Drag, target_col, target_row);
         let root = &state.state.active_tab().expect("tab").root;
         match root {
@@ -8789,12 +8422,9 @@ mod tests {
         let workspace = state.layout.workspace;
         let target_col = workspace.x + 14;
         let target_row = workspace.y + 5;
-        let expected_root =
-            ratio_from_pointer(column.split_rect, Axis::Horizontal, target_col, target_row);
-        let expected_left =
-            ratio_from_pointer(left_row.split_rect, Axis::Vertical, target_col, target_row);
-        let expected_right =
-            ratio_from_pointer(right_row.split_rect, Axis::Vertical, target_col, target_row);
+        let expected_root = 268; // 15 of 56 columns
+        let expected_left = 286; // 6 of 21 rows
+        let expected_right = expected_left;
         mouse_left(&mut state, MouseKindDto::Drag, target_col, target_row);
         match &state.state.active_tab().expect("tab").root {
             SplitNode::Split {
@@ -8902,20 +8532,9 @@ mod tests {
         let workspace = state.layout.workspace;
         let target_col = workspace.x + 14;
         let target_row = workspace.y + 4;
-        let expected_root =
-            ratio_from_pointer(row.split_rect, Axis::Vertical, target_col, target_row);
-        let expected_top = ratio_from_pointer(
-            top_column.split_rect,
-            Axis::Horizontal,
-            target_col,
-            target_row,
-        );
-        let expected_bottom = ratio_from_pointer(
-            bottom_column.split_rect,
-            Axis::Horizontal,
-            target_col,
-            target_row,
-        );
+        let expected_root = 239; // 5 of 21 rows
+        let expected_top = 268; // 15 of 56 columns
+        let expected_bottom = expected_top;
         mouse_left(&mut state, MouseKindDto::Drag, target_col, target_row);
         match &state.state.active_tab().expect("tab").root {
             SplitNode::Split {
@@ -9472,7 +9091,7 @@ mod tests {
         assert_eq!((entry.x, entry.y, entry.minimized), (-2, 8, false));
 
         // Persisted state records the signed moved geometry.
-        assert!(save_state_now(&mut state));
+        state_persist::save_atomic(&state.paths.state_file(), &state.state).unwrap();
         let (saved, _warnings) =
             state_persist::load_or_default(&state.paths.state_file(), PathBuf::from("."));
         let saved_entry = saved

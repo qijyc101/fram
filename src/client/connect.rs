@@ -13,7 +13,7 @@ use crate::paths::Paths;
 use crate::platform;
 use crate::protocol::{
     ClientKind, ClientMsg, FrameError, Hello, PROTOCOL_VERSION, ServerMsg, SessionView, StatusInfo,
-    read_frame_sync, write_frame_sync,
+    read_frame_sync, write_client_frame,
 };
 
 const SERVER_START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -61,8 +61,12 @@ impl Conn {
 
     /// Writes one frame. Never use concurrently with another writer on the same connection.
     pub fn send(&self, message: &ClientMsg) -> Result<(), String> {
+        self.send_checked(message).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn send_checked(&self, message: &ClientMsg) -> Result<(), FrameError> {
         let mut stream: &LocalSocketStream = &self.stream;
-        write_frame_sync(&mut stream, message).map_err(|e| e.to_string())
+        write_client_frame(&mut stream, message)
     }
 }
 
