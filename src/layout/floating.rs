@@ -5,18 +5,18 @@
 //! screen.
 
 use crate::model::ops::split_leaf_at_edge;
-use crate::model::{Edge, PaneId, Pos, SplitNode};
+use crate::model::{Edge, FloatingPane, PaneId, Pos, SplitNode};
 
 use super::hit::EdgeMask;
 use super::rect::Rect;
 use super::split::split_tree_insert_at_edge;
-use super::{PaneLayout, SplitPath, compute_tiled};
+use super::{PaneLayout, SignedPos, SignedRect, SplitPath, compute_tiled};
 
 /// Share of the workspace width/height a fresh floating pane covers (percent).
 const DEFAULT_SIZE_PERCENT: u32 = 70;
 /// Diagonal offset added per previously opened floating pane in the cascade.
 const CASCADE_STEP: u16 = 2;
-/// Distance (cells) from a floating frame to a target edge at which it can dock to it.
+/// Width (cells) of the pointer's outer workspace-edge band for workspace-edge docking.
 pub const DOCK_SNAP: u16 = 1;
 
 /// Fixed deterministic tie order for workspace-edge candidates equidistant from the pointer.
@@ -140,6 +140,70 @@ pub fn cascade_rect_ws(
     )
 }
 
+/// Effective outer `(w, h)` of a floating pane for `workspace`, clamped to `min_outer` and the
+/// workspace.
+fn effective_floating_size(
+    fp: &FloatingPane,
+    workspace: Rect,
+    min_outer: (u16, u16),
+) -> (u16, u16) {
+    let min_w = min_outer.0.min(workspace.w).max(1);
+    let min_h = min_outer.1.min(workspace.h).max(1);
+    (
+        fp.w.clamp(min_w, workspace.w),
+        fp.h.clamp(min_h, workspace.h),
+    )
+}
+
+/// Full signed screen-space outer frame of a floating pane.
+///
+/// The size is clamped to `min_outer` and the workspace, but the position is not clamped:
+/// `fp.x`/`fp.y` are workspace-relative signed offsets and may place the frame partially or fully
+/// outside `workspace`. Returns an empty frame when `workspace` is empty.
+pub fn floating_frame(fp: &FloatingPane, workspace: Rect, min_outer: (u16, u16)) -> SignedRect {
+    if workspace.is_empty() {
+        return SignedRect::new(i32::from(workspace.x), i32::from(workspace.y), 0, 0);
+    }
+    let (w, h) = effective_floating_size(fp, workspace, min_outer);
+    let x = i32::from(workspace.x).saturating_add(fp.x);
+    let y = i32::from(workspace.y).saturating_add(fp.y);
+    SignedRect::new(x, y, w, h)
+}
+
+/// Clamps a floating pane's workspace-relative position back inside the workspace.
+///
+/// The effective size is computed like [`floating_frame`]; the returned `(x, y)` are
+/// workspace-relative and clamp `fp.x`/`fp.y` into `0..=max_rel`, bringing partially or fully
+/// offscreen panes inside near their nearest edge. Panes already inside are unchanged. Returns
+/// `(0, 0)` for an empty workspace.
+pub fn restore_floating_position(
+    fp: &FloatingPane,
+    workspace: Rect,
+    min_outer: (u16, u16),
+) -> (i32, i32) {
+    if workspace.is_empty() {
+        return (0, 0);
+    }
+    let (w, h) = effective_floating_size(fp, workspace, min_outer);
+    let max_rel_x = i32::from(workspace.w.saturating_sub(w));
+    let max_rel_y = i32::from(workspace.h.saturating_sub(h));
+    (fp.x.clamp(0, max_rel_x), fp.y.clamp(0, max_rel_y))
+}
+
+/// Whether a floating pane's frame has no intersection with `workspace`.
+///
+/// Touching the workspace boundary counts as outside. An empty workspace returns `false`.
+pub fn floating_is_fully_outside(
+    fp: &FloatingPane,
+    workspace: Rect,
+    min_outer: (u16, u16),
+) -> bool {
+    if workspace.is_empty() {
+        return false;
+    }
+    !floating_frame(fp, workspace, min_outer).intersects_rect(workspace)
+}
+
 /// Where a floating pane lands when released: on a workspace edge or beside a tiled pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockPlacement {
@@ -167,30 +231,30 @@ pub struct ResolvedDock {
 ///
 /// Points outside the workspace on the edge's side count as well, so dragging past a boundary
 /// keeps that edge selected.
-pub fn pointer_at_workspace_edge(workspace: Rect, pointer: Pos, edge: Edge) -> bool {
+pub fn pointer_at_workspace_edge(workspace: Rect, pointer: SignedPos, edge: Edge) -> bool {
     if workspace.is_empty() {
         return false;
     }
+    let x = i32::from(workspace.x);
+    let y = i32::from(workspace.y);
+    let right = i32::from(workspace.right());
+    let bottom = i32::from(workspace.bottom());
+    let snap = i32::from(DOCK_SNAP);
     match edge {
-        Edge::Left => pointer.x < workspace.x.saturating_add(DOCK_SNAP),
-        Edge::Right => pointer.x >= workspace.right().saturating_sub(DOCK_SNAP),
-        Edge::Top => pointer.y < workspace.y.saturating_add(DOCK_SNAP),
-        Edge::Bottom => pointer.y >= workspace.bottom().saturating_sub(DOCK_SNAP),
+        Edge::Left => pointer.x < x.saturating_add(snap),
+        Edge::Right => pointer.x >= right.saturating_sub(snap),
+        Edge::Top => pointer.y < y.saturating_add(snap),
+        Edge::Bottom => pointer.y >= bottom.saturating_sub(snap),
     }
 }
 
-/// Whether the corresponding side of `frame` is within [`DOCK_SNAP`] cells of `target`'s side.
-pub fn frame_at_target_edge(frame: Rect, target: Rect, edge: Edge) -> bool {
-    if frame.is_empty() || target.is_empty() {
-        return false;
-    }
-    let (frame_side, target_side) = match edge {
-        Edge::Left => (frame.x, target.x),
-        Edge::Right => (frame.right(), target.right()),
-        Edge::Top => (frame.y, target.y),
-        Edge::Bottom => (frame.bottom(), target.bottom()),
-    };
-    frame_side.abs_diff(target_side) <= DOCK_SNAP
+/// Whether a `pointer` lies within the unsigned `target` rectangle.
+fn rect_contains_signed(target: Rect, pointer: SignedPos) -> bool {
+    !target.is_empty()
+        && pointer.x >= i32::from(target.x)
+        && pointer.x < i32::from(target.right())
+        && pointer.y >= i32::from(target.y)
+        && pointer.y < i32::from(target.bottom())
 }
 
 /// Candidate dock edges for `pointer` inside `target`, ordered primary then secondary.
@@ -199,7 +263,7 @@ pub fn frame_at_target_edge(frame: Rect, target: Rect, edge: Edge) -> bool {
 /// still split along the axis nearest the cursor: `dx2 = 2*col + 1 - (2*x + w)`,
 /// `dy2 = 2*row + 1 - (2*y + h)`. Horizontal dominates when `|dx2| * h >= |dy2| * w`.
 /// An exact pane-center pointer defaults to [`Edge::Left`] then [`Edge::Top`].
-pub fn pane_drop_edges(target: Rect, pointer: Pos) -> [Edge; 2] {
+pub fn pane_drop_edges(target: Rect, pointer: SignedPos) -> [Edge; 2] {
     if target.is_empty() {
         return [Edge::Left, Edge::Top];
     }
@@ -314,13 +378,18 @@ pub fn dock_preview_at_pane(
 }
 
 /// Distance from `pointer` to the boundary cell of `edge` on `workspace`.
-fn workspace_edge_distance(workspace: Rect, pointer: Pos, edge: Edge) -> u16 {
-    match edge {
-        Edge::Left => pointer.x.abs_diff(workspace.x),
-        Edge::Right => pointer.x.abs_diff(workspace.right().saturating_sub(1)),
-        Edge::Top => pointer.y.abs_diff(workspace.y),
-        Edge::Bottom => pointer.y.abs_diff(workspace.bottom().saturating_sub(1)),
-    }
+fn workspace_edge_distance(workspace: Rect, pointer: SignedPos, edge: Edge) -> i64 {
+    let boundary = match edge {
+        Edge::Left => i64::from(workspace.x),
+        Edge::Right => i64::from(workspace.right().saturating_sub(1)),
+        Edge::Top => i64::from(workspace.y),
+        Edge::Bottom => i64::from(workspace.bottom().saturating_sub(1)),
+    };
+    let pointer_axis = match edge {
+        Edge::Left | Edge::Right => i64::from(pointer.x),
+        Edge::Top | Edge::Bottom => i64::from(pointer.y),
+    };
+    (pointer_axis - boundary).abs()
 }
 
 /// Whether a pane-relative preview keeps every resulting pane non-empty and at least the
@@ -344,46 +413,28 @@ fn pane_preview_is_valid(
         .all(|id| preview.panes.iter().any(|pane| pane.pane == *id))
 }
 
-/// Resolves the docking destination for a dragged floating frame at `floating_outer`.
+/// Resolves the docking destination for a dragged floating pane at `pointer`.
 ///
-/// The pointer selects where the pane wants to dock while the frame's own outer border must be
-/// within [`DOCK_SNAP`] cells of the matching target boundary. A pointer over a tiled pane tries
-/// that pane's [`pane_drop_edges`] in order (primary then secondary) before falling back to the
-/// workspace edges whose outer band contains the pointer, nearest boundary first. Workspace-edge
-/// placement keeps the permissive root-wrap behavior; pane-relative placement rejects layouts
-/// where the incoming or any existing pane would be empty or below the effective minimum size.
+/// Callers gate docking on a held modifier and prior drag motion. `pointer` is signed (normalized
+/// from wire coordinates with [`SignedPos::from_wire`]) and may lie outside the workspace.
+///
+/// Workspace edges are checked first: every edge whose outer [`DOCK_SNAP`]-cell pointer band
+/// contains the pointer (including pointers outside the workspace on that side) is tried nearest
+/// boundary first with the fixed Left, Right, Top, Bottom tie order, so the outer band and
+/// outside positions always win over pane splits; workspace-edge placement keeps the permissive
+/// root-wrap behavior. Only when no workspace-edge candidate applies does a pointer over a tiled
+/// pane target that pane: its [`pane_drop_edges`] are tried in order (primary then secondary) and
+/// pane-relative placement rejects layouts where the incoming or any existing pane would be empty
+/// or below the effective minimum size. No floating-frame proximity is required for either.
 pub fn resolve_dock(
     root: &SplitNode,
     workspace: Rect,
     min_outer: (u16, u16),
-    floating_outer: Rect,
-    pointer: Pos,
+    pointer: SignedPos,
     tiled: &[(PaneId, Rect)],
 ) -> Option<ResolvedDock> {
-    if workspace.is_empty() || floating_outer.is_empty() {
+    if workspace.is_empty() {
         return None;
-    }
-    if let Some((target, target_rect)) = tiled
-        .iter()
-        .copied()
-        .find(|(_, rect)| rect.contains(pointer.x, pointer.y))
-    {
-        for edge in pane_drop_edges(target_rect, pointer) {
-            if !frame_at_target_edge(floating_outer, target_rect, edge) {
-                continue;
-            }
-            let Some(preview) = dock_preview_at_pane(root, workspace, min_outer, target, edge)
-            else {
-                continue;
-            };
-            if !pane_preview_is_valid(root, workspace, min_outer, &preview) {
-                continue;
-            }
-            return Some(ResolvedDock {
-                placement: DockPlacement::PaneEdge { pane: target, edge },
-                preview,
-            });
-        }
     }
     let mut candidates = Vec::new();
     for (index, edge) in WORKSPACE_EDGE_ORDER.into_iter().enumerate() {
@@ -397,9 +448,6 @@ pub fn resolve_dock(
     }
     candidates.sort_by_key(|(distance, index, _)| (*distance, *index));
     for (_, _, edge) in candidates {
-        if !frame_at_target_edge(floating_outer, workspace, edge) {
-            continue;
-        }
         let Some(preview) = dock_preview_layout(root, workspace, min_outer, edge) else {
             continue;
         };
@@ -407,6 +455,25 @@ pub fn resolve_dock(
             placement: DockPlacement::WorkspaceEdge(edge),
             preview,
         });
+    }
+    if let Some((target, target_rect)) = tiled
+        .iter()
+        .copied()
+        .find(|(_, rect)| rect_contains_signed(*rect, pointer))
+    {
+        for edge in pane_drop_edges(target_rect, pointer) {
+            let Some(preview) = dock_preview_at_pane(root, workspace, min_outer, target, edge)
+            else {
+                continue;
+            };
+            if !pane_preview_is_valid(root, workspace, min_outer, &preview) {
+                continue;
+            }
+            return Some(ResolvedDock {
+                placement: DockPlacement::PaneEdge { pane: target, edge },
+                preview,
+            });
+        }
     }
     None
 }
@@ -671,88 +738,129 @@ mod tests {
     }
 
     #[test]
-    fn frame_at_target_edge_allows_one_cell_gap_and_rejects_two() {
-        let target = Rect::new(10, 5, 20, 10);
-        // Left: flush x=10, one-cell gap x=11 allowed, two-cell gap x=12 rejected.
-        assert!(frame_at_target_edge(
-            Rect::new(10, 5, 5, 5),
-            target,
-            Edge::Left
-        ));
-        assert!(frame_at_target_edge(
-            Rect::new(11, 5, 5, 5),
-            target,
-            Edge::Left
-        ));
-        assert!(!frame_at_target_edge(
-            Rect::new(12, 5, 5, 5),
-            target,
-            Edge::Left
-        ));
-        // Right: target right is 30; frame right 30/29 allowed, 28 rejected.
-        assert!(frame_at_target_edge(
-            Rect::new(25, 5, 5, 5),
-            target,
-            Edge::Right
-        ));
-        assert!(frame_at_target_edge(
-            Rect::new(24, 5, 5, 5),
-            target,
-            Edge::Right
-        ));
-        assert!(!frame_at_target_edge(
-            Rect::new(23, 5, 5, 5),
-            target,
-            Edge::Right
-        ));
-        // Top: target top is 5.
-        assert!(frame_at_target_edge(
-            Rect::new(10, 5, 5, 5),
-            target,
-            Edge::Top
-        ));
-        assert!(frame_at_target_edge(
-            Rect::new(10, 6, 5, 5),
-            target,
-            Edge::Top
-        ));
-        assert!(!frame_at_target_edge(
-            Rect::new(10, 7, 5, 5),
-            target,
-            Edge::Top
-        ));
-        // Bottom: target bottom is 15.
-        assert!(frame_at_target_edge(
-            Rect::new(10, 10, 5, 5),
-            target,
-            Edge::Bottom
-        ));
-        assert!(frame_at_target_edge(
-            Rect::new(10, 9, 5, 5),
-            target,
-            Edge::Bottom
-        ));
-        assert!(!frame_at_target_edge(
-            Rect::new(10, 8, 5, 5),
-            target,
-            Edge::Bottom
-        ));
-        // A frame one cell past the boundary is still within the snap distance.
-        assert!(frame_at_target_edge(
-            Rect::new(26, 5, 5, 5),
-            target,
-            Edge::Right
-        ));
-        // Empty rectangles never dock.
-        assert!(!frame_at_target_edge(
-            Rect::new(10, 5, 0, 5),
-            target,
-            Edge::Left
-        ));
-        assert!(!frame_at_target_edge(
-            Rect::new(10, 5, 5, 5),
+    fn floating_frame_keeps_signed_position_unclamped_and_clamps_size() {
+        let ws = Rect::new(10, 2, 80, 20);
+        let fp = |x: i32, y: i32, w: u16, h: u16| FloatingPane {
+            pane: 1,
+            x,
+            y,
+            w,
+            h,
+            z: 1,
+            minimized: false,
+        };
+        // Negative workspace-relative x yields a signed screen-space origin left of the workspace.
+        let off_left = floating_frame(&fp(-20, 30, 10, 5), ws, MIN);
+        assert_eq!(off_left, SignedRect::new(-10, 32, 22, 7));
+        assert!(!off_left.intersects_rect(ws));
+        // Interior panes keep their frame inside the workspace.
+        assert_eq!(
+            floating_frame(&fp(5, 4, 30, 10), ws, MIN),
+            SignedRect::new(15, 6, 30, 10)
+        );
+        // Oversized panes clamp to the workspace size.
+        assert_eq!(
+            floating_frame(&fp(0, 0, 500, 500), ws, MIN),
+            SignedRect::new(10, 2, 80, 20)
+        );
+        // Empty workspaces produce an empty frame at the workspace origin.
+        let empty = floating_frame(&fp(3, 4, 10, 5), Rect::new(3, 4, 0, 10), MIN);
+        assert_eq!(empty, SignedRect::new(3, 4, 0, 0));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn restore_floating_position_clamps_offscreen_axes_and_no_ops_inside() {
+        let ws = Rect::new(10, 2, 80, 20);
+        let fp = |x: i32, y: i32, w: u16, h: u16| FloatingPane {
+            pane: 1,
+            x,
+            y,
+            w,
+            h,
+            z: 1,
+            minimized: false,
+        };
+        // 30x10 inside an 80x20 workspace: max relative offsets are (50, 10).
+        assert_eq!(
+            restore_floating_position(&fp(5, 4, 30, 10), ws, MIN),
+            (5, 4)
+        );
+        assert_eq!(
+            restore_floating_position(&fp(0, 0, 30, 10), ws, MIN),
+            (0, 0)
+        );
+        assert_eq!(
+            restore_floating_position(&fp(50, 10, 30, 10), ws, MIN),
+            (50, 10)
+        );
+        // Offscreen left/top clamp to zero; offscreen right/bottom clamp to the far edge.
+        assert_eq!(
+            restore_floating_position(&fp(-10, 4, 30, 10), ws, MIN),
+            (0, 4)
+        );
+        assert_eq!(
+            restore_floating_position(&fp(5, -3, 30, 10), ws, MIN),
+            (5, 0)
+        );
+        assert_eq!(
+            restore_floating_position(&fp(70, 4, 30, 10), ws, MIN),
+            (50, 4)
+        );
+        assert_eq!(
+            restore_floating_position(&fp(5, 25, 30, 10), ws, MIN),
+            (5, 10)
+        );
+        assert_eq!(
+            restore_floating_position(&fp(-100, 999, 30, 10), ws, MIN),
+            (0, 10)
+        );
+        // Effective size clamps up to min_outer before computing the maximum offsets.
+        assert_eq!(
+            restore_floating_position(&fp(60, 20, 5, 2), ws, MIN),
+            (58, 13)
+        );
+        // Empty workspace returns the origin.
+        assert_eq!(
+            restore_floating_position(&fp(5, 5, 10, 5), Rect::new(0, 0, 0, 0), MIN),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn floating_is_fully_outside_is_true_only_for_zero_intersection() {
+        let ws = Rect::new(10, 2, 80, 20);
+        let fp = |x: i32, y: i32| FloatingPane {
+            pane: 1,
+            x,
+            y,
+            w: 30,
+            h: 10,
+            z: 1,
+            minimized: false,
+        };
+        assert!(!floating_is_fully_outside(&fp(5, 4), ws, MIN));
+        // Fully past the left edge (no overlap).
+        assert!(floating_is_fully_outside(&fp(-31, 4), ws, MIN));
+        // Touching the left boundary counts as outside; one cell of overlap does not.
+        // Frame x = 10 + fp.x; right = x + 30 = 10 requires fp.x = -30.
+        assert!(floating_is_fully_outside(&fp(-30, 4), ws, MIN));
+        assert!(!floating_is_fully_outside(&fp(-29, 4), ws, MIN));
+        // Right side: workspace right is 90; frame left touching 90 counts as outside.
+        assert!(floating_is_fully_outside(&fp(80, 4), ws, MIN));
+        assert!(!floating_is_fully_outside(&fp(79, 4), ws, MIN));
+        // Aligned flush with the right boundary is still inside.
+        assert!(!floating_is_fully_outside(&fp(50, 4), ws, MIN));
+        // Top/bottom sides.
+        assert!(floating_is_fully_outside(&fp(5, -15), ws, MIN));
+        assert!(!floating_is_fully_outside(&fp(5, -9), ws, MIN));
+        assert!(floating_is_fully_outside(&fp(5, 20), ws, MIN));
+        assert!(!floating_is_fully_outside(&fp(5, 19), ws, MIN));
+        // Empty workspace never reports fully outside.
+        assert!(!floating_is_fully_outside(
+            &fp(100, 100),
             Rect::new(0, 0, 0, 0),
-            Edge::Left
+            MIN
         ));
     }
 
@@ -761,67 +869,78 @@ mod tests {
         let ws = Rect::new(10, 5, 20, 10);
         assert!(pointer_at_workspace_edge(
             ws,
-            Pos { x: 10, y: 10 },
+            SignedPos::new(10, 10),
             Edge::Left
         ));
         assert!(pointer_at_workspace_edge(
             ws,
-            Pos { x: 0, y: 10 },
+            SignedPos::new(0, 10),
             Edge::Left
         ));
         assert!(!pointer_at_workspace_edge(
             ws,
-            Pos { x: 11, y: 10 },
+            SignedPos::new(11, 10),
             Edge::Left
         ));
         assert!(pointer_at_workspace_edge(
             ws,
-            Pos { x: 29, y: 10 },
+            SignedPos::new(29, 10),
             Edge::Right
         ));
         assert!(pointer_at_workspace_edge(
             ws,
-            Pos { x: 500, y: 10 },
+            SignedPos::new(500, 10),
             Edge::Right
         ));
         assert!(!pointer_at_workspace_edge(
             ws,
-            Pos { x: 28, y: 10 },
+            SignedPos::new(28, 10),
             Edge::Right
         ));
         assert!(pointer_at_workspace_edge(
             ws,
-            Pos { x: 20, y: 5 },
+            SignedPos::new(20, 5),
             Edge::Top
         ));
         assert!(pointer_at_workspace_edge(
             ws,
-            Pos { x: 20, y: 0 },
+            SignedPos::new(20, 0),
             Edge::Top
         ));
         assert!(!pointer_at_workspace_edge(
             ws,
-            Pos { x: 20, y: 6 },
+            SignedPos::new(20, 6),
             Edge::Top
         ));
         assert!(pointer_at_workspace_edge(
             ws,
-            Pos { x: 20, y: 14 },
+            SignedPos::new(20, 14),
             Edge::Bottom
         ));
         assert!(pointer_at_workspace_edge(
             ws,
-            Pos { x: 20, y: 99 },
+            SignedPos::new(20, 99),
             Edge::Bottom
         ));
         assert!(!pointer_at_workspace_edge(
             ws,
-            Pos { x: 20, y: 13 },
+            SignedPos::new(20, 13),
             Edge::Bottom
+        ));
+        // Negative/outside positions still match the edge on their side.
+        assert!(pointer_at_workspace_edge(
+            ws,
+            SignedPos::new(-1, 10),
+            Edge::Left
+        ));
+        assert!(pointer_at_workspace_edge(
+            ws,
+            SignedPos::new(20, -1),
+            Edge::Top
         ));
         assert!(!pointer_at_workspace_edge(
             Rect::new(0, 0, 0, 0),
-            Pos { x: 0, y: 0 },
+            SignedPos::new(0, 0),
             Edge::Left
         ));
     }
@@ -831,102 +950,71 @@ mod tests {
         let wide = Rect::new(0, 0, 20, 10);
         // Upper-left area: left primary, top secondary.
         assert_eq!(
-            pane_drop_edges(wide, Pos { x: 2, y: 2 }),
+            pane_drop_edges(wide, SignedPos::new(2, 2)),
             [Edge::Left, Edge::Top]
         );
         // Lower-right area: right primary, bottom secondary.
         assert_eq!(
-            pane_drop_edges(wide, Pos { x: 18, y: 7 }),
+            pane_drop_edges(wide, SignedPos::new(18, 7)),
             [Edge::Right, Edge::Bottom]
         );
         // Top-center area: top primary, right secondary.
         assert_eq!(
-            pane_drop_edges(wide, Pos { x: 10, y: 1 }),
+            pane_drop_edges(wide, SignedPos::new(10, 1)),
             [Edge::Top, Edge::Right]
         );
         // Bottom-center-left area: bottom primary, left secondary.
         assert_eq!(
-            pane_drop_edges(wide, Pos { x: 9, y: 8 }),
+            pane_drop_edges(wide, SignedPos::new(9, 8)),
             [Edge::Bottom, Edge::Left]
         );
         // Aspect ratio normalization: a wide pane's top edge wins near the top center, while a
         // very wide point near the right edge switches to right; a tall pane mirrors this.
         let very_wide = Rect::new(0, 0, 40, 10);
         assert_eq!(
-            pane_drop_edges(very_wide, Pos { x: 30, y: 1 }),
+            pane_drop_edges(very_wide, SignedPos::new(30, 1)),
             [Edge::Top, Edge::Right]
         );
         assert_eq!(
-            pane_drop_edges(very_wide, Pos { x: 38, y: 1 }),
+            pane_drop_edges(very_wide, SignedPos::new(38, 1)),
             [Edge::Right, Edge::Top]
         );
         let tall = Rect::new(0, 0, 10, 40);
         assert_eq!(
-            pane_drop_edges(tall, Pos { x: 1, y: 19 }),
+            pane_drop_edges(tall, SignedPos::new(1, 19)),
             [Edge::Left, Edge::Top]
         );
         // Exact center of an odd-sized pane defaults to Left then Top.
         let odd = Rect::new(0, 0, 5, 5);
         assert_eq!(
-            pane_drop_edges(odd, Pos { x: 2, y: 2 }),
+            pane_drop_edges(odd, SignedPos::new(2, 2)),
             [Edge::Left, Edge::Top]
         );
         assert_eq!(
-            pane_drop_edges(Rect::new(0, 0, 0, 0), Pos { x: 0, y: 0 }),
+            pane_drop_edges(Rect::new(0, 0, 0, 0), SignedPos::new(0, 0)),
             [Edge::Left, Edge::Top]
         );
     }
 
     #[test]
-    fn resolve_dock_requires_frame_proximity_and_switches_side_with_pointer() {
+    fn resolve_dock_pane_target_switches_side_with_interior_pointer() {
         let ws = Rect::new(0, 0, 100, 30);
         let root = SplitNode::leaf(1);
         let tiled = tiled_pairs(&root, ws, MIN);
-        // Free floating mid-workspace over the only pane previews nothing.
+        // Strictly interior pointer over the only pane resolves a PaneEdge by pointer quadrant.
+        let mid = resolve_dock(&root, ws, MIN, SignedPos::new(40, 15), &tiled)
+            .expect("pointer over the pane targets it");
         assert_eq!(
-            resolve_dock(
-                &root,
-                ws,
-                MIN,
-                Rect::new(30, 10, 20, 10),
-                Pos { x: 40, y: 15 },
-                &tiled
-            ),
-            None
-        );
-        // Frame one cell from the left boundary docks; two cells away does not.
-        let near = resolve_dock(
-            &root,
-            ws,
-            MIN,
-            Rect::new(1, 5, 20, 10),
-            Pos { x: 2, y: 8 },
-            &tiled,
-        )
-        .expect("one-cell gap docks left");
-        assert_eq!(
-            near.placement,
+            mid.placement,
             DockPlacement::PaneEdge {
                 pane: 1,
                 edge: Edge::Left
             }
         );
-        assert_eq!(
-            resolve_dock(
-                &root,
-                ws,
-                MIN,
-                Rect::new(2, 5, 20, 10),
-                Pos { x: 2, y: 8 },
-                &tiled
-            ),
-            None
-        );
 
-        // Same clamped top-left frame, pointer selects Left, Top and Bottom live.
-        let frame = Rect::new(0, 0, 20, 30);
-        let left = resolve_dock(&root, ws, MIN, frame, Pos { x: 1, y: 1 }, &tiled)
-            .expect("upper-left resolves left");
+        // Interior pointers near each side select Left, Top, Bottom and Right.
+        let left = resolve_dock(&root, ws, MIN, SignedPos::new(1, 15), &tiled)
+            .expect("left side resolves left");
         assert_eq!(
             left.placement,
             DockPlacement::PaneEdge {
@@ -934,7 +1022,7 @@ mod tests {
                 edge: Edge::Left
             }
         );
-        let top = resolve_dock(&root, ws, MIN, frame, Pos { x: 50, y: 1 }, &tiled)
+        let top = resolve_dock(&root, ws, MIN, SignedPos::new(50, 1), &tiled)
             .expect("top-center resolves top");
         assert_eq!(
             top.placement,
@@ -943,7 +1031,7 @@ mod tests {
                 edge: Edge::Top
             }
         );
-        let bottom = resolve_dock(&root, ws, MIN, frame, Pos { x: 50, y: 28 }, &tiled)
+        let bottom = resolve_dock(&root, ws, MIN, SignedPos::new(50, 28), &tiled)
             .expect("bottom-center resolves bottom");
         assert_eq!(
             bottom.placement,
@@ -952,10 +1040,86 @@ mod tests {
                 edge: Edge::Bottom
             }
         );
+        let right = resolve_dock(&root, ws, MIN, SignedPos::new(98, 15), &tiled)
+            .expect("right side resolves right");
+        assert_eq!(
+            right.placement,
+            DockPlacement::PaneEdge {
+                pane: 1,
+                edge: Edge::Right
+            }
+        );
         assert_eq!(
             top.preview,
             dock_preview_at_pane(&root, ws, MIN, 1, Edge::Top).expect("top preview")
         );
+    }
+
+    #[test]
+    fn resolve_dock_pane_sides_ignore_frame_proximity() {
+        let ws = Rect::new(0, 0, 50, 30);
+        let root = SplitNode::leaf(1);
+        let tiled = tiled_pairs(&root, ws, MIN);
+        // All four aspect-normalized interior pointer quadrants resolve without any frame.
+        for (pointer, edge) in [
+            (SignedPos::new(5, 5), Edge::Left),
+            (SignedPos::new(45, 5), Edge::Right),
+            (SignedPos::new(5, 25), Edge::Left),
+            (SignedPos::new(45, 25), Edge::Right),
+        ] {
+            let resolved = resolve_dock(&root, ws, MIN, pointer, &tiled).unwrap_or_else(|| {
+                panic!("quadrant pointer ({}, {}) resolves", pointer.x, pointer.y)
+            });
+            assert_eq!(
+                resolved.placement,
+                DockPlacement::PaneEdge { pane: 1, edge }
+            );
+        }
+        let cases = [
+            (
+                SignedPos::new(5, 15),
+                Edge::Left,
+                Rect::new(0, 0, 25, 30),
+                Rect::new(25, 0, 25, 30),
+            ),
+            (
+                SignedPos::new(25, 3),
+                Edge::Top,
+                Rect::new(0, 0, 50, 15),
+                Rect::new(0, 15, 50, 15),
+            ),
+            (
+                SignedPos::new(45, 15),
+                Edge::Right,
+                Rect::new(25, 0, 25, 30),
+                Rect::new(0, 0, 25, 30),
+            ),
+            (
+                SignedPos::new(25, 27),
+                Edge::Bottom,
+                Rect::new(0, 15, 50, 15),
+                Rect::new(0, 0, 50, 15),
+            ),
+        ];
+        for (pointer, edge, rect, existing) in cases {
+            let resolved = resolve_dock(&root, ws, MIN, pointer, &tiled)
+                .unwrap_or_else(|| panic!("{edge:?} side resolves regardless of frame position"));
+            assert_eq!(
+                resolved.placement,
+                DockPlacement::PaneEdge { pane: 1, edge }
+            );
+            assert_eq!(
+                resolved.preview,
+                DockPreviewLayout {
+                    rect,
+                    panes: vec![preview_pane_layout(1, existing)],
+                }
+            );
+            assert_eq!(
+                resolved.preview,
+                dock_preview_at_pane(&root, ws, MIN, 1, edge).expect("simulated preview")
+            );
+        }
     }
 
     #[test]
@@ -984,15 +1148,8 @@ mod tests {
         );
 
         // Upper area of the remaining full-height column previews Top of pane 1.
-        let top = resolve_dock(
-            &remaining,
-            ws,
-            MIN,
-            Rect::new(0, 0, 30, 10),
-            Pos { x: 10, y: 5 },
-            &tiled,
-        )
-        .expect("top preview");
+        let top =
+            resolve_dock(&remaining, ws, MIN, SignedPos::new(10, 5), &tiled).expect("top preview");
         assert_eq!(
             top.placement,
             DockPlacement::PaneEdge {
@@ -1002,9 +1159,8 @@ mod tests {
         );
         assert_eq!(top.preview.rect, Rect::new(0, 0, 50, 15));
 
-        // Lower area with the frame bottom clamped to the workspace bottom previews Bottom.
-        let frame = Rect::new(0, 20, 30, 10);
-        let bottom = resolve_dock(&remaining, ws, MIN, frame, Pos { x: 10, y: 25 }, &tiled)
+        // Lower area of the same pane previews Bottom.
+        let bottom = resolve_dock(&remaining, ws, MIN, SignedPos::new(10, 25), &tiled)
             .expect("bottom preview");
         assert_eq!(
             bottom.placement,
@@ -1074,8 +1230,7 @@ mod tests {
         // Pointer over the upper-left of the narrow left pane: primary Left needs 44 columns of
         // minimum width in the 60-column workspace, so the resulting halves shrink to 15 (below
         // MIN width 22); the eligible secondary Top splits the pane vertically and stays valid.
-        let frame = Rect::new(0, 0, 20, 10);
-        let resolved = resolve_dock(&root, ws, MIN, frame, Pos { x: 2, y: 2 }, &tiled)
+        let resolved = resolve_dock(&root, ws, MIN, SignedPos::new(2, 2), &tiled)
             .expect("secondary top is valid");
         assert_eq!(
             resolved.placement,
@@ -1099,6 +1254,7 @@ mod tests {
             pane,
             outer,
             content: outer.shrink(1),
+            frame: None,
             floating: false,
             z: 0,
             buttons: None,
@@ -1110,17 +1266,16 @@ mod tests {
         let ws = Rect::new(0, 0, 40, 12);
         let root = SplitNode::leaf(1);
         let tiled = tiled_pairs(&root, ws, MIN);
-        let frame = Rect::new(0, 0, 20, 10);
         // Pointer away from workspace bands: primary Left (20-wide halves) and secondary Top
         // (6-high halves) are both below the effective minimum, so no docking is offered.
         assert_eq!(
-            resolve_dock(&root, ws, MIN, frame, Pos { x: 5, y: 2 }, &tiled),
+            resolve_dock(&root, ws, MIN, SignedPos::new(5, 2), &tiled),
             None
         );
         // Pointer at the workspace corner is still in the left/top band, so the workspace-edge
         // fallback succeeds (permissive, no min-size rejection).
-        let fallback = resolve_dock(&root, ws, MIN, frame, Pos { x: 0, y: 0 }, &tiled)
-            .expect("workspace fallback");
+        let fallback =
+            resolve_dock(&root, ws, MIN, SignedPos::new(0, 0), &tiled).expect("workspace fallback");
         assert_eq!(fallback.placement, DockPlacement::WorkspaceEdge(Edge::Left));
         assert_eq!(
             fallback.preview,
@@ -1129,23 +1284,80 @@ mod tests {
     }
 
     #[test]
+    fn resolve_dock_workspace_edge_band_beats_pane_split() {
+        let ws = Rect::new(0, 0, 60, 30);
+        let root = SplitNode::Split {
+            axis: Axis::Horizontal,
+            ratio: RATIO_EVEN,
+            first: Box::new(SplitNode::leaf(1)),
+            second: Box::new(SplitNode::leaf(2)),
+        };
+        let tiled = tiled_pairs(&root, ws, MIN);
+        assert_eq!(
+            tiled,
+            vec![(1, Rect::new(0, 0, 30, 30)), (2, Rect::new(30, 0, 30, 30)),]
+        );
+        // Pointer in the left outer band over pane 1: the workspace edge wins before any pane
+        // split is considered, even where a pane-relative split would be valid.
+        let resolved = resolve_dock(&root, ws, MIN, SignedPos::new(0, 5), &tiled)
+            .expect("workspace edge wins over the pane target");
+        assert_eq!(resolved.placement, DockPlacement::WorkspaceEdge(Edge::Left));
+        assert_eq!(
+            resolved.preview,
+            dock_preview_layout(&root, ws, MIN, Edge::Left).expect("workspace preview")
+        );
+        assert_eq!(resolved.preview.rect, Rect::new(0, 0, 30, 30));
+        // A strictly interior pointer just past the band still resolves the pane split.
+        let pane = resolve_dock(&root, ws, MIN, SignedPos::new(1, 5), &tiled)
+            .expect("interior pointer resolves the pane split");
+        assert_eq!(
+            pane.placement,
+            DockPlacement::PaneEdge {
+                pane: 1,
+                edge: Edge::Top
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_dock_workspace_edge_band_ignores_frame_proximity() {
+        // Small workspace whose pane splits are all below the minimum size, so only the
+        // permissive workspace-edge fallback can apply.
+        let ws = Rect::new(0, 0, 40, 12);
+        let root = SplitNode::leaf(1);
+        let tiled = tiled_pairs(&root, ws, MIN);
+        // Pointer in the left band resolves the workspace edge regardless of the floating frame.
+        let resolved = resolve_dock(&root, ws, MIN, SignedPos::new(0, 5), &tiled)
+            .expect("left band falls back to the left workspace edge");
+        assert_eq!(resolved.placement, DockPlacement::WorkspaceEdge(Edge::Left));
+        assert_eq!(
+            resolved.preview,
+            dock_preview_layout(&root, ws, MIN, Edge::Left).expect("workspace preview")
+        );
+        // Pointer in the workspace interior away from every band still offers no dock.
+        assert_eq!(
+            resolve_dock(&root, ws, MIN, SignedPos::new(20, 6), &tiled),
+            None
+        );
+    }
+
+    #[test]
     fn resolve_dock_workspace_edges_sort_by_pointer_distance_then_fixed_order() {
         let ws = Rect::new(10, 10, 20, 10);
         let root = SplitNode::leaf(1);
         let tiled = tiled_pairs(&root, ws, MIN);
-        let frame = Rect::new(10, 10, 5, 5);
         // Both top and left are in the outer band; the pointer row is exactly on the top boundary
         // (distance 0) while the left boundary is one cell away (distance 1).
-        let top = resolve_dock(&root, ws, MIN, frame, Pos { x: 9, y: 10 }, &tiled)
-            .expect("top is nearer");
+        let top =
+            resolve_dock(&root, ws, MIN, SignedPos::new(9, 10), &tiled).expect("top is nearer");
         assert_eq!(top.placement, DockPlacement::WorkspaceEdge(Edge::Top));
         // Mirrored: left is on the boundary and top is one cell away.
-        let left = resolve_dock(&root, ws, MIN, frame, Pos { x: 10, y: 9 }, &tiled)
-            .expect("left is nearer");
+        let left =
+            resolve_dock(&root, ws, MIN, SignedPos::new(10, 9), &tiled).expect("left is nearer");
         assert_eq!(left.placement, DockPlacement::WorkspaceEdge(Edge::Left));
         // Equal distance tie resolves by the fixed Left, Right, Top, Bottom order.
-        let tie = resolve_dock(&root, ws, MIN, frame, Pos { x: 9, y: 9 }, &tiled)
-            .expect("tie picks left");
+        let tie =
+            resolve_dock(&root, ws, MIN, SignedPos::new(9, 9), &tiled).expect("tie picks left");
         assert_eq!(tie.placement, DockPlacement::WorkspaceEdge(Edge::Left));
     }
 
@@ -1154,9 +1366,8 @@ mod tests {
         let ws = Rect::new(20, 2, 80, 27);
         let root = SplitNode::leaf(1);
         let tiled = tiled_pairs(&root, ws, MIN);
-        // Pointer outside the workspace on the left side, frame flush with the left boundary.
-        let frame = Rect::new(20, 5, 20, 10);
-        let resolved = resolve_dock(&root, ws, MIN, frame, Pos { x: 19, y: 10 }, &tiled)
+        // Pointer outside the workspace on the left side.
+        let resolved = resolve_dock(&root, ws, MIN, SignedPos::new(19, 10), &tiled)
             .expect("left workspace edge");
         assert_eq!(resolved.placement, DockPlacement::WorkspaceEdge(Edge::Left));
         assert_eq!(
@@ -1169,33 +1380,94 @@ mod tests {
     #[test]
     fn resolve_dock_handles_empty_root_and_empty_workspace() {
         let ws = Rect::new(0, 0, 40, 12);
-        let frame = Rect::new(0, 0, 20, 10);
-        let resolved = resolve_dock(&SplitNode::Empty, ws, MIN, frame, Pos { x: 0, y: 5 }, &[])
+        let resolved = resolve_dock(&SplitNode::Empty, ws, MIN, SignedPos::new(0, 5), &[])
             .expect("workspace edge still previews with an empty root");
         assert_eq!(resolved.placement, DockPlacement::WorkspaceEdge(Edge::Left));
         assert_eq!(resolved.preview.rect, ws);
         assert!(resolved.preview.panes.is_empty());
+        let right = resolve_dock(&SplitNode::Empty, ws, MIN, SignedPos::new(39, 5), &[])
+            .expect("right workspace edge with an empty root");
+        assert_eq!(right.placement, DockPlacement::WorkspaceEdge(Edge::Right));
+        assert_eq!(right.preview.rect, ws);
+        assert!(right.preview.panes.is_empty());
         assert_eq!(
             resolve_dock(
                 &SplitNode::Empty,
                 Rect::new(0, 0, 0, 0),
                 MIN,
-                frame,
-                Pos { x: 0, y: 0 },
+                SignedPos::new(0, 0),
                 &[]
             ),
             None
         );
+    }
+
+    #[test]
+    fn resolve_dock_right_edge_reachable_at_last_workspace_column_over_tiled_pane() {
+        let ws = Rect::new(0, 0, 100, 30);
+        let root = SplitNode::leaf(1);
+        let tiled = tiled_pairs(&root, ws, MIN);
+        // Last workspace column is inside the right outer band even over the tiled pane.
+        let resolved = resolve_dock(&root, ws, MIN, SignedPos::new(99, 15), &tiled)
+            .expect("right workspace edge");
         assert_eq!(
-            resolve_dock(
-                &SplitNode::Empty,
-                ws,
-                MIN,
-                Rect::new(0, 0, 0, 0),
-                Pos { x: 0, y: 0 },
-                &[]
-            ),
-            None
+            resolved.placement,
+            DockPlacement::WorkspaceEdge(Edge::Right)
+        );
+        assert_eq!(
+            resolved.preview,
+            dock_preview_layout(&root, ws, MIN, Edge::Right).expect("right preview")
+        );
+        assert_eq!(resolved.preview.rect, Rect::new(50, 0, 50, 30));
+    }
+
+    #[test]
+    fn resolve_dock_signed_outside_and_wrapped_wire_pointers_select_workspace_edges() {
+        let ws = Rect::new(10, 2, 80, 20);
+        let root = SplitNode::leaf(1);
+        let tiled = tiled_pairs(&root, ws, MIN);
+        // Wrapped negative wire coordinates map to the left/top workspace edges.
+        let left = resolve_dock(&root, ws, MIN, SignedPos::from_wire(65535, 10), &tiled)
+            .expect("wrapped negative column selects left edge");
+        assert_eq!(left.placement, DockPlacement::WorkspaceEdge(Edge::Left));
+        let top = resolve_dock(&root, ws, MIN, SignedPos::from_wire(20, 65535), &tiled)
+            .expect("wrapped negative row selects top edge");
+        assert_eq!(top.placement, DockPlacement::WorkspaceEdge(Edge::Top));
+        // Explicit negative coordinates outside the workspace select the nearest side.
+        let outside_left = resolve_dock(&root, ws, MIN, SignedPos::new(-5, 10), &tiled)
+            .expect("outside left selects left edge");
+        assert_eq!(
+            outside_left.placement,
+            DockPlacement::WorkspaceEdge(Edge::Left)
+        );
+        let outside_top = resolve_dock(&root, ws, MIN, SignedPos::new(20, -5), &tiled)
+            .expect("outside top selects top edge");
+        assert_eq!(
+            outside_top.placement,
+            DockPlacement::WorkspaceEdge(Edge::Top)
+        );
+        // Outside right/bottom coordinates select their edges.
+        let outside_right = resolve_dock(&root, ws, MIN, SignedPos::new(200, 10), &tiled)
+            .expect("outside right selects right edge");
+        assert_eq!(
+            outside_right.placement,
+            DockPlacement::WorkspaceEdge(Edge::Right)
+        );
+        let outside_bottom = resolve_dock(&root, ws, MIN, SignedPos::new(20, 200), &tiled)
+            .expect("outside bottom selects bottom edge");
+        assert_eq!(
+            outside_bottom.placement,
+            DockPlacement::WorkspaceEdge(Edge::Bottom)
+        );
+        // Strictly interior pointer selects the pane split.
+        let interior = resolve_dock(&root, ws, MIN, SignedPos::new(20, 12), &tiled)
+            .expect("interior pointer selects pane split");
+        assert_eq!(
+            interior.placement,
+            DockPlacement::PaneEdge {
+                pane: 1,
+                edge: Edge::Left
+            }
         );
     }
 

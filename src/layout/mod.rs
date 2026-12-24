@@ -30,7 +30,7 @@ pub use crate::model::{RATIO_EVEN, RATIO_MAX, RATIO_MIN, SplitPath};
 pub use hit::{DividerTarget, EdgeMask, Hit, hit_test, hit_test_ignoring_dividers};
 pub use menu::place_menu_at;
 pub use panels::{display_width, truncate_to_width};
-pub use rect::Rect;
+pub use rect::{Rect, SignedPos, SignedRect};
 pub use split::{find_neighbor, ratio_from_pointer, split_tree_insert_at_edge};
 
 /// Screens narrower than this hide the workspaces sidebar entirely.
@@ -91,12 +91,41 @@ pub struct PaneLayout {
     pub pane: PaneId,
     pub outer: Rect,
     pub content: Rect,
+    /// Full signed screen-space outer frame for a non-zoomed floating pane whose geometry
+    /// extends outside the workspace; None for tiled/zoomed/fully-inside panes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<SignedRect>,
     pub floating: bool,
     pub z: u32,
     /// Legacy floating title-bar buttons retained for wire compatibility; computed layouts
     /// always set this to `None`.
     #[serde(default)]
     pub buttons: Option<FloatingButtons>,
+}
+
+impl PaneLayout {
+    /// Full signed outer frame of the pane: the unclipped floating frame when present, otherwise
+    /// the legacy unsigned outer rectangle.
+    pub fn signed_outer(&self) -> SignedRect {
+        self.frame
+            .unwrap_or_else(|| SignedRect::from_rect(self.outer))
+    }
+
+    /// Signed content rectangle of the pane (the full unclipped floating content when the pane
+    /// has a signed frame).
+    pub fn signed_content(&self) -> SignedRect {
+        if let Some(frame) = self.frame {
+            frame.shrink(BORDER)
+        } else {
+            SignedRect::from_rect(self.content)
+        }
+    }
+
+    /// Content size in cells, independent of clipping.
+    pub fn content_size(&self) -> (u16, u16) {
+        let content = self.signed_content();
+        (content.w, content.h)
+    }
 }
 
 /// Legacy clickable floating title-bar buttons retained only so older layout payloads decode.
@@ -202,8 +231,9 @@ impl LayoutSnapshot {
 /// Computes the layout for a `cols` × `rows` screen.
 ///
 /// Tiled panes of the active tab come first in tree order, followed by its floating panes in
-/// ascending `z` order. Floating geometry is stored workspace-relative and clamped for display
-/// only (the persisted values are never modified here).
+/// ascending `z` order. Floating geometry is stored workspace-relative and may extend outside the
+/// workspace: the full signed frame is exposed through [`PaneLayout::frame`] while `outer`/`content`
+/// are clipped to the workspace (the persisted values are never modified here).
 pub fn compute_layout(
     state: &PersistedState,
     config: &Config,
@@ -294,6 +324,7 @@ pub fn compute_layout_with(
                 pane,
                 outer: workspace,
                 content: workspace.shrink(BORDER),
+                frame: None,
                 floating,
                 z,
                 buttons: None,
@@ -572,20 +603,21 @@ pub fn adjacent_vertical_divider(
     })
 }
 
-/// Screen rectangle of the zoomed-pane badge anchored at the right end of a pane's top border.
+/// Signed screen rectangle of the zoomed-pane badge anchored at the right end of a pane's top
+/// border.
 ///
 /// Mirrors the renderer conditions: the badge is visible when the outer width leaves room for
-/// the badge plus eight cells and its right anchor (`outer.right() - 2`) leaves a two-cell
+/// the badge plus eight cells and its right anchor (`frame.right() - 2`) leaves a two-cell
 /// margin left of the starting corner. Returns `None` when it does not fit.
-pub fn zoom_badge_rect(outer: Rect, text: &str) -> Option<Rect> {
+pub fn signed_zoom_badge_rect(frame: SignedRect, text: &str) -> Option<SignedRect> {
     let width = u16::try_from(display_width(text)).unwrap_or(u16::MAX);
-    let anchor_right = outer.right().saturating_sub(2);
-    if outer.w >= width.saturating_add(8)
-        && anchor_right >= outer.x.saturating_add(width).saturating_add(2)
+    let anchor_right = frame.right().saturating_sub(2);
+    if frame.w >= width.saturating_add(8)
+        && anchor_right >= frame.x.saturating_add(i32::from(width)).saturating_add(2)
     {
-        Some(Rect::new(
-            anchor_right.saturating_sub(width),
-            outer.y,
+        Some(SignedRect::new(
+            anchor_right.saturating_sub(i32::from(width)),
+            frame.y,
             width,
             1,
         ))
@@ -594,16 +626,28 @@ pub fn zoom_badge_rect(outer: Rect, text: &str) -> Option<Rect> {
     }
 }
 
-/// Screen rectangle of the title glyph cells drawn on a pane's top border.
+/// Screen rectangle of the zoomed-pane badge anchored at the right end of a pane's top border.
+///
+/// Unsigned wrapper around [`signed_zoom_badge_rect`] for positive on-screen frames.
+pub fn zoom_badge_rect(outer: Rect, text: &str) -> Option<Rect> {
+    signed_zoom_badge_rect(SignedRect::from_rect(outer), text)
+        .and_then(|rect| rect.to_rect_checked())
+}
+
+/// Signed screen rectangle of the title glyph cells drawn on a pane's top border.
 ///
 /// The label starts two cells after the outer left edge and is clipped to the base inner width
-/// (`outer.w - 2`), minus the zoom badge width plus a two-cell gap when the badge is visible.
+/// (`frame.w - 2`), minus the zoom badge width plus a two-cell gap when the badge is visible.
 /// Returns `None` when the outer rect cannot show a title or the label is empty.
-pub fn pane_title_span(outer: Rect, label: &str, zoom_badge_width: Option<u16>) -> Option<Rect> {
-    if outer.h == 0 || outer.w < 4 {
+pub fn signed_pane_title_span(
+    frame: SignedRect,
+    label: &str,
+    zoom_badge_width: Option<u16>,
+) -> Option<SignedRect> {
+    if frame.h == 0 || frame.w < 4 {
         return None;
     }
-    let mut title_width = outer.w.saturating_sub(2);
+    let mut title_width = frame.w.saturating_sub(2);
     if let Some(badge_width) = zoom_badge_width {
         title_width = title_width.saturating_sub(badge_width.saturating_add(2));
     }
@@ -618,7 +662,20 @@ pub fn pane_title_span(outer: Rect, label: &str, zoom_badge_width: Option<u16>) 
     let width = u16::try_from(width)
         .unwrap_or(u16::MAX)
         .min(title_width - 1);
-    Some(Rect::new(outer.x.saturating_add(2), outer.y, width, 1))
+    Some(SignedRect::new(
+        frame.x.saturating_add(2),
+        frame.y,
+        width,
+        1,
+    ))
+}
+
+/// Screen rectangle of the title glyph cells drawn on a pane's top border.
+///
+/// Unsigned wrapper around [`signed_pane_title_span`] for positive on-screen frames.
+pub fn pane_title_span(outer: Rect, label: &str, zoom_badge_width: Option<u16>) -> Option<Rect> {
+    signed_pane_title_span(SignedRect::from_rect(outer), label, zoom_badge_width)
+        .and_then(|span| span.to_rect_checked())
 }
 
 fn add_button_at(x: u16, y: u16) -> Rect {
@@ -738,6 +795,7 @@ pub(super) fn compute_tiled(
                     pane: *pane,
                     outer: rect,
                     content: rect.shrink(BORDER),
+                    frame: None,
                     floating: false,
                     z: 0,
                     buttons: None,
@@ -821,23 +879,6 @@ pub(super) fn compute_tiled(
     }
 }
 
-/// Displays a floating pane's persisted workspace-relative geometry clamped into `workspace`.
-///
-/// The size is raised to `min_outer` (capped to the workspace) and limited to the workspace, then
-/// the position is shifted so the whole rect stays inside; the stored values stay untouched.
-pub fn floating_screen_rect(fp: &FloatingPane, workspace: Rect, min_outer: (u16, u16)) -> Rect {
-    if workspace.is_empty() {
-        return Rect::new(workspace.x, workspace.y, 0, 0);
-    }
-    let min_w = min_outer.0.min(workspace.w).max(1);
-    let min_h = min_outer.1.min(workspace.h).max(1);
-    let w = fp.w.clamp(min_w, workspace.w);
-    let h = fp.h.clamp(min_h, workspace.h);
-    let x = workspace.x.saturating_add(fp.x.min(workspace.w - w));
-    let y = workspace.y.saturating_add(fp.y.min(workspace.h - h));
-    Rect::new(x, y, w, h)
-}
-
 fn compute_floating(
     floating: &[FloatingPane],
     workspace: Rect,
@@ -846,19 +887,49 @@ fn compute_floating(
 ) {
     let mut ordered: Vec<&FloatingPane> = floating.iter().filter(|fp| !fp.minimized).collect();
     ordered.sort_by_key(|fp| fp.z);
+    let ws_x = i32::from(workspace.x);
+    let ws_y = i32::from(workspace.y);
+    let ws_right = i32::from(workspace.right());
+    let ws_bottom = i32::from(workspace.bottom());
     for fp in ordered {
-        let outer = floating_screen_rect(fp, workspace, min_outer);
-        if outer.is_empty() {
+        let frame = floating::floating_frame(fp, workspace, min_outer);
+        if frame.is_empty() {
             continue;
         }
-        panes.push(PaneLayout {
-            pane: fp.pane,
-            outer,
-            content: outer.shrink(BORDER),
-            floating: true,
-            z: fp.z,
-            buttons: None,
-        });
+        let fully_inside = frame.x >= ws_x
+            && frame.y >= ws_y
+            && frame.right() <= ws_right
+            && frame.bottom() <= ws_bottom;
+        if fully_inside {
+            let Some(outer) = frame.to_rect_checked() else {
+                continue;
+            };
+            panes.push(PaneLayout {
+                pane: fp.pane,
+                outer,
+                content: outer.shrink(BORDER),
+                frame: None,
+                floating: true,
+                z: fp.z,
+                buttons: None,
+            });
+        } else {
+            let empty = Rect::new(workspace.x, workspace.y, 0, 0);
+            let outer = frame.intersection_rect(workspace).unwrap_or(empty);
+            let content = frame
+                .shrink(BORDER)
+                .intersection_rect(workspace)
+                .unwrap_or(empty);
+            panes.push(PaneLayout {
+                pane: fp.pane,
+                outer,
+                content,
+                frame: Some(frame),
+                floating: true,
+                z: fp.z,
+                buttons: None,
+            });
+        }
     }
 }
 
@@ -1543,8 +1614,8 @@ mod tests {
     fn add_floating(
         state: &mut PersistedState,
         pane: PaneId,
-        x: u16,
-        y: u16,
+        x: i32,
+        y: i32,
         w: u16,
         h: u16,
         z: u32,
@@ -1601,20 +1672,25 @@ mod tests {
     }
 
     #[test]
-    fn floating_geometry_is_clamped_for_display_without_mutating_state() {
+    fn floating_geometry_preserves_offscreen_frames_without_mutating_state() {
         let mut state = test_state();
         let pane = ops::alloc_id(&mut state);
-        // Too small and hanging off the bottom-right corner of the workspace (24,1,56,23).
+        // Too small and hanging off the bottom-right corner of the workspace (24,2,56,21).
         add_floating(&mut state, pane, 90, 90, 4, 2, 1);
         let before = state.active_tab().expect("tab").floating.clone();
         let layout = compute_layout(&state, &test_config(), 80, 24);
         let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
-        // min_outer = (22, 7); clamped to the workspace (24,1,56,22): far corner (58,16).
-        assert_eq!(floating.outer, Rect::new(24 + 34, 1 + 15, 22, 7));
-        assert_eq!(floating.content, Rect::new(24 + 35, 1 + 16, 20, 5));
+        // min_outer = (22, 7); the signed frame keeps the unclamped position (24+90, 2+90).
+        assert_eq!(floating.frame, Some(SignedRect::new(114, 92, 22, 7)));
+        // Fully outside the workspace: the legacy unsigned rects are empty at the workspace origin.
+        assert_eq!(floating.outer, Rect::new(24, 2, 0, 0));
+        assert_eq!(floating.content, Rect::new(24, 2, 0, 0));
+        assert_eq!(floating.signed_outer(), SignedRect::new(114, 92, 22, 7));
+        assert_eq!(floating.signed_content(), SignedRect::new(115, 93, 20, 5));
+        assert_eq!(floating.content_size(), (20, 5));
         assert_eq!(state.active_tab().expect("tab").floating, before);
 
-        // Oversized floating pane covers exactly the workspace.
+        // Oversized floating pane covers exactly the workspace and has no extra signed frame.
         let mut state = test_state();
         let pane = ops::alloc_id(&mut state);
         add_floating(&mut state, pane, 0, 0, 500, 500, 1);
@@ -1622,7 +1698,43 @@ mod tests {
         let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
         assert_eq!(floating.outer, layout.workspace);
         assert_eq!(floating.content, layout.workspace.shrink(1));
+        assert_eq!(floating.frame, None);
         assert_eq!(state.active_tab().expect("tab").floating[0].w, 500);
+
+        // Partially offscreen on the left/top: frame keeps signed coords, legacy rects clip.
+        let mut state = test_state();
+        let pane = ops::alloc_id(&mut state);
+        add_floating(&mut state, pane, -5, -2, 30, 10, 1);
+        let layout = compute_layout(&state, &test_config(), 80, 24);
+        let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
+        assert_eq!(floating.frame, Some(SignedRect::new(19, 0, 30, 10)));
+        assert_eq!(floating.outer, Rect::new(24, 2, 25, 8));
+        assert_eq!(floating.content, Rect::new(24, 2, 24, 7));
+        assert_eq!(floating.signed_outer(), SignedRect::new(19, 0, 30, 10));
+        assert_eq!(floating.signed_content(), SignedRect::new(20, 1, 28, 8));
+        assert_eq!(floating.content_size(), (28, 8));
+
+        // Partially offscreen on the right/bottom.
+        let mut state = test_state();
+        let pane = ops::alloc_id(&mut state);
+        add_floating(&mut state, pane, 50, 4, 30, 10, 1);
+        let layout = compute_layout(&state, &test_config(), 80, 24);
+        let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
+        assert_eq!(floating.frame, Some(SignedRect::new(74, 6, 30, 10)));
+        assert_eq!(floating.outer, Rect::new(74, 6, 6, 10));
+        assert_eq!(floating.content, Rect::new(75, 7, 5, 8));
+
+        // Fully inside floating pane: legacy geometry only, frame None.
+        let mut state = test_state();
+        let pane = ops::alloc_id(&mut state);
+        add_floating(&mut state, pane, 5, 4, 30, 10, 1);
+        let layout = compute_layout(&state, &test_config(), 80, 24);
+        let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
+        assert_eq!(floating.frame, None);
+        assert_eq!(floating.outer, Rect::new(29, 6, 30, 10));
+        assert_eq!(floating.content, Rect::new(30, 7, 28, 8));
+        assert_eq!(floating.signed_outer(), SignedRect::new(29, 6, 30, 10));
+        assert_eq!(floating.signed_content(), SignedRect::new(30, 7, 28, 8));
     }
 
     #[test]
@@ -1635,15 +1747,18 @@ mod tests {
         let layout = compute_layout(&state, &test_config(), 44, 10);
         assert_eq!(layout.workspace, Rect::new(22, 2, 22, 7));
         let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
-        assert_eq!(floating.outer, Rect::new(22, 2, 22, 7));
-        assert_eq!(floating.content, Rect::new(23, 3, 20, 5));
+        // Size clamps to the workspace, position stays unclamped until restore.
+        assert_eq!(floating.frame, Some(SignedRect::new(72, 52, 22, 7)));
+        assert_eq!(floating.outer, Rect::new(22, 2, 0, 0));
+        assert_eq!(floating.content, Rect::new(22, 2, 0, 0));
         assert!(floating.buttons.is_none());
 
         // Workspace narrower than min_outer (21 columns) and only one row high (4 screen rows).
         let layout = compute_layout(&state, &test_config(), 41, 4);
         assert_eq!(layout.workspace, Rect::new(20, 2, 21, 1));
         let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
-        assert_eq!(floating.outer, Rect::new(20, 2, 21, 1));
+        assert_eq!(floating.frame, Some(SignedRect::new(70, 52, 21, 1)));
+        assert_eq!(floating.outer, Rect::new(20, 2, 0, 0));
         assert!(floating.content.is_empty());
         assert!(floating.buttons.is_none());
 
@@ -1654,7 +1769,9 @@ mod tests {
         let layout = compute_layout(&state, &test_config(), 8, 5);
         assert_eq!(layout.workspace, Rect::new(0, 2, 8, 2));
         let floating = layout.panes.iter().find(|p| p.floating).expect("floating");
+        assert_eq!(floating.frame, None);
         assert_eq!(floating.outer, Rect::new(0, 2, 8, 2));
+        assert!(floating.content.is_empty());
         assert!(floating.buttons.is_none());
 
         // Empty workspace: floating panes are skipped entirely.
@@ -1799,6 +1916,55 @@ mod tests {
         assert_eq!(badge, Rect::new(24, 2, 4, 1));
         assert_eq!(span, Rect::new(12, 2, 11, 1));
         assert!(span.right() <= badge.x);
+    }
+
+    #[test]
+    fn signed_title_and_zoom_helpers_handle_negative_and_offscreen_frames() {
+        let frame = SignedRect::new(-10, 3, 30, 10);
+        assert_eq!(
+            signed_pane_title_span(frame, "Shell", None),
+            Some(SignedRect::new(-8, 3, 5, 1))
+        );
+        assert_eq!(
+            signed_pane_title_span(frame, "Shell", Some(4)),
+            Some(SignedRect::new(-8, 3, 5, 1))
+        );
+        let narrow = SignedRect::new(-10, 3, 10, 4);
+        assert_eq!(
+            signed_pane_title_span(narrow, "a very long title", None),
+            Some(SignedRect::new(-8, 3, 7, 1))
+        );
+        assert_eq!(
+            signed_pane_title_span(SignedRect::new(-10, 3, 3, 4), "Shell", None),
+            None
+        );
+        assert_eq!(signed_pane_title_span(frame, "", None), None);
+        assert_eq!(
+            signed_pane_title_span(SignedRect::new(5, -4, 20, 5), "Shell", None),
+            Some(SignedRect::new(7, -4, 5, 1))
+        );
+
+        assert_eq!(
+            signed_zoom_badge_rect(SignedRect::new(-10, 3, 20, 5), "zoom"),
+            Some(SignedRect::new(4, 3, 4, 1))
+        );
+        assert_eq!(
+            signed_zoom_badge_rect(SignedRect::new(-30, 3, 20, 5), "zoom"),
+            Some(SignedRect::new(-16, 3, 4, 1))
+        );
+        assert_eq!(
+            signed_zoom_badge_rect(SignedRect::new(-50, -3, 20, 5), "zoom"),
+            Some(SignedRect::new(-36, -3, 4, 1))
+        );
+        assert_eq!(
+            signed_zoom_badge_rect(SignedRect::new(-10, 3, 11, 5), "zoom"),
+            None
+        );
+        // Wide glyphs use display width for signed spans too.
+        assert_eq!(
+            signed_pane_title_span(SignedRect::new(-10, 3, 10, 3), "中文", None),
+            Some(SignedRect::new(-8, 3, 4, 1))
+        );
     }
 
     #[test]

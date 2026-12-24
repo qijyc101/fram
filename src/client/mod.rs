@@ -42,8 +42,9 @@ pub const LOG_ENV_VAR: &str = "FRAM_LOG";
 /// Default tracing filter.
 pub const DEFAULT_LOG_FILTER: &str = "info";
 const TICK: Duration = Duration::from_millis(100);
-/// Maximum redraw latency while a context menu tracks a polled modifier on Windows.
-const MENU_MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(16);
+/// Maximum event-loop wait while a context menu tracks a polled modifier or an active pane title
+/// drag updates its docking preview on Windows.
+const MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(16);
 /// Capacity of the bounded client event queue shared by the input and network threads.
 pub const CLIENT_EVENT_QUEUE_CAPACITY: usize = 1024;
 /// Maximum number of queued events drained per event-loop iteration so that continuous input
@@ -144,8 +145,8 @@ fn run_attach_inner(paths: &Paths) -> Result<(), String> {
         if let Some(deadline) = app.tooltip_deadline() {
             timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
         }
-        if polled_control.is_some() && app.menu.is_some() {
-            timeout = timeout.min(MENU_MODIFIER_POLL_INTERVAL);
+        if polled_control.is_some() && app.wants_fast_control_poll() {
+            timeout = timeout.min(MODIFIER_POLL_INTERVAL);
         }
         match rx.recv_timeout(timeout) {
             Ok(event) => {

@@ -137,32 +137,57 @@ on every OS.
   the empty-workspace context menu; no `[×]`/`[−]` close or minimize buttons on the top border
   (the zoom badge remains anchored at the right end of that border), move/drag only by dragging
   the rendered title text glyph cells (blank border, dashes, corners and sides do not move;
-  title double-click zoom and title drag-to-dock are preserved), all four sides and corners
+  title double-click zoom is preserved), all four sides and corners
   resizable — including the top border resizing upward with the bottom anchored and diagonal
   corner resizing — clamped to the minimum pane size and workspace bounds, z-order on click,
-  cursor-targeted edge docking (1-cell border proximity) and a live destination preview. Close,
-  minimize and restore remain in the floating context menu (close still uses the Yes/No
-  confirmation with default No where applicable) and prefix commands. A zoomed floating pane
-  suppresses side/corner resize (no-op geometry) and docking previews while its title zoom
-  toggle remains. Docking keeps the old border-proximity feel with no direction-dependent
-  trigger: a floating pane docks only when its own outer frame's side is within 1 cell
-  of the target boundary (a 1-cell gap is accepted, 2 cells is rejected), so dragging over a
-  tiled pane with the frame away from its borders leaves the pane floating wherever it is
-  released. The cursor selects the target: over a tiled pane, its aspect-normalized quadrant
-  yields a primary side and an other-axis secondary side (Left/Top insert before the target,
-  Right/Bottom after; exact center defaults to Left then Top), and the first side whose matching
-  frame border is within 1 cell and whose post-split layout keeps the incoming and every existing
-  pane non-empty and at least the effective minimum outer size wins; otherwise, or outside any
-  tiled pane, the workspace edge whose outer 1-cell band (including points outside the
-  workspace) contains the pointer is chosen, nearest boundary first with fixed Left, Right, Top,
-  Bottom tie order, when the frame's matching side is within 1 cell of that workspace edge.
-  Pane-relative splits try the secondary side before falling through and reject undersized or
-  empty layouts, while workspace-edge docking keeps the older permissive whole-root wrap. While
-  a target is available the existing tiled panes reflow live to their simulated post-dock
-  geometry and an empty floating frame with a dashed border (`┄`/`┆`, rounded or square corners)
-  previews the exact slot the incoming pane will occupy; preview and drop use the same layout
-  operation, so releasing tiles the pane back into that exact slot while releasing with no
-  preview keeps it floating. New floating panes
+  Ctrl-gated cursor-targeted docking and a live destination preview. Title drags are not
+  clamped to the workspace: a floating pane can be moved partially or fully outside the
+  workspace (past any side or corner) with signed workspace-relative coordinates; its frame,
+  title and content are clipped to the visible workspace (clipped painting and hover/active
+  highlights never touch the sidebar, tab bar or hint bar, and a fully offscreen frame draws
+  nothing). A partially offscreen pane whose title moved offscreen can still be tiled back or
+  minimized through the context menu on its visible cells, or minimized with `Ctrl+b m` and
+  restored clamped from its chip; a fully offscreen pane auto-minimizes on release and is
+  recovered from its bottom-bar chip. Releasing a moved pane without a dock placement
+  auto-minimizes it like **Minimize** when its full frame has no intersection with the visible
+  workspace (touching a boundary counts as outside): it becomes a bottom-bar `[title]` chip,
+  keeps running, preserves its offscreen geometry in state, and focus falls back to the last
+  non-minimized floating or tiled pane. The same auto-minimize applies when a terminal resize,
+  attach, tab/workspace switch or layout sync leaves a non-minimized floating pane fully
+  outside the new visible workspace (except the pane currently being dragged or resized),
+  deferred while zoomed until unzoom. Restoring a minimized floating pane (chip click,
+  **Restore** or `Ctrl+b m`) clamps its geometry fully inside the current workspace near the
+  nearest edge (no-op when already inside), raises/focuses it and redraws. Partially visible
+  panes remain where released; resizing any of their borders snaps them fully inside the
+  workspace on the first resize. Close, minimize and restore remain in the floating context
+  menu (close still uses the Yes/No confirmation with default No where applicable) and prefix
+  commands. A zoomed floating pane suppresses side/corner resize (no-op geometry) and docking
+  previews while its title zoom toggle remains. Dragging a floating title without Ctrl only
+  moves the pane and never previews or docks, even over a tiled pane or in a workspace edge
+  band. Holding Ctrl during an already-moved title drag enables docking while the pane keeps
+  following the pointer; a stationary Ctrl press or click before the drag has moved creates no
+  candidate. With Ctrl held, workspace-edge docking is resolved first and ignores the floating
+  frame's position: if the pointer lies in the outer 1-cell strip of the workspace (Left
+  `x <= ws.x`, Right `x >= ws.right() - 1`, Top `y <= ws.y`, Bottom `y >= ws.bottom() - 1`;
+  points outside the workspace on that side count), the nearest boundary (fixed Left, Right,
+  Top, Bottom tie order) wins regardless of any tiled pane under the pointer, so the Right edge
+  is reachable from the last workspace column or outside the screen as well as the other
+  edges. Only a pointer strictly inside the workspace interior over a tiled pane selects a
+  pane-relative split: its aspect-normalized quadrant yields a primary side and an other-axis
+  secondary side (Left/Top insert before the target, Right/Bottom after; exact center defaults
+  to Left then Top), and the first side whose post-split layout keeps the incoming and every
+  existing pane non-empty and at least the effective minimum outer size wins (the secondary
+  side is tried before falling through). Pane-relative splits reject undersized or empty
+  layouts, while workspace-edge docking keeps the older permissive whole-root wrap. No
+  floating-frame border proximity is checked for either target kind. While a Ctrl drag target
+  is available the existing tiled panes reflow live to their simulated post-dock geometry and
+  an empty floating frame with a dashed border (`┄`/`┆`, rounded or square corners) previews
+  the exact slot the incoming pane will occupy; preview and drop use the same layout
+  operation. Releasing the button docks only when Ctrl is still held and a preview candidate is
+  stored (even if the release pointer differs from the previewed location); releasing Ctrl
+  clears the preview live, and releasing the button without a dock placement keeps the pane
+  floating at its moved geometry — or auto-minimizes it when fully outside, even if Ctrl was
+  held without a stored candidate. New floating panes
   and title-drag detaches can use optional standard `floating_width`/`floating_height` sizes
   from the settings screen or config (otherwise the 70% default or the pane's current size is
   kept). Tile back also
@@ -191,8 +216,10 @@ on every OS.
   capped at 28 cells and ellipsized when longer), separated by one-cell gaps. Chips stay within
   half the bar while they fit so hints keep the left side; otherwise the chip cluster expands
   toward the full bar width and later chips are deferred on narrow terminals. Clicking a chip
-  restores and raises its pane without replacing the runtime; right-clicking a chip opens that
-  floating pane's menu with **Restore**.
+  restores and raises its pane without replacing the runtime; restoring (chip click, **Restore**
+  or `Ctrl+b m`) clamps a partially or fully offscreen pane fully inside the current visible
+  workspace near its nearest edge (no-op when already inside) so saved offscreen panes restore
+  visible; right-clicking a chip opens that floating pane's menu with **Restore**.
 * **Stopping a workspace (dormant workspaces)** — the workspace item menu offers **Stop all
   sessions** (disabled when that workspace has no running sessions). It asks for the standard
   **Yes** / **No** confirmation and then terminates every session across all tabs and panes
@@ -378,7 +405,9 @@ on every OS.
 * A modern terminal emulator with SGR mouse reporting and focus events
   (macOS Terminal/iTerm2/Ghostty/Kitty/WezTerm, Windows Terminal); kitty keyboard protocol
   support (Kitty/Ghostty/WezTerm/Alacritty/iTerm2) is needed to distinguish `Shift+Enter` and
-  to deliver lone Ctrl press/release events for live context-menu labels.
+  to deliver lone Ctrl press/release events for live context-menu labels and active title-drag
+  docking previews. Out-of-screen drag coordinates (including wrapped negative unsigned values)
+  are interpreted as signed for floating-pane dragging, docking, release and title detach.
 
 ## Installation
 
@@ -535,22 +564,22 @@ Clipboard text is never logged.
 
 | Action | Effect |
 | --- | --- |
-| left click pane border, floating title text, floating border/content | focus the pane; floating panes rise to the top. On an inactive pane, a non-title click only focuses/raises it, while a floating title press raises/focuses and starts moving at once; double-clicking the floating title text toggles zoom |
-| left drag a tiled pane's title text by at least 2 cells | detach the pane into a floating pane at the pointer, preserving pane id, runtime and content; only a left press on the rendered title glyph cells starts this drag; a shorter click only focuses; the last tiled pane of a tab is not detached; if `floating_width`/`floating_height` are configured the detached pane takes those clamped sizes instead of its tiled size |
+| left click pane border, floating title text, floating border/content (visible clipped cells only) | focus the pane; floating panes rise to the top. On an inactive pane, a non-title click only focuses/raises it, while a floating title press raises/focuses and starts moving at once; double-clicking the floating title text toggles zoom |
+| left drag a tiled pane's title text by at least 2 cells | detach the pane into a floating pane at the pointer (signed workspace-relative coordinates, including outside the workspace), preserving pane id, runtime and content; only a left press on the rendered title glyph cells starts this drag; a shorter click only focuses; the last tiled pane of a tab is not detached; if `floating_width`/`floating_height` are configured the detached pane takes those clamped sizes instead of its tiled size |
 | left click / drag shared divider or internal divider junction | focus the pane under the pointer and resize the adjacent panes (per-mille ratio, minimum pane sizes enforced); dragging an internal junction (perpendicular horizontal/vertical split bands meeting at a T or 2x2 center, including nested splits) resizes all genuinely incident split ratios from the same pointer with per-split minimum-size clamps — at a T junction both perpendicular bands are grouped across the junction neighborhood, and at an aligned four-pane 2x2 center all incident bands resize all four panes together, while staggered or unrelated junctions stay independent; outer workspace boundaries are non-interactive; in a vertical split the upper band row resizes the split, while the lower pane's non-title top border cells resize the shared horizontal divider upward; the lower pane's title text cells start a title drag/click instead |
 | hover an interactive pane boundary, divider or title glyph cells | highlights only the exact interactive side/corner/edge or all full incident shared divider bands and corners of a junction (both perpendicular bands at a T, all incident bands at a 2x2 center) with one junction-wide color — the focused accent hover when any incident divider borders the focused pane, otherwise the inactive base-border hover; a single shared divider uses the focused accent hover when it borders the focused pane, otherwise the inactive base-border hover; title glyph cells highlight only when title interaction is available; outer non-interactive workspace boundaries never highlight |
 | active border/divider drag highlight | the dragged side/corner or all full incident shared divider bands stay highlighted for the whole drag (updating with geometry, even when the pointer leaves the border) in the bright accent `border_drag_hover` token, and clear on release, cancel or reset |
 | hover a pane with `auto_focus = true` | moving the pointer into a different pane focuses it (when disabled, the default, hover never changes focus) |
 | hover an enabled context-menu item | highlights the full row with brighter accent bold text on a transparent background; right-aligned shortcut hints use a slightly dimmer derived color |
 | hover a settings row | immediately highlights the full row with the same brighter-accent bold style as a highlighted context-menu item; the field description tooltip still appears only after the 250 ms hover delay |
-| choose **Close** in the floating context menu | close the floating pane (the tab keeps its tiled pane); asks for confirmation when the pane is configured (default **No**; closes directly when default); tile back from the floating menu, `Ctrl+b f` or dragging the rendered floating title text to an edge |
-| `Ctrl+b m` (focused floating pane) or choose **Minimize** in a floating pane's context menu | minimize the floating pane to a compact `[title]` chip at the right side of the bottom bar; its shell keeps running; toggling `Ctrl+b m` restores an already-minimized focused floating pane (silent no-op for a tiled pane or no focus) |
+| choose **Close** in the floating context menu | close the floating pane (the tab keeps its tiled pane); asks for confirmation when the pane is configured (default **No**; closes directly when default); tile back from the floating menu, `Ctrl+b f` or `Ctrl`-dragging the rendered floating title text to a dock target |
+| `Ctrl+b m` (focused floating pane) or choose **Minimize** in a floating pane's context menu | minimize the floating pane to a compact `[title]` chip at the right side of the bottom bar; its shell keeps running; toggling `Ctrl+b m` restores an already-minimized focused floating pane (clamping offscreen geometry inside the current workspace near its nearest edge; silent no-op for a tiled pane or no focus) |
 | double-click a tiled or floating pane title (or choose **Zoom pane** / **Unzoom pane** in its context menu) | toggle a transient zoom: the pane fills the workspace with a localized ` ZOOM ` / ` ЗУМ ` badge (at the top-right of a tiled border, or anchored at the right end of the floating top border); all other panes/dividers/minimized chips are hidden; toggling again or any tab/workspace switch or structural layout change restores the prior layout; single-pane tabs and minimized floating chips cannot zoom |
 | double-click floating title text | toggle zoom for the floating pane (it never minimizes); while zoomed, side/corner resize is suppressed (no-op geometry) and leaves the saved floating geometry untouched, while the title zoom toggle remains; double-clicking a minimized chip is absorbed to avoid opening two panes as the bar reflows |
-| left click a minimized `[title]` chip in the bottom bar | restore the pane in the same position and bring it to the front (same shell); the chip width matches its displayed title, capped at 28 cells with ellipsis and one-cell gaps between chips |
+| left click a minimized `[title]` chip in the bottom bar | restore the pane and bring it to the front (same shell), clamping its geometry fully inside the current visible workspace near the nearest edge if it was partially or fully offscreen (no-op when already inside); the chip width matches its displayed title, capped at 28 cells with ellipsis and one-cell gaps between chips |
 | right click a minimized `[title]` chip | open that floating pane's context menu with **Restore** (without focusing it first) |
-| left drag floating rendered title text | move the pane (clamped to the workspace); only the rendered title glyph cells move — blank top border, dashes, corners and sides do not; docking requires the pane's own outer frame side to be within 1 cell of a target boundary and the cursor to select the target: over a tiled pane, its aspect-normalized quadrant picks a pane-relative split side (Left/Top insert before, Right/Bottom after) whose matching frame side is within 1 cell and whose post-split layout meets the minimum pane sizes (the secondary side is tried first as fallback), or in a workspace edge's 1-cell outer band (including outside the workspace) the nearest edge with its matching frame side at the boundary; a live destination preview reflows the existing tiled panes and marks the incoming slot, while dragging over panes without border proximity shows no preview; release tiles into the previewed slot, otherwise the pane stays floating; zoomed drags suppress preview and geometry |
-| left drag floating border / corner | resize any of the four sides or corners — top border upward with the bottom anchored, and diagonal two-axis corner resizing — within `min_pane_width` / `min_pane_height` and workspace bounds; suppressed while zoomed |
+| left drag floating rendered title text | move the pane without clamping it to the workspace, letting it extend partially or fully beyond any side or corner (signed workspace-relative `x`/`y`; only visible clipped cells are drawn and hit-testable, and a fully offscreen frame draws nothing); only the rendered title glyph cells move — blank top border, dashes, corners and sides do not; plain drags without Ctrl never preview or dock. Holding Ctrl after the drag has moved enables docking while the pane keeps following the pointer: a live destination preview reflows the existing tiled panes and marks the incoming slot; a stationary Ctrl press or click before motion creates no candidate. With Ctrl held, a pointer in the workspace's outer 1-cell strip (Left `x <= ws.x`, Right `x >= ws.right() - 1`, Top `y <= ws.y`, Bottom `y >= ws.bottom() - 1`; points outside on that side count) resolves a workspace edge first — nearest boundary with fixed Left, Right, Top, Bottom tie order, regardless of any tiled pane under the pointer and with no floating-frame proximity check — so Right (and every edge) is reachable from the last workspace column or outside the screen (permissive whole-root wrap). Only a pointer strictly inside the workspace interior over a tiled pane picks a pane-relative split: its aspect-normalized quadrant picks a side (Left/Top insert before, Right/Bottom after) whose post-split layout meets the minimum pane sizes (the secondary side is tried as fallback), also with no frame proximity check. Releasing with Ctrl still held and a stored preview tiles into that exact slot (even at different release coordinates); releasing Ctrl clears the preview live; otherwise the pane stays floating at its moved geometry and the preview clears, or auto-minimizes to its bottom-bar chip when its full frame has no intersection with the visible workspace (touching a boundary counts outside; even when Ctrl was held without a stored candidate) while preserving its offscreen geometry and shell. Zoomed drags suppress preview and geometry, and border/corner resize drags never preview or dock even with Ctrl |
+| left drag floating border / corner | resize any of the four sides or corners — top border upward with the bottom anchored, and diagonal two-axis corner resizing — within `min_pane_width` / `min_pane_height` and workspace bounds; resizing a partially offscreen pane snaps/clamps it fully inside the workspace on the first resize; suppressed while zoomed |
 | left click tab / sidebar workspace | select it on release and clear pane focus (the press alone does not select, so dragging from a truncated strip or sidebar list starts without recentering it; dragging an inactive item makes it active on the first actual reorder; the sidebar session dot is part of the unchanged workspace hit target) |
 | left click empty workspace, tab bar or sidebar | clear pane focus |
 | left drag the sidebar's rightmost column | resize the sidebar live (saved to `config.toml` on release); drag to the far left (4 columns or fewer) to collapse it; this edge keeps priority over workspace item drags |
@@ -933,59 +962,92 @@ and settings rows share the brighter-accent bold row highlight.
   rendered title text glyph cells (blank top border, dashes, corners and sides do not move;
   double-clicking the title still toggles zoom), and resize from all four sides and four corners
   — including the top border resizing upward with the bottom anchored and diagonal corner
-  resizing — clamped to the minimum pane size and workspace bounds. They can be minimized (the
-  floating context menu's **Minimize** / **Restore**, or `Ctrl+b m` toggling the focused floating
-  pane; never a title double-click), raised, tiled back (floating context menu, `Ctrl+b f`, or
-  by dragging the rendered title text while the frame border is near a dockable boundary) or
-  closed from the floating context menu (with the standard Yes/No confirmation where
-  applicable). A zoomed floating pane suppresses side/corner resize (no-op geometry) and docking
-  previews (its title drag leaves the saved geometry and preview untouched) while its title zoom
-  toggle remains. Minimized
+  resizing — clamped to the minimum pane size and workspace bounds. Title drags are unclamped:
+  positions are signed workspace-relative offsets and may extend partially or fully past any
+  workspace side or corner; rendering and hit-testing use the full signed frame clipped to the
+  visible workspace so clipped borders/titles/content and hover/active highlights never paint
+  the sidebar, tab bar or hint bar, and a fully offscreen frame draws nothing. The pane's
+  terminal/PTY keeps its full content size rather than the clipped visible intersection, and
+  terminal local coordinates and selection use the full signed content rectangle. A partially
+  visible pane stays where released. Because a pane whose title moved offscreen cannot be
+  grabbed again, recover a partially offscreen pane by tiling it back or minimizing it from
+  the context menu on its visible cells (or minimizing it with `Ctrl+b m` and restoring it
+  clamped from its chip), and a fully offscreen one from its minimized chip. Resizing a
+  partially offscreen pane
+  snaps/clamps it fully inside the workspace on the first resize. They can be minimized (the floating context menu's **Minimize** / **Restore**, or
+  `Ctrl+b m` toggling the focused floating pane; never a title double-click), raised, tiled
+  back (floating context menu, `Ctrl+b f`, or by `Ctrl`-dragging the rendered title text to a
+  dock target) or closed from the floating context menu (with the standard Yes/No confirmation
+  where applicable). Releasing a moved floating title without a dock placement auto-minimizes
+  the pane exactly like **Minimize** when its full frame has no intersection with the visible
+  workspace (touching a boundary counts as outside), even when Ctrl is held without a stored
+  preview candidate: it becomes a bottom-bar `[title]` chip, its shell keeps running, its
+  offscreen geometry is preserved in state, and focus falls back to the last non-minimized
+  floating or tiled pane. Terminal resize, attach, tab or workspace selection and layout sync
+  similarly auto-minimize any non-minimized floating pane left fully outside the new visible
+  workspace, except a pane currently being dragged or resized (`FloatMove`/`FloatResize`);
+  zoomed layouts defer this until unzoom. A zoomed floating pane
+  suppresses side/corner resize (no-op geometry) and docking previews (its title drag leaves the
+  saved geometry and preview untouched) while its title zoom toggle remains. Minimized
   floating panes sit right-aligned in the bottom bar as compact `[title]` chips sized to their
   displayed title (capped at 28 cells, one-cell gaps, overflow deferred on narrow bars); clicking
-  a chip restores and raises the pane, and right-clicking opens its floating menu with
-  **Restore**. A tiled or floating pane's title double-click (or **Zoom pane** / **Unzoom pane**
-  in its menu) toggles a transient workspace-filling zoom marked by a localized bold ` ZOOM ` /
-  ` ЗУМ ` badge at the top-right of a tiled border or anchored at the right end of the floating
-  top border; other panes are hidden (no focus, input or resize), and zooming a single-pane tab
-  or minimized floating chip is a no-op. Zoom resets on another double-click/menu toggle, tab or workspace
-  switch, and structural layout changes. Edge docking is cursor-targeted and
-  border-proximity based: a floating pane can dock only when its own outer frame's side is within
-  1 cell of the target boundary (a 1-cell gap is accepted, 2 cells is rejected). Merely dragging
-  over a tiled pane does not dock while the frame border is not within 1 cell of the relevant
-  boundary, and releasing with no preview leaves the pane floating where it is. The cursor
-  position selects the target:
-  * Over a tiled pane, its quadrant picks a primary side and an other-axis secondary side using
+  a chip, choosing **Restore** or `Ctrl+b m` restores the pane, clamping its geometry fully
+  inside the current workspace near the nearest edge when it was partially or fully offscreen
+  (a no-op when already inside), raises/focuses it and redraws it; right-clicking a chip opens
+  its floating menu with **Restore**. A tiled or floating pane's title double-click (or
+  **Zoom pane** / **Unzoom pane** in its menu) toggles a transient workspace-filling zoom marked
+  by a localized bold ` ZOOM ` / ` ЗУМ ` badge at the top-right of a tiled border or anchored at
+  the right end of the floating top border; other panes are hidden (no focus, input or resize),
+  and zooming a single-pane tab or minimized floating chip is a no-op. Zoom resets on another
+  double-click/menu toggle, tab or workspace switch, and structural layout changes. Docking is
+  cursor-targeted and Ctrl-gated: a plain title drag without Ctrl only moves the pane, never
+  previews and never docks, even when the pointer lies over a tiled pane or in a workspace edge
+  band. Holding Ctrl during an already-moved title drag keeps the pane following the pointer
+  and resolves a live dock target from the pointer position; a stationary Ctrl press or click
+  before the drag has moved creates no candidate. With Ctrl held, workspace edges are resolved
+  first and no floating-frame proximity is checked:
+  * If the pointer lies in the workspace's outer 1-cell strip — Left `x <= ws.x`, Right
+    `x >= ws.right() - 1`, Top `y <= ws.y`, Bottom `y >= ws.bottom() - 1` (points outside the
+    workspace on that side count) — a workspace-edge candidate applies regardless of any tiled
+    pane under the pointer. Candidates are ordered by pointer distance to that boundary
+    ascending with the fixed tie order Left, Right, Top, Bottom; the first edge wins. This makes
+    the Right edge (and all other edges) reachable from the last workspace column or outside
+    the screen. Workspace-edge docking keeps the older permissive whole-root wrap without
+    minimum-size rejection.
+  * Only when the pointer is strictly inside the workspace interior and over a tiled pane is a
+    pane-relative split chosen (no floating-frame proximity is required). The tiled pane's
+    quadrant picks a primary side and an other-axis secondary side using
     doubled, aspect-normalized coordinates `dx2 = 2*col + 1 - (2*x + width)` and
     `dy2 = 2*row + 1 - (2*y + height)`: horizontal dominates when
     `|dx2| * height >= |dy2| * width`, otherwise vertical dominates. The primary edge is
     Left/Right from the `dx2` sign or Top/Bottom from the `dy2` sign, and the secondary edge is
     the other axis's side in the same direction (an exact pane center defaults to Left then
     Top). Left/Top insert the incoming pane as the first child of the split target, Right/Bottom
-    as the second, at an even ratio. A candidate needs the frame's matching side within 1 cell
-    of the target pane's side and a valid simulated post-dock layout: the incoming pane and every
-    existing tiled pane must be non-empty and at least the effective minimum outer size (the
-    configured minimum capped to the workspace). If the primary is invalid or ineligible, the
-    secondary is tried; if neither works, workspace-edge docking can still apply when the pointer
-    also lies in an outer band.
-  * Otherwise (or when no pane-relative candidate works), each workspace edge whose outer 1-cell
-    band contains the pointer (points outside the workspace on that side count) is a candidate,
-    ordered by pointer distance to that boundary ascending with the fixed tie order Left, Right,
-    Top, Bottom; the first whose matching frame side is within 1 cell of the workspace edge wins.
-    Workspace-edge docking keeps the older permissive whole-root wrap without minimum-size
-    rejection. Raw `Command::TileBack` behavior (root wrap for a zone or fallback-axis split
-    beside the last leaf) is unchanged.
+    as the second, at an even ratio. A candidate needs a valid simulated post-dock layout: the
+    incoming pane and every existing tiled pane must be non-empty and at least the effective
+    minimum outer size (the configured minimum capped to the workspace). If the primary is
+    invalid, the secondary is tried; if neither works, no pane-relative candidate applies. Raw
+    `Command::TileBack` behavior (root wrap for a zone or fallback-axis split beside the last
+    leaf) is unchanged.
 
   While a dock target is available, the existing tiled panes are drawn at their simulated
   post-dock geometry (reflowing live inside the workspace) and an empty floating frame with a
   dashed border (corners follow `border_style`, edges use `┄`/`┆`, colored with the
   accent-derived preview token, transparent background) previews the exact post-drop rectangle of
   the incoming pane. Preview and drop use the same layout operation, and the preview updates on
-  every pointer move even while the floating frame is clamped and unchanged; releasing with a
-  preview tiles the pane into that exact slot, while releasing without one keeps it floating.
-  Reset, tab/workspace switch, zoom or a new press clears the transient preview.
+  every pointer move and whenever Ctrl is pressed or released while the floating pane's geometry
+  is unchanged; releasing the button with Ctrl still held and a stored preview tiles
+  the pane into that exact slot (even if the release pointer differs), releasing Ctrl clears
+  the preview live, and releasing the button without a dock placement keeps the pane floating
+  at its moved geometry — auto-minimizing it if fully outside (even when Ctrl is held without a
+  stored preview). Reset, tab/workspace switch, zoom or a new press clears the transient preview.
+  Border/corner resize drags never preview or dock even with Ctrl held.
   An inactive pane's first left click focuses/raises it before any border action; a press on a
-  floating pane's title text raises/focuses it and starts moving immediately.
+  floating pane's title text raises/focuses it and starts moving immediately. Over the wire, a
+  non-zoomed floating pane whose full frame extends outside the workspace exposes it in the
+  optional signed `PaneLayout.frame` field while the legacy `PaneLayout.outer` and `content`
+  fields hold the visible intersection clipped to the workspace; `frame` is omitted for tiled,
+  zoomed and fully inside panes, and older payloads without it decode unchanged.
 
 ## Configuration
 
@@ -1114,7 +1176,7 @@ No `~/Library/Application Support`, no `%APPDATA%`.
 | --- | --- |
 | `~/.config/fram/config.toml` | configuration (optional; atomic, comment-preserving saves from the settings screen; mode `0600` on Unix) |
 | `~/.config/fram/config.toml.bak` | previous unusable `config.toml` (invalid TOML or unreadable) moved aside before rewriting from the template |
-| `~/.config/fram/state.json` | persisted layout, panes (including optional `startup_command` and `startup_command_delay_ms`), floating geometry/z-order, sidebar collapsed flag and active workspace/tab/pane (atomic, debounced writes; mode `0600` on Unix) |
+| `~/.config/fram/state.json` | persisted layout, panes (including optional `startup_command` and `startup_command_delay_ms`), signed floating geometry (including offscreen positions), minimized flags and z-order, sidebar collapsed flag and active workspace/tab/pane (atomic, debounced writes; mode `0600` on Unix) |
 | `~/.config/fram/state.json.bak` | previous `state.json` moved aside (atomic rename where possible) when it was corrupt, unreadable or had an unsupported schema version |
 | `~/.config/fram/logs/fram-server.log` | server log (`tracing`) |
 | `~/.config/fram/logs/fram-client.log` | client log (`tracing`) |
@@ -1140,13 +1202,22 @@ quietly; a second attached client is rejected with a localized `AlreadyAttached`
 The server owns all state and serializes it to `state.json` (schema version `1`): workspaces (id,
 name, path), tabs (id, title, split tree with per-mille ratios, pane metadata, active pane),
 per-pane metadata (saved `cwd`, optional explicit `argv`, optional `startup_command`,
-`startup_command_delay_ms`, title), floating panes (pane id, workspace-relative
+`startup_command_delay_ms`, title), floating panes (pane id, signed workspace-relative
 `x`/`y`/`w`/`h`, stacking `z`, minimized flag), sidebar collapsed flag, active workspace, active
-tab and active pane. The optional pane `startup_command` is omitted from `state.json` when
+tab and active pane. Floating `x`/`y` are signed integers and may be negative or extend beyond
+the workspace (partially or fully offscreen); old schema-v1 files with ordinary positive
+coordinates decode unchanged and no new required fields were added. Minimized flags and the
+offscreen geometry of minimized panes round-trip; restoring clamps a pane inside the current
+workspace near its nearest edge, and layout sync/attach auto-minimizes any non-minimized pane
+left fully outside. The optional pane `startup_command` is omitted from `state.json` when
 unset and `startup_command_delay_ms` is omitted when `0`; older schema-v1 files without either
 key load cleanly as `None` / `0` without warnings. The transient pane zoom is never written to
 `state.json` (and is omitted from layout snapshots while off); it resets on server restart and
-on tab/workspace switches or structural changes. Workspace and tab order is persisted as the
+on tab/workspace switches or structural changes. Layout snapshots keep the existing
+`PaneLayout.outer`/`content` fields as the visible intersection clipped to the workspace and
+add an optional signed `PaneLayout.frame` only when a floating pane's full frame extends outside
+the workspace (omitted otherwise; legacy payloads without `frame` still decode). Workspace and
+tab order is persisted as the
 array order of `workspaces` and their `tabs`; reordering only moves those entries, so the schema
 version stays `1` with unchanged fields and backward compatibility. Stopping all sessions of a
 workspace writes nothing to `state.json` and adds no persisted fields: the dormant (stopped)
@@ -1170,8 +1241,11 @@ Two levels of survival:
    starts all its panes the first time it is displayed, even with no individual pane focused.
    Switching away keeps those processes running. Returning to a tab leaves exited panes exited.
    Each pane starts in its saved `cwd`, falling back to the workspace directory and then home.
-   Workspaces, tabs, split trees, floating panes (geometry and z-order), titles, active
-   workspace/tab/pane and ids match the saved state; the old processes are naturally gone.
+   Workspaces, tabs, split trees, floating panes (signed geometry including offscreen positions,
+   minimized flags and z-order), titles, active
+   workspace/tab/pane and ids match the saved state; the old processes are naturally gone. A
+   pane saved fully offscreen auto-minimizes on attach and restores clamped inside the visible
+   workspace.
    A dormant workspace (stopped via **Stop all sessions** / `Command::StopWorkspaceSessions`)
    stays unloaded without spawning while it is displayed as the active workspace, including
    after a client reattach; its active tab restores fresh shells through this same normal
@@ -1184,7 +1258,8 @@ possible), starts a clean default single-workspace state, logs a warning and sho
 warning toast on attach. Repairable invariant violations (duplicate/out-of-range ids, invalid
 active selections, missing pane references, empty split nodes, tabs with no tiled pane (a fresh
 tiled pane is added while floating panes, metadata, focus and z-order are preserved),
-out-of-range floating geometry or z-order, empty workspace list, invalid pane `startup_command`
+undersized floating pane dimensions or non-normalized floating z-order (signed `x`/`y`
+offscreen coordinates are accepted as-is), empty workspace list, invalid pane `startup_command`
 values (surrounding whitespace is trimmed, empty or control-character/over-4096-byte values are
 cleared with text-free repair warnings that never echo the command text), out-of-range
 `startup_command_delay_ms` values (clamped to `60000` ms with a text-free repair warning)) are
@@ -1326,14 +1401,20 @@ in `src/platform/` differ:
   request only 1015 without SGR (1006) or UTF-8 (1005) receive the legacy X10 encoding instead
   (1-based coordinates capped at 223, release code 3). SGR is preferred whenever 1006 is on;
   1005 is used only when 1006 is off.
+* **Out-of-screen mouse drags**: dragging can leave the terminal grid; wrapped unsigned
+  coordinates above `i16::MAX` (for example Windows console mouse events mapping `-1` to
+  `65535`) are interpreted as signed negatives for floating-pane drag movement, docking,
+  release and title detach, while positive beyond-grid coordinates are handled as-is.
 * **Kitty keyboard protocol**: the client requests disambiguation, event types, alternate keys
   and all-key reporting from the outer terminal on Unix so modified keys, shifted characters
   (for example `Shift+=` arrives as `+` rather than `=`) and lone Ctrl press/release events
   are delivered (Unix terminals without support cannot distinguish `Shift+Enter` from `Enter`
   and may not deliver lone Ctrl events; live menu labels then update on mouse events that
-  carry modifier state or on the next key chord). On Windows, console input cannot deliver lone
-  modifier events either, so while a context menu is open the client polls the Ctrl key state
-  at ~16 ms intervals. The inner emulator
+  carry modifier state or on the next key chord, and active title-drag docking previews update
+  on the next drag event). On Windows, console input cannot deliver lone modifier events
+  either, so while a context menu is open or a floating title drag is active the client polls
+  the Ctrl key state at ~16 ms intervals and refreshes the active title-drag preview at the
+  last pointer position when Ctrl changes. The inner emulator
   tracks applications' kitty keyboard push/pop flags, and modified Enter (`Shift+Enter`,
   `Alt+Enter`, `Ctrl+Enter`) is emitted as `CSI u` while the application enabled disambiguation;
   other keys use classic xterm encodings and modifyOtherKeys reporting is not used.
@@ -1403,11 +1484,21 @@ logged with `tracing` and surfaced as localized toasts where a client is attache
 Tests:
 
 * **Unit tests** cover the layout engine and hit-testing (including divider-ignoring hit
-  resolution, exact interactive boundary/title-glyph hit regions, shared-divider full-band
+  resolution, exact interactive boundary/title-glyph hit regions, clipped offscreen floating
+  hit regions using full signed geometry (visible cells only, never chrome bars), signed
+  `Rect`/`SignedRect`/`SignedPos` geometry with wrapped-negative wire normalization, floating
+  frame/offscreen helpers (unclamped signed position, size clamped, clipped legacy rects,
+  restore-position clamping, full-outside auto-minimize predicate including boundary-touching),
+  edge-first docking resolution (outer 1-cell strip and outside pointers selecting workspace
+  edges nearest-first with Left/Right/Top/Bottom tie order, right-edge reachability from the
+  last column or outside, wrapped-negative pointers, no floating-frame proximity for workspace
+  edges or interior pane splits, interior-only aspect-normalized pane quadrants with
+  minimum-size validation, permissive workspace-edge wrap), shared-divider full-band
   highlighting, non-interactive outer-boundary suppression, tiled divider-junction resizing
   (T junction grouping and aligned four-pane 2x2 all-target resizing; staggered or unrelated
   junctions independent, with uniform junction-wide hover colors across all incident bands and
-  corners), floating title-glyph-only move and top-upward/corner resize, zoomed floating resize
+  corners), floating title-glyph-only move and top-upward/corner resize, offscreen resize
+  normalization, zoomed floating resize
   suppression, persistent active-drag highlighting (`border_drag_hover`), and additive
   `LayoutSnapshot.active_drag` publishing/omission/legacy defaults with computed
   `PaneLayout.buttons: null` and legacy button decoding, transient zoomed tiled/floating
@@ -1416,8 +1507,9 @@ Tests:
   point, zoom badge (including anchored at the right end of the floating top border) and compact
   minimized-chip rendering, zoom/unzoom and minimize/restore menu items, focused-only
   Minimize/Restore `{prefix} m` hints and client context actions, model ops and state
-  persistence/migration/repair (including optional `startup_command` validation, omission and
-  text-free repair warnings, and per-pane `startup_command_delay_ms` validation, zero-delay
+  persistence/migration/repair (including signed offscreen floating coordinates, minimized
+  geometry round-trip, legacy positive decode, optional `startup_command` validation, omission
+  and text-free repair warnings, and per-pane `startup_command_delay_ms` validation, zero-delay
   omission, clamping and legacy decoding), tab/workspace reorder ops and
   `Command::MoveTab`/`Command::MoveWorkspace` validation/wire shapes, tab/workspace click-on-release
   and live drag reordering (including truncated strip/window edge stepping, boundary no-ops and
@@ -1440,8 +1532,14 @@ Tests:
   lifecycle (all tabs/panes including floating and metadata-only, no state write, sleep/wake on
   selection/tab/fallback/attach, new panes starting without reviving stopped ones, saved
   cwd/argv/startup delay restore, old-generation event dropping, missing-workspace toast),
+  server-core floating drag/release/layout-sync behavior (signed offscreen moves, release
+  auto-minimization when fully outside even with Ctrl held without a stored preview, docking
+  winning when a preview is stored, restore clamping, first-resize normalization, and sync
+  auto-minimization skipping dragged/resized panes and deferring while zoomed),
   protocol framing/serde compatibility (including additive `LayoutSnapshot.active_drag` omission
-  and legacy default, legacy `PaneLayout.buttons` decoding and null computed buttons), i18n
+  and legacy default, legacy `PaneLayout.buttons` decoding and null computed buttons, additive
+  omitted-when-inside signed `PaneLayout.frame` with legacy/null decoding, and signed
+  `FloatingPane` coordinates round-trip with legacy positive decode), i18n
   dictionary parity/sorting, keyboard-shortcuts help dialog rows (including zoom and
   **Minimize floating** / **Свернуть плавающую**), client menu
   model/placement/rendering (including **Set startup command…**, **Restart shell**, **Stop all
@@ -1469,6 +1567,8 @@ Tests:
   space + dash + close titles, six cursor shapes/styles and blink phase transitions applied to
   panes and dialog inputs, cursor previews, rounded/square border glyphs, adaptive dialog layout
   with outside hints (including the prefilled startup-command dialog with inline validation),
+  clipped offscreen floating rendering/hover (full signed frame clipped to the workspace, fully
+  offscreen frames draw nothing, no painting into the sidebar/tab bar/hint bar),
   title-glyph-only dragging vs. adjacent/shared divider dragging, floating title-glyph move vs.
   border/corner resize without button hit regions, and zoomed floating resize suppression.
 * **Integration smoke tests** (`tests/server_smoke.rs`, Unix only) spawn the real `fram __server`
@@ -1477,10 +1577,17 @@ Tests:
   workspace reordering via `Command::MoveTab`/`Command::MoveWorkspace` and real mouse drags
   (order, active/focus semantics and boundary no-ops), state
   persistence with OSC 7 restore after `SIGKILL`, settings/config saves, `on_close`, corrupt/old
-  state recovery, floating panes (creation, title-glyph-only move, top-upward/corner resize,
-  z-order, cursor-targeted 1-cell border-proximity docking (pane-relative and workspace-edge,
-  free floating without preview, clamped-frame pointer updates, 2x2 restore, zoom suppression)
-  with live dashed destination preview, persistence,
+  state recovery, floating panes (creation, title-glyph-only unclamped move into partially or
+  fully offscreen positions, clipped layout/hit rendering, top-upward/corner resize,
+  z-order, Ctrl-gated cursor-targeted docking (plain title drags without preview or dock,
+  workspace-edge priority from the outer 1-cell strip/outside including right-edge
+  reachability over tiled panes, nearest-edge/tie order, interior pane-relative splits ignoring
+  floating-frame proximity, release requiring Ctrl held and a stored preview, release without
+  Ctrl keeping the moved frame floating or auto-minimizing when fully outside, dock winning
+  over auto-minimize, wrapped-negative pointer updates, 2x2 restore, multipane reflow, zoom
+  and resize suppression) with live dashed destination preview, offscreen partial release vs.
+  auto-minimize, restore clamping of offscreen panes, first-resize normalization, layout-sync
+  auto-minimization, persistence,
   `LayoutSnapshot.active_drag` publishing, zoomed resize suppression, `prefix m` minimize/restore
   toggle, context-menu close confirmation), last-tab and last-tiled-pane guards
   (close/floating/drag-detach rejection), transient zoom

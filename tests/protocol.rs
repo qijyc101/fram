@@ -786,6 +786,7 @@ fn dock_preview_wire_shape_and_backward_compatible_default() {
         pane: 7,
         outer: fram::layout::Rect::new(24, 2, 33, 21),
         content: fram::layout::Rect::new(25, 3, 31, 19),
+        frame: None,
         floating: false,
         z: 0,
         buttons: None,
@@ -847,6 +848,93 @@ fn dock_preview_wire_shape_and_backward_compatible_default() {
     let layout: fram::layout::LayoutSnapshot =
         serde_json::from_value(layout_value).expect("layout without dock_preview");
     assert_eq!(layout.dock_preview, None);
+}
+
+#[test]
+fn signed_pane_frame_wire_shape_and_backward_compatible_default() {
+    let pane = fram::layout::PaneLayout {
+        pane: 7,
+        outer: fram::layout::Rect::new(24, 2, 20, 10),
+        content: fram::layout::Rect::new(25, 3, 18, 8),
+        frame: Some(fram::layout::SignedRect::new(-5, 2, 30, 10)),
+        floating: true,
+        z: 1,
+        buttons: None,
+    };
+    let value = serde_json::to_value(&pane).expect("pane json");
+    assert_eq!(
+        value["frame"],
+        serde_json::json!({"x": -5, "y": 2, "w": 30, "h": 10})
+    );
+    let json = serde_json::to_string(&pane).expect("pane string");
+    assert!(json.contains(r#""frame":{"x":-5,"y":2,"w":30,"h":10}"#));
+    let decoded: fram::layout::PaneLayout =
+        serde_json::from_value(value).expect("pane with frame decodes");
+    assert_eq!(decoded, pane);
+
+    // `frame: None` is omitted from JSON and legacy payloads without it decode as None.
+    let plain = fram::layout::PaneLayout {
+        frame: None,
+        ..pane.clone()
+    };
+    let plain_value = serde_json::to_value(&plain).expect("plain pane json");
+    assert!(plain_value.get("frame").is_none());
+    let json = serde_json::to_string(&plain).expect("plain pane string");
+    assert!(!json.contains("\"frame\""));
+    let decoded: fram::layout::PaneLayout =
+        serde_json::from_value(plain_value.clone()).expect("legacy pane decodes");
+    assert_eq!(decoded, plain);
+    let mut null_frame = plain_value;
+    null_frame
+        .as_object_mut()
+        .expect("pane object")
+        .insert("frame".to_string(), serde_json::Value::Null);
+    let decoded: fram::layout::PaneLayout =
+        serde_json::from_value(null_frame).expect("null frame decodes");
+    assert_eq!(decoded.frame, None);
+}
+
+#[test]
+fn floating_pane_signed_coordinates_roundtrip_and_legacy_positive_decode() {
+    let floating = FloatingPane {
+        pane: 4,
+        x: -120,
+        y: 70_000,
+        w: 30,
+        h: 10,
+        z: 1,
+        minimized: false,
+    };
+    let json = serde_json::to_string(&floating).expect("floating json");
+    assert_eq!(
+        json,
+        r#"{"pane":4,"x":-120,"y":70000,"w":30,"h":10,"z":1,"minimized":false}"#
+    );
+    let decoded: FloatingPane = serde_json::from_str(&json).expect("floating decode");
+    assert_eq!(decoded, floating);
+
+    // Legacy positive coordinates decode unchanged and keep the same JSON shape.
+    let legacy: FloatingPane =
+        serde_json::from_str(r#"{"pane":4,"x":1,"y":2,"w":30,"h":10,"z":1,"minimized":false}"#)
+            .expect("legacy floating pane");
+    assert_eq!((legacy.x, legacy.y), (1, 2));
+    assert_eq!(
+        serde_json::to_string(&legacy).expect("legacy json"),
+        r#"{"pane":4,"x":1,"y":2,"w":30,"h":10,"z":1,"minimized":false}"#
+    );
+
+    // PersistedState round-trip preserves negative and large signed coordinates.
+    let (mut state, _) = PersistedState::single_pane("ws", Path::new("/ws"), Path::new("/ws"));
+    state.active_tab_mut().expect("active tab").floating = vec![floating.clone(), legacy.clone()];
+    let state_json = serde_json::to_string(&state).expect("state json");
+    assert!(state_json.contains(
+        r#""floating":[{"pane":4,"x":-120,"y":70000,"w":30,"h":10,"z":1,"minimized":false},{"pane":4,"x":1,"y":2,"w":30,"h":10,"z":1,"minimized":false}]"#
+    ));
+    let parsed: PersistedState = serde_json::from_str(&state_json).expect("state decode");
+    assert_eq!(
+        parsed.active_tab().expect("active tab").floating,
+        vec![floating, legacy]
+    );
 }
 
 #[test]

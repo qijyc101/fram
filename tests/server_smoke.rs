@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use fram::config::{Config, Lang};
 use fram::i18n;
 use fram::layout::{
-    ActiveDrag, DividerTarget, DockPreview, EdgeMask, PaneLayout, Rect, compute_layout,
+    ActiveDrag, DividerTarget, DockPreview, EdgeMask, PaneLayout, Rect, SignedRect, compute_layout,
 };
 use fram::model::{
     Axis, Dir, Edge, FloatingPane, Pane, PaneId, PersistedState, Pos, STATE_SCHEMA_VERSION,
@@ -725,6 +725,19 @@ impl TestClient {
             row,
             mods,
         }));
+    }
+
+    fn mouse_ctrl(&self, kind: MouseKindDto, button: Option<MouseButtonDto>, col: u16, row: u16) {
+        self.mouse_mods(
+            kind,
+            button,
+            col,
+            row,
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
     }
 
     /// Types `text` into the focused pane using key events (`\n` becomes Enter).
@@ -1626,16 +1639,33 @@ fn status_pane(paths: &Paths, pane: PaneId) -> PaneStatus {
 }
 
 /// First rendered title glyph cell on a pane's top border (the label starts two cells after the
-/// outer top-left corner).
+/// full signed outer top-left corner).
 fn pane_title_cell(view: &SessionView, pane: PaneId) -> (u16, u16) {
-    let outer = view
+    let frame = view
         .layout
         .panes
         .iter()
         .find(|layout| layout.pane == pane)
-        .map(|layout| layout.outer)
+        .map(|layout| layout.signed_outer())
         .unwrap_or_else(|| panic!("pane {pane} missing from layout"));
-    (outer.x + 2, outer.y)
+    (
+        u16::try_from(frame.x + 2).expect("title col"),
+        u16::try_from(frame.y).expect("title row"),
+    )
+}
+
+/// Full signed outer frame of a pane in the current layout.
+fn pane_frame(view: &SessionView, pane: PaneId) -> SignedRect {
+    view.layout
+        .panes
+        .iter()
+        .find(|layout| layout.pane == pane)
+        .map(|layout| layout.signed_outer())
+        .unwrap_or_else(|| panic!("pane {pane} missing from layout"))
+}
+
+fn wire_coord(value: i32) -> u16 {
+    u16::try_from(value.rem_euclid(1 << 16)).expect("wire coordinate")
 }
 
 fn edge_mask(edges: &[Edge]) -> EdgeMask {
@@ -1712,6 +1742,7 @@ fn preview_pane(pane: PaneId, outer: Rect) -> PaneLayout {
         pane,
         outer,
         content: outer.shrink(1),
+        frame: None,
         floating: false,
         z: 0,
         buttons: None,
@@ -2602,8 +2633,8 @@ fn m3_floating_mouse_drag_resize_raise_and_close_command() {
     });
 
     // ---- Drag the pane's title glyphs to move: (30,4) -> (30,9) -> (34,9) shifts pane1 -----
-    // The final horizontal move clears any transient bottom-edge docking preview so the
-    // release keeps the pane floating at its new position.
+    // A plain title drag without Ctrl never previews docking, so the release keeps the pane
+    // floating at its new position.
     let (pane1_title_col, pane1_title_row) = pane_title_cell(&client.view, pane1);
     client.mouse(
         MouseKindDto::Down,
@@ -2800,8 +2831,8 @@ fn m3_drag_floating_title_to_edge_tiles_at_that_edge() {
             && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
     });
 
-    // Grab the title glyphs. A drag into the workspace interior shows no preview, then moving
-    // the pointer into the left band with the frame clamped to the left boundary previews Left.
+    // Grab the title glyphs. A plain drag into the workspace interior shows no preview, then
+    // holding Ctrl and moving the pointer into the left band previews Left.
     let (grab_col, grab_row) = pane_title_cell(&client.view, pane0);
     client.mouse(
         MouseKindDto::Down,
@@ -2815,13 +2846,17 @@ fn m3_drag_floating_title_to_edge_tiles_at_that_edge() {
         grab_col + 5,
         grab_row + 8,
     );
-    client.wait_view(FRAME_TIMEOUT, "interior drag has no preview", |view| {
-        view.layout.dock_preview.is_none()
-            && floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (5, 8))
-    });
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 5, 10);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "plain interior drag has no preview",
+        |view| {
+            view.layout.dock_preview.is_none()
+                && floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (5, 8))
+        },
+    );
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 5, 10);
     client.wait_view(FRAME_TIMEOUT, "left edge docking preview", |view| {
-        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (0, 8))
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (-17, 8))
             && view.layout.dock_preview
                 == Some(DockPreview {
                     edge: Edge::Left,
@@ -2829,8 +2864,9 @@ fn m3_drag_floating_title_to_edge_tiles_at_that_edge() {
                     panes: vec![preview_pane(pane1, Rect::new(60, 2, 40, 27))],
                 })
     });
-    // Releasing far from the left edge still tiles at the stored preview target (WYSIWYG).
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 60, 20);
+    // Releasing with Ctrl held far from the left edge still tiles at the stored preview target
+    // (WYSIWYG).
+    client.mouse_ctrl(MouseKindDto::Up, Some(MouseButtonDto::Left), 60, 20);
     client.wait_view(
         FRAME_TIMEOUT,
         "drop at left edge tiles pane0 left",
@@ -2857,7 +2893,7 @@ fn m3_drag_floating_title_to_edge_tiles_at_that_edge() {
     client.wait_screen_geometry(pane0, 38, 25);
 
     // Now float pane1 and drop it at the bottom workspace edge with the pointer in the bottom
-    // band while the frame is clamped to the bottom boundary.
+    // band; the signed frame position follows the pointer without clamping.
     client.command(Command::MakeFloating {
         pane: pane1,
         at: None,
@@ -2870,8 +2906,9 @@ fn m3_drag_floating_title_to_edge_tiles_at_that_edge() {
                 .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(pane0))
             && floating_layouts(view) == vec![(pane1, Rect::new(20, 2, 56, 18), 1)]
     });
-    // With the pointer in the hint bar below the workspace, the bottom band selects Bottom
-    // while the frame clamps flush to the bottom boundary and previews its post-dock rect.
+    // With Ctrl held and the pointer in the hint bar below the workspace, the bottom band
+    // selects Bottom and previews its post-dock rect. The frame follows the pointer below the
+    // workspace; the Ctrl-held release docks instead of auto-minimizing.
     let bottom_preview = Rect::new(20, 15, 80, 14);
     let (grab_col, grab_row) = pane_title_cell(&client.view, pane1);
     client.mouse(
@@ -2880,9 +2917,9 @@ fn m3_drag_floating_title_to_edge_tiles_at_that_edge() {
         grab_col,
         grab_row,
     );
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), grab_col, 29);
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), grab_col, 29);
     client.wait_view(FRAME_TIMEOUT, "bottom edge docking preview", |view| {
-        floating_entry(view, pane1).is_some_and(|entry| (entry.x, entry.y) == (0, 9))
+        floating_entry(view, pane1).is_some_and(|entry| (entry.x, entry.y) == (0, 27))
             && view.layout.dock_preview
                 == Some(DockPreview {
                     edge: Edge::Bottom,
@@ -2890,7 +2927,7 @@ fn m3_drag_floating_title_to_edge_tiles_at_that_edge() {
                     panes: vec![preview_pane(pane0, Rect::new(20, 2, 80, 13))],
                 })
     });
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), grab_col, 29);
+    client.mouse_ctrl(MouseKindDto::Up, Some(MouseButtonDto::Left), grab_col, 29);
     client.wait_view(FRAME_TIMEOUT, "drop at bottom edge tiles pane1", |view| {
         view.focused == Some(pane1)
             && view.state.active_tab().is_some_and(|tab| {
@@ -2953,9 +2990,8 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
             && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
     });
 
-    // 1) Free floating over the tiled pane: with the frame borders more than one cell from every
-    // boundary and the pointer away from the workspace edge bands, no preview appears and the
-    // release leaves the pane floating in place.
+    // 1) Free floating over the tiled pane: a plain title drag without Ctrl shows no preview
+    // even over the tiled pane, and the release leaves the pane floating in place.
     let (grab_col, grab_row) = pane_title_cell(&client.view, pane0);
     client.mouse(
         MouseKindDto::Down,
@@ -2998,8 +3034,8 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
         },
     );
 
-    // 2) Moving the pointer into the right workspace band with the frame clamped to the right
-    // boundary previews Right live and tiles there on release.
+    // 2) Holding Ctrl and moving the pointer into the right workspace band moves the frame
+    // past the boundary without clamping and previews Right live, then tiles there on release.
     let (grab_col, grab_row) = pane_title_cell(&client.view, pane0);
     client.mouse(
         MouseKindDto::Down,
@@ -3007,10 +3043,10 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
         grab_col,
         grab_row,
     );
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 99, 10);
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 99, 10);
     let right_preview = Rect::new(60, 2, 40, 27);
     client.wait_view(FRAME_TIMEOUT, "right edge docking preview", |view| {
-        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (24, 8))
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (77, 8))
             && view.layout.dock_preview
                 == Some(DockPreview {
                     edge: Edge::Right,
@@ -3018,7 +3054,7 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
                     panes: vec![preview_pane(anchor, Rect::new(20, 2, 40, 27))],
                 })
     });
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 99, 10);
+    client.mouse_ctrl(MouseKindDto::Up, Some(MouseButtonDto::Left), 99, 10);
     client.wait_view(
         FRAME_TIMEOUT,
         "release at right boundary tiles pane0 right",
@@ -3043,8 +3079,8 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
         },
     );
 
-    // 3) Float pane0 off-edge again and verify the Left preview appears when the frame reaches
-    // the boundary and clears live when the cursor moves back into the workspace interior.
+    // 3) Float pane0 off-edge again and verify the Left preview appears when Ctrl is held with
+    // the pointer over the tiled pane, clears live when Ctrl is released, and restores on Ctrl.
     client.command(Command::MakeFloating {
         pane: pane0,
         at: Some(Pos { x: 40, y: 10 }),
@@ -3065,7 +3101,7 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
         grab_col,
         grab_row,
     );
-    client.mouse(
+    client.mouse_ctrl(
         MouseKindDto::Drag,
         Some(MouseButtonDto::Left),
         grab_col - 20,
@@ -3080,7 +3116,8 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
                     panes: vec![preview_pane(anchor, Rect::new(60, 2, 40, 27))],
                 })
     });
-    // Moving back into the workspace clears the preview live.
+    // Releasing Ctrl clears the preview live while the drag continues, and the frame still
+    // follows the pointer.
     client.mouse(
         MouseKindDto::Drag,
         Some(MouseButtonDto::Left),
@@ -3089,7 +3126,7 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
     );
     client.wait_view(
         FRAME_TIMEOUT,
-        "moving away clears the preview live",
+        "releasing Ctrl clears the preview live",
         |view| {
             floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (10, 8))
                 && view.layout.dock_preview.is_none()
@@ -3099,8 +3136,9 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
                     .is_some_and(|tab| tab.is_floating(pane0))
         },
     );
-    // Back to the left boundary, then release elsewhere: the stored preview still docks Left.
-    client.mouse(
+    // Holding Ctrl again restores the preview; releasing with Ctrl still held docks Left even at
+    // different release coordinates (stored preview, WYSIWYG).
+    client.mouse_ctrl(
         MouseKindDto::Drag,
         Some(MouseButtonDto::Left),
         grab_col - 20,
@@ -3115,7 +3153,7 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
                     panes: vec![preview_pane(anchor, Rect::new(60, 2, 40, 27))],
                 })
     });
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 90, 25);
+    client.mouse_ctrl(MouseKindDto::Up, Some(MouseButtonDto::Left), 90, 25);
     client.wait_view(
         FRAME_TIMEOUT,
         "release docks pane0 left at preview rect",
@@ -3140,7 +3178,8 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
         },
     );
 
-    // 4) Cursor in the top band with the frame clamped to the top docks Top.
+    // 4) Ctrl held and cursor over the tiled pane in the top band, frame clamped to the top,
+    // docks Top.
     client.command(Command::MakeFloating {
         pane: anchor,
         at: Some(Pos { x: 40, y: 10 }),
@@ -3160,7 +3199,7 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
         grab_col,
         grab_row,
     );
-    client.mouse(
+    client.mouse_ctrl(
         MouseKindDto::Drag,
         Some(MouseButtonDto::Left),
         grab_col,
@@ -3176,7 +3215,7 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
                     panes: vec![preview_pane(pane0, Rect::new(20, 15, 80, 14))],
                 })
     });
-    client.mouse(
+    client.mouse_ctrl(
         MouseKindDto::Up,
         Some(MouseButtonDto::Left),
         grab_col,
@@ -3205,7 +3244,8 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
         },
     );
 
-    // 5) Cursor in the bottom band with the frame clamped to the bottom docks Bottom.
+    // 5) Ctrl held and cursor over the tiled pane in the bottom band; the signed frame follows
+    // the pointer below the workspace and docks Bottom.
     client.command(Command::MakeFloating {
         pane: pane0,
         at: Some(Pos { x: 40, y: 10 }),
@@ -3225,7 +3265,7 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
         grab_col,
         grab_row,
     );
-    client.mouse(
+    client.mouse_ctrl(
         MouseKindDto::Drag,
         Some(MouseButtonDto::Left),
         grab_col,
@@ -3233,7 +3273,7 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
     );
     let bottom_preview = Rect::new(20, 15, 80, 14);
     client.wait_view(FRAME_TIMEOUT, "bottom edge docking preview", |view| {
-        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (20, 9))
+        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (20, 26))
             && view.layout.dock_preview
                 == Some(DockPreview {
                     edge: Edge::Bottom,
@@ -3241,7 +3281,7 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
                     panes: vec![preview_pane(anchor, Rect::new(20, 2, 80, 13))],
                 })
     });
-    client.mouse(
+    client.mouse_ctrl(
         MouseKindDto::Up,
         Some(MouseButtonDto::Left),
         grab_col,
@@ -3268,8 +3308,8 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
         },
     );
 
-    // 6) Resize drags never preview docking and never dock, even when the resized edge reaches
-    // the workspace boundary.
+    // 6) Resize drags never preview docking and never dock, even with Ctrl held and the resized
+    // edge reaching the workspace boundary.
     client.command(Command::MakeFloating {
         pane: pane0,
         at: Some(Pos { x: 20, y: 2 }),
@@ -3282,8 +3322,8 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
                 .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
             && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
     });
-    client.mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 75, 10);
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 99, 10);
+    client.mouse_ctrl(MouseKindDto::Down, Some(MouseButtonDto::Left), 75, 10);
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 99, 10);
     client.wait_view(
         FRAME_TIMEOUT,
         "resize to right boundary has no preview",
@@ -3298,7 +3338,7 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
                     .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 0, 80, 18))
         },
     );
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 99, 10);
+    client.mouse_ctrl(MouseKindDto::Up, Some(MouseButtonDto::Left), 99, 10);
     client.wait_view(FRAME_TIMEOUT, "resize release stays floating", |view| {
         view.layout.dock_preview.is_none()
             && view.state.active_tab().is_some_and(|tab| {
@@ -3310,7 +3350,7 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
                 .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 0, 80, 18))
     });
 
-    // 7) Leaving the drag via a command clears the live preview and keeps the pane floating.
+    // 7) Leaving the drag via a command clears the live Ctrl preview and keeps the pane floating.
     let (grab_col, grab_row) = pane_title_cell(&client.view, pane0);
     client.mouse(
         MouseKindDto::Down,
@@ -3318,7 +3358,7 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
         grab_col,
         grab_row,
     );
-    client.mouse(
+    client.mouse_ctrl(
         MouseKindDto::Drag,
         Some(MouseButtonDto::Left),
         grab_col,
@@ -3326,7 +3366,7 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
     );
     client.wait_view(FRAME_TIMEOUT, "bottom preview before cancel", |view| {
         floating_entry(view, pane0)
-            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 9, 80, 18))
+            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 26, 80, 18))
             && view.layout.dock_preview
                 == Some(DockPreview {
                     edge: Edge::Bottom,
@@ -3353,13 +3393,13 @@ fn m3_smart_docking_bug_scenario_and_docking_preview() {
                         && tab.root == SplitNode::leaf(anchor)
                 })
                 && floating_entry(view, pane0)
-                    .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 9, 80, 18))
+                    .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 26, 80, 18))
         },
     );
 }
 
 #[test]
-fn m3_dock_one_cell_snap_boundary_and_free_floating_over_panes() {
+fn m3_dock_requires_ctrl_and_pane_target_ignores_frame_proximity() {
     let server = TestServer::start_with_config("sidebar_width = 20\n");
     let paths = server.paths.clone();
     let mut client = TestClient::attach(&paths, 100, 30);
@@ -3369,7 +3409,7 @@ fn m3_dock_one_cell_snap_boundary_and_free_floating_over_panes() {
         axis: Axis::Horizontal,
         cwd: None,
     });
-    client.wait_view(FRAME_TIMEOUT, "split before one-cell snap", |view| {
+    client.wait_view(FRAME_TIMEOUT, "split before docking", |view| {
         view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
     });
     let anchor = client.view.focused.expect("anchor pane");
@@ -3386,6 +3426,7 @@ fn m3_dock_one_cell_snap_boundary_and_free_floating_over_panes() {
             && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
     });
 
+    // A plain title drag over the tiled pane moves the frame but never previews or docks.
     let (grab_col, grab_row) = pane_title_cell(&client.view, pane0);
     client.mouse(
         MouseKindDto::Down,
@@ -3393,42 +3434,30 @@ fn m3_dock_one_cell_snap_boundary_and_free_floating_over_panes() {
         grab_col,
         grab_row,
     );
-    // One-cell gap from the tiled pane border still previews and docks.
     client.mouse(
         MouseKindDto::Drag,
         Some(MouseButtonDto::Left),
         grab_col + 1,
         grab_row + 8,
     );
-    client.wait_view(FRAME_TIMEOUT, "one-cell gap previews left", |view| {
-        floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (1, 8))
-            && view.layout.dock_preview
-                == Some(DockPreview {
-                    edge: Edge::Left,
-                    rect: Rect::new(20, 2, 40, 27),
-                    panes: vec![preview_pane(anchor, Rect::new(60, 2, 40, 27))],
-                })
-    });
-    // Two cells away from the border: no preview, and release keeps the pane floating.
-    client.mouse(
-        MouseKindDto::Drag,
-        Some(MouseButtonDto::Left),
-        grab_col + 2,
-        grab_row + 8,
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "plain drag over pane has no preview",
+        |view| {
+            view.layout.dock_preview.is_none()
+                && view.layout.active_drag == Some(ActiveDrag::PaneTitle { pane: pane0 })
+                && floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (1, 8))
+        },
     );
-    client.wait_view(FRAME_TIMEOUT, "two-cell gap clears preview", |view| {
-        view.layout.dock_preview.is_none()
-            && floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (2, 8))
-    });
     client.mouse(
         MouseKindDto::Up,
         Some(MouseButtonDto::Left),
-        grab_col + 2,
+        grab_col + 1,
         grab_row + 8,
     );
     client.wait_view(
         FRAME_TIMEOUT,
-        "release without preview keeps floating",
+        "plain release over pane keeps floating",
         |view| {
             view.layout.active_drag.is_none()
                 && view.layout.dock_preview.is_none()
@@ -3438,9 +3467,59 @@ fn m3_dock_one_cell_snap_boundary_and_free_floating_over_panes() {
                         && tab.floating.len() == 1
                         && tab.root == SplitNode::leaf(anchor)
                 })
-                && floating_layouts(view) == vec![(pane0, Rect::new(22, 10, 56, 18), 1)]
+                && floating_layouts(view) == vec![(pane0, Rect::new(21, 10, 56, 18), 1)]
         },
     );
+
+    // Holding Ctrl while dragging over the tiled pane far from every pane border previews the
+    // pane split selected by the pointer (workspace-relative (10,4) -> outer (30,6,56,18)).
+    let (grab_col, grab_row) = pane_title_cell(&client.view, pane0);
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        grab_col,
+        grab_row,
+    );
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 32, 6);
+    client.wait_view(FRAME_TIMEOUT, "ctrl drag over pane previews left", |view| {
+        floating_entry(view, pane0)
+            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (10, 4, 56, 18))
+            && view.layout.dock_preview
+                == Some(DockPreview {
+                    edge: Edge::Left,
+                    rect: Rect::new(20, 2, 40, 27),
+                    panes: vec![preview_pane(anchor, Rect::new(60, 2, 40, 27))],
+                })
+    });
+    client.mouse_ctrl(MouseKindDto::Up, Some(MouseButtonDto::Left), 32, 6);
+    client.wait_view(FRAME_TIMEOUT, "ctrl release docks pane split", |view| {
+        view.focused == Some(pane0)
+            && view.layout.active_drag.is_none()
+            && view.layout.dock_preview.is_none()
+            && view.state.active_tab().is_some_and(|tab| {
+                tab.floating.is_empty()
+                    && tab.root
+                        == SplitNode::Split {
+                            axis: Axis::Horizontal,
+                            ratio: 500,
+                            first: Box::new(SplitNode::leaf(pane0)),
+                            second: Box::new(SplitNode::leaf(anchor)),
+                        }
+            })
+            && floating_layouts(view).is_empty()
+            && view.layout.panes.len() == 2
+            && view.layout.panes.iter().all(|pane| !pane.floating)
+            && view
+                .layout
+                .panes
+                .iter()
+                .any(|pane| pane.pane == pane0 && pane.outer == Rect::new(20, 2, 40, 27))
+            && view
+                .layout
+                .panes
+                .iter()
+                .any(|pane| pane.pane == anchor && pane.outer == Rect::new(60, 2, 40, 27))
+    });
 }
 
 #[test]
@@ -3520,8 +3599,8 @@ fn m3_dock_cursor_restores_two_by_two_pane_and_matches_preview() {
                 .any(|pane| pane.pane == p3 && pane.outer == Rect::new(20, 2, 40, 27))
     });
 
-    // Keep the frame top clamped to the remaining full-height column and move the cursor to
-    // its upper area: the live preview splits only p3 and restores the missing 2x2 slot.
+    // Keep Ctrl held and move the cursor into the upper interior of the remaining full-height
+    // column: the live preview splits only p3 and restores the missing 2x2 slot.
     let (grab_col, grab_row) = pane_title_cell(&client.view, p0);
     client.mouse(
         MouseKindDto::Down,
@@ -3529,7 +3608,7 @@ fn m3_dock_cursor_restores_two_by_two_pane_and_matches_preview() {
         grab_col,
         grab_row,
     );
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 40, 2);
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 40, 4);
     let expected_preview = DockPreview {
         edge: Edge::Top,
         rect: Rect::new(20, 2, 40, 13),
@@ -3540,7 +3619,7 @@ fn m3_dock_cursor_restores_two_by_two_pane_and_matches_preview() {
         ],
     };
     client.wait_view(FRAME_TIMEOUT, "pane-relative top preview", |view| {
-        floating_entry(view, p0).is_some_and(|entry| (entry.x, entry.y) == (18, 0))
+        floating_entry(view, p0).is_some_and(|entry| (entry.x, entry.y) == (18, 2))
             && view.layout.dock_preview.as_ref() == Some(&expected_preview)
     });
     let preview = client
@@ -3549,7 +3628,7 @@ fn m3_dock_cursor_restores_two_by_two_pane_and_matches_preview() {
         .dock_preview
         .clone()
         .expect("pane-relative preview");
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 40, 2);
+    client.mouse_ctrl(MouseKindDto::Up, Some(MouseButtonDto::Left), 40, 4);
     let expected_root = SplitNode::Split {
         axis: Axis::Horizontal,
         ratio: 500,
@@ -3584,7 +3663,7 @@ fn m3_dock_cursor_restores_two_by_two_pane_and_matches_preview() {
 }
 
 #[test]
-fn m3_dock_clamped_frame_pointer_updates_preview_and_clears_live() {
+fn m3_dock_drag_pointer_updates_preview_and_clears_live() {
     let server = TestServer::start_with_config("sidebar_width = 20\n");
     let paths = server.paths.clone();
     let mut client = TestClient::attach(&paths, 100, 30);
@@ -3618,12 +3697,12 @@ fn m3_dock_clamped_frame_pointer_updates_preview_and_clears_live() {
         grab_col,
         grab_row,
     );
-    // Clamp the frame at the bottom-right corner (local x=24, y=9) and keep the pointer moves
-    // inside the clamp range so the frame rect never changes while the cursor picks targets.
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 90, 25);
-    client.wait_view(FRAME_TIMEOUT, "clamped frame right preview", |view| {
+    // With Ctrl held, the signed frame follows the pointer outside the workspace while the
+    // pointer position picks workspace edges or pane targets live.
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 90, 25);
+    client.wait_view(FRAME_TIMEOUT, "offscreen frame right preview", |view| {
         floating_entry(view, pane0)
-            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (24, 9, 56, 18))
+            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (68, 23, 56, 18))
             && view.layout.dock_preview
                 == Some(DockPreview {
                     edge: Edge::Right,
@@ -3631,10 +3710,10 @@ fn m3_dock_clamped_frame_pointer_updates_preview_and_clears_live() {
                     panes: vec![preview_pane(anchor, Rect::new(20, 2, 40, 27))],
                 })
     });
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 50, 25);
-    client.wait_view(FRAME_TIMEOUT, "clamped frame bottom preview", |view| {
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 50, 25);
+    client.wait_view(FRAME_TIMEOUT, "offscreen frame bottom preview", |view| {
         floating_entry(view, pane0)
-            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (24, 9, 56, 18))
+            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (28, 23, 56, 18))
             && view.layout.dock_preview
                 == Some(DockPreview {
                     edge: Edge::Bottom,
@@ -3642,20 +3721,29 @@ fn m3_dock_clamped_frame_pointer_updates_preview_and_clears_live() {
                     panes: vec![preview_pane(anchor, Rect::new(20, 2, 80, 13))],
                 })
     });
+    // An interior pointer while Ctrl is held now previews the tiled pane's left split.
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 50, 12);
+    client.wait_view(FRAME_TIMEOUT, "interior ctrl previews pane left", |view| {
+        floating_entry(view, pane0)
+            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (28, 10, 56, 18))
+            && view.layout.dock_preview
+                == Some(DockPreview {
+                    edge: Edge::Left,
+                    rect: Rect::new(20, 2, 40, 27),
+                    panes: vec![preview_pane(anchor, Rect::new(60, 2, 40, 27))],
+                })
+    });
+    // Releasing Ctrl clears the preview live while the frame follows the pointer.
     client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 50, 12);
-    client.wait_view(
-        FRAME_TIMEOUT,
-        "clamped frame interior clears preview",
-        |view| {
-            floating_entry(view, pane0)
-                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (24, 9, 56, 18))
-                && view.layout.dock_preview.is_none()
-        },
-    );
+    client.wait_view(FRAME_TIMEOUT, "releasing Ctrl clears the preview", |view| {
+        floating_entry(view, pane0)
+            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (28, 10, 56, 18))
+            && view.layout.dock_preview.is_none()
+    });
     client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 50, 12);
     client.wait_view(
         FRAME_TIMEOUT,
-        "clamped release without preview stays floating",
+        "partial offscreen release without preview stays floating",
         |view| {
             view.layout.active_drag.is_none()
                 && view.layout.dock_preview.is_none()
@@ -3665,7 +3753,8 @@ fn m3_dock_clamped_frame_pointer_updates_preview_and_clears_live() {
                         && tab.floating.len() == 1
                         && tab.root == SplitNode::leaf(anchor)
                 })
-                && floating_layouts(view) == vec![(pane0, Rect::new(44, 11, 56, 18), 1)]
+                && pane_frame(view, pane0) == SignedRect::new(48, 12, 56, 18)
+                && floating_layouts(view) == vec![(pane0, Rect::new(48, 12, 52, 17), 1)]
         },
     );
 }
@@ -3714,8 +3803,9 @@ fn m3_zoomed_floating_drag_suppresses_preview_and_preserves_geometry() {
         grab_col,
         grab_row,
     );
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 99, 28);
-    // Rename as a processing barrier to confirm the drag produced no preview or geometry move.
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 99, 28);
+    // Rename as a processing barrier to confirm the Ctrl drag produced no preview or geometry
+    // move.
     let tab = client.view.state.active_tab().expect("active tab").id;
     client.command(Command::RenameTab {
         tab,
@@ -3728,7 +3818,7 @@ fn m3_zoomed_floating_drag_suppresses_preview_and_preserves_geometry() {
             && floating_entry(view, pane0)
                 .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 0, 56, 18))
     });
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 99, 28);
+    client.mouse_ctrl(MouseKindDto::Up, Some(MouseButtonDto::Left), 99, 28);
     client.wait_view(FRAME_TIMEOUT, "zoomed release clears drag", |view| {
         view.layout.active_drag.is_none()
             && view.layout.dock_preview.is_none()
@@ -3750,6 +3840,203 @@ fn m3_zoomed_floating_drag_suppresses_preview_and_preserves_geometry() {
 }
 
 #[test]
+fn m3_dock_plain_title_drag_keeps_partial_floating_and_auto_minimizes_outside() {
+    let server = TestServer::start_with_config("sidebar_width = 20\n");
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let pane0 = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split before plain drag", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    let anchor = client.view.focused.expect("anchor pane");
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane0 floating for plain drag", |view| {
+        view.focused == Some(pane0)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
+            && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
+    });
+
+    let (grab_col, grab_row) = pane_title_cell(&client.view, pane0);
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        grab_col,
+        grab_row,
+    );
+    // Plain title drag without Ctrl never previews docking. Moving into the left band leaves
+    // the signed frame partially outside the workspace.
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 20, 10);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "plain left band drag has no preview",
+        |view| {
+            view.layout.dock_preview.is_none()
+                && view.layout.active_drag == Some(ActiveDrag::PaneTitle { pane: pane0 })
+                && floating_entry(view, pane0).is_some_and(|entry| (entry.x, entry.y) == (-2, 8))
+                && pane_frame(view, pane0) == SignedRect::new(18, 10, 56, 18)
+                && floating_layouts(view) == vec![(pane0, Rect::new(20, 10, 54, 18), 1)]
+        },
+    );
+    // Releasing while the frame still intersects the workspace keeps the pane floating.
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 20, 10);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "partial offscreen release stays floating",
+        |view| {
+            view.layout.active_drag.is_none()
+                && view.layout.dock_preview.is_none()
+                && view.focused == Some(pane0)
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.is_floating(pane0)
+                        && tab.floating.len() == 1
+                        && tab.root == SplitNode::leaf(anchor)
+                })
+                && floating_entry(view, pane0).is_some_and(|entry| {
+                    (entry.x, entry.y, entry.w, entry.h, entry.minimized) == (-2, 8, 56, 18, false)
+                })
+                && pane_frame(view, pane0) == SignedRect::new(18, 10, 56, 18)
+                && floating_layouts(view) == vec![(pane0, Rect::new(20, 10, 54, 18), 1)]
+        },
+    );
+
+    // The visible title glyph at the left edge of the partially offscreen frame starts a move.
+    let (grab_col, grab_row) = pane_title_cell(&client.view, pane0);
+    assert_eq!((grab_col, grab_row), (20, 10));
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        grab_col,
+        grab_row,
+    );
+    // Dragging to the hint bar below the workspace leaves the frame with zero intersection.
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 50, 29);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "plain drag outside workspace has no preview",
+        |view| {
+            view.layout.dock_preview.is_none()
+                && view.layout.active_drag == Some(ActiveDrag::PaneTitle { pane: pane0 })
+                && floating_entry(view, pane0)
+                    .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (28, 27, 56, 18))
+                && pane_frame(view, pane0) == SignedRect::new(48, 29, 56, 18)
+                && view
+                    .layout
+                    .panes
+                    .iter()
+                    .any(|pane| pane.pane == pane0 && pane.outer.is_empty())
+        },
+    );
+    // Releasing fully outside without Ctrl auto-minimizes the pane and preserves its geometry.
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 50, 29);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "plain offscreen release auto-minimizes",
+        |view| {
+            view.layout.active_drag.is_none()
+                && view.layout.dock_preview.is_none()
+                && view.focused == Some(anchor)
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.is_floating(pane0)
+                        && tab.floating.len() == 1
+                        && tab.floating[0].minimized
+                        && tab.root == SplitNode::leaf(anchor)
+                })
+                && floating_entry(view, pane0).is_some_and(|entry| {
+                    (entry.x, entry.y, entry.w, entry.h, entry.minimized) == (28, 27, 56, 18, true)
+                })
+                && floating_layouts(view).is_empty()
+                && view
+                    .layout
+                    .minimized_panes
+                    .iter()
+                    .any(|item| item.pane == pane0)
+                && view.layout.panes.iter().all(|pane| pane.pane != pane0)
+        },
+    );
+}
+
+#[test]
+fn m3_dock_release_requires_ctrl_held() {
+    let server = TestServer::start_with_config("sidebar_width = 20\n");
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let pane0 = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split before ctrl release", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    let anchor = client.view.focused.expect("anchor pane");
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane0 floating for ctrl release", |view| {
+        view.focused == Some(pane0)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
+            && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
+    });
+
+    let (grab_col, grab_row) = pane_title_cell(&client.view, pane0);
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        grab_col,
+        grab_row,
+    );
+    // Ctrl drag over the tiled pane creates a live pane-split preview.
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 32, 6);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "ctrl drag previews before plain release",
+        |view| {
+            floating_entry(view, pane0)
+                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (10, 4, 56, 18))
+                && view.layout.dock_preview
+                    == Some(DockPreview {
+                        edge: Edge::Left,
+                        rect: Rect::new(20, 2, 40, 27),
+                        panes: vec![preview_pane(anchor, Rect::new(60, 2, 40, 27))],
+                    })
+        },
+    );
+    // Releasing the button without Ctrl must not dock even though a candidate is stored.
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 32, 6);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "plain release clears preview and keeps floating",
+        |view| {
+            view.layout.active_drag.is_none()
+                && view.layout.dock_preview.is_none()
+                && view.focused == Some(pane0)
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.is_floating(pane0)
+                        && tab.floating.len() == 1
+                        && tab.root == SplitNode::leaf(anchor)
+                })
+                && floating_layouts(view) == vec![(pane0, Rect::new(30, 6, 56, 18), 1)]
+        },
+    );
+}
+
+#[test]
 fn m3_dock_preview_reflows_multipane_tree_and_matches_post_dock_layout() {
     let server = TestServer::start_with_config("sidebar_width = 20\n");
     let paths = server.paths.clone();
@@ -3763,6 +4050,7 @@ fn m3_dock_preview_reflows_multipane_tree_and_matches_post_dock_layout() {
     client.wait_view(FRAME_TIMEOUT, "first split for reflow", |view| {
         view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
     });
+    let right = client.view.focused.expect("right pane");
     client.command(Command::SplitPane {
         pane: Some(pane0),
         axis: Axis::Vertical,
@@ -3805,23 +4093,20 @@ fn m3_dock_preview_reflows_multipane_tree_and_matches_post_dock_layout() {
         grab_col,
         grab_row,
     );
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 93, grab_row);
-    client.wait_view(FRAME_TIMEOUT, "right preview reflow", |view| {
-        view.layout.dock_preview.as_ref().is_some_and(|preview| {
-            preview.edge == Edge::Right
-                && preview.panes.len() == 2
-                && preview
-                    .panes
-                    .iter()
-                    .all(|pane| pane.pane != floated && !pane.floating)
-        })
+    // With Ctrl held over the right pane, primary Right would split its 40 columns below the
+    // minimum width, so the secondary Top splits only the right pane.
+    let right_preview = DockPreview {
+        edge: Edge::Top,
+        rect: Rect::new(60, 2, 40, 13),
+        panes: vec![
+            preview_pane(pane0, Rect::new(20, 2, 40, 27)),
+            preview_pane(right, Rect::new(60, 15, 40, 14)),
+        ],
+    };
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 93, grab_row);
+    client.wait_view(FRAME_TIMEOUT, "right-pane top preview reflow", |view| {
+        view.layout.dock_preview.as_ref() == Some(&right_preview)
     });
-    let right_preview = client
-        .view
-        .layout
-        .dock_preview
-        .clone()
-        .expect("right preview");
     // The server's own layout keeps the pre-dock tiled geometry while previewing.
     assert_eq!(tiled_layouts(&client.view), before_tiled);
     assert!(
@@ -3834,11 +4119,26 @@ fn m3_dock_preview_reflows_multipane_tree_and_matches_post_dock_layout() {
         }),
         "preview panes must reflect the post-dock reflow"
     );
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 93, grab_row);
-    client.wait_view(FRAME_TIMEOUT, "right dock applied", |view| {
+    let expected_right_root = SplitNode::Split {
+        axis: Axis::Horizontal,
+        ratio: 500,
+        first: Box::new(SplitNode::leaf(pane0)),
+        second: Box::new(SplitNode::Split {
+            axis: Axis::Vertical,
+            ratio: 500,
+            first: Box::new(SplitNode::leaf(floated)),
+            second: Box::new(SplitNode::leaf(right)),
+        }),
+    };
+    client.mouse_ctrl(MouseKindDto::Up, Some(MouseButtonDto::Left), 93, grab_row);
+    client.wait_view(FRAME_TIMEOUT, "right-pane split dock applied", |view| {
         view.layout.dock_preview.is_none()
             && view.layout.panes.iter().all(|pane| !pane.floating)
             && view.layout.panes.len() == 3
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.is_empty() && tab.root == expected_right_root)
     });
     assert_dock_preview_matches_actual(&client.view, &right_preview, floated);
 
@@ -3872,23 +4172,26 @@ fn m3_dock_preview_reflows_multipane_tree_and_matches_post_dock_layout() {
         top_grab,
         top_row,
     );
-    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), top_grab, 2);
+    let top_preview = DockPreview {
+        edge: Edge::Top,
+        rect: Rect::new(20, 2, 40, 13),
+        panes: vec![
+            preview_pane(pane0, Rect::new(20, 15, 40, 14)),
+            preview_pane(right, Rect::new(60, 2, 40, 27)),
+        ],
+    };
+    // Keep the pointer strictly inside the top band so the preview splits the left pane above
+    // rather than wrapping the whole workspace.
+    let top_row = 4;
+    client.mouse_ctrl(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        top_grab,
+        top_row,
+    );
     client.wait_view(FRAME_TIMEOUT, "top preview reflow", |view| {
-        view.layout.dock_preview.as_ref().is_some_and(|preview| {
-            preview.edge == Edge::Top
-                && preview.panes.len() == 2
-                && preview
-                    .panes
-                    .iter()
-                    .all(|pane| pane.pane != floated && !pane.floating)
-        })
+        view.layout.dock_preview.as_ref() == Some(&top_preview)
     });
-    let top_preview = client
-        .view
-        .layout
-        .dock_preview
-        .clone()
-        .expect("top preview");
     assert_eq!(tiled_layouts(&client.view), before_top);
     assert!(
         top_preview.panes.iter().any(|preview_pane| {
@@ -3900,11 +4203,31 @@ fn m3_dock_preview_reflows_multipane_tree_and_matches_post_dock_layout() {
         }),
         "top preview panes must reflect the post-dock reflow"
     );
-    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), top_grab, 2);
+    let expected_top_root = SplitNode::Split {
+        axis: Axis::Horizontal,
+        ratio: 500,
+        first: Box::new(SplitNode::Split {
+            axis: Axis::Vertical,
+            ratio: 500,
+            first: Box::new(SplitNode::leaf(floated)),
+            second: Box::new(SplitNode::leaf(pane0)),
+        }),
+        second: Box::new(SplitNode::leaf(right)),
+    };
+    client.mouse_ctrl(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        top_grab,
+        top_row,
+    );
     client.wait_view(FRAME_TIMEOUT, "top dock applied", |view| {
         view.layout.dock_preview.is_none()
             && view.layout.panes.iter().all(|pane| !pane.floating)
             && view.layout.panes.len() == 3
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.is_empty() && tab.root == expected_top_root)
     });
     assert_dock_preview_matches_actual(&client.view, &top_preview, floated);
 }
@@ -6071,7 +6394,7 @@ fn m5_focus_gated_mouse_title_drag_detach_and_hint_bar_layout() {
                 .active_tab()
                 .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(top_pane))
             && floating_entry(view, bottom_pane)
-                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 11, 80, 14))
+                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (3, 11, 80, 14))
     });
     assert_eq!(status_pane(&paths, bottom_pane).pid, pid_before);
     let floating_layout = client
@@ -6083,7 +6406,7 @@ fn m5_focus_gated_mouse_title_drag_detach_and_hint_bar_layout() {
         .expect("floating layout")
         .clone();
     assert!(floating_layout.floating);
-    assert_eq!(floating_layout.outer, Rect::new(20, 13, 80, 14));
+    assert_eq!(floating_layout.outer, Rect::new(23, 13, 77, 14));
     // The tiled pane fills the workspace again after the detach.
     let tiled = client
         .view
@@ -6396,7 +6719,7 @@ fn m5_title_drag_detach_partial_config_keeps_full_height_pane_width() {
                 tab.floating.len() == 1 && tab.root == SplitNode::leaf(left_pane)
             })
             && floating_entry(view, right_pane)
-                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (40, 2, 40, 8))
+                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (43, 2, 40, 8))
     });
     let outer = client
         .view
@@ -6406,7 +6729,7 @@ fn m5_title_drag_detach_partial_config_keeps_full_height_pane_width() {
         .find(|pane| pane.pane == right_pane && pane.floating)
         .map(|pane| pane.outer)
         .expect("partial detached outer");
-    assert_eq!(outer, Rect::new(60, 4, 40, 8));
+    assert_eq!(outer, Rect::new(63, 4, 37, 8));
 }
 
 #[test]
@@ -7533,5 +7856,769 @@ fn m5_four_pane_junction_publishes_all_three_active_drag_targets() {
     );
     client.wait_view(FRAME_TIMEOUT, "2x2 junction release clears drag", |view| {
         view.layout.active_drag.is_none()
+    });
+}
+
+#[test]
+fn m6_floating_dock_reaches_outside_right_and_wraps_negative_coordinates() {
+    let server = TestServer::start_with_config("sidebar_width = 20\n");
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let pane0 = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split before signed docking", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    let anchor = client.view.focused.expect("anchor pane");
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane0 floating for signed docking", |view| {
+        view.focused == Some(pane0)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
+            && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
+    });
+
+    // A pointer beyond the screen's right edge still selects and docks Right.
+    let right_preview = DockPreview {
+        edge: Edge::Right,
+        rect: Rect::new(60, 2, 40, 27),
+        panes: vec![preview_pane(anchor, Rect::new(20, 2, 40, 27))],
+    };
+    let (grab_col, grab_row) = pane_title_cell(&client.view, pane0);
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        grab_col,
+        grab_row,
+    );
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 105, 10);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "outside-right pointer previews workspace right",
+        |view| {
+            floating_entry(view, pane0)
+                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (83, 8, 56, 18))
+                && pane_frame(view, pane0) == SignedRect::new(103, 10, 56, 18)
+                && view
+                    .layout
+                    .panes
+                    .iter()
+                    .any(|pane| pane.pane == pane0 && pane.outer.is_empty())
+                && view.layout.dock_preview.as_ref() == Some(&right_preview)
+        },
+    );
+    client.mouse_ctrl(MouseKindDto::Up, Some(MouseButtonDto::Left), 105, 10);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "ctrl release outside right docks right",
+        |view| {
+            view.layout.dock_preview.is_none()
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.is_empty()
+                        && tab.root
+                            == SplitNode::Split {
+                                axis: Axis::Horizontal,
+                                ratio: 500,
+                                first: Box::new(SplitNode::leaf(anchor)),
+                                second: Box::new(SplitNode::leaf(pane0)),
+                            }
+                })
+                && view.layout.panes.iter().all(|pane| !pane.floating)
+                && view
+                    .layout
+                    .panes
+                    .iter()
+                    .any(|pane| pane.pane == pane0 && pane.outer == right_preview.rect)
+        },
+    );
+
+    // Wrapped negative wire coordinates select Left and Top and stay unreachable by clamping.
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: Some(Pos { x: 40, y: 10 }),
+    });
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "pane0 floating for wrapped docking",
+        |view| {
+            view.focused == Some(pane0)
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor)
+                })
+                && floating_layouts(view) == vec![(pane0, Rect::new(40, 10, 56, 18), 1)]
+        },
+    );
+    let left_preview = DockPreview {
+        edge: Edge::Left,
+        rect: Rect::new(20, 2, 40, 27),
+        panes: vec![preview_pane(anchor, Rect::new(60, 2, 40, 27))],
+    };
+    let (grab_col, grab_row) = pane_title_cell(&client.view, pane0);
+    let wrapped = wire_coord(-1);
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        grab_col,
+        grab_row,
+    );
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), wrapped, 10);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "wrapped negative col previews left",
+        |view| {
+            floating_entry(view, pane0)
+                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (-23, 8, 56, 18))
+                && view.layout.dock_preview.as_ref() == Some(&left_preview)
+        },
+    );
+    let top_preview = DockPreview {
+        edge: Edge::Top,
+        rect: Rect::new(20, 2, 80, 13),
+        panes: vec![preview_pane(anchor, Rect::new(20, 15, 80, 14))],
+    };
+    client.mouse_ctrl(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        grab_col,
+        wrapped,
+    );
+    client.wait_view(FRAME_TIMEOUT, "wrapped negative row previews top", |view| {
+        floating_entry(view, pane0)
+            .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (20, -3, 56, 18))
+            && view.layout.dock_preview.as_ref() == Some(&top_preview)
+    });
+    client.mouse_ctrl(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        grab_col,
+        wrapped,
+    );
+    client.wait_view(FRAME_TIMEOUT, "wrapped ctrl release docks top", |view| {
+        view.layout.dock_preview.is_none()
+            && view.state.active_tab().is_some_and(|tab| {
+                tab.floating.is_empty()
+                    && tab.root
+                        == SplitNode::Split {
+                            axis: Axis::Vertical,
+                            ratio: 500,
+                            first: Box::new(SplitNode::leaf(pane0)),
+                            second: Box::new(SplitNode::leaf(anchor)),
+                        }
+            })
+            && view.layout.panes.iter().all(|pane| !pane.floating)
+            && view
+                .layout
+                .panes
+                .iter()
+                .any(|pane| pane.pane == pane0 && pane.outer == top_preview.rect)
+            && view
+                .layout
+                .panes
+                .iter()
+                .any(|pane| pane.pane == anchor && pane.outer == Rect::new(20, 15, 80, 14))
+    });
+}
+
+#[test]
+fn m6_floating_partial_drag_persists_and_ctrl_resize_snaps_inside() {
+    let server = TestServer::start_with_config("sidebar_width = 20\n");
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let pane0 = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split before partial drag", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    let anchor = client.view.focused.expect("anchor pane");
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane0 floating for partial drag", |view| {
+        view.focused == Some(pane0)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
+            && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
+    });
+
+    let (title_col, title_row) = pane_title_cell(&client.view, pane0);
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        title_col,
+        title_row,
+    );
+    client.mouse(MouseKindDto::Drag, Some(MouseButtonDto::Left), 10, 10);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "partial outside drag keeps signed frame",
+        |view| {
+            view.layout.dock_preview.is_none()
+                && view.layout.active_drag == Some(ActiveDrag::PaneTitle { pane: pane0 })
+                && floating_entry(view, pane0)
+                    .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (-12, 8, 56, 18))
+                && pane_frame(view, pane0) == SignedRect::new(8, 10, 56, 18)
+                && floating_layouts(view) == vec![(pane0, Rect::new(20, 10, 44, 18), 1)]
+        },
+    );
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 10, 10);
+    client.wait_view(FRAME_TIMEOUT, "partial release stays floating", |view| {
+        view.layout.active_drag.is_none()
+            && view.layout.dock_preview.is_none()
+            && view.focused == Some(pane0)
+            && view.state.active_tab().is_some_and(|tab| {
+                tab.is_floating(pane0)
+                    && tab.floating.len() == 1
+                    && tab.root == SplitNode::leaf(anchor)
+                    && !tab.floating[0].minimized
+            })
+            && floating_entry(view, pane0).is_some_and(|entry| {
+                (entry.x, entry.y, entry.w, entry.h, entry.minimized) == (-12, 8, 56, 18, false)
+            })
+            && pane_frame(view, pane0) == SignedRect::new(8, 10, 56, 18)
+            && floating_layouts(view) == vec![(pane0, Rect::new(20, 10, 44, 18), 1)]
+            && view.layout.minimized_panes.is_empty()
+    });
+
+    sleep_until(
+        Instant::now() + Duration::from_secs(6),
+        || {
+            read_saved_state(&paths)
+                .and_then(|state| {
+                    state.active_tab().and_then(|tab| {
+                        tab.floating
+                            .iter()
+                            .find(|entry| entry.pane == pane0)
+                            .map(|entry| (entry.x, entry.y, entry.w, entry.h, entry.minimized))
+                    })
+                })
+                .is_some_and(|geometry| geometry == (-12, 8, 56, 18, false))
+        },
+        "state.json records the partially offscreen floating geometry",
+    );
+
+    // Holding Ctrl while resizing the visible top border snaps the pane inside and never
+    // previews or docks.
+    let top_edges = edge_mask(&[Edge::Top]);
+    client.mouse_ctrl(MouseKindDto::Down, Some(MouseButtonDto::Left), 25, 10);
+    client.wait_view(FRAME_TIMEOUT, "ctrl border press starts resize", |view| {
+        view.layout.dock_preview.is_none()
+            && view.layout.active_drag
+                == Some(ActiveDrag::FloatingResize {
+                    pane: pane0,
+                    edges: top_edges,
+                })
+            && floating_entry(view, pane0)
+                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (-12, 8, 56, 18))
+    });
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 25, 8);
+    client.wait_view(FRAME_TIMEOUT, "ctrl resize snaps pane inside", |view| {
+        view.layout.dock_preview.is_none()
+            && view.layout.active_drag
+                == Some(ActiveDrag::FloatingResize {
+                    pane: pane0,
+                    edges: top_edges,
+                })
+            && floating_entry(view, pane0)
+                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 6, 56, 20))
+            && view.layout.panes.iter().any(|pane| {
+                pane.pane == pane0
+                    && pane.floating
+                    && pane.frame.is_none()
+                    && pane.outer == Rect::new(20, 8, 56, 20)
+            })
+    });
+    client.mouse_ctrl(MouseKindDto::Up, Some(MouseButtonDto::Left), 25, 8);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "ctrl resize release keeps floating",
+        |view| {
+            view.layout.active_drag.is_none()
+                && view.layout.dock_preview.is_none()
+                && view.focused == Some(pane0)
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.is_floating(pane0)
+                        && tab.floating.iter().any(|entry| {
+                            !entry.minimized
+                                && (entry.x, entry.y, entry.w, entry.h) == (0, 6, 56, 20)
+                        })
+                })
+                && pane_frame(view, pane0) == SignedRect::new(20, 8, 56, 20)
+                && floating_layouts(view) == vec![(pane0, Rect::new(20, 8, 56, 20), 1)]
+                && view.layout.minimized_panes.is_empty()
+        },
+    );
+}
+
+#[test]
+fn m6_floating_outside_release_minimizes_and_chip_restore_clamps_inside() {
+    let server = TestServer::start_with_config("sidebar_width = 20\n");
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let pane0 = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split before offscreen release", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    let anchor = client.view.focused.expect("anchor pane");
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: None,
+    });
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "pane0 floating for offscreen release",
+        |view| {
+            view.focused == Some(pane0)
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor)
+                })
+                && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
+        },
+    );
+
+    // Moving the frame so its right edge only touches the workspace's left boundary counts as
+    // fully outside; releasing without Ctrl auto-minimizes and preserves the geometry.
+    let outside_col = wire_coord(-34);
+    let (title_col, title_row) = pane_title_cell(&client.view, pane0);
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        title_col,
+        title_row,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        outside_col,
+        title_row,
+    );
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "fully outside drag keeps frame while held",
+        |view| {
+            view.layout.active_drag == Some(ActiveDrag::PaneTitle { pane: pane0 })
+                && floating_entry(view, pane0).is_some_and(|entry| {
+                    (entry.x, entry.y, entry.w, entry.h, entry.minimized) == (-56, 0, 56, 18, false)
+                })
+                && pane_frame(view, pane0) == SignedRect::new(-36, 2, 56, 18)
+                && view
+                    .layout
+                    .panes
+                    .iter()
+                    .any(|pane| pane.pane == pane0 && pane.outer.is_empty())
+                && view.layout.minimized_panes.is_empty()
+        },
+    );
+    client.mouse(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        outside_col,
+        title_row,
+    );
+    client.wait_view(FRAME_TIMEOUT, "outside release auto-minimizes", |view| {
+        view.layout.active_drag.is_none()
+            && view.focused == Some(anchor)
+            && view.state.active_tab().is_some_and(|tab| {
+                tab.floating.len() == 1
+                    && tab.floating[0].pane == pane0
+                    && tab.floating[0].minimized
+                    && (
+                        tab.floating[0].x,
+                        tab.floating[0].y,
+                        tab.floating[0].w,
+                        tab.floating[0].h,
+                    ) == (-56, 0, 56, 18)
+                    && tab.root == SplitNode::leaf(anchor)
+            })
+            && view.layout.panes.iter().all(|pane| pane.pane != pane0)
+            && view.layout.minimized_panes.len() == 1
+            && view.layout.minimized_panes[0].pane == pane0
+            && floating_layouts(view).is_empty()
+    });
+
+    // Clicking the chip restores the pane clamped back inside the workspace.
+    let chip = client.view.layout.minimized_panes[0].rect;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        chip.x,
+        chip.y,
+    );
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), chip.x, chip.y);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "chip restore clamps inside workspace",
+        |view| {
+            view.layout.active_drag.is_none()
+                && view.focused == Some(pane0)
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.is_floating(pane0)
+                        && tab.floating.iter().all(|entry| !entry.minimized)
+                        && tab
+                            .floating
+                            .iter()
+                            .find(|entry| entry.pane == pane0)
+                            .is_some_and(|entry| {
+                                (entry.x, entry.y, entry.w, entry.h) == (0, 0, 56, 18)
+                            })
+                })
+                && view.layout.minimized_panes.is_empty()
+                && view.layout.panes.iter().any(|pane| {
+                    pane.pane == pane0
+                        && pane.floating
+                        && pane.frame.is_none()
+                        && pane.outer == Rect::new(20, 2, 56, 18)
+                })
+        },
+    );
+
+    // Releasing with Ctrl still held but no stored candidate also auto-minimizes.
+    let (title_col, title_row) = pane_title_cell(&client.view, pane0);
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        title_col,
+        title_row,
+    );
+    client.mouse(
+        MouseKindDto::Drag,
+        Some(MouseButtonDto::Left),
+        outside_col,
+        title_row,
+    );
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "plain outside drag has no candidate",
+        |view| {
+            view.layout.dock_preview.is_none()
+                && floating_entry(view, pane0).is_some_and(|entry| {
+                    (entry.x, entry.y, entry.w, entry.h, entry.minimized) == (-56, 0, 56, 18, false)
+                })
+        },
+    );
+    client.mouse_ctrl(
+        MouseKindDto::Up,
+        Some(MouseButtonDto::Left),
+        outside_col,
+        title_row,
+    );
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "ctrl release without candidate minimizes",
+        |view| {
+            view.layout.active_drag.is_none()
+                && view.layout.dock_preview.is_none()
+                && view.focused == Some(anchor)
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.len() == 1
+                        && tab.floating[0].pane == pane0
+                        && tab.floating[0].minimized
+                        && (
+                            tab.floating[0].x,
+                            tab.floating[0].y,
+                            tab.floating[0].w,
+                            tab.floating[0].h,
+                        ) == (-56, 0, 56, 18)
+                })
+                && view.layout.panes.iter().all(|pane| pane.pane != pane0)
+                && view
+                    .layout
+                    .minimized_panes
+                    .iter()
+                    .any(|item| item.pane == pane0)
+        },
+    );
+}
+
+#[test]
+fn m6_floating_terminal_resize_auto_minimizes_and_chip_restores_clamped() {
+    let server = TestServer::start_with_config("sidebar_width = 20\n");
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let pane0 = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split before resize auto-minimize", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    let anchor = client.view.focused.expect("anchor pane");
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: Some(Pos { x: 90, y: 10 }),
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane0 floating near right edge", |view| {
+        view.focused == Some(pane0)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
+            && floating_layouts(view) == vec![(pane0, Rect::new(44, 10, 56, 18), 1)]
+    });
+
+    client.send(ClientMsg::Resize { cols: 40, rows: 30 });
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "terminal resize auto-minimizes newly offscreen floating pane",
+        |view| {
+            view.layout.workspace == Rect::new(20, 2, 20, 27)
+                && view.focused == Some(anchor)
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.len() == 1
+                        && tab.floating[0].pane == pane0
+                        && tab.floating[0].minimized
+                        && (
+                            tab.floating[0].x,
+                            tab.floating[0].y,
+                            tab.floating[0].w,
+                            tab.floating[0].h,
+                        ) == (24, 8, 56, 18)
+                        && tab.root == SplitNode::leaf(anchor)
+                })
+                && view.layout.panes.len() == 1
+                && view.layout.panes[0].pane == anchor
+                && !view.layout.panes[0].floating
+                && view.layout.minimized_panes.len() == 1
+                && view.layout.minimized_panes[0].pane == pane0
+        },
+    );
+
+    let chip = client.view.layout.minimized_panes[0].rect;
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        chip.x,
+        chip.y,
+    );
+    client.mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), chip.x, chip.y);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "chip restore clamps into resized workspace",
+        |view| {
+            view.focused == Some(pane0)
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.is_floating(pane0)
+                        && tab.floating.iter().all(|entry| !entry.minimized)
+                        && tab
+                            .floating
+                            .iter()
+                            .find(|entry| entry.pane == pane0)
+                            .is_some_and(|entry| {
+                                (entry.x, entry.y, entry.w, entry.h) == (0, 8, 56, 18)
+                            })
+                })
+                && view.layout.minimized_panes.is_empty()
+                && view.layout.panes.iter().any(|pane| {
+                    pane.pane == pane0
+                        && pane.floating
+                        && pane.frame.is_none()
+                        && pane.outer == Rect::new(20, 10, 20, 18)
+                })
+        },
+    );
+}
+
+#[test]
+fn m6_saved_offscreen_floating_pane_auto_minimizes_on_attach() {
+    let dir = temp_config_dir("fram-m6-attach-minimize-");
+    let paths = Paths::from_config_dir(dir.path().to_path_buf());
+    paths.ensure_dirs().expect("create config dirs");
+    std::fs::write(paths.config_file(), "sidebar_width = 20\n").expect("write config");
+
+    let mut server = ServerChild::spawn(&paths);
+    server.wait_ready();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let pane0 = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split before saved offscreen pane", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    let anchor = client.view.focused.expect("anchor pane");
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: Some(Pos { x: 90, y: 10 }),
+    });
+    client.wait_view(FRAME_TIMEOUT, "pane0 saved near right edge", |view| {
+        view.focused == Some(pane0)
+            && view
+                .state
+                .active_tab()
+                .is_some_and(|tab| tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor))
+            && floating_layouts(view) == vec![(pane0, Rect::new(44, 10, 56, 18), 1)]
+    });
+    sleep_until(
+        Instant::now() + Duration::from_secs(6),
+        || {
+            read_saved_state(&paths)
+                .and_then(|state| {
+                    state.active_tab().and_then(|tab| {
+                        tab.floating
+                            .iter()
+                            .find(|entry| entry.pane == pane0)
+                            .map(|entry| (entry.x, entry.y, entry.w, entry.h))
+                    })
+                })
+                .is_some_and(|geometry| geometry == (24, 8, 56, 18))
+        },
+        "state.json records inside floating geometry at the wide screen",
+    );
+    server.kill_hard();
+    drop(client);
+
+    // Reattaching at a much narrower screen puts the saved frame fully outside the visible
+    // workspace, so the attach layout sync auto-minimizes it while keeping its geometry.
+    let server2 = ServerChild::spawn(&paths);
+    server2.wait_ready();
+    let mut client2 = TestClient::attach(&paths, 40, 30);
+    client2.wait_view(
+        FRAME_TIMEOUT,
+        "reattach auto-minimizes saved offscreen floating pane",
+        |view| {
+            view.layout.workspace == Rect::new(20, 2, 20, 27)
+                && view.focused == Some(anchor)
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.len() == 1
+                        && tab.floating[0].pane == pane0
+                        && tab.floating[0].minimized
+                        && (
+                            tab.floating[0].x,
+                            tab.floating[0].y,
+                            tab.floating[0].w,
+                            tab.floating[0].h,
+                        ) == (24, 8, 56, 18)
+                        && tab.root == SplitNode::leaf(anchor)
+                })
+                && view.layout.panes.iter().all(|pane| pane.pane != pane0)
+                && view.layout.minimized_panes.len() == 1
+                && view.layout.minimized_panes[0].pane == pane0
+        },
+    );
+}
+
+#[test]
+fn m6_zoomed_floating_drag_and_border_resize_are_suppressed() {
+    let server = TestServer::start_with_config("sidebar_width = 20\n");
+    let paths = server.paths.clone();
+    let mut client = TestClient::attach(&paths, 100, 30);
+    let pane0 = client.view.focused.expect("initial pane");
+    client.command(Command::SplitPane {
+        pane: Some(pane0),
+        axis: Axis::Horizontal,
+        cwd: None,
+    });
+    client.wait_view(FRAME_TIMEOUT, "split before zoomed suppression", |view| {
+        view.layout.panes.len() == 2 && view.focused.is_some_and(|pane| pane != pane0)
+    });
+    let anchor = client.view.focused.expect("anchor pane");
+    client.command(Command::MakeFloating {
+        pane: pane0,
+        at: None,
+    });
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "pane0 floating before zoom suppression",
+        |view| {
+            view.focused == Some(pane0)
+                && view.state.active_tab().is_some_and(|tab| {
+                    tab.floating.len() == 1 && tab.root == SplitNode::leaf(anchor)
+                })
+                && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
+        },
+    );
+    client.command(Command::ZoomPane { pane: pane0 });
+    client.wait_view(FRAME_TIMEOUT, "floating pane zoomed", |view| {
+        view.layout.zoomed_pane == Some(pane0)
+            && view.focused == Some(pane0)
+            && view.layout.panes.len() == 1
+            && view.layout.panes[0].pane == pane0
+            && view.layout.panes[0].floating
+            && view.layout.panes[0].outer == view.layout.workspace
+    });
+
+    let tab = client.view.state.active_tab().expect("active tab").id;
+    let (title_col, title_row) = pane_title_cell(&client.view, pane0);
+    client.mouse(
+        MouseKindDto::Down,
+        Some(MouseButtonDto::Left),
+        title_col,
+        title_row,
+    );
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 105, 26);
+    client.command(Command::RenameTab {
+        tab,
+        title: Some("zoom drag barrier".to_string()),
+    });
+    client.wait_view(FRAME_TIMEOUT, "zoomed ctrl drag moves nothing", |view| {
+        view.state.active_tab().and_then(|tab| tab.title.as_deref()) == Some("zoom drag barrier")
+            && view.layout.dock_preview.is_none()
+            && view.layout.zoomed_pane == Some(pane0)
+            && floating_entry(view, pane0)
+                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 0, 56, 18))
+    });
+    client.mouse_ctrl(MouseKindDto::Up, Some(MouseButtonDto::Left), 105, 26);
+    client.wait_view(
+        FRAME_TIMEOUT,
+        "zoomed ctrl drag release clears drag",
+        |view| {
+            view.layout.active_drag.is_none()
+                && view.layout.dock_preview.is_none()
+                && view.layout.zoomed_pane == Some(pane0)
+                && floating_entry(view, pane0)
+                    .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 0, 56, 18))
+        },
+    );
+
+    // Pressing and dragging the zoomed right border never starts a resize or changes geometry.
+    client.mouse_ctrl(MouseKindDto::Down, Some(MouseButtonDto::Left), 99, 10);
+    client.mouse_ctrl(MouseKindDto::Drag, Some(MouseButtonDto::Left), 80, 10);
+    client.mouse_ctrl(MouseKindDto::Up, Some(MouseButtonDto::Left), 80, 10);
+    client.command(Command::RenameTab {
+        tab,
+        title: Some("zoom resize barrier".to_string()),
+    });
+    client.wait_view(FRAME_TIMEOUT, "zoomed border drag is a no-op", |view| {
+        view.state.active_tab().and_then(|tab| tab.title.as_deref()) == Some("zoom resize barrier")
+            && view.layout.active_drag.is_none()
+            && view.layout.dock_preview.is_none()
+            && view.layout.zoomed_pane == Some(pane0)
+            && floating_entry(view, pane0)
+                .is_some_and(|entry| (entry.x, entry.y, entry.w, entry.h) == (0, 0, 56, 18))
+            && view.layout.panes.len() == 1
+            && view.layout.panes[0].pane == pane0
+    });
+    client.command(Command::ZoomPane { pane: pane0 });
+    client.wait_view(FRAME_TIMEOUT, "unzoom after suppressed gestures", |view| {
+        view.layout.zoomed_pane.is_none()
+            && view.layout.dock_preview.is_none()
+            && view.state.active_tab().is_some_and(|tab| {
+                tab.is_floating(pane0) && tab.floating.iter().all(|entry| !entry.minimized)
+            })
+            && floating_layouts(view) == vec![(pane0, Rect::new(20, 2, 56, 18), 1)]
     });
 }

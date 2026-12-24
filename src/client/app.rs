@@ -295,8 +295,11 @@ pub struct ClientApp {
     pub menu: Option<MenuState>,
     /// Anchor cell of the open context menu, reused when modifier labels resize it.
     menu_anchor: Option<Pos>,
-    /// Whether Control is currently held (drives modifier-dependent menu labels).
+    /// Whether Control is currently held (drives modifier-dependent menu labels and docking).
     control_held: bool,
+    /// Whether the physical left mouse button is currently down (tracks title drags even when a
+    /// local handler consumes the press or release).
+    left_button_down: bool,
     /// Whether the outer terminal currently has focus (offsets Windows global Control polling).
     window_focused: bool,
     pub dialog: Option<DialogState>,
@@ -367,6 +370,7 @@ impl ClientApp {
             menu: None,
             menu_anchor: None,
             control_held: false,
+            left_button_down: false,
             window_focused: true,
             dialog: None,
             theme,
@@ -650,6 +654,7 @@ impl ClientApp {
         self.menu = None;
         self.dialog = None;
         self.scroll_drag = None;
+        self.left_button_down = false;
         self.pending_config = None;
         self.refresh_config();
         self.surface_config_warning();
@@ -834,7 +839,9 @@ impl ClientApp {
                 if let KeyCode::Char(c) = key.code {
                     self.pressed_chars.insert(lowercase_key(c));
                 }
-                self.set_control_held(key.modifiers.contains(KeyModifiers::CONTROL));
+                if self.set_control_held(key.modifiers.contains(KeyModifiers::CONTROL)) {
+                    self.sync_drag_modifiers();
+                }
                 self.reset_blink();
                 let key = self.translate_shortcut_key(key);
                 if self.dialog.is_some() {
@@ -848,6 +855,13 @@ impl ClientApp {
             Event::Mouse(mouse) => {
                 let input = mouse_event_to_input(&mouse);
                 let input_kind = input.kind;
+                if input.button == Some(MouseButtonDto::Left) {
+                    match input_kind {
+                        MouseKindDto::Down => self.left_button_down = true,
+                        MouseKindDto::Up => self.left_button_down = false,
+                        _ => {}
+                    }
+                }
                 let control_changed = self.control_held != input.mods.ctrl;
                 if input_kind == MouseKindDto::Move {
                     self.set_control_held(input.mods.ctrl);
@@ -862,6 +876,9 @@ impl ClientApp {
                     self.dirty = true;
                 }
                 self.pointer = position;
+                if control_changed && input_kind == MouseKindDto::Move {
+                    self.sync_drag_modifiers();
+                }
                 if self.dialog.is_some() {
                     self.handle_dialog_mouse(input);
                 } else if self.menu.is_some() {
@@ -897,7 +914,13 @@ impl ClientApp {
                 self.window_focused = false;
                 #[cfg(windows)]
                 self.pressed_chars.clear();
-                self.set_control_held(false);
+                let control_changed = self.set_control_held(false);
+                if control_changed {
+                    // Clear a docking preview while the drag flag is still set, then drop the
+                    // physical button state because release events may never arrive unfocused.
+                    self.sync_drag_modifiers();
+                }
+                self.left_button_down = false;
                 self.reset_blink();
                 if self.dialog.is_none() {
                     self.send(ClientMsg::Input(InputEvent::Focus { focused: false }));
@@ -911,27 +934,66 @@ impl ClientApp {
         if matches!(
             key.code,
             KeyCode::Modifier(ModifierKeyCode::LeftControl | ModifierKeyCode::RightControl)
-        ) {
-            self.set_control_held(key.kind != KeyEventKind::Release);
+        ) && self.set_control_held(key.kind != KeyEventKind::Release)
+        {
+            self.sync_drag_modifiers();
         }
     }
 
     /// Applies a polled platform Control state while the outer terminal is focused.
     pub fn sync_polled_control(&mut self, held: bool) {
-        if self.window_focused {
-            self.set_control_held(held);
+        if self.window_focused && self.set_control_held(held) {
+            self.sync_drag_modifiers();
         }
     }
 
     /// Updates the held-Control state and refreshes open-menu modifier labels if it changed.
-    fn set_control_held(&mut self, held: bool) {
+    fn set_control_held(&mut self, held: bool) -> bool {
         if self.control_held == held {
-            return;
+            return false;
         }
         self.control_held = held;
         if self.menu.is_some() {
             self.refresh_open_menu();
         }
+        true
+    }
+
+    /// Whether a pane title is being dragged with the physical left button currently held down.
+    fn dragging_pane_title(&self) -> bool {
+        self.left_button_down
+            && matches!(
+                &self.view.layout.active_drag,
+                Some(layout::ActiveDrag::PaneTitle { .. })
+            )
+    }
+
+    /// Sends a synthetic drag at the last pointer cell so the server can update or clear the
+    /// docking preview immediately when Control changes during a pane title drag.
+    fn sync_drag_modifiers(&mut self) {
+        if !self.dragging_pane_title() {
+            return;
+        }
+        let Some((col, row)) = self.pointer else {
+            return;
+        };
+        let input = MouseInput {
+            kind: MouseKindDto::Drag,
+            button: Some(MouseButtonDto::Left),
+            col,
+            row,
+            mods: Mods {
+                ctrl: self.control_held,
+                ..Mods::default()
+            },
+        };
+        self.send(ClientMsg::Input(InputEvent::Mouse(input)));
+    }
+
+    /// Whether the client loop should poll the platform Control key at a reduced interval for
+    /// live modifier feedback (open context menus and pane title drag docking previews).
+    pub fn wants_fast_control_poll(&self) -> bool {
+        self.menu.is_some() || self.dragging_pane_title()
     }
 
     /// Translates a key chord typed in a non-Latin layout when `translate_hotkeys` is enabled.
@@ -3167,6 +3229,19 @@ mod tests {
         let mut input = mouse(kind, button, col, row);
         input.mods.ctrl = ctrl;
         send_mouse(app, input);
+    }
+
+    fn drag_msg(col: u16, row: u16, ctrl: bool) -> ClientMsg {
+        ClientMsg::Input(InputEvent::Mouse(MouseInput {
+            kind: MouseKindDto::Drag,
+            button: Some(MouseButtonDto::Left),
+            col,
+            row,
+            mods: Mods {
+                ctrl,
+                ..Mods::default()
+            },
+        }))
     }
 
     fn app_with_reorder_targets(
@@ -6049,6 +6124,7 @@ mod tests {
             pane: 3,
             outer: layout::Rect::new(25, 2, 10, 5),
             content: layout::Rect::new(26, 3, 8, 3),
+            frame: None,
             floating: false,
             z: 0,
             buttons: None,
@@ -7295,6 +7371,200 @@ mod tests {
             Some(&ClientMsg::Command(Command::Quit))
         );
         assert_eq!(app.should_quit, Some(ExitReason::Detached));
+    }
+
+    #[test]
+    fn pane_title_drag_syncs_ctrl_changes_without_mouse_motion() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let pane = app.view.layout.panes[0].pane;
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 4, 2),
+        );
+        app.view.layout.active_drag = Some(layout::ActiveDrag::PaneTitle { pane });
+        assert!(app.wants_fast_control_poll());
+        transport.sent.borrow_mut().clear();
+
+        app.handle_term(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Modifier(ModifierKeyCode::LeftControl),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+        )));
+        assert_eq!(transport.sent.borrow().last(), Some(&drag_msg(4, 2, true)));
+
+        app.handle_term(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Modifier(ModifierKeyCode::LeftControl),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        )));
+        assert_eq!(transport.sent.borrow().last(), Some(&drag_msg(4, 2, false)));
+
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 4, 2),
+        );
+        assert!(!app.wants_fast_control_poll());
+        transport.sent.borrow_mut().clear();
+
+        app.handle_term(Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Modifier(ModifierKeyCode::LeftControl),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+        )));
+        assert!(transport.sent.borrow().is_empty());
+
+        let menu_transport = RecordingTransport::default();
+        let mut menu_app = app_with(&menu_transport);
+        menu_app.open_menu(MenuKind::TabsAdd, Pos { x: 2, y: 2 });
+        assert!(menu_app.wants_fast_control_poll());
+    }
+
+    #[test]
+    fn polled_ctrl_syncs_active_drag() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let pane = app.view.layout.panes[0].pane;
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 5, 3),
+        );
+        app.view.layout.active_drag = Some(layout::ActiveDrag::PaneTitle { pane });
+        transport.sent.borrow_mut().clear();
+
+        app.sync_polled_control(true);
+        assert_eq!(transport.sent.borrow().last(), Some(&drag_msg(5, 3, true)));
+        let after_press = transport.sent.borrow().len();
+        app.sync_polled_control(true);
+        assert_eq!(transport.sent.borrow().len(), after_press);
+
+        app.sync_polled_control(false);
+        assert_eq!(transport.sent.borrow().last(), Some(&drag_msg(5, 3, false)));
+        let after_release = transport.sent.borrow().len();
+        app.sync_polled_control(false);
+        assert_eq!(transport.sent.borrow().len(), after_release);
+
+        // Unfocused windows ignore polled modifier changes entirely.
+        app.window_focused = false;
+        app.sync_polled_control(true);
+        assert_eq!(transport.sent.borrow().len(), after_release);
+        assert!(!app.control_held);
+        app.window_focused = true;
+
+        // Releasing the left button stops synthetic drags even while active_drag still names the
+        // pane.
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Up, Some(MouseButtonDto::Left), 5, 3),
+        );
+        transport.sent.borrow_mut().clear();
+        app.sync_polled_control(true);
+        assert!(transport.sent.borrow().is_empty());
+        app.sync_polled_control(false);
+
+        // A button-down without an active title drag is not synchronized either.
+        let idle_transport = RecordingTransport::default();
+        let mut idle = app_with(&idle_transport);
+        send_mouse(
+            &mut idle,
+            mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 5, 3),
+        );
+        idle_transport.sent.borrow_mut().clear();
+        idle.sync_polled_control(true);
+        assert!(idle_transport.sent.borrow().is_empty());
+
+        // A missing pointer also suppresses the synthetic drag.
+        let no_pointer_transport = RecordingTransport::default();
+        let mut no_pointer = app_with(&no_pointer_transport);
+        let pane = no_pointer.view.layout.panes[0].pane;
+        no_pointer.view.layout.active_drag = Some(layout::ActiveDrag::PaneTitle { pane });
+        no_pointer.left_button_down = true;
+        assert_eq!(no_pointer.pointer, None);
+        no_pointer.sync_polled_control(true);
+        assert!(no_pointer_transport.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn mouse_move_and_drag_modifiers_sync_active_title_drag() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let pane = app.view.layout.panes[0].pane;
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 4, 2),
+        );
+        app.view.layout.active_drag = Some(layout::ActiveDrag::PaneTitle { pane });
+        transport.sent.borrow_mut().clear();
+
+        // A bare move updates the pointer cell before the synthetic drag is emitted.
+        send_mouse_with_ctrl(&mut app, MouseKindDto::Move, None, 7, 4, true);
+        assert_eq!(transport.sent.borrow().len(), 1);
+        assert_eq!(transport.sent.borrow().last(), Some(&drag_msg(7, 4, true)));
+
+        send_mouse_with_ctrl(&mut app, MouseKindDto::Move, None, 8, 5, false);
+        assert_eq!(transport.sent.borrow().last(), Some(&drag_msg(8, 5, false)));
+
+        // The move itself is not forwarded when motion reporting is off; unchanged modifiers
+        // therefore send nothing.
+        transport.sent.borrow_mut().clear();
+        send_mouse_with_ctrl(&mut app, MouseKindDto::Move, None, 9, 6, false);
+        assert!(transport.sent.borrow().is_empty());
+
+        // Real drag events already carry the terminal modifiers to the server, so no duplicate
+        // synthetic drag is added.
+        send_mouse_with_ctrl(
+            &mut app,
+            MouseKindDto::Drag,
+            Some(MouseButtonDto::Left),
+            9,
+            6,
+            true,
+        );
+        assert_eq!(transport.sent.borrow().len(), 1);
+        assert_eq!(
+            transport.sent.borrow().last(),
+            Some(&ClientMsg::Input(InputEvent::Mouse(MouseInput {
+                kind: MouseKindDto::Drag,
+                button: Some(MouseButtonDto::Left),
+                col: 9,
+                row: 6,
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            })))
+        );
+    }
+
+    #[test]
+    fn focus_lost_clears_title_drag_preview_and_button_state() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        let pane = app.view.layout.panes[0].pane;
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 4, 2),
+        );
+        app.view.layout.active_drag = Some(layout::ActiveDrag::PaneTitle { pane });
+        app.sync_polled_control(true);
+        assert_eq!(transport.sent.borrow().last(), Some(&drag_msg(4, 2, true)));
+        transport.sent.borrow_mut().clear();
+
+        app.handle_term(Event::FocusLost);
+        assert!(!app.left_button_down);
+        let sent = transport.sent.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], drag_msg(4, 2, false));
+        assert_eq!(
+            sent[1],
+            ClientMsg::Input(InputEvent::Focus { focused: false })
+        );
+        drop(sent);
+
+        app.handle_term(Event::FocusGained);
+        transport.sent.borrow_mut().clear();
+        app.sync_polled_control(true);
+        assert!(transport.sent.borrow().is_empty());
     }
 
     #[test]

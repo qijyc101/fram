@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{Axis, Edge, PaneId, SplitPath, TabId, WorkspaceId};
 
-use super::{LayoutSnapshot, PaneLayout};
+use super::{LayoutSnapshot, PaneLayout, SignedPos, SignedRect};
 
 /// Bit set of pane border edges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -162,6 +162,7 @@ fn hit_test_impl(layout: &LayoutSnapshot, col: u16, row: u16, ignore_dividers: b
     }
 
     if layout.workspace.contains(col, row) {
+        let pointer = SignedPos::new(i32::from(col), i32::from(row));
         let content_hit = |pane: &PaneLayout| {
             pane.content.contains(col, row).then(|| Hit::PaneContent {
                 pane: pane.pane,
@@ -169,18 +170,27 @@ fn hit_test_impl(layout: &LayoutSnapshot, col: u16, row: u16, ignore_dividers: b
                 row: row - pane.content.y,
             })
         };
+        let floating_content_hit = |pane: &PaneLayout| {
+            let content = pane.signed_content();
+            content.contains(pointer).then(|| Hit::PaneContent {
+                pane: pane.pane,
+                col: u16::try_from(pointer.x - content.x).unwrap_or(0),
+                row: u16::try_from(pointer.y - content.y).unwrap_or(0),
+            })
+        };
 
         // Floating panes sit above dividers and tiled panes; iterate in reverse layout order
         // (ascending z in the layout) so the highest floating pane wins for overlaps.
         for pane in layout.panes.iter().rev().filter(|pane| pane.floating) {
-            if let Some(hit) = content_hit(pane) {
+            if let Some(hit) = floating_content_hit(pane) {
                 return hit;
             }
-            if pane.outer.contains(col, row) {
+            let outer = pane.signed_outer();
+            if outer.contains(pointer) {
                 return Hit::PaneBorder {
                     pane: pane.pane,
                     floating: true,
-                    edges: touched_edges(pane, col, row),
+                    edges: touched_edges_signed(outer, pointer),
                 };
             }
         }
@@ -344,9 +354,26 @@ fn touched_edges(pane: &PaneLayout, col: u16, row: u16) -> EdgeMask {
     mask
 }
 
+fn touched_edges_signed(outer: SignedRect, pointer: SignedPos) -> EdgeMask {
+    let mut mask = EdgeMask::default();
+    if pointer.y == outer.y {
+        mask.insert(Edge::Top);
+    }
+    if pointer.y.saturating_add(1) == outer.bottom() {
+        mask.insert(Edge::Bottom);
+    }
+    if pointer.x == outer.x {
+        mask.insert(Edge::Left);
+    }
+    if pointer.x.saturating_add(1) == outer.right() {
+        mask.insert(Edge::Right);
+    }
+    mask
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::{Rect, computed_layout_for_tests, test_config, test_state};
+    use super::super::{Rect, SignedRect, computed_layout_for_tests, test_config, test_state};
     use super::*;
 
     #[test]
@@ -583,6 +610,7 @@ mod tests {
                 pane: 7,
                 outer: Rect::new(2, 2, 2, 2),
                 content: Rect::new(3, 3, 0, 0),
+                frame: None,
                 floating: false,
                 z: 0,
                 buttons: None,
@@ -639,6 +667,7 @@ mod tests {
                     pane: 1,
                     outer: Rect::new(0, 1, 40, 11),
                     content: Rect::new(1, 2, 38, 9),
+                    frame: None,
                     floating: false,
                     z: 0,
                     buttons: None,
@@ -647,6 +676,7 @@ mod tests {
                     pane: 2,
                     outer: Rect::new(5, 3, 12, 6),
                     content: Rect::new(6, 4, 10, 4),
+                    frame: None,
                     floating: true,
                     z: 1,
                     buttons: Some(super::super::FloatingButtons {
@@ -734,6 +764,7 @@ mod tests {
             pane: 1,
             outer: Rect::new(0, 1, 40, 11),
             content: Rect::new(1, 2, 38, 9),
+            frame: None,
             floating: false,
             z: 0,
             buttons: None,
@@ -775,6 +806,7 @@ mod tests {
             pane,
             outer,
             content: outer.shrink(1),
+            frame: None,
             floating: true,
             z,
             buttons,
@@ -1107,6 +1139,130 @@ mod tests {
             }
             other => panic!("expected skinny bottom corner, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn hit_test_partially_clipped_floating_pane_uses_full_signed_geometry() {
+        let workspace = Rect::new(0, 1, 40, 10);
+        let frame = SignedRect::new(-3, 1, 12, 6);
+        let outer = frame.intersection_rect(workspace).expect("visible outer");
+        let content = frame
+            .shrink(1)
+            .intersection_rect(workspace)
+            .expect("visible content");
+        let mut pane = floating_pane(2, outer, 1, None);
+        pane.content = content;
+        pane.frame = Some(frame);
+        let layout = floating_layout(vec![pane]);
+        // Visible content cells resolve relative to the full (unclipped) content origin.
+        assert_eq!(
+            hit_test(&layout, 0, 2),
+            Hit::PaneContent {
+                pane: 2,
+                col: 2,
+                row: 0
+            }
+        );
+        assert_eq!(
+            hit_test(&layout, 7, 5),
+            Hit::PaneContent {
+                pane: 2,
+                col: 9,
+                row: 3
+            }
+        );
+        // Only visible borders report the sides actually present on screen: the left border
+        // (frame x=-3) is offscreen, so visible cells never report Left.
+        match hit_test(&layout, 0, 1) {
+            Hit::PaneBorder {
+                pane,
+                floating,
+                edges,
+            } => {
+                assert_eq!(pane, 2);
+                assert!(floating);
+                assert!(edges.contains(Edge::Top));
+                assert!(!edges.contains(Edge::Left));
+                assert!(!edges.contains(Edge::Right));
+                assert!(!edges.contains(Edge::Bottom));
+            }
+            other => panic!("expected top border, got {other:?}"),
+        }
+        match hit_test(&layout, 8, 2) {
+            Hit::PaneBorder {
+                pane,
+                floating,
+                edges,
+            } => {
+                assert_eq!(pane, 2);
+                assert!(floating);
+                assert!(edges.contains(Edge::Right));
+                assert!(!edges.contains(Edge::Left));
+                assert!(!edges.contains(Edge::Top));
+                assert!(!edges.contains(Edge::Bottom));
+            }
+            other => panic!("expected right border, got {other:?}"),
+        }
+        match hit_test(&layout, 0, 6) {
+            Hit::PaneBorder {
+                pane,
+                floating,
+                edges,
+            } => {
+                assert_eq!(pane, 2);
+                assert!(floating);
+                assert!(edges.contains(Edge::Bottom));
+                assert!(!edges.contains(Edge::Left));
+                assert!(!edges.contains(Edge::Top));
+                assert!(!edges.contains(Edge::Right));
+            }
+            other => panic!("expected bottom border, got {other:?}"),
+        }
+        // Cells outside the floating frame fall through to the tiled pane.
+        assert_eq!(
+            hit_test(&layout, 30, 5),
+            Hit::PaneContent {
+                pane: 1,
+                col: 29,
+                row: 3
+            }
+        );
+
+        // A frame extending above/below the workspace never hits outside the workspace guard.
+        let high_frame = SignedRect::new(5, -4, 10, 12);
+        let high_outer = high_frame.intersection_rect(workspace).expect("high outer");
+        let high_content = high_frame
+            .shrink(1)
+            .intersection_rect(workspace)
+            .expect("high content");
+        let mut high = floating_pane(5, high_outer, 2, None);
+        high.content = high_content;
+        high.frame = Some(high_frame);
+        let layout = floating_layout(vec![high]);
+        // Row 0 belongs to the tab bar; the floating frame extending there does not hit it.
+        assert_eq!(hit_test(&layout, 7, 0), Hit::TabBarEmpty);
+        // The visible portion inside the workspace still resolves with full content offsets.
+        assert_eq!(
+            hit_test(&layout, 7, 1),
+            Hit::PaneContent {
+                pane: 5,
+                col: 1,
+                row: 4
+            }
+        );
+
+        // A frame extending into the hint bar below the workspace does not swallow hint cells.
+        let low_frame = SignedRect::new(5, 5, 10, 10);
+        let low_outer = low_frame.intersection_rect(workspace).expect("low outer");
+        let low_content = low_frame
+            .shrink(1)
+            .intersection_rect(workspace)
+            .expect("low content");
+        let mut low = floating_pane(6, low_outer, 3, None);
+        low.content = low_content;
+        low.frame = Some(low_frame);
+        let layout = floating_layout(vec![low]);
+        assert_eq!(hit_test(&layout, 7, 11), Hit::HintBar);
     }
 
     fn split_state(axis: Axis) -> crate::model::PersistedState {
@@ -1702,6 +1858,7 @@ mod tests {
             pane: 9,
             outer: Rect::new(9, 4, 3, 3),
             content: Rect::new(10, 5, 1, 1),
+            frame: None,
             floating: true,
             z: 1,
             buttons: None,

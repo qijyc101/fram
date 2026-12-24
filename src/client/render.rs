@@ -2,7 +2,7 @@
 //! overlays (context menu, modal dialogs, toasts).
 
 use ratatui::Frame;
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
@@ -439,11 +439,101 @@ fn draw_panes(buf: &mut Buffer, area: Rect, app: &ClientApp) {
     }
     // Floating panes sit on top of the tiled grid: clear the outer rect first so frames and
     // terminal cells underneath never bleed through, then draw the frame, title, badge and
-    // content in ascending z order.
+    // content in ascending z order. Partially offscreen panes render into a pane-local buffer
+    // at their full signed frame and are clipped to the visible workspace slice.
     for pane in app.view.layout.panes.iter().filter(|pane| pane.floating) {
+        if let Some(frame) = pane.frame {
+            draw_clipped_floating_pane(buf, area, app, pane, frame, lang, focused, active_tab);
+            continue;
+        }
         let outer = to_ui(pane.outer);
         fill_rect(buf, outer, base_style());
         draw_pane(buf, area, app, pane, lang, focused, active_tab);
+    }
+}
+
+/// Visible intersection of the layout workspace with `bounds` (screen/buffer area).
+fn workspace_clip(snapshot: &layout::LayoutSnapshot, bounds: Rect) -> Option<layout::Rect> {
+    snapshot.workspace.intersection(&layout::Rect::new(
+        bounds.x,
+        bounds.y,
+        bounds.width,
+        bounds.height,
+    ))
+}
+
+/// Draws one floating pane whose full signed frame extends outside the workspace.
+///
+/// The pane is rendered into a pane-local buffer at its unclipped geometry, then only the
+/// intersection with the visible workspace is blitted into `buf`. Clipped edges gain no fake
+/// border and chrome outside the workspace is never overwritten; a frame with no intersection
+/// draws nothing so the tiled background stays visible.
+#[allow(clippy::too_many_arguments)]
+fn draw_clipped_floating_pane(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &ClientApp,
+    pane: &layout::PaneLayout,
+    frame: layout::SignedRect,
+    lang: Lang,
+    focused: Option<PaneId>,
+    active_tab: Option<&Tab>,
+) {
+    if frame.is_empty() {
+        return;
+    }
+    let Some(workspace) = workspace_clip(&app.view.layout, area) else {
+        return;
+    };
+    let Some(visible) = frame.intersection_rect(workspace) else {
+        return;
+    };
+
+    let local_area = Rect::new(0, 0, frame.w, frame.h);
+    let mut local = Buffer::empty(local_area);
+    fill_rect(&mut local, local_area, base_style());
+    let local_outer = layout::Rect::new(0, 0, frame.w, frame.h);
+    let local_pane = layout::PaneLayout {
+        outer: local_outer,
+        content: local_outer.shrink(layout::BORDER),
+        frame: None,
+        ..pane.clone()
+    };
+    draw_pane(
+        &mut local,
+        local_area,
+        app,
+        &local_pane,
+        lang,
+        focused,
+        active_tab,
+    );
+
+    let Ok(src_x) = u16::try_from(i32::from(visible.x).saturating_sub(frame.x)) else {
+        return;
+    };
+    let Ok(src_y) = u16::try_from(i32::from(visible.y).saturating_sub(frame.y)) else {
+        return;
+    };
+    for dy in 0..visible.h {
+        for dx in 0..visible.w {
+            let Some(src_pos) = src_x.checked_add(dx).zip(src_y.checked_add(dy)) else {
+                continue;
+            };
+            let Some(src) = local.cell(src_pos) else {
+                continue;
+            };
+            let mut cell = src.clone();
+            // A wide glyph cannot be split at the visible right edge; blank it in the cell's
+            // own style instead of letting it spill into the adjacent chrome.
+            if cell.cell_width() > visible.w.saturating_sub(dx) {
+                cell.set_symbol(" ");
+            }
+            let dst = (visible.x.saturating_add(dx), visible.y.saturating_add(dy));
+            if let Some(target) = buf.cell_mut(dst) {
+                *target = cell;
+            }
+        }
     }
 }
 
@@ -688,39 +778,67 @@ fn recolor_cells(
     }
 }
 
-fn highlight_edges(
+/// Recolors `rect`'s visible intersection with `clip` (the workspace) in `color`.
+fn recolor_signed_rect(
     buf: &mut Buffer,
-    outer: layout::Rect,
-    edges: layout::EdgeMask,
+    rect: layout::SignedRect,
     color: ratatui::style::Color,
+    clip: layout::Rect,
 ) {
-    if edges.contains(Edge::Top) {
+    if let Some(visible) = rect.intersection_rect(clip) {
         recolor_cells(
             buf,
-            outer.x,
-            outer.right(),
-            outer.y,
-            outer.y.saturating_add(1),
+            visible.x,
+            visible.right(),
+            visible.y,
+            visible.bottom(),
             color,
+        );
+    }
+}
+
+/// Recolors the requested border edges of a signed `outer` rectangle, clipped to `clip`.
+fn highlight_signed_edges(
+    buf: &mut Buffer,
+    outer: layout::SignedRect,
+    edges: layout::EdgeMask,
+    color: ratatui::style::Color,
+    clip: layout::Rect,
+) {
+    if outer.is_empty() {
+        return;
+    }
+    if edges.contains(Edge::Top) {
+        recolor_signed_rect(
+            buf,
+            layout::SignedRect::new(outer.x, outer.y, outer.w, 1),
+            color,
+            clip,
         );
     }
     if edges.contains(Edge::Bottom) {
-        let y = outer.bottom().saturating_sub(1);
-        recolor_cells(buf, outer.x, outer.right(), y, y.saturating_add(1), color);
+        recolor_signed_rect(
+            buf,
+            layout::SignedRect::new(outer.x, outer.bottom().saturating_sub(1), outer.w, 1),
+            color,
+            clip,
+        );
     }
     if edges.contains(Edge::Left) {
-        recolor_cells(
+        recolor_signed_rect(
             buf,
-            outer.x,
-            outer.x.saturating_add(1),
-            outer.y,
-            outer.bottom(),
+            layout::SignedRect::new(outer.x, outer.y, 1, outer.h),
             color,
+            clip,
         );
     }
     if edges.contains(Edge::Right) {
-        let x = outer.right().saturating_sub(1);
-        recolor_cells(buf, x, x.saturating_add(1), outer.y, outer.bottom(), color);
+        recolor_signed_rect(
+            buf,
+            layout::SignedRect::new(outer.right().saturating_sub(1), outer.y, 1, outer.h),
+            color,
+            clip,
+        );
     }
 }
 
@@ -756,20 +874,21 @@ fn zoom_badge_width_for(
     if snapshot.zoomed_pane != Some(pane.pane) {
         return None;
     }
-    layout::zoom_badge_rect(pane.outer, i18n::t(lang, "pane.zoomed_badge")).map(|rect| rect.w)
+    layout::signed_zoom_badge_rect(pane.signed_outer(), i18n::t(lang, "pane.zoomed_badge"))
+        .map(|rect| rect.w)
 }
 
-/// Screen rectangle of the title glyph cells currently drawn for `pane`.
+/// Signed screen rectangle of the title glyph cells currently drawn for `pane`.
 fn pane_title_span_for(
     app: &ClientApp,
     snapshot: &layout::LayoutSnapshot,
     pane: &layout::PaneLayout,
-) -> Option<layout::Rect> {
+) -> Option<layout::SignedRect> {
     let lang = app.lang();
     let active_tab = app.view.state.active_tab();
     let label = pane_display_title_for(&app.view, active_tab, pane.pane, lang);
     let badge_width = zoom_badge_width_for(snapshot, pane, lang);
-    layout::pane_title_span(pane.outer, &label, badge_width)
+    layout::signed_pane_title_span(pane.signed_outer(), &label, badge_width)
 }
 
 /// Whether `pane` can toggle transient zoom (tiled leaf or floating pane in a multi-pane tab).
@@ -798,18 +917,19 @@ fn tiled_title_at(
     snapshot: &layout::LayoutSnapshot,
     col: u16,
     row: u16,
-) -> Option<(PaneId, layout::Rect)> {
+) -> Option<(PaneId, layout::SignedRect)> {
     let lang = app.lang();
     let active_tab = app.view.state.active_tab();
+    let pointer = layout::SignedPos::new(i32::from(col), i32::from(row));
     for pane in snapshot.panes.iter().filter(|pane| !pane.floating) {
-        if row != pane.outer.y {
+        let outer = pane.signed_outer();
+        if pointer.y != outer.y {
             continue;
         }
         let label = pane_display_title_for(&app.view, active_tab, pane.pane, lang);
         let badge_width = zoom_badge_width_for(snapshot, pane, lang);
-        if let Some(span) = layout::pane_title_span(pane.outer, &label, badge_width)
-            && col >= span.x
-            && col < span.right()
+        if let Some(span) = layout::signed_pane_title_span(outer, &label, badge_width)
+            && span.contains(pointer)
         {
             return Some((pane.pane, span));
         }
@@ -834,21 +954,21 @@ fn highlight_divider(
     recolor_cells(buf, band.x, band.right(), band.y, band.bottom(), color);
 }
 
-fn highlight_title_span(buf: &mut Buffer, span: layout::Rect, color: ratatui::style::Color) {
-    recolor_cells(
-        buf,
-        span.x,
-        span.right(),
-        span.y,
-        span.y.saturating_add(1),
-        color,
-    );
+/// Recolors the visible intersection of a signed title span with `clip` (the workspace).
+fn highlight_signed_span(
+    buf: &mut Buffer,
+    span: layout::SignedRect,
+    color: ratatui::style::Color,
+    clip: layout::Rect,
+) {
+    recolor_signed_rect(buf, span, color, clip);
 }
 
 /// Highlights the geometry of the gesture in progress, independent of the pointer position.
 fn apply_active_drag_highlight(buf: &mut Buffer, app: &ClientApp, drag: &layout::ActiveDrag) {
     let snapshot = &app.view.layout;
     let color = app.theme.border_drag_hover;
+    let clip = workspace_clip(snapshot, buf.area);
     match drag {
         layout::ActiveDrag::Divider { path, axis } => {
             if let Some(divider) = snapshot
@@ -878,8 +998,9 @@ fn apply_active_drag_highlight(buf: &mut Buffer, app: &ClientApp, drag: &layout:
                 .panes
                 .iter()
                 .find(|layout_pane| layout_pane.pane == *pane && layout_pane.floating)
+                && let Some(clip) = clip
             {
-                highlight_edges(buf, layout_pane.outer, *edges, color);
+                highlight_signed_edges(buf, layout_pane.signed_outer(), *edges, color, clip);
             }
         }
         layout::ActiveDrag::PaneTitle { pane } => {
@@ -888,8 +1009,9 @@ fn apply_active_drag_highlight(buf: &mut Buffer, app: &ClientApp, drag: &layout:
                 .iter()
                 .find(|layout_pane| layout_pane.pane == *pane)
                 && let Some(span) = pane_title_span_for(app, snapshot, layout_pane)
+                && let Some(clip) = clip
             {
-                highlight_title_span(buf, span, color);
+                highlight_signed_span(buf, span, color, clip);
             }
         }
         layout::ActiveDrag::SidebarResize => {
@@ -916,6 +1038,8 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
     if col >= snapshot.cols || row >= snapshot.rows {
         return;
     }
+    let pointer = layout::SignedPos::new(i32::from(col), i32::from(row));
+    let clip = workspace_clip(snapshot, buf.area);
     let accent_drag = app.theme.border_drag_hover;
     let previewing = snapshot.dock_preview.is_some();
     let hit = layout::hit_test(snapshot, col, row);
@@ -942,7 +1066,9 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
             if let Some((pane, span)) = tiled_title_at(app, snapshot, col, row) {
                 if tiled_title_interactive(app, pane) {
                     let color = pane_hover_color(app, pane);
-                    highlight_title_span(buf, span, color);
+                    if let Some(clip) = clip {
+                        highlight_signed_span(buf, span, color, clip);
+                    }
                 }
                 return;
             }
@@ -980,17 +1106,19 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
             {
                 let color = pane_hover_color(app, pane);
                 if let Some(span) = pane_title_span_for(app, snapshot, layout_pane)
-                    && row == span.y
-                    && col >= span.x
-                    && col < span.right()
+                    && span.contains(pointer)
                 {
-                    highlight_title_span(buf, span, color);
+                    if let Some(clip) = clip {
+                        highlight_signed_span(buf, span, color, clip);
+                    }
                     return;
                 }
                 if snapshot.zoomed_pane == Some(pane) {
                     return;
                 }
-                highlight_edges(buf, layout_pane.outer, edges, color);
+                if let Some(clip) = clip {
+                    highlight_signed_edges(buf, layout_pane.signed_outer(), edges, color, clip);
+                }
             }
         }
         Hit::PaneBorder {
@@ -1011,13 +1139,13 @@ fn apply_hover_highlights(buf: &mut Buffer, app: &ClientApp, pointer: Option<(u1
                 return;
             };
             if let Some(span) = pane_title_span_for(app, snapshot, layout_pane)
-                && row == span.y
-                && col >= span.x
-                && col < span.right()
+                && span.contains(pointer)
             {
                 if tiled_title_interactive(app, pane) {
                     let color = pane_hover_color(app, pane);
-                    highlight_title_span(buf, span, color);
+                    if let Some(clip) = clip {
+                        highlight_signed_span(buf, span, color, clip);
+                    }
                 }
                 return;
             }
@@ -2460,6 +2588,18 @@ mod tests {
     }
 
     fn floating_sample(size: (u16, u16)) -> (SessionView, Vec<PaneDelta>) {
+        floating_sample_at(size, 2, 0, 30, 10)
+    }
+
+    /// Like [`floating_sample`], but positions the floating pane at signed workspace-relative
+    /// `(x, y)` with an explicit outer size, which may extend outside the workspace.
+    fn floating_sample_at(
+        size: (u16, u16),
+        x: i32,
+        y: i32,
+        w: u16,
+        h: u16,
+    ) -> (SessionView, Vec<PaneDelta>) {
         let (mut view, _) = sample_view(size);
         let mut state = view.state.clone();
         let pane = ops::alloc_id(&mut state);
@@ -2484,10 +2624,10 @@ mod tests {
             );
             tab.floating.push(crate::model::FloatingPane {
                 pane,
-                x: 2,
-                y: 0,
-                w: 30,
-                h: 10,
+                x,
+                y,
+                w,
+                h,
                 z: 1,
                 minimized: false,
             });
@@ -2508,8 +2648,9 @@ mod tests {
             .expect("tiled pane");
         let mut deltas = Vec::new();
         for layout_pane in &layout.panes {
-            let cols = layout_pane.content.w.max(2);
-            let rows = layout_pane.content.h.max(1);
+            let (content_w, content_h) = layout_pane.content_size();
+            let cols = content_w.max(2);
+            let rows = content_h.max(1);
             let text = if layout_pane.floating {
                 "floaty".to_string()
             } else if layout_pane.pane == left_pane {
@@ -2521,6 +2662,40 @@ mod tests {
         }
         view.layout = layout;
         (view, deltas)
+    }
+
+    fn assert_outside_workspace_matches(
+        buf: &Buffer,
+        baseline: &Buffer,
+        snapshot: &layout::LayoutSnapshot,
+    ) {
+        let workspace = snapshot.workspace;
+        for y in 0..snapshot.rows {
+            for x in 0..snapshot.cols {
+                if workspace.contains(x, y) {
+                    continue;
+                }
+                assert_eq!(
+                    buf[(x, y)],
+                    baseline[(x, y)],
+                    "cell outside the workspace changed at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    /// Renders `view` without any floating panes to provide the untouched chrome/background
+    /// reference for clipping assertions.
+    fn render_without_floating(
+        view: &SessionView,
+        panes: &[PaneDelta],
+        size: (u16, u16),
+    ) -> Buffer {
+        let mut baseline_view = view.clone();
+        baseline_view.layout.panes.retain(|pane| !pane.floating);
+        let baseline_app =
+            ClientApp::new(baseline_view, panes.to_vec(), Box::new(NoopTransport), size);
+        render(&baseline_app, size)
     }
 
     fn single_pane_state() -> PersistedState {
@@ -2641,6 +2816,197 @@ mod tests {
         );
         assert_eq!(buf[(33, 3)].symbol(), " ");
         assert_eq!(buf[(33, 3)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn clipped_floating_pane_left_draws_only_visible_workspace_slice() {
+        let size = (90, 24);
+        let (view, panes) = floating_sample_at(size, -5, 2, 22, 8);
+        let layout = view.layout.clone();
+        let floating = layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .clone();
+        let frame = floating.frame.expect("clipped pane carries signed frame");
+        // Workspace starts at x=24; the frame begins five columns to its left in the sidebar.
+        assert_eq!(layout.workspace, layout::Rect::new(24, 2, 66, 21));
+        assert_eq!(frame, layout::SignedRect::new(19, 4, 22, 8));
+        assert_eq!(floating.outer, layout::Rect::new(24, 4, 17, 8));
+        assert_eq!(floating.content, layout::Rect::new(24, 5, 16, 6));
+
+        let baseline = render_without_floating(&view, &panes, size);
+        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+        assert_outside_workspace_matches(&buf, &baseline, &layout);
+
+        // The true left border/title start offscreen, so the visible clip edge at x=24 shows
+        // the middle of the title ("ll") with no fake corner or border at the clip column.
+        let title_span = layout::signed_pane_title_span(frame, "Shell", None).expect("title");
+        assert_eq!(title_span, layout::SignedRect::new(21, 4, 5, 1));
+        assert_eq!(buf[(24, 4)].symbol(), "l");
+        assert_eq!(buf[(25, 4)].symbol(), "l");
+        assert_eq!(buf[(26, 4)].symbol(), " ");
+        assert_ne!(buf[(24, 4)].symbol(), "╭");
+        assert_eq!(buf[(27, 4)].symbol(), "─");
+        assert_eq!(buf[(39, 4)].symbol(), "─");
+        assert_eq!(buf[(40, 4)].symbol(), "╮");
+
+        // Content glyphs keep their full-frame offsets: visible column 24 is content col 4.
+        assert_eq!(buf[(24, 5)].symbol(), "t");
+        assert_eq!(buf[(25, 5)].symbol(), "y");
+        assert_eq!(buf[(26, 5)].symbol(), " ");
+        assert_eq!(buf[(40, 5)].symbol(), "│");
+        assert_eq!(buf[(24, 6)].symbol(), " ");
+        assert_eq!(buf[(24, 11)].symbol(), "─");
+        assert_eq!(buf[(40, 11)].symbol(), "╯");
+        assert_ne!(buf[(24, 11)].symbol(), "╰");
+    }
+
+    #[test]
+    fn clipped_floating_pane_right_and_bottom_draw_only_visible_workspace_slice() {
+        let size = (90, 24);
+        let (view, panes) = floating_sample_at(size, 55, 15, 22, 8);
+        let layout = view.layout.clone();
+        let floating = layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .clone();
+        let frame = floating.frame.expect("clipped pane carries signed frame");
+        // Workspace ends at (90, 23); the frame extends 9 columns past the right edge and two
+        // rows past the bottom edge into the hint bar.
+        assert_eq!(frame, layout::SignedRect::new(79, 17, 22, 8));
+        assert_eq!(floating.outer, layout::Rect::new(79, 17, 11, 6));
+        assert_eq!(floating.content, layout::Rect::new(80, 18, 10, 5));
+
+        let baseline = render_without_floating(&view, &panes, size);
+        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+        assert_outside_workspace_matches(&buf, &baseline, &layout);
+
+        let top: String = (79..90)
+            .map(|x| buf[(x, 17)].symbol().to_string())
+            .collect();
+        assert_eq!(top, "╭ Shell ───");
+        assert_ne!(buf[(89, 17)].symbol(), "╮");
+        // Content at the visible clip edge continues without a fake right border.
+        assert_eq!(buf[(79, 18)].symbol(), "│");
+        assert_eq!(buf[(80, 18)].symbol(), "f");
+        assert_eq!(buf[(85, 18)].symbol(), "y");
+        assert_eq!(buf[(89, 18)].symbol(), " ");
+        assert_ne!(buf[(89, 18)].symbol(), "│");
+        // Bottom border lies outside the workspace so the last visible row is still content.
+        assert_eq!(buf[(79, 22)].symbol(), "│");
+        assert_eq!(buf[(89, 22)].symbol(), " ");
+        assert_ne!(buf[(89, 22)].symbol(), "╯");
+    }
+
+    #[test]
+    fn clipped_floating_pane_wide_glyph_at_visible_right_edge_is_blanked() {
+        let size = (90, 24);
+        let (view, panes) = floating_sample_at(size, 55, 15, 22, 8);
+        let floating = view
+            .layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .clone();
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        {
+            let vp = app
+                .viewports
+                .get_mut(&floating.pane)
+                .expect("floating viewport");
+            // Content column 9 maps to screen column 89, the last visible workspace column.
+            vp.lines[0][9] = CellWire("中".to_string(), 0xFF0000, 0x00FF00, 0);
+            vp.lines[0][10] = CellWire(String::new(), 0xFF0000, 0x00FF00, 0);
+        }
+        let buf = render(&app, size);
+        let cell = &buf[(89, 18)];
+        assert_eq!(cell.symbol(), " ");
+        assert_eq!(cell.fg, Color::Rgb(0xFF, 0x00, 0x00));
+        assert_eq!(cell.bg, Color::Rgb(0x00, 0xFF, 0x00));
+    }
+
+    #[test]
+    fn clipped_floating_pane_top_keeps_tab_bar_and_content_source_offset() {
+        let size = (90, 24);
+        let (view, panes) = floating_sample_at(size, 2, -2, 22, 8);
+        let layout = view.layout.clone();
+        let floating = layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .clone();
+        let frame = floating.frame.expect("clipped pane carries signed frame");
+        // The frame starts at screen row 0; its top border/title and first content row lie in
+        // the tab bar rows and are clipped to the workspace starting at row 2.
+        assert_eq!(frame, layout::SignedRect::new(26, 0, 22, 8));
+        assert_eq!(floating.outer, layout::Rect::new(26, 2, 22, 6));
+        assert_eq!(floating.content, layout::Rect::new(27, 2, 20, 5));
+
+        let baseline = render_without_floating(&view, &panes, size);
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        {
+            let vp = app
+                .viewports
+                .get_mut(&floating.pane)
+                .expect("floating viewport");
+            // Viewport row 1 is the first visible content row (local frame row 2 at screen y=2).
+            vp.lines[1][0] = CellWire("V".to_string(), DEFAULT_COLOR, DEFAULT_COLOR, 0);
+            vp.lines[1][1] = CellWire("E".to_string(), DEFAULT_COLOR, DEFAULT_COLOR, 0);
+        }
+        let buf = render(&app, size);
+        assert_outside_workspace_matches(&buf, &baseline, &layout);
+        assert!(!row_string(&buf, 0, size.0).contains("Shell"));
+        assert!(!row_string(&buf, 1, size.0).contains("Shell"));
+        // No fake top border at the workspace clip edge; content row 1 starts at (27, 2).
+        assert_eq!(buf[(26, 2)].symbol(), "│");
+        assert_eq!(buf[(27, 2)].symbol(), "V");
+        assert_eq!(buf[(28, 2)].symbol(), "E");
+        assert_eq!(buf[(47, 2)].symbol(), "│");
+        assert_ne!(buf[(27, 2)].symbol(), "─");
+        // The true bottom border is visible inside the workspace.
+        assert_eq!(buf[(26, 7)].symbol(), "╰");
+        assert_eq!(buf[(27, 7)].symbol(), "─");
+        assert_eq!(buf[(47, 7)].symbol(), "╯");
+    }
+
+    #[test]
+    fn fully_offscreen_floating_pane_draws_nothing() {
+        let size = (90, 24);
+        let (view, panes) = floating_sample_at(size, -100, 2, 22, 8);
+        let layout = view.layout.clone();
+        let floating = layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .clone();
+        let frame = floating
+            .frame
+            .expect("signed frame retained when fully outside");
+        assert_eq!(frame, layout::SignedRect::new(-76, 4, 22, 8));
+        assert_eq!(floating.outer, layout::Rect::new(24, 2, 0, 0));
+        assert_eq!(floating.content, layout::Rect::new(24, 2, 0, 0));
+
+        let baseline = render_without_floating(&view, &panes, size);
+        let app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let buf = render(&app, size);
+        for y in 0..size.1 {
+            for x in 0..size.0 {
+                assert_eq!(
+                    buf[(x, y)],
+                    baseline[(x, y)],
+                    "fully offscreen floating pane wrote ({x}, {y})"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4146,6 +4512,7 @@ mod tests {
             pane: 999,
             outer: layout::Rect::new(28, 5, 8, 3),
             content: layout::Rect::new(29, 6, 6, 1),
+            frame: None,
             floating: true,
             z: 1,
             buttons: None,
@@ -4228,6 +4595,7 @@ mod tests {
                 pane: left_pane.pane,
                 outer: layout::Rect::new(24, 2, 16, 21),
                 content: layout::Rect::new(25, 3, 14, 19),
+                frame: None,
                 floating: false,
                 z: 0,
                 buttons: None,
@@ -4236,6 +4604,7 @@ mod tests {
                 pane: right_pane.pane,
                 outer: layout::Rect::new(40, 2, 17, 21),
                 content: layout::Rect::new(41, 3, 15, 19),
+                frame: None,
                 floating: false,
                 z: 0,
                 buttons: None,
@@ -4251,6 +4620,7 @@ mod tests {
             pane: 999,
             outer: layout::Rect::new(62, 4, 10, 3),
             content: layout::Rect::new(63, 5, 8, 1),
+            frame: None,
             floating: true,
             z: 1,
             buttons: None,
@@ -4305,6 +4675,7 @@ mod tests {
                     pane: left_pane.pane,
                     outer: layout::Rect::new(24, 2, 66, 10),
                     content: layout::Rect::new(25, 3, 64, 8),
+                    frame: None,
                     floating: false,
                     z: 0,
                     buttons: None,
@@ -4313,6 +4684,7 @@ mod tests {
                     pane: right_pane.pane,
                     outer: layout::Rect::new(24, 12, 66, 11),
                     content: layout::Rect::new(25, 13, 64, 9),
+                    frame: None,
                     floating: false,
                     z: 0,
                     buttons: None,
@@ -5549,6 +5921,110 @@ mod tests {
         app.view.layout.active_drag = None;
         let buf = render(&app, size);
         assert_ne!(buf[(resize_x, 5)].fg, drag_color);
+    }
+
+    #[test]
+    fn clipped_floating_hover_and_active_highlights_stay_within_visible_workspace() {
+        let size = (90, 24);
+        let (view, panes) = floating_sample_at(size, -5, 2, 22, 8);
+        let layout = view.layout.clone();
+        let floating = layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .clone();
+        let frame = floating.frame.expect("signed frame");
+        let baseline = render_without_floating(&view, &panes, size);
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let plain = render(&app, size);
+        let hover = app.theme.border_focused_hover;
+        let base = app.theme.border_focused;
+        let drag = app.theme.border_drag_hover;
+
+        // Hovering a visible top-border cell highlights only the clipped top edge.
+        app.pointer = Some((30, 4));
+        let buf = render(&app, size);
+        for x in 24..41 {
+            assert_eq!(buf[(x, 4)].fg, hover, "hovered top edge ({x})");
+        }
+        assert_eq!(buf[(41, 4)], plain[(41, 4)]);
+        assert_outside_workspace_matches(&buf, &baseline, &layout);
+
+        // Hovering the visible part of the title highlights only its visible glyph cells; the
+        // offscreen title cells lie in the sidebar and are never painted.
+        let title_span = layout::signed_pane_title_span(frame, "Shell", None).expect("title span");
+        assert_eq!(title_span, layout::SignedRect::new(21, 4, 5, 1));
+        app.pointer = Some((24, 4));
+        let buf = render(&app, size);
+        assert_eq!(buf[(24, 4)].fg, hover);
+        assert_eq!(buf[(25, 4)].fg, hover);
+        assert_eq!(buf[(26, 4)].fg, base);
+        assert_eq!(buf[(27, 4)].fg, base);
+        assert_outside_workspace_matches(&buf, &baseline, &layout);
+
+        // Active resize clips each edge strip to the workspace: the top strip is visible while
+        // the offscreen left strip (in sidebar columns) paints nothing.
+        app.pointer = None;
+        app.view.layout.active_drag = Some(layout::ActiveDrag::FloatingResize {
+            pane: floating.pane,
+            edges: edge_mask(&[Edge::Top, Edge::Left]),
+        });
+        let buf = render(&app, size);
+        for x in 24..41 {
+            assert_eq!(buf[(x, 4)].fg, drag, "dragged top edge ({x})");
+        }
+        assert_eq!(buf[(40, 5)].fg, base);
+        assert_eq!(buf[(24, 5)], plain[(24, 5)]);
+        assert_outside_workspace_matches(&buf, &baseline, &layout);
+
+        // Active title drag highlights only the clipped visible title span.
+        app.view.layout.active_drag = Some(layout::ActiveDrag::PaneTitle {
+            pane: floating.pane,
+        });
+        let buf = render(&app, size);
+        assert_eq!(buf[(24, 4)].fg, drag);
+        assert_eq!(buf[(25, 4)].fg, drag);
+        assert_eq!(buf[(26, 4)].fg, base);
+        assert_eq!(buf[(27, 4)].fg, base);
+        assert_outside_workspace_matches(&buf, &baseline, &layout);
+
+        // Right/bottom clipped pane: top-edge hover clips to the visible workspace width and
+        // offscreen right/bottom resize edges change no cells (including the hint bar).
+        let (view, panes) = floating_sample_at(size, 55, 15, 22, 8);
+        let layout = view.layout.clone();
+        let floating = layout
+            .panes
+            .iter()
+            .find(|pane| pane.floating)
+            .expect("floating pane")
+            .clone();
+        let baseline = render_without_floating(&view, &panes, size);
+        let mut app = ClientApp::new(view, panes, Box::new(NoopTransport), size);
+        let plain = render(&app, size);
+        let hover = app.theme.border_focused_hover;
+        app.pointer = Some((88, 17));
+        let buf = render(&app, size);
+        for x in 79..90 {
+            assert_eq!(buf[(x, 17)].fg, hover, "hovered clipped top edge ({x})");
+        }
+        assert_outside_workspace_matches(&buf, &baseline, &layout);
+
+        app.pointer = None;
+        app.view.layout.active_drag = Some(layout::ActiveDrag::FloatingResize {
+            pane: floating.pane,
+            edges: edge_mask(&[Edge::Right, Edge::Bottom]),
+        });
+        let buf = render(&app, size);
+        for y in 0..size.1 {
+            for x in 0..size.0 {
+                assert_eq!(
+                    buf[(x, y)],
+                    plain[(x, y)],
+                    "offscreen resize highlight wrote ({x}, {y})"
+                );
+            }
+        }
     }
 
     #[test]

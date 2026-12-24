@@ -387,8 +387,8 @@ pub fn make_floating(tab: &mut Tab, pane: PaneId, rect: (u16, u16, u16, u16)) ->
         .saturating_add(1);
     tab.floating.push(FloatingPane {
         pane,
-        x: rect.0,
-        y: rect.1,
+        x: i32::from(rect.0),
+        y: i32::from(rect.1),
         w: rect.2,
         h: rect.3,
         z,

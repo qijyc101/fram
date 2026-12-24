@@ -17,13 +17,15 @@ use crate::config::{Config, OnClose};
 use crate::i18n;
 use crate::input::{Route, encode_key_for_pane, encode_mouse, route_mouse, wheel_arrow_bytes};
 use crate::layout::floating::{
-    DockPlacement, cascade_rect_ws, click_rect, configured_dimension, resize_rect, resolve_dock,
+    DockPlacement, cascade_rect_ws, click_rect, configured_dimension, floating_is_fully_outside,
+    resize_rect, resolve_dock, restore_floating_position,
 };
 use crate::layout::{
-    ActiveDrag, BORDER_TOTAL, DividerTarget, DockPreview, EdgeMask, Hit, LayoutSnapshot, Rect,
-    SIDEBAR_COLLAPSE_COL, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_COLS, SIDEBAR_MIN_WIDTH,
-    adjacent_vertical_divider, compute_layout_with, find_neighbor, floating_screen_rect, hit_test,
-    hit_test_ignoring_dividers, pane_title_span, ratio_from_pointer, zoom_badge_rect,
+    ActiveDrag, BORDER_TOTAL, DividerTarget, DockPreview, EdgeMask, Hit, LayoutSnapshot,
+    PaneLayout, Rect, SIDEBAR_COLLAPSE_COL, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_COLS, SIDEBAR_MIN_WIDTH,
+    SignedPos, SignedRect, adjacent_vertical_divider, compute_layout_with, find_neighbor, hit_test,
+    hit_test_ignoring_dividers, pane_title_span, ratio_from_pointer, signed_pane_title_span,
+    signed_zoom_badge_rect, zoom_badge_rect,
 };
 use crate::model::ops;
 use crate::model::persist as state_persist;
@@ -114,8 +116,8 @@ pub enum DragState {
     FloatResize {
         pane: PaneId,
         edges: EdgeMask,
-        /// Workspace-relative floating geometry captured when the drag started.
-        start_rect: Rect,
+        /// Workspace-relative signed floating geometry captured when the drag started.
+        start_rect: SignedRect,
         start_col: u16,
         start_row: u16,
     },
@@ -440,6 +442,29 @@ fn pane_visible(state: &ServerState, pane: PaneId) -> bool {
     state.layout.panes.iter().any(|p| p.pane == pane)
 }
 
+/// Minimizes the floating entry for `pane` in `tab`, returning `false` when the pane is absent
+/// or already minimized. When it was the focused pane, focus falls back to the topmost
+/// non-minimized floating pane, then to the last tiled leaf.
+fn minimize_floating_entry(tab: &mut Tab, pane: PaneId) -> bool {
+    let Some(entry) = tab.floating.iter_mut().find(|entry| entry.pane == pane) else {
+        return false;
+    };
+    if entry.minimized {
+        return false;
+    }
+    entry.minimized = true;
+    if tab.active_pane == Some(pane) {
+        tab.active_pane = tab
+            .floating
+            .iter()
+            .rev()
+            .find(|entry| !entry.minimized)
+            .map(|entry| entry.pane)
+            .or_else(|| ops::last_leaf(&tab.root));
+    }
+    true
+}
+
 fn sync_layout(state: &mut ServerState) {
     let (cols, rows) = match state.attached.as_ref() {
         Some(attached) => (attached.cols, attached.rows),
@@ -475,14 +500,47 @@ fn sync_layout(state: &mut ServerState) {
                 .collect()
         })
         .unwrap_or_default();
-    let mut layout = compute_layout_with(
-        &state.state,
-        &state.config,
-        cols,
-        rows,
-        state.zoomed_pane,
-        Some(&pane_titles),
-    );
+
+    let mut layout = loop {
+        let layout = compute_layout_with(
+            &state.state,
+            &state.config,
+            cols,
+            rows,
+            state.zoomed_pane,
+            Some(&pane_titles),
+        );
+        let held_pane = match &state.drag {
+            DragState::FloatMove { pane, .. } | DragState::FloatResize { pane, .. } => Some(*pane),
+            _ => None,
+        };
+        let fully_outside = if state.attached.is_some() && layout.zoomed_pane.is_none() {
+            layout
+                .panes
+                .iter()
+                .find(|pane| {
+                    pane.floating
+                        && pane.frame.is_some()
+                        && pane.outer.is_empty()
+                        && held_pane != Some(pane.pane)
+                })
+                .map(|pane| pane.pane)
+        } else {
+            None
+        };
+        let Some(pane) = fully_outside else {
+            break layout;
+        };
+        let minimized = state
+            .state
+            .active_tab_mut()
+            .is_some_and(|tab| minimize_floating_entry(tab, pane));
+        if !minimized {
+            break layout;
+        }
+        state.view_dirty = true;
+        mark_state_dirty(state);
+    };
     layout.active_drag = active_drag_view(&state.drag);
     state.zoomed_pane = layout.zoomed_pane;
     layout.dock_preview = if state.zoomed_pane.is_some() {
@@ -511,7 +569,8 @@ fn sync_layout(state: &mut ServerState) {
         .iter()
         .filter(|pane| state.runtime.contains_key(&pane.pane))
         .map(|pane| {
-            let (cols, rows) = clamp_screen_size(pane.content.w, pane.content.h);
+            let (content_w, content_h) = pane.content_size();
+            let (cols, rows) = clamp_screen_size(content_w, content_h);
             (pane.pane, cols, rows)
         })
         .collect();
@@ -813,7 +872,10 @@ fn layout_target_size(state: &ServerState, pane: PaneId) -> (u16, u16) {
         .panes
         .iter()
         .find(|layout| layout.pane == pane)
-        .map(|layout| clamp_screen_size(layout.content.w, layout.content.h))
+        .map(|layout| {
+            let (content_w, content_h) = layout.content_size();
+            clamp_screen_size(content_w, content_h)
+        })
         .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS))
 }
 
@@ -1880,6 +1942,26 @@ fn pane_title_span_for(state: &ServerState, pane: PaneId, outer: Rect) -> Option
     pane_title_span(outer, &label, zoom_badge_width)
 }
 
+/// Signed screen rectangle of the title glyph cells drawn on a floating pane's top border.
+///
+/// Uses the pane's full signed outer frame so title presses on visible cells of a partially
+/// offscreen floating pane resolve against its unclipped geometry.
+fn signed_pane_title_span_for(
+    state: &ServerState,
+    pane: PaneId,
+    layout_pane: &PaneLayout,
+) -> Option<SignedRect> {
+    let outer = layout_pane.signed_outer();
+    let label = pane_title_label(state, pane);
+    let zoom_badge_width = if state.zoomed_pane == Some(pane) {
+        let badge = i18n::t(state.config.language, "pane.zoomed_badge");
+        signed_zoom_badge_rect(outer, badge).map(|rect| rect.w)
+    } else {
+        None
+    };
+    signed_pane_title_span(outer, &label, zoom_badge_width)
+}
+
 /// Whether a tiled pane's rendered title can currently detach or zoom.
 fn tiled_title_interactive(state: &ServerState, pane: PaneId) -> bool {
     let Some(tab) = state.state.active_tab() else {
@@ -1926,15 +2008,15 @@ fn tiled_title_click_target(state: &ServerState, hit: &Hit, col: u16, row: u16) 
     (span.contains(col, row) && tiled_title_interactive(state, *pane)).then_some(*pane)
 }
 
-/// Returns whether `(col, row)` is on the rendered title glyphs of a floating pane.
-fn floating_title_at(state: &ServerState, pane: PaneId, col: u16, row: u16) -> bool {
+/// Returns whether `pointer` is on the rendered title glyphs of a floating pane.
+fn floating_title_at(state: &ServerState, pane: PaneId, pointer: SignedPos) -> bool {
     state
         .layout
         .panes
         .iter()
         .find(|layout| layout.pane == pane && layout.floating)
-        .and_then(|layout| pane_title_span_for(state, pane, layout.outer))
-        .is_some_and(|span| span.contains(col, row))
+        .and_then(|layout| signed_pane_title_span_for(state, pane, layout))
+        .is_some_and(|span| span.contains(pointer))
 }
 
 /// Adds or removes a transient zoom for a tiled or floating pane in the active tab.
@@ -1988,6 +2070,7 @@ fn clear_zoom(state: &mut ServerState) {
 
 fn handle_mouse(state: &mut ServerState, m: MouseInput) {
     sync_layout(state);
+    let pointer = SignedPos::from_wire(m.col, m.row);
     let left_down = m.kind == MouseKindDto::Down && m.button == Some(MouseButtonDto::Left);
     let left_drag = m.kind == MouseKindDto::Drag && m.button == Some(MouseButtonDto::Left);
     let left_up = m.kind == MouseKindDto::Up && m.button == Some(MouseButtonDto::Left);
@@ -2058,7 +2141,7 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
                 state.view_dirty = true;
                 mark_state_dirty(state);
             }
-            let on_title = floating_title_at(state, pane, m.col, m.row);
+            let on_title = floating_title_at(state, pane, pointer);
             if active_before != Some(pane) && !on_title {
                 focus_pane(state, pane);
                 reset_drags(state);
@@ -2125,7 +2208,7 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
             grab_dy,
             ..
         } if left_drag => {
-            drag_float_move(state, pane, grab_dx, grab_dy, m.col, m.row);
+            drag_float_move(state, pane, grab_dx, grab_dy, pointer, m.mods.ctrl);
             return;
         }
         DragState::FloatResize {
@@ -2136,7 +2219,7 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
             start_row,
         } if left_drag => {
             drag_float_resize(
-                state, pane, edges, start_rect, start_col, start_row, m.col, m.row,
+                state, pane, edges, start_rect, start_col, start_row, pointer,
             );
             return;
         }
@@ -2149,7 +2232,7 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
             moved,
         } if left_drag => {
             drag_pane_title(
-                state, pane, start_col, start_row, grab_dx, grab_dy, moved, m.col, m.row,
+                state, pane, start_col, start_row, grab_dx, grab_dy, moved, pointer, m.col, m.row,
             );
             return;
         }
@@ -2184,10 +2267,14 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
             start_row,
             ..
         } if left_up => {
-            let placement = state
-                .dock_candidate
-                .as_ref()
-                .map(|candidate| candidate.placement);
+            let placement = if m.mods.ctrl {
+                state
+                    .dock_candidate
+                    .as_ref()
+                    .map(|candidate| candidate.placement)
+            } else {
+                None
+            };
             let last_click = state.title_click.take();
             reset_drags(state);
             match placement {
@@ -2197,7 +2284,26 @@ fn handle_mouse(state: &mut ServerState, m: MouseInput) {
                 Some(DockPlacement::PaneEdge { pane: target, edge }) => {
                     cmd_tile_back_at_pane(state, pane, target, edge);
                 }
-                None if moved && state.zoomed_pane != Some(pane) => mark_state_dirty(state),
+                None if moved && state.zoomed_pane != Some(pane) => {
+                    let workspace = if state.layout.workspace.is_empty() {
+                        Rect::new(0, 0, DEFAULT_COLS, DEFAULT_ROWS)
+                    } else {
+                        state.layout.workspace
+                    };
+                    let min_outer = min_outer_size(state);
+                    let fully_outside = state
+                        .state
+                        .active_tab()
+                        .and_then(|tab| tab.floating.iter().find(|entry| entry.pane == pane))
+                        .is_some_and(|entry| {
+                            floating_is_fully_outside(entry, workspace, min_outer)
+                        });
+                    if fully_outside {
+                        set_floating_minimized(state, pane, true);
+                    } else {
+                        mark_state_dirty(state);
+                    }
+                }
                 None if moved => {}
                 None if (start_col, start_row) == (m.col, m.row) => {
                     let repeated = last_click.is_some_and(|(previous, pos, at)| {
@@ -2312,14 +2418,15 @@ fn drag_pane_title(
     grab_dx: i32,
     grab_dy: i32,
     moved: bool,
+    pointer: SignedPos,
     col: u16,
     row: u16,
 ) {
     if moved {
         return;
     }
-    let dist_x = (i32::from(col) - i32::from(start_col)).unsigned_abs();
-    let dist_y = (i32::from(row) - i32::from(start_row)).unsigned_abs();
+    let dist_x = (pointer.x - i32::from(start_col)).unsigned_abs();
+    let dist_y = (pointer.y - i32::from(start_row)).unsigned_abs();
     let threshold = u32::from(DETACH_DRAG_THRESHOLD);
     if dist_x < threshold && dist_y < threshold {
         return;
@@ -2359,14 +2466,16 @@ fn drag_pane_title(
         min_outer.1,
         workspace.h,
     );
-    let max_x = workspace.w.saturating_sub(w);
-    let max_y = workspace.h.saturating_sub(h);
     let grab_dx = grab_dx.clamp(0, i32::from(w.saturating_sub(1)));
     let grab_dy = grab_dy.clamp(0, i32::from(h.saturating_sub(1)));
-    let raw_x = i32::from(col) - grab_dx - i32::from(workspace.x);
-    let raw_y = i32::from(row) - grab_dy - i32::from(workspace.y);
-    let new_x = u16::try_from(raw_x.clamp(0, i32::from(max_x))).unwrap_or(0);
-    let new_y = u16::try_from(raw_y.clamp(0, i32::from(max_y))).unwrap_or(0);
+    let new_x = pointer
+        .x
+        .saturating_sub(grab_dx)
+        .saturating_sub(i32::from(workspace.x));
+    let new_y = pointer
+        .y
+        .saturating_sub(grab_dy)
+        .saturating_sub(i32::from(workspace.y));
 
     let Some(tab) = state.state.active_tab_mut() else {
         return;
@@ -2394,10 +2503,10 @@ fn drag_pane_title(
     tab.active_pane = Some(pane);
     clear_zoom(state);
 
-    let new_outer_x = i32::from(workspace.x) + i32::from(new_x);
-    let new_outer_y = i32::from(workspace.y) + i32::from(new_y);
-    let new_grab_dx = i32::from(col) - new_outer_x;
-    let new_grab_dy = i32::from(row) - new_outer_y;
+    let new_outer_x = i32::from(workspace.x) + new_x;
+    let new_outer_y = i32::from(workspace.y) + new_y;
+    let new_grab_dx = pointer.x - new_outer_x;
+    let new_grab_dy = pointer.y - new_outer_y;
     state.drag = DragState::FloatMove {
         pane,
         grab_dx: new_grab_dx,
@@ -2501,10 +2610,20 @@ fn clamp_to_pane_content(
         .layout
         .panes
         .iter()
-        .find(|layout| layout.pane == pane && !layout.content.is_empty())?;
-    let x = col.clamp(layout.content.x, layout.content.right().saturating_sub(1));
-    let y = row.clamp(layout.content.y, layout.content.bottom().saturating_sub(1));
-    Some((x - layout.content.x, y - layout.content.y))
+        .find(|layout| layout.pane == pane)?;
+    let content = layout.signed_content();
+    if content.w == 0 || content.h == 0 {
+        return None;
+    }
+    let pointer = SignedPos::from_wire(col, row);
+    let max_x = content.right().saturating_sub(1);
+    let max_y = content.bottom().saturating_sub(1);
+    let x = pointer.x.clamp(content.x, max_x);
+    let y = pointer.y.clamp(content.y, max_y);
+    Some((
+        u16::try_from(x.saturating_sub(content.x)).unwrap_or(0),
+        u16::try_from(y.saturating_sub(content.y)).unwrap_or(0),
+    ))
 }
 
 /// Starts a selection drag in `pane`, clearing any previous selection there.
@@ -2565,6 +2684,7 @@ fn finish_selection(state: &mut ServerState, anchor: SelectionAnchor, col: u16, 
 
 fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
     let left_down = m.kind == MouseKindDto::Down && m.button == Some(MouseButtonDto::Left);
+    let pointer = SignedPos::from_wire(m.col, m.row);
     match hit {
         Hit::Divider { path, axis } => {
             if left_down {
@@ -2663,41 +2783,41 @@ fn handle_app_mouse(state: &mut ServerState, hit: &Hit, m: &MouseInput) {
             edges,
         } => {
             if left_down {
-                let outer = state
+                let Some(frame) = state
                     .layout
                     .panes
                     .iter()
                     .find(|layout| layout.pane == *pane && layout.floating)
-                    .map(|layout| layout.outer);
-                let Some(outer) = outer else {
+                    .map(|layout| layout.signed_outer())
+                else {
                     return;
                 };
-                if floating_title_at(state, *pane, m.col, m.row) {
+                if floating_title_at(state, *pane, pointer) {
                     state.drag = DragState::FloatMove {
                         pane: *pane,
-                        grab_dx: i32::from(m.col) - i32::from(outer.x),
-                        grab_dy: i32::from(m.row) - i32::from(outer.y),
+                        grab_dx: pointer.x - frame.x,
+                        grab_dy: pointer.y - frame.y,
                         moved: false,
                         start_col: m.col,
                         start_row: m.row,
                     };
                     update_active_drag(state);
                 } else if state.zoomed_pane != Some(*pane) {
-                    let start_rect = state
-                        .state
-                        .active_tab()
-                        .and_then(|tab| tab.floating.iter().find(|f| f.pane == *pane))
-                        .map(|f| Rect::new(f.x, f.y, f.w, f.h));
-                    if let Some(start_rect) = start_rect {
-                        state.drag = DragState::FloatResize {
-                            pane: *pane,
-                            edges: *edges,
-                            start_rect,
-                            start_col: m.col,
-                            start_row: m.row,
-                        };
-                        update_active_drag(state);
-                    }
+                    let workspace = state.layout.workspace;
+                    let start_rect = SignedRect::new(
+                        frame.x - i32::from(workspace.x),
+                        frame.y - i32::from(workspace.y),
+                        frame.w,
+                        frame.h,
+                    );
+                    state.drag = DragState::FloatResize {
+                        pane: *pane,
+                        edges: *edges,
+                        start_rect,
+                        start_col: m.col,
+                        start_row: m.row,
+                    };
+                    update_active_drag(state);
                 }
             }
         }
@@ -2799,32 +2919,26 @@ fn drag_float_move(
     pane: PaneId,
     grab_dx: i32,
     grab_dy: i32,
-    col: u16,
-    row: u16,
+    pointer: SignedPos,
+    ctrl: bool,
 ) {
-    if state.zoomed_pane == Some(pane) {
-        if let DragState::FloatMove {
+    let moved = match &mut state.drag {
+        DragState::FloatMove {
             moved,
             start_col,
             start_row,
             ..
-        } = &mut state.drag
-            && (col != *start_col || row != *start_row)
-        {
-            *moved = true;
+        } => {
+            if pointer.x != i32::from(*start_col) || pointer.y != i32::from(*start_row) {
+                *moved = true;
+            }
+            *moved
         }
+        _ => false,
+    };
+    if state.zoomed_pane == Some(pane) {
         set_dock_candidate(state, None);
         return;
-    }
-    if let DragState::FloatMove {
-        moved,
-        start_col,
-        start_row,
-        ..
-    } = &mut state.drag
-        && (col != *start_col || row != *start_row)
-    {
-        *moved = true;
     }
     let workspace = state.layout.workspace;
     let min_outer = min_outer_size(state);
@@ -2842,35 +2956,33 @@ fn drag_float_move(
         let Some(floating) = tab.floating.iter_mut().find(|f| f.pane == pane) else {
             return;
         };
-        let max_x = i32::from(workspace.w.saturating_sub(floating.w));
-        let max_y = i32::from(workspace.h.saturating_sub(floating.h));
-        let new_x = (i32::from(col) - grab_dx - i32::from(workspace.x)).clamp(0, max_x.max(0));
-        let new_y = (i32::from(row) - grab_dy - i32::from(workspace.y)).clamp(0, max_y.max(0));
-        let new_x = u16::try_from(new_x).unwrap_or(0);
-        let new_y = u16::try_from(new_y).unwrap_or(0);
+        let new_x = pointer
+            .x
+            .saturating_sub(grab_dx)
+            .saturating_sub(i32::from(workspace.x));
+        let new_y = pointer
+            .y
+            .saturating_sub(grab_dy)
+            .saturating_sub(i32::from(workspace.y));
         let geometry_changed = new_x != floating.x || new_y != floating.y;
         if geometry_changed {
             floating.x = new_x;
             floating.y = new_y;
         }
-        let entry = floating.clone();
-        let outer = floating_screen_rect(&entry, workspace, min_outer);
-        let candidate = resolve_dock(
-            &tab.root,
-            workspace,
-            min_outer,
-            outer,
-            Pos { x: col, y: row },
-            &tiled,
-        )
-        .map(|resolved| DockCandidate {
-            preview: DockPreview {
-                edge: resolved.placement.edge(),
-                rect: resolved.preview.rect,
-                panes: resolved.preview.panes,
-            },
-            placement: resolved.placement,
-        });
+        let candidate = if ctrl && moved {
+            resolve_dock(&tab.root, workspace, min_outer, pointer, &tiled).map(|resolved| {
+                DockCandidate {
+                    preview: DockPreview {
+                        edge: resolved.placement.edge(),
+                        rect: resolved.preview.rect,
+                        panes: resolved.preview.panes,
+                    },
+                    placement: resolved.placement,
+                }
+            })
+        } else {
+            None
+        };
         (candidate, geometry_changed)
     };
     set_dock_candidate(state, candidate);
@@ -2886,42 +2998,49 @@ fn drag_float_resize(
     state: &mut ServerState,
     pane: PaneId,
     edges: EdgeMask,
-    start_rect: Rect,
+    start_rect: SignedRect,
     start_col: u16,
     start_row: u16,
-    col: u16,
-    row: u16,
+    pointer: SignedPos,
 ) {
     if state.zoomed_pane == Some(pane) {
         return;
     }
     let workspace = state.layout.workspace;
+    if workspace.is_empty() {
+        return;
+    }
     let min_outer = min_outer_size(state);
-    let dx = i32::from(col) - i32::from(start_col);
-    let dy = i32::from(row) - i32::from(start_row);
-    let resized = resize_rect(
-        start_rect,
-        edges,
-        dx,
-        dy,
-        (workspace.w, workspace.h),
-        min_outer,
+    let dx = pointer.x - i32::from(start_col);
+    let dy = pointer.y - i32::from(start_row);
+    let ws_w = workspace.w;
+    let ws_h = workspace.h;
+    let max_x = i32::from(ws_w.saturating_sub(start_rect.w)).max(0);
+    let max_y = i32::from(ws_h.saturating_sub(start_rect.h)).max(0);
+    let x = start_rect.x.clamp(0, max_x);
+    let y = start_rect.y.clamp(0, max_y);
+    let start = Rect::new(
+        u16::try_from(x).unwrap_or(0),
+        u16::try_from(y).unwrap_or(0),
+        start_rect.w.min(ws_w),
+        start_rect.h.min(ws_h),
     );
+    let resized = resize_rect(start, edges, dx, dy, (ws_w, ws_h), min_outer);
     let Some(tab) = state.state.active_tab_mut() else {
         return;
     };
     let Some(floating) = tab.floating.iter_mut().find(|f| f.pane == pane) else {
         return;
     };
-    if floating.x == resized.x
-        && floating.y == resized.y
+    if floating.x == i32::from(resized.x)
+        && floating.y == i32::from(resized.y)
         && floating.w == resized.w
         && floating.h == resized.h
     {
         return;
     }
-    floating.x = resized.x;
-    floating.y = resized.y;
+    floating.x = i32::from(resized.x);
+    floating.y = i32::from(resized.y);
     floating.w = resized.w;
     floating.h = resized.h;
     state.layout_dirty = true;
@@ -3815,8 +3934,8 @@ fn cmd_new_floating(
     );
     tab.floating.push(FloatingPane {
         pane: pane_id,
-        x: rect.x,
-        y: rect.y,
+        x: i32::from(rect.x),
+        y: i32::from(rect.y),
         w: rect.w,
         h: rect.h,
         z,
@@ -3846,27 +3965,34 @@ fn has_pane_capacity(state: &ServerState, tab: &Tab) -> bool {
 }
 
 fn set_floating_minimized(state: &mut ServerState, pane: PaneId, minimized: bool) {
-    let Some(tab) = state.state.active_tab_mut() else {
-        return;
-    };
-    let Some(entry) = tab.floating.iter_mut().find(|f| f.pane == pane) else {
-        return;
-    };
-    if entry.minimized == minimized {
-        return;
-    }
-    entry.minimized = minimized;
     if minimized {
-        if tab.active_pane == Some(pane) {
-            tab.active_pane = tab
-                .floating
-                .iter()
-                .rev()
-                .find(|entry| !entry.minimized)
-                .map(|entry| entry.pane)
-                .or_else(|| ops::last_leaf(&tab.root));
+        let Some(tab) = state.state.active_tab_mut() else {
+            return;
+        };
+        if !minimize_floating_entry(tab, pane) {
+            return;
         }
     } else {
+        let can_restore = state.state.active_tab().is_some_and(|tab| {
+            tab.floating
+                .iter()
+                .any(|entry| entry.pane == pane && entry.minimized)
+        });
+        if !can_restore {
+            return;
+        }
+        let workspace = workspace_rect(state);
+        let min_outer = min_outer_size(state);
+        let Some(tab) = state.state.active_tab_mut() else {
+            return;
+        };
+        let Some(entry) = tab.floating.iter_mut().find(|entry| entry.pane == pane) else {
+            return;
+        };
+        let (x, y) = restore_floating_position(entry, workspace, min_outer);
+        entry.x = x;
+        entry.y = y;
+        entry.minimized = false;
         raise_floating(tab, pane);
         tab.active_pane = Some(pane);
         if let Some(runtime) = state.runtime.get_mut(&pane) {
@@ -4399,7 +4525,7 @@ async fn shutdown_cleanup(state: &mut ServerState, rx: &mut mpsc::Receiver<Serve
 mod tests {
     use super::*;
     use crate::model::{RATIO_MAX, RATIO_MIN};
-    use crate::protocol::{ClientKind, ErrorCode, Hello, PROTOCOL_VERSION};
+    use crate::protocol::{ClientKind, ErrorCode, Hello, Mods, PROTOCOL_VERSION};
 
     fn test_state(config_dir: &Path) -> ServerState {
         let paths = Paths::from_config_dir(config_dir.to_path_buf());
@@ -4750,7 +4876,13 @@ mod tests {
         }
     }
 
-    fn mouse_left(state: &mut ServerState, kind: MouseKindDto, col: u16, row: u16) {
+    fn mouse_left_mods(
+        state: &mut ServerState,
+        kind: MouseKindDto,
+        col: u16,
+        row: u16,
+        mods: Mods,
+    ) {
         handle_mouse(
             state,
             MouseInput {
@@ -4758,7 +4890,24 @@ mod tests {
                 button: Some(MouseButtonDto::Left),
                 col,
                 row,
-                mods: Default::default(),
+                mods,
+            },
+        );
+    }
+
+    fn mouse_left(state: &mut ServerState, kind: MouseKindDto, col: u16, row: u16) {
+        mouse_left_mods(state, kind, col, row, Mods::default());
+    }
+
+    fn mouse_left_ctrl(state: &mut ServerState, kind: MouseKindDto, col: u16, row: u16) {
+        mouse_left_mods(
+            state,
+            kind,
+            col,
+            row,
+            Mods {
+                ctrl: true,
+                ..Mods::default()
             },
         );
     }
@@ -4808,8 +4957,8 @@ mod tests {
 
     fn add_test_floating(
         state: &mut ServerState,
-        x: u16,
-        y: u16,
+        x: i32,
+        y: i32,
         w: u16,
         h: u16,
         z: u32,
@@ -4845,8 +4994,8 @@ mod tests {
     fn set_floating_geometry(
         state: &mut ServerState,
         pane: PaneId,
-        x: u16,
-        y: u16,
+        x: i32,
+        y: i32,
         w: u16,
         h: u16,
     ) {
@@ -4863,14 +5012,22 @@ mod tests {
         sync_layout(state);
     }
 
-    fn pane_outer(state: &ServerState, pane: PaneId) -> Rect {
+    fn pane_layout(state: &ServerState, pane: PaneId) -> PaneLayout {
         state
             .layout
             .panes
             .iter()
             .find(|layout| layout.pane == pane)
-            .map(|layout| layout.outer)
+            .cloned()
             .expect("pane in layout")
+    }
+
+    fn pane_outer(state: &ServerState, pane: PaneId) -> Rect {
+        pane_layout(state, pane).outer
+    }
+
+    fn pane_frame(state: &ServerState, pane: PaneId) -> SignedRect {
+        pane_layout(state, pane).signed_outer()
     }
 
     fn floating_state_entry(state: &ServerState, pane: PaneId) -> FloatingPane {
@@ -4883,9 +5040,42 @@ mod tests {
     }
 
     fn title_cell(state: &ServerState, pane: PaneId) -> (u16, u16) {
-        let outer = pane_outer(state, pane);
-        let span = pane_title_span_for(state, pane, outer).expect("rendered title span");
-        (span.x, span.y)
+        let layout = state
+            .layout
+            .panes
+            .iter()
+            .find(|layout| layout.pane == pane)
+            .expect("pane in layout");
+        let span = if layout.floating {
+            signed_pane_title_span_for(state, pane, layout).expect("rendered title span")
+        } else {
+            let span = pane_title_span_for(state, pane, layout.outer).expect("rendered title span");
+            SignedRect::from_rect(span)
+        };
+        (
+            u16::try_from(span.x).unwrap_or(0),
+            u16::try_from(span.y).unwrap_or(0),
+        )
+    }
+
+    fn wire_coord(value: i32) -> u16 {
+        u16::try_from(value.rem_euclid(1 << 16)).unwrap_or(0)
+    }
+
+    fn attached_floating_state(
+        temp: &Path,
+        x: i32,
+        y: i32,
+        w: u16,
+        h: u16,
+    ) -> (ServerState, mpsc::Receiver<ServerMsg>, PaneId, PaneId) {
+        let (mut state, rx) = attach_layout_state(temp);
+        let tiled = single_pane_id(&state);
+        let floating = add_test_floating(&mut state, x, y, w, h, 1);
+        set_active_pane(&mut state, floating);
+        state.layout_dirty = true;
+        sync_layout(&mut state);
+        (state, rx, tiled, floating)
     }
 
     fn attach_layout_state(temp: &Path) -> (ServerState, mpsc::Receiver<ServerMsg>) {
@@ -7166,7 +7356,7 @@ mod tests {
                 DragState::FloatResize {
                     pane: 3,
                     edges,
-                    start_rect: Rect::new(1, 2, 30, 10),
+                    start_rect: SignedRect::new(1, 2, 30, 10),
                     start_col: 4,
                     start_row: 5,
                 },
@@ -7223,7 +7413,7 @@ mod tests {
         state.drag = DragState::FloatResize {
             pane: 3,
             edges,
-            start_rect: Rect::new(1, 2, 30, 10),
+            start_rect: SignedRect::new(1, 2, 30, 10),
             start_col: 4,
             start_row: 5,
         };
@@ -7293,7 +7483,7 @@ mod tests {
             DragState::FloatResize {
                 pane: floating,
                 edges: top_edges,
-                start_rect: Rect::new(6, 4, 30, 10),
+                start_rect: SignedRect::new(6, 4, 30, 10),
                 start_col: blank_col,
                 start_row: outer.y,
             }
@@ -7318,7 +7508,11 @@ mod tests {
         mouse_left(&mut state, MouseKindDto::Drag, blank_col, outer.y - 3);
         let resized = floating_state_entry(&state, floating);
         assert_eq!((resized.x, resized.y, resized.w, resized.h), (6, 1, 30, 13));
-        assert_eq!(resized.y + resized.h, 4 + 10, "bottom stays anchored");
+        assert_eq!(
+            resized.y + i32::from(resized.h),
+            4 + 10,
+            "bottom stays anchored"
+        );
         assert_eq!(
             state.layout.active_drag,
             Some(ActiveDrag::FloatingResize {
@@ -7403,7 +7597,7 @@ mod tests {
         mouse_left(&mut state, MouseKindDto::Drag, blank_col, far_below);
         let clamped_min = floating_state_entry(&state, floating);
         assert_eq!(clamped_min.h, min_outer.1);
-        assert_eq!(clamped_min.y + clamped_min.h, 4 + 10);
+        assert_eq!(clamped_min.y + i32::from(clamped_min.h), 4 + 10);
         assert_eq!((clamped_min.x, clamped_min.w), (6, 30));
         mouse_left(&mut state, MouseKindDto::Up, blank_col, far_below);
 
@@ -7430,7 +7624,7 @@ mod tests {
                 DragState::FloatResize {
                     pane: floating,
                     edges: mask,
-                    start_rect: Rect::new(8, 4, 30, 10),
+                    start_rect: SignedRect::new(8, 4, 30, 10),
                     start_col: press_col,
                     start_row: press_row,
                 },
@@ -7661,6 +7855,236 @@ mod tests {
         assert_eq!(state.layout.zoomed_pane, None);
         assert_eq!(floating_state_entry(&state, high), saved);
         assert_eq!(state.layout.active_drag, None);
+    }
+
+    #[tokio::test]
+    async fn floating_title_drag_requires_ctrl_and_motion_for_preview() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let tiled = single_pane_id(&state);
+        let floating = add_test_floating(&mut state, 6, 4, 30, 10, 1);
+        set_active_pane(&mut state, floating);
+        sync_layout(&mut state);
+        let workspace = state.layout.workspace;
+        let min_outer = min_outer_size(&state);
+        assert_eq!(pane_outer(&state, tiled), workspace);
+
+        // Ctrl+click on the title before any motion neither previews nor docks.
+        let (title_col, title_row) = title_cell(&state, floating);
+        mouse_left_ctrl(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left_ctrl(&mut state, MouseKindDto::Up, title_col, title_row);
+        assert_eq!(state.drag, DragState::None);
+        assert!(state.dock_candidate.is_none());
+        let tab = state.state.active_tab().expect("tab");
+        assert!(tab.is_floating(floating));
+        assert_eq!(tab.root, SplitNode::leaf(tiled));
+
+        // Plain title drag over the tiled pane moves the frame but never previews.
+        let (title_col, title_row) = title_cell(&state, floating);
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        let interior_col = workspace.x + 12;
+        let interior_row = workspace.y + 8;
+        mouse_left(&mut state, MouseKindDto::Drag, interior_col, interior_row);
+        assert!(
+            state.dock_candidate.is_none(),
+            "drag without Ctrl never creates a dock candidate"
+        );
+        let moved = floating_state_entry(&state, floating);
+        assert_eq!((moved.x, moved.y), (10, 8));
+        // Releasing without Ctrl keeps the pane floating at its moved geometry.
+        mouse_left(&mut state, MouseKindDto::Up, interior_col, interior_row);
+        assert_eq!(state.drag, DragState::None);
+        assert!(state.dock_candidate.is_none());
+        assert_eq!(state.state.active_tab().expect("tab").floating.len(), 1);
+        assert_eq!(floating_state_entry(&state, floating).y, 8);
+        sync_layout(&mut state);
+        assert_eq!(state.layout.dock_preview, None);
+        assert_eq!(
+            pane_outer(&state, floating),
+            Rect::new(workspace.x + 10, workspace.y + 8, 30, 10)
+        );
+
+        // A stationary Ctrl drag before any pointer motion never creates a candidate, even
+        // though the title cell lies over the tiled pane.
+        let (title_col, title_row) = title_cell(&state, floating);
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left_ctrl(&mut state, MouseKindDto::Drag, title_col, title_row);
+        assert!(state.dock_candidate.is_none());
+        assert!(matches!(
+            state.drag,
+            DragState::FloatMove { moved: false, .. }
+        ));
+
+        // Once moved while Ctrl is held, the tiled pane under the pointer previews live.
+        let preview_col = workspace.x + 16;
+        mouse_left_ctrl(&mut state, MouseKindDto::Drag, preview_col, interior_row);
+        let expected_preview = crate::layout::floating::dock_preview_at_pane(
+            &state.state.active_tab().expect("tab").root,
+            workspace,
+            min_outer,
+            tiled,
+            Edge::Left,
+        )
+        .expect("left pane preview");
+        assert_eq!(
+            state
+                .dock_candidate
+                .as_ref()
+                .map(|candidate| candidate.placement),
+            Some(DockPlacement::PaneEdge {
+                pane: tiled,
+                edge: Edge::Left
+            })
+        );
+        sync_layout(&mut state);
+        assert_eq!(
+            state.layout.dock_preview,
+            Some(DockPreview {
+                edge: Edge::Left,
+                rect: expected_preview.rect,
+                panes: expected_preview.panes,
+            })
+        );
+
+        // Releasing Ctrl clears the preview live while the drag continues.
+        let plain_col = workspace.x + 18;
+        mouse_left(&mut state, MouseKindDto::Drag, plain_col, interior_row);
+        assert!(state.dock_candidate.is_none());
+        sync_layout(&mut state);
+        assert!(state.layout.dock_preview.is_none());
+        // Holding Ctrl again restores the candidate.
+        mouse_left_ctrl(&mut state, MouseKindDto::Drag, plain_col, interior_row);
+        assert!(state.dock_candidate.is_some());
+        // Releasing the button without Ctrl must not dock even though a candidate is stored.
+        mouse_left(&mut state, MouseKindDto::Up, plain_col, interior_row);
+        assert_eq!(state.drag, DragState::None);
+        assert!(state.dock_candidate.is_none());
+        let tab = state.state.active_tab().expect("tab");
+        assert!(tab.is_floating(floating));
+        assert_eq!(tab.root, SplitNode::leaf(tiled));
+        sync_layout(&mut state);
+        assert_eq!(state.layout.dock_preview, None);
+        assert_eq!(
+            pane_outer(&state, floating),
+            Rect::new(workspace.x + 16, workspace.y + 8, 30, 10)
+        );
+
+        // Holding Ctrl through the release docks into the stored preview.
+        let (title_col, title_row) = title_cell(&state, floating);
+        let dock_col = workspace.x + 14;
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left_ctrl(&mut state, MouseKindDto::Drag, dock_col, interior_row);
+        let preview_rect = state
+            .dock_candidate
+            .as_ref()
+            .expect("Ctrl drag previews before docking")
+            .preview
+            .rect;
+        mouse_left_ctrl(&mut state, MouseKindDto::Up, dock_col, interior_row);
+        assert_eq!(state.drag, DragState::None);
+        assert!(state.dock_candidate.is_none());
+        let tab = state.state.active_tab().expect("tab");
+        assert!(tab.floating.is_empty());
+        assert_eq!(
+            tab.root,
+            SplitNode::Split {
+                axis: Axis::Horizontal,
+                ratio: RATIO_EVEN,
+                first: Box::new(SplitNode::leaf(floating)),
+                second: Box::new(SplitNode::leaf(tiled)),
+            }
+        );
+        sync_layout(&mut state);
+        assert_eq!(state.layout.dock_preview, None);
+        assert_eq!(pane_outer(&state, floating), preview_rect);
+    }
+
+    #[tokio::test]
+    async fn zoomed_floating_ctrl_title_drag_never_previews_or_docks() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let tiled = single_pane_id(&state);
+        let floating = add_test_floating(&mut state, 6, 4, 30, 10, 1);
+        set_active_pane(&mut state, floating);
+        cmd_zoom_pane(&mut state, floating);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(floating));
+        let workspace = state.layout.workspace;
+        let (title_col, title_row) = title_cell(&state, floating);
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        let band_col = workspace.x;
+        let band_row = workspace.y + 8;
+        mouse_left_ctrl(&mut state, MouseKindDto::Drag, band_col, band_row);
+        assert!(state.dock_candidate.is_none());
+        assert!(matches!(
+            state.drag,
+            DragState::FloatMove { moved: true, .. }
+        ));
+        mouse_left_ctrl(&mut state, MouseKindDto::Up, band_col, band_row);
+        assert_eq!(state.drag, DragState::None);
+        assert!(state.dock_candidate.is_none());
+        let tab = state.state.active_tab().expect("tab");
+        assert!(tab.is_floating(floating));
+        assert_eq!(tab.root, SplitNode::leaf(tiled));
+        assert_eq!(state.zoomed_pane, Some(floating));
+        sync_layout(&mut state);
+        assert_eq!(state.layout.dock_preview, None);
+        let entry = floating_state_entry(&state, floating);
+        assert_eq!((entry.x, entry.y, entry.w, entry.h), (6, 4, 30, 10));
+
+        // A drag to a fully outside position that would auto-minimize an unzoomed pane has no
+        // effect while zoomed either.
+        let (title_col, title_row) = title_cell(&state, floating);
+        let frame = pane_frame(&state, floating);
+        let grab_dx = i32::from(title_col) - frame.x;
+        let outside_col = wire_coord(i32::from(workspace.x) + grab_dx - 30);
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left_ctrl(&mut state, MouseKindDto::Drag, outside_col, title_row);
+        assert!(state.dock_candidate.is_none());
+        mouse_left_ctrl(&mut state, MouseKindDto::Up, outside_col, title_row);
+        assert_eq!(state.drag, DragState::None);
+        let entry = floating_state_entry(&state, floating);
+        assert_eq!(
+            (entry.x, entry.y, entry.w, entry.h, entry.minimized),
+            (6, 4, 30, 10, false)
+        );
+        assert_eq!(state.zoomed_pane, Some(floating));
+        sync_layout(&mut state);
+        assert_eq!(state.layout.dock_preview, None);
+        assert_eq!(state.layout.zoomed_pane, Some(floating));
+    }
+
+    #[tokio::test]
+    async fn floating_resize_drag_never_previews_or_docks_even_with_ctrl() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let tiled = single_pane_id(&state);
+        let floating = add_test_floating(&mut state, 6, 4, 30, 10, 1);
+        set_active_pane(&mut state, floating);
+        sync_layout(&mut state);
+        let workspace = state.layout.workspace;
+        let outer = pane_outer(&state, floating);
+        let press_col = outer.right() - 1;
+        let press_row = outer.y + 3;
+        mouse_left_ctrl(&mut state, MouseKindDto::Down, press_col, press_row);
+        assert!(matches!(
+            state.drag,
+            DragState::FloatResize { pane, .. } if pane == floating
+        ));
+        let drag_col = workspace.right().saturating_sub(1);
+        mouse_left_ctrl(&mut state, MouseKindDto::Drag, drag_col, press_row);
+        assert!(state.dock_candidate.is_none());
+        mouse_left_ctrl(&mut state, MouseKindDto::Up, drag_col, press_row);
+        assert_eq!(state.drag, DragState::None);
+        assert!(state.dock_candidate.is_none());
+        let tab = state.state.active_tab().expect("tab");
+        assert!(tab.is_floating(floating));
+        assert_eq!(tab.root, SplitNode::leaf(tiled));
+        sync_layout(&mut state);
+        assert_eq!(state.layout.dock_preview, None);
+        let resized = floating_state_entry(&state, floating);
+        assert_eq!((resized.x, resized.y, resized.h), (6, 4, 10));
+        assert!(resized.w > 30);
     }
 
     #[tokio::test]
@@ -8802,6 +9226,880 @@ mod tests {
             Some(ActiveDrag::DividerJunction {
                 dividers: divider_targets,
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn floating_ctrl_dock_prefers_workspace_edges_reachable_and_wraps_pointer() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx, tiled, floating) = attached_floating_state(temp.path(), 6, 4, 30, 10);
+        let workspace = state.layout.workspace;
+        let reset_pane = |state: &mut ServerState| {
+            set_floating_geometry(state, floating, 6, 4, 30, 10);
+            reset_drags(state);
+            state.title_click = None;
+        };
+
+        // Last workspace column over the tiled pane selects Right, not a pane split.
+        let (title_col, title_row) = title_cell(&state, floating);
+        let frame = pane_frame(&state, floating);
+        let grab_dx = i32::from(title_col) - frame.x;
+        let grab_dy = i32::from(title_row) - frame.y;
+        assert_eq!((grab_dx, grab_dy), (2, 0));
+        let right_col = workspace.right() - 1;
+        let row = workspace.y + 8;
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left_ctrl(&mut state, MouseKindDto::Drag, right_col, row);
+        assert_eq!(
+            state.dock_candidate.as_ref().map(|c| c.placement),
+            Some(DockPlacement::WorkspaceEdge(Edge::Right))
+        );
+        let entry = floating_state_entry(&state, floating);
+        let expected_x = i32::from(right_col) - grab_dx - i32::from(workspace.x);
+        let expected_y = i32::from(row) - grab_dy - i32::from(workspace.y);
+        assert_eq!((entry.x, entry.y), (expected_x, expected_y));
+        mouse_left(&mut state, MouseKindDto::Up, right_col, row);
+        assert_eq!(state.drag, DragState::None);
+        assert!(state.dock_candidate.is_none());
+        let entry = floating_state_entry(&state, floating);
+        assert_eq!(
+            (entry.x, entry.y, entry.minimized),
+            (expected_x, expected_y, false),
+            "a partially offscreen release keeps the pane floating"
+        );
+        sync_layout(&mut state);
+        assert_eq!(
+            pane_frame(&state, floating),
+            SignedRect::new(
+                i32::from(workspace.x) + expected_x,
+                i32::from(workspace.y) + expected_y,
+                30,
+                10
+            )
+        );
+        assert!(pane_layout(&state, floating).frame.is_some());
+        assert_eq!(state.layout.dock_preview, None);
+
+        // Last workspace row selects Bottom.
+        reset_pane(&mut state);
+        sync_layout(&mut state);
+        let (title_col, title_row) = title_cell(&state, floating);
+        let bottom_row = workspace.bottom() - 1;
+        let col = workspace.x + 10;
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left_ctrl(&mut state, MouseKindDto::Drag, col, bottom_row);
+        assert_eq!(
+            state.dock_candidate.as_ref().map(|c| c.placement),
+            Some(DockPlacement::WorkspaceEdge(Edge::Bottom))
+        );
+        let entry = floating_state_entry(&state, floating);
+        let expected_x = i32::from(col) - grab_dx - i32::from(workspace.x);
+        let expected_y = i32::from(bottom_row) - grab_dy - i32::from(workspace.y);
+        assert_eq!((entry.x, entry.y), (expected_x, expected_y));
+        mouse_left(&mut state, MouseKindDto::Up, col, bottom_row);
+        assert_eq!(state.drag, DragState::None);
+        assert!(!floating_state_entry(&state, floating).minimized);
+
+        // A pointer outside the screen right still selects the right workspace edge.
+        reset_pane(&mut state);
+        sync_layout(&mut state);
+        let (title_col, title_row) = title_cell(&state, floating);
+        let outside_right = workspace.right() + 5;
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left_ctrl(&mut state, MouseKindDto::Drag, outside_right, row);
+        assert_eq!(
+            state.dock_candidate.as_ref().map(|c| c.placement),
+            Some(DockPlacement::WorkspaceEdge(Edge::Right))
+        );
+        // Return to the visible right band before releasing without Ctrl so the pane stays
+        // partially visible instead of auto-minimizing.
+        mouse_left(&mut state, MouseKindDto::Drag, right_col, row);
+        assert!(state.dock_candidate.is_none());
+        mouse_left(&mut state, MouseKindDto::Up, right_col, row);
+        let entry = floating_state_entry(&state, floating);
+        assert_eq!(
+            entry.x,
+            i32::from(right_col) - grab_dx - i32::from(workspace.x)
+        );
+        assert!(!entry.minimized);
+
+        // Wrapped negative wire coordinates select Left and move geometry negative.
+        reset_pane(&mut state);
+        sync_layout(&mut state);
+        let (title_col, title_row) = title_cell(&state, floating);
+        let wrapped_left = wire_coord(-1);
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left_ctrl(&mut state, MouseKindDto::Drag, wrapped_left, row);
+        assert_eq!(
+            state.dock_candidate.as_ref().map(|c| c.placement),
+            Some(DockPlacement::WorkspaceEdge(Edge::Left))
+        );
+        let entry = floating_state_entry(&state, floating);
+        assert_eq!(
+            (entry.x, entry.y),
+            (
+                -1 - grab_dx - i32::from(workspace.x),
+                i32::from(row) - grab_dy - i32::from(workspace.y)
+            )
+        );
+        assert!(entry.x < 0);
+        mouse_left(&mut state, MouseKindDto::Up, wrapped_left, row);
+        assert_eq!(state.drag, DragState::None);
+        assert!(!floating_state_entry(&state, floating).minimized);
+
+        // Wrapped negative rows select Top and move geometry negative.
+        reset_pane(&mut state);
+        sync_layout(&mut state);
+        let (title_col, title_row) = title_cell(&state, floating);
+        let wrapped_top = wire_coord(-1);
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left_ctrl(&mut state, MouseKindDto::Drag, col, wrapped_top);
+        assert_eq!(
+            state.dock_candidate.as_ref().map(|c| c.placement),
+            Some(DockPlacement::WorkspaceEdge(Edge::Top))
+        );
+        let entry = floating_state_entry(&state, floating);
+        assert_eq!(entry.y, -1 - grab_dy - i32::from(workspace.y));
+        assert!(entry.y < 0);
+        mouse_left(&mut state, MouseKindDto::Up, col, wrapped_top);
+        assert_eq!(state.drag, DragState::None);
+        assert!(!floating_state_entry(&state, floating).minimized);
+
+        // An interior pointer over the tiled pane still targets a pane split.
+        reset_pane(&mut state);
+        sync_layout(&mut state);
+        let (title_col, title_row) = title_cell(&state, floating);
+        let col = workspace.x + 10;
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left_ctrl(&mut state, MouseKindDto::Drag, col, row);
+        assert!(
+            matches!(
+                state.dock_candidate.as_ref().map(|c| c.placement),
+                Some(DockPlacement::PaneEdge { pane, .. }) if pane == tiled
+            ),
+            "interior pointer over the tiled pane still targets a pane split"
+        );
+        mouse_left(&mut state, MouseKindDto::Up, col, row);
+        assert_eq!(state.drag, DragState::None);
+        let tab = state.state.active_tab().expect("tab");
+        assert!(tab.is_floating(floating));
+        assert_eq!(tab.root, SplitNode::leaf(tiled));
+    }
+
+    #[tokio::test]
+    async fn floating_plain_drag_unclamps_signed_geometry_and_partial_release_stays_floating() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx, _tiled, floating) = attached_floating_state(temp.path(), 6, 4, 30, 10);
+        let workspace = state.layout.workspace;
+        let (title_col, title_row) = title_cell(&state, floating);
+        let frame = pane_frame(&state, floating);
+        let grab_dx = i32::from(title_col) - frame.x;
+        let grab_dy = i32::from(title_row) - frame.y;
+
+        // Drag left into the workspace's outer band: the stored position is unclamped signed.
+        let left_band = workspace.x;
+        let row = workspace.y + 8;
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left(&mut state, MouseKindDto::Drag, left_band, row);
+        let entry = floating_state_entry(&state, floating);
+        let expected_x = i32::from(left_band) - grab_dx - i32::from(workspace.x);
+        let expected_y = i32::from(row) - grab_dy - i32::from(workspace.y);
+        assert_eq!((entry.x, entry.y), (expected_x, expected_y));
+        assert_eq!(expected_x, -2);
+        assert!(state.persist.is_dirty());
+        sync_layout(&mut state);
+        let frame = pane_frame(&state, floating);
+        assert_eq!(
+            frame,
+            SignedRect::new(
+                i32::from(workspace.x) + expected_x,
+                i32::from(workspace.y) + expected_y,
+                30,
+                10
+            )
+        );
+        let layout = pane_layout(&state, floating);
+        assert_eq!(layout.frame, Some(frame));
+        assert_eq!(
+            layout.outer,
+            Rect::new(workspace.x, workspace.y + 8, 28, 10),
+            "the clipped visible rectangle stays inside the workspace"
+        );
+
+        // Releasing while the frame still intersects the workspace keeps it floating.
+        mouse_left(&mut state, MouseKindDto::Up, left_band, row);
+        assert_eq!(state.drag, DragState::None);
+        let entry = floating_state_entry(&state, floating);
+        assert_eq!(
+            (entry.x, entry.y, entry.w, entry.h, entry.minimized),
+            (-2, 8, 30, 10, false)
+        );
+        assert_eq!(active_pane(&state), Some(floating));
+        assert!(state.persist.is_dirty());
+        sync_layout(&mut state);
+        assert!(state.layout.minimized_panes.is_empty());
+        assert_eq!(state.layout.dock_preview, None);
+        assert_eq!(pane_frame(&state, floating), frame);
+
+        // The title hit area follows the full signed frame even when partially offscreen.
+        mouse_left(&mut state, MouseKindDto::Down, workspace.x, workspace.y + 8);
+        assert_eq!(
+            state.drag,
+            DragState::FloatMove {
+                pane: floating,
+                grab_dx: 2,
+                grab_dy: 0,
+                moved: false,
+                start_col: workspace.x,
+                start_row: workspace.y + 8,
+            }
+        );
+        mouse_left(&mut state, MouseKindDto::Up, workspace.x, workspace.y + 8);
+        assert_eq!(state.drag, DragState::None);
+        let entry = floating_state_entry(&state, floating);
+        assert_eq!((entry.x, entry.y, entry.minimized), (-2, 8, false));
+
+        // Persisted state records the signed moved geometry.
+        assert!(save_state_now(&mut state));
+        let (saved, _warnings) =
+            state_persist::load_or_default(&state.paths.state_file(), PathBuf::from("."));
+        let saved_entry = saved
+            .active_tab()
+            .and_then(|tab| tab.floating.iter().find(|entry| entry.pane == floating))
+            .cloned()
+            .expect("saved floating entry");
+        assert_eq!(
+            (saved_entry.x, saved_entry.y, saved_entry.w, saved_entry.h),
+            (-2, 8, 30, 10)
+        );
+
+        // Wrapped wire coordinates normalize to signed negatives and are not clamped either.
+        set_floating_geometry(&mut state, floating, 6, 4, 30, 10);
+        reset_drags(&mut state);
+        state.title_click = None;
+        let (title_col, title_row) = title_cell(&state, floating);
+        let wrapped = wire_coord(-1);
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left(&mut state, MouseKindDto::Drag, wrapped, row);
+        let entry = floating_state_entry(&state, floating);
+        let expected_x = -1 - grab_dx - i32::from(workspace.x);
+        let expected_y = i32::from(row) - grab_dy - i32::from(workspace.y);
+        assert_eq!((entry.x, entry.y), (expected_x, expected_y));
+        mouse_left(&mut state, MouseKindDto::Up, wrapped, row);
+        let entry = floating_state_entry(&state, floating);
+        assert_eq!(
+            (entry.x, entry.y, entry.minimized),
+            (expected_x, expected_y, false)
+        );
+        sync_layout(&mut state);
+        let layout = pane_layout(&state, floating);
+        assert_eq!(
+            layout.frame,
+            Some(SignedRect::new(
+                i32::from(workspace.x) + expected_x,
+                i32::from(workspace.y) + expected_y,
+                30,
+                10
+            ))
+        );
+        assert_eq!(layout.outer, Rect::new(workspace.x, workspace.y + 8, 3, 10));
+    }
+
+    #[tokio::test]
+    async fn floating_offscreen_release_auto_minimizes_with_focus_fallback_and_keeps_geometry() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let tiled = single_pane_id(&state);
+        let low = add_test_floating(&mut state, 4, 4, 24, 8, 1);
+        let high = add_test_floating(&mut state, 30, 8, 20, 8, 2);
+        set_active_pane(&mut state, high);
+        state.layout_dirty = true;
+        sync_layout(&mut state);
+        let workspace = state.layout.workspace;
+
+        // Drag the focused top floating pane fully outside on the left.
+        let (title_col, title_row) = title_cell(&state, high);
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left(&mut state, MouseKindDto::Drag, 0, title_row);
+        let moved = floating_state_entry(&state, high);
+        assert_eq!((moved.x, moved.y), (-26, 8));
+        assert!(!moved.minimized);
+        // While it is the actively dragged pane, layout sync must not auto-minimize it.
+        sync_layout(&mut state);
+        assert!(!floating_state_entry(&state, high).minimized);
+        let layout = pane_layout(&state, high);
+        assert!(layout.frame.is_some());
+        assert!(layout.outer.is_empty());
+
+        mouse_left(&mut state, MouseKindDto::Up, 0, title_row);
+        assert_eq!(state.drag, DragState::None);
+        let minimized = floating_state_entry(&state, high);
+        assert_eq!(
+            (minimized.x, minimized.y, minimized.w, minimized.h),
+            (-26, 8, 20, 8)
+        );
+        assert!(minimized.minimized, "fully outside release auto-minimizes");
+        assert_eq!(
+            active_pane(&state),
+            Some(low),
+            "focus falls back to the topmost visible floating pane"
+        );
+        assert!(state.persist.is_dirty());
+        sync_layout(&mut state);
+        assert!(state.layout.panes.iter().all(|pane| pane.pane != high));
+        assert!(
+            state
+                .layout
+                .minimized_panes
+                .iter()
+                .any(|item| item.pane == high)
+        );
+
+        // Dragging the remaining floating pane so its frame only touches the workspace edge
+        // (zero intersection) also minimizes it; focus then falls back to the tiled leaf.
+        let (title_col, title_row) = title_cell(&state, low);
+        let touch_col = u16::try_from(i32::from(workspace.x) + 2 - 24).expect("touch col");
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left(&mut state, MouseKindDto::Drag, touch_col, title_row);
+        let moving = floating_state_entry(&state, low);
+        assert_eq!((moving.x, moving.y), (-24, 4));
+        assert!(!moving.minimized);
+        mouse_left(&mut state, MouseKindDto::Up, touch_col, title_row);
+        assert_eq!(state.drag, DragState::None);
+        let minimized_low = floating_state_entry(&state, low);
+        assert_eq!(
+            (
+                minimized_low.x,
+                minimized_low.y,
+                minimized_low.w,
+                minimized_low.h
+            ),
+            (-24, 4, 24, 8)
+        );
+        assert!(minimized_low.minimized);
+        assert_eq!(active_pane(&state), Some(tiled));
+        let tab = state.state.active_tab().expect("tab");
+        assert!(tab.floating.iter().all(|entry| entry.minimized));
+        sync_layout(&mut state);
+        assert!(state.layout.panes.iter().all(|pane| !pane.floating));
+        assert_eq!(state.layout.panes.len(), 1);
+        assert!(
+            state
+                .layout
+                .minimized_panes
+                .iter()
+                .any(|item| item.pane == low)
+        );
+    }
+
+    #[tokio::test]
+    async fn floating_ctrl_release_without_candidate_minimizes_but_candidate_docks() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx, tiled, floating) = attached_floating_state(temp.path(), 6, 4, 30, 10);
+        let workspace = state.layout.workspace;
+        let (title_col, title_row) = title_cell(&state, floating);
+        let frame = pane_frame(&state, floating);
+        let grab_dx = i32::from(title_col) - frame.x;
+        let grab_dy = i32::from(title_row) - frame.y;
+        let outside_pointer = i32::from(workspace.x) + grab_dx - 30;
+        assert_eq!(outside_pointer, -4);
+        let outside_col = wire_coord(outside_pointer);
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left(&mut state, MouseKindDto::Drag, outside_col, title_row);
+        assert!(state.dock_candidate.is_none());
+        let moved = floating_state_entry(&state, floating);
+        assert_eq!(
+            (moved.x, moved.y),
+            (
+                outside_pointer - grab_dx - i32::from(workspace.x),
+                i32::from(title_row) - grab_dy - i32::from(workspace.y)
+            )
+        );
+        assert!(!moved.minimized);
+        // Releasing with Ctrl held but no stored candidate auto-minimizes instead of docking.
+        mouse_left_ctrl(&mut state, MouseKindDto::Up, outside_col, title_row);
+        assert_eq!(state.drag, DragState::None);
+        assert!(state.dock_candidate.is_none());
+        let entry = floating_state_entry(&state, floating);
+        assert_eq!(
+            (entry.x, entry.y, entry.w, entry.h, entry.minimized),
+            (-30, 4, 30, 10, true)
+        );
+        assert_eq!(active_pane(&state), Some(tiled));
+        sync_layout(&mut state);
+        assert!(state.layout.panes.iter().all(|pane| pane.pane != floating));
+        assert!(
+            state
+                .layout
+                .minimized_panes
+                .iter()
+                .any(|item| item.pane == floating)
+        );
+
+        // A Ctrl drag released with an edge candidate docks instead of minimizing, even when
+        // the dragged frame is entirely outside the workspace.
+        let temp2 = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx, tiled, floating) = attached_floating_state(temp2.path(), 6, 4, 30, 10);
+        let workspace = state.layout.workspace;
+        let (title_col, title_row) = title_cell(&state, floating);
+        let outside_right = workspace.right() + 5;
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left_ctrl(&mut state, MouseKindDto::Drag, outside_right, title_row);
+        let candidate = state.dock_candidate.as_ref().expect("right candidate");
+        assert_eq!(
+            candidate.placement,
+            DockPlacement::WorkspaceEdge(Edge::Right)
+        );
+        let preview_rect = candidate.preview.rect;
+        let moved = floating_state_entry(&state, floating);
+        assert!(moved.x > i32::from(workspace.w));
+        assert!(!moved.minimized);
+        mouse_left_ctrl(&mut state, MouseKindDto::Up, outside_right, title_row);
+        assert_eq!(state.drag, DragState::None);
+        assert!(state.dock_candidate.is_none());
+        let tab = state.state.active_tab().expect("tab");
+        assert!(tab.floating.is_empty());
+        assert_eq!(
+            tab.root,
+            SplitNode::Split {
+                axis: Axis::Horizontal,
+                ratio: RATIO_EVEN,
+                first: Box::new(SplitNode::leaf(tiled)),
+                second: Box::new(SplitNode::leaf(floating)),
+            }
+        );
+        sync_layout(&mut state);
+        assert!(state.layout.minimized_panes.is_empty());
+        assert_eq!(state.layout.dock_preview, None);
+        assert_eq!(state.layout.panes.len(), 2);
+        assert!(state.layout.panes.iter().all(|pane| !pane.floating));
+        assert_eq!(pane_outer(&state, floating), preview_rect);
+    }
+
+    #[tokio::test]
+    async fn floating_resize_snaps_partially_offscreen_pane_inside_without_docking() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx, tiled, floating) =
+            attached_floating_state(temp.path(), -10, 4, 30, 10);
+        let workspace = state.layout.workspace;
+        let layout = pane_layout(&state, floating);
+        let frame = layout.signed_outer();
+        assert_eq!(
+            frame,
+            SignedRect::new(
+                i32::from(workspace.x) - 10,
+                i32::from(workspace.y) + 4,
+                30,
+                10
+            )
+        );
+        assert_eq!(layout.frame, Some(frame));
+        assert_eq!(
+            layout.outer,
+            Rect::new(workspace.x, workspace.y + 4, 20, 10)
+        );
+
+        // Ctrl press/drag on the visible top border snaps the clamped start rect inside the
+        // workspace and never previews docking.
+        let press_col = workspace.x + 5;
+        let press_row = workspace.y + 4;
+        mouse_left_ctrl(&mut state, MouseKindDto::Down, press_col, press_row);
+        let top_edges = edge_mask(&[Edge::Top]);
+        assert_eq!(
+            state.drag,
+            DragState::FloatResize {
+                pane: floating,
+                edges: top_edges,
+                start_rect: SignedRect::new(-10, 4, 30, 10),
+                start_col: press_col,
+                start_row: press_row,
+            }
+        );
+        assert_eq!(
+            floating_state_entry(&state, floating).x,
+            -10,
+            "press does not snap yet"
+        );
+        mouse_left_ctrl(&mut state, MouseKindDto::Drag, press_col + 3, press_row - 1);
+        assert!(state.dock_candidate.is_none());
+        let snapped = floating_state_entry(&state, floating);
+        assert_eq!((snapped.x, snapped.y, snapped.w, snapped.h), (0, 3, 30, 11));
+        sync_layout(&mut state);
+        let layout = pane_layout(&state, floating);
+        assert_eq!(
+            layout.frame, None,
+            "snapped pane is fully inside the workspace"
+        );
+        assert_eq!(
+            layout.outer,
+            Rect::new(workspace.x, workspace.y + 3, 30, 11)
+        );
+        assert_eq!(state.layout.dock_preview, None);
+        mouse_left_ctrl(&mut state, MouseKindDto::Up, press_col + 3, press_row - 1);
+        assert_eq!(state.drag, DragState::None);
+        assert!(state.dock_candidate.is_none());
+        let tab = state.state.active_tab().expect("tab");
+        assert!(tab.is_floating(floating));
+        assert_eq!(tab.root, SplitNode::leaf(tiled));
+        assert!(!floating_state_entry(&state, floating).minimized);
+        assert!(state.persist.is_dirty());
+    }
+
+    #[tokio::test]
+    async fn minimized_floating_restore_clamps_inside_raises_and_noops_for_visible_pane() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp.path());
+        let tiled = single_pane_id(&state);
+        let offscreen = add_test_floating(&mut state, -40, 8, 30, 10, 1);
+        let other = add_test_floating(&mut state, 28, 10, 20, 8, 2);
+        {
+            let tab = state.state.active_tab_mut().expect("tab");
+            let entry = tab
+                .floating
+                .iter_mut()
+                .find(|entry| entry.pane == offscreen)
+                .expect("offscreen entry");
+            entry.minimized = true;
+        }
+        set_active_pane(&mut state, tiled);
+        state.layout_dirty = true;
+        sync_layout(&mut state);
+        let workspace = state.layout.workspace;
+        assert!(
+            state
+                .layout
+                .minimized_panes
+                .iter()
+                .any(|item| item.pane == offscreen)
+        );
+        clear_pending_updates(&mut state);
+
+        // Restoring a pane that is not minimized is a silent no-op.
+        handle_command(
+            &mut state,
+            Command::SetFloatingMinimized {
+                pane: other,
+                minimized: false,
+            },
+        );
+        assert!(!state.persist.is_dirty());
+        assert!(!state.layout_dirty);
+        assert_eq!(active_pane(&state), Some(tiled));
+        let other_entry = floating_state_entry(&state, other);
+        assert_eq!(
+            (other_entry.x, other_entry.y, other_entry.minimized),
+            (28, 10, false)
+        );
+
+        // Command restore clamps the offscreen entry fully inside near the left edge, raises
+        // and focuses it.
+        handle_command(
+            &mut state,
+            Command::SetFloatingMinimized {
+                pane: offscreen,
+                minimized: false,
+            },
+        );
+        let restored = floating_state_entry(&state, offscreen);
+        assert!(!restored.minimized);
+        assert_eq!(
+            (restored.x, restored.y, restored.w, restored.h),
+            (0, 8, 30, 10)
+        );
+        assert_eq!(restored.z, 2);
+        assert_eq!(floating_state_entry(&state, other).z, 1);
+        assert_eq!(active_pane(&state), Some(offscreen));
+        assert!(state.persist.is_dirty());
+        sync_layout(&mut state);
+        assert!(
+            state
+                .layout
+                .minimized_panes
+                .iter()
+                .all(|item| item.pane != offscreen)
+        );
+        let layout = pane_layout(&state, offscreen);
+        assert_eq!(layout.frame, None);
+        assert_eq!(
+            layout.outer,
+            Rect::new(workspace.x, workspace.y + 8, 30, 10)
+        );
+        assert_eq!(active_pane(&state), Some(offscreen));
+
+        // Chip click restore clamps a partially offscreen minimized entry inside the workspace.
+        {
+            let tab = state.state.active_tab_mut().expect("tab");
+            let entry = tab
+                .floating
+                .iter_mut()
+                .find(|entry| entry.pane == offscreen)
+                .expect("offscreen entry");
+            entry.x = 50;
+            entry.y = -5;
+            entry.minimized = true;
+        }
+        set_active_pane(&mut state, tiled);
+        state.layout_dirty = true;
+        sync_layout(&mut state);
+        clear_pending_updates(&mut state);
+        let chip = state
+            .layout
+            .minimized_panes
+            .iter()
+            .find(|item| item.pane == offscreen)
+            .expect("minimized chip")
+            .rect;
+        click_left(&mut state, chip.x, chip.y);
+        let restored = floating_state_entry(&state, offscreen);
+        assert!(!restored.minimized);
+        assert_eq!(
+            (restored.x, restored.y, restored.w, restored.h),
+            (26, 0, 30, 10)
+        );
+        assert_eq!(
+            active_pane(&state),
+            Some(offscreen),
+            "chip click restores and focuses the pane"
+        );
+        assert!(state.persist.is_dirty());
+        sync_layout(&mut state);
+        let layout = pane_layout(&state, offscreen);
+        assert_eq!(layout.frame, None);
+        assert_eq!(
+            layout.outer,
+            Rect::new(workspace.x + 26, workspace.y, 30, 10)
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_layout_auto_minimizes_on_screen_resize_and_skips_held_drag_panes() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx, _tiled, floating) = attached_floating_state(temp.path(), 30, 4, 20, 8);
+        let original = floating_state_entry(&state, floating);
+        assert!(!original.minimized);
+        clear_pending_updates(&mut state);
+
+        // Shrinking the attached screen moves the stored frame outside the new workspace.
+        {
+            let attached = state.attached.as_mut().expect("attached");
+            attached.cols = 50;
+            attached.rows = 12;
+        }
+        sync_layout(&mut state);
+        let minimized = floating_state_entry(&state, floating);
+        assert_eq!(
+            (minimized.x, minimized.y, minimized.w, minimized.h),
+            (30, 4, 20, 8),
+            "auto-minimize preserves the stored signed geometry"
+        );
+        assert!(minimized.minimized);
+        assert!(state.persist.is_dirty());
+        assert!(state.view_dirty);
+        assert!(state.layout.panes.iter().all(|pane| pane.pane != floating));
+        assert!(
+            state
+                .layout
+                .minimized_panes
+                .iter()
+                .any(|item| item.pane == floating)
+        );
+
+        // Verify an actively dragged pane is not auto-minimized by layout sync until its
+        // gesture ends.
+        let temp2 = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx, _tiled, floating) =
+            attached_floating_state(temp2.path(), 6, 4, 30, 10);
+        let workspace = state.layout.workspace;
+        let (title_col, title_row) = title_cell(&state, floating);
+        let frame = pane_frame(&state, floating);
+        let grab_dx = i32::from(title_col) - frame.x;
+        let grab_dy = i32::from(title_row) - frame.y;
+        assert_eq!((grab_dx, grab_dy), (2, 0));
+        let outside_pointer = i32::from(workspace.x) + grab_dx - 30;
+        let outside_col = wire_coord(outside_pointer);
+        mouse_left(&mut state, MouseKindDto::Down, title_col, title_row);
+        mouse_left(&mut state, MouseKindDto::Drag, outside_col, title_row);
+        assert!(matches!(
+            state.drag,
+            DragState::FloatMove { pane, .. } if pane == floating
+        ));
+        sync_layout(&mut state);
+        assert!(
+            !floating_state_entry(&state, floating).minimized,
+            "the actively dragged FloatMove pane is not auto-minimized"
+        );
+        let dragging_layout = pane_layout(&state, floating);
+        assert!(dragging_layout.frame.is_some());
+        assert!(dragging_layout.outer.is_empty());
+        mouse_left(&mut state, MouseKindDto::Up, outside_col, title_row);
+        assert!(floating_state_entry(&state, floating).minimized);
+        set_floating_minimized(&mut state, floating, false);
+        sync_layout(&mut state);
+        assert!(!floating_state_entry(&state, floating).minimized);
+        let entry = floating_state_entry(&state, floating);
+        assert_eq!((entry.x, entry.y), (0, 4));
+
+        // Directly hold a FloatResize drag while the pane is outside: layout sync skips it.
+        {
+            let tab = state.state.active_tab_mut().expect("tab");
+            let entry = tab
+                .floating
+                .iter_mut()
+                .find(|entry| entry.pane == floating)
+                .expect("floating entry");
+            entry.x = -40;
+            entry.y = 4;
+            entry.w = 30;
+            entry.h = 10;
+        }
+        state.drag = DragState::FloatResize {
+            pane: floating,
+            edges: edge_mask(&[Edge::Left]),
+            start_rect: SignedRect::new(-40, 4, 30, 10),
+            start_col: 0,
+            start_row: 0,
+        };
+        state.layout_dirty = true;
+        sync_layout(&mut state);
+        assert!(!floating_state_entry(&state, floating).minimized);
+        assert!(pane_layout(&state, floating).frame.is_some());
+        reset_drags(&mut state);
+        state.layout_dirty = true;
+        sync_layout(&mut state);
+        assert!(floating_state_entry(&state, floating).minimized);
+        assert!(state.layout.panes.iter().all(|pane| pane.pane != floating));
+    }
+
+    #[tokio::test]
+    async fn sync_layout_auto_minimizes_on_attach_and_tab_switch() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut state = test_state(temp.path());
+        let floating = add_test_floating(&mut state, 60, 4, 20, 8, 1);
+        sync_layout(&mut state);
+        assert!(
+            !floating_state_entry(&state, floating).minimized,
+            "layout sync without an attached client does not auto-minimize"
+        );
+        clear_pending_updates(&mut state);
+        let _rx = attach_test_client(&mut state, 16);
+        state.layout_dirty = true;
+        sync_layout(&mut state);
+        assert!(floating_state_entry(&state, floating).minimized);
+        assert!(state.persist.is_dirty());
+        assert!(state.layout.panes.iter().all(|pane| pane.pane != floating));
+        assert!(
+            state
+                .layout
+                .minimized_panes
+                .iter()
+                .any(|item| item.pane == floating)
+        );
+
+        // Switching to a tab whose stored floating pane is outside the workspace auto-minimizes
+        // it on the layout refresh.
+        let temp2 = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx) = attach_layout_state(temp2.path());
+        let tab1 = state.state.active_tab().expect("tab1").id;
+        let tab2 = add_test_tab(&mut state, None);
+        assert_eq!(state.state.active_tab().expect("active tab").id, tab2);
+        let offscreen = add_test_floating(&mut state, 120, 4, 20, 8, 1);
+        set_active_tab(&mut state, tab1);
+        let tab2_entry = |state: &ServerState| {
+            state
+                .state
+                .active_workspace()
+                .and_then(|ws| ws.tabs.iter().find(|tab| tab.id == tab2))
+                .and_then(|tab| tab.floating.iter().find(|entry| entry.pane == offscreen))
+                .cloned()
+                .expect("tab2 floating entry")
+        };
+        assert!(!tab2_entry(&state).minimized);
+        clear_pending_updates(&mut state);
+        assert!(select_tab(&mut state, tab2));
+        let entry = tab2_entry(&state);
+        assert_eq!((entry.x, entry.y, entry.w, entry.h), (120, 4, 20, 8));
+        assert!(entry.minimized, "tab switch auto-minimizes offscreen panes");
+        assert!(state.persist.is_dirty());
+        assert!(state.layout.panes.iter().all(|pane| pane.pane != offscreen));
+        assert!(
+            state
+                .layout
+                .minimized_panes
+                .iter()
+                .any(|item| item.pane == offscreen)
+        );
+    }
+
+    #[tokio::test]
+    async fn zoomed_floating_pane_defers_auto_minimize_until_unzoomed() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (mut state, _rx, _tiled, floating) = attached_floating_state(temp.path(), 6, 4, 30, 10);
+        cmd_zoom_pane(&mut state, floating);
+        sync_layout(&mut state);
+        assert_eq!(state.zoomed_pane, Some(floating));
+
+        set_floating_geometry(&mut state, floating, -40, 4, 30, 10);
+        let entry = floating_state_entry(&state, floating);
+        assert_eq!((entry.x, entry.y), (-40, 4));
+        assert!(!entry.minimized, "zoomed layout defers auto-minimize");
+        assert_eq!(state.zoomed_pane, Some(floating));
+        assert_eq!(state.layout.panes.len(), 1);
+        assert_eq!(state.layout.panes[0].pane, floating);
+        assert_eq!(state.layout.panes[0].outer, state.layout.workspace);
+
+        cmd_zoom_pane(&mut state, floating);
+        assert_eq!(state.zoomed_pane, None);
+        let entry = floating_state_entry(&state, floating);
+        assert_eq!((entry.x, entry.y, entry.minimized), (-40, 4, true));
+        sync_layout(&mut state);
+        assert!(state.layout.zoomed_pane.is_none());
+        assert!(state.layout.panes.iter().all(|pane| pane.pane != floating));
+        assert!(
+            state
+                .layout
+                .minimized_panes
+                .iter()
+                .any(|item| item.pane == floating)
+        );
+        assert!(state.persist.is_dirty());
+    }
+
+    #[tokio::test]
+    async fn partially_clipped_floating_pane_uses_full_content_size_and_selection_clamp() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let (state, _rx, _tiled, floating) = attached_floating_state(temp.path(), -10, 4, 30, 10);
+        let workspace = state.layout.workspace;
+        let layout = pane_layout(&state, floating);
+        assert_eq!(
+            layout.frame,
+            Some(SignedRect::new(
+                i32::from(workspace.x) - 10,
+                i32::from(workspace.y) + 4,
+                30,
+                10
+            ))
+        );
+        assert_eq!(
+            layout.content,
+            Rect::new(workspace.x, workspace.y + 5, 19, 8),
+            "the legacy clipped content rectangle is 19x8"
+        );
+        assert_eq!(layout.content_size(), (28, 8));
+        assert_eq!(layout_target_size(&state, floating), (28, 8));
+
+        // Selection clamping maps the pointer onto the full signed content rectangle.
+        assert_eq!(
+            clamp_to_pane_content(&state, floating, workspace.x, workspace.y + 5),
+            Some((9, 0))
+        );
+        assert_eq!(
+            clamp_to_pane_content(&state, floating, 60, 18),
+            Some((27, 7))
+        );
+        assert_eq!(
+            clamp_to_pane_content(&state, floating, wire_coord(-1), wire_coord(-1)),
+            Some((0, 0)),
+            "wrapped negative wire coordinates clamp to the content origin"
         );
     }
 }

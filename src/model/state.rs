@@ -176,12 +176,16 @@ pub fn normalize_startup_command(raw: &str) -> Result<Option<String>, StartupCom
     Ok(Some(trimmed.to_string()))
 }
 
-/// A floating pane with its geometry inside the workspace area.
+/// A floating pane with its workspace-relative geometry.
+///
+/// `x` and `y` are signed offsets from the workspace origin and may be negative or extend beyond
+/// the workspace (the pane can be dragged partially or fully off-screen); `w` and `h` are sizes in
+/// cells.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FloatingPane {
     pub pane: PaneId,
-    pub x: u16,
-    pub y: u16,
+    pub x: i32,
+    pub y: i32,
     pub w: u16,
     pub h: u16,
     pub z: u32,
