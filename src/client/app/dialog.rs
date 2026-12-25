@@ -193,72 +193,43 @@ impl ClientApp {
             _ => {}
         }
 
-        let blocked = key.modifiers.contains(KeyModifiers::CONTROL)
-            || key.modifiers.contains(KeyModifiers::ALT)
-            || key.modifiers.contains(KeyModifiers::SUPER);
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let sup = key.modifiers.contains(KeyModifiers::SUPER);
-        let mut edited = false;
-        let mut moved = false;
         let Some(dialog) = self.dialog.as_mut() else {
             return;
         };
-        match key.code {
-            KeyCode::Char('u') | KeyCode::Char('U') if ctrl && !alt && !sup => {
-                if let Some(input) = dialog.active_input_mut() {
-                    input.clear();
-                    edited = true;
-                }
-            }
-            KeyCode::Char(c) if !blocked => {
-                if let Some(input) = dialog.active_input_mut() {
-                    input.insert_char(c);
-                    edited = true;
-                }
-            }
-            KeyCode::Backspace => {
-                if let Some(input) = dialog.active_input_mut() {
-                    input.backspace();
-                    edited = true;
-                }
-            }
-            KeyCode::Delete => {
-                if let Some(input) = dialog.active_input_mut() {
-                    input.delete();
-                    edited = true;
-                }
-            }
-            KeyCode::Left => {
-                if let Some(input) = dialog.active_input_mut() {
-                    input.left();
-                    moved = true;
-                }
-            }
-            KeyCode::Right => {
-                if let Some(input) = dialog.active_input_mut() {
-                    input.right();
-                    moved = true;
-                }
-            }
-            KeyCode::Home => {
-                if let Some(input) = dialog.active_input_mut() {
-                    input.home();
-                    moved = true;
-                }
-            }
-            KeyCode::End => {
-                if let Some(input) = dialog.active_input_mut() {
-                    input.end();
-                    moved = true;
-                }
-            }
-            _ => {}
-        }
-        if edited {
+        let result = match dialog.active_input_mut() {
+            Some(input) => handle_text_input_key(
+                input,
+                key,
+                crate::platform::clipboard_get_text,
+                crate::platform::clipboard_set_text,
+            ),
+            None => InputKeyResult::default(),
+        };
+        if result.edited {
             dialog.clear_error();
         }
-        if edited || moved {
+        if result.edited || result.moved {
+            self.dirty = true;
+        }
+    }
+
+    /// Inserts bracketed-paste text into the active dialog input.
+    pub(super) fn handle_dialog_paste(&mut self, text: &str) {
+        let changed = {
+            let Some(dialog) = self.dialog.as_mut() else {
+                return;
+            };
+            let Some(input) = dialog.active_input_mut() else {
+                return;
+            };
+            let before = input.value.clone();
+            input.insert_str(text);
+            input.value != before
+        };
+        if changed {
+            if let Some(dialog) = self.dialog.as_mut() {
+                dialog.clear_error();
+            }
             self.dirty = true;
         }
     }
@@ -411,64 +382,28 @@ impl ClientApp {
                 form.move_field(1);
                 navigated = true;
             }
-            KeyCode::Left | KeyCode::Right => {
-                let forward = key.code == KeyCode::Right;
+            KeyCode::Char(' ') if !ctrl && !alt && !sup && form.active_is_select() => {
+                form.open_active_select();
+                navigated = true;
+            }
+            _ => {
                 if let Some(input) = form.active_text_mut() {
-                    if forward {
-                        input.right();
-                    } else {
-                        input.left();
+                    let result = handle_text_input_key(
+                        input,
+                        key,
+                        crate::platform::clipboard_get_text,
+                        crate::platform::clipboard_set_text,
+                    );
+                    if result.edited {
+                        changed = true;
                     }
-                    navigated = true;
+                    if result.moved {
+                        navigated = true;
+                    }
                 }
-                // Select fields ignore Left/Right; they no longer cycle values.
+                // Select fields ignore text-editing and cursor chords; they no longer cycle
+                // values with Left/Right.
             }
-            KeyCode::Char(' ') if !ctrl && !alt && !sup => {
-                if form.active_is_select() {
-                    form.open_active_select();
-                    navigated = true;
-                } else if let Some(input) = form.active_text_mut() {
-                    input.insert_char(' ');
-                    changed = true;
-                }
-            }
-            KeyCode::Char(c) if !ctrl && !alt && !sup => {
-                if let Some(input) = form.active_text_mut() {
-                    input.insert_char(c);
-                    changed = true;
-                }
-            }
-            KeyCode::Char('u') | KeyCode::Char('U') if ctrl && !alt => {
-                if let Some(input) = form.active_text_mut() {
-                    input.clear();
-                    changed = true;
-                }
-            }
-            KeyCode::Backspace => {
-                if let Some(input) = form.active_text_mut() {
-                    input.backspace();
-                    changed = true;
-                }
-            }
-            KeyCode::Delete => {
-                if let Some(input) = form.active_text_mut() {
-                    input.delete();
-                    changed = true;
-                }
-            }
-            KeyCode::Home => {
-                if let Some(input) = form.active_text_mut() {
-                    input.home();
-                    navigated = true;
-                }
-            }
-            KeyCode::End => {
-                if let Some(input) = form.active_text_mut() {
-                    input.end();
-                    navigated = true;
-                }
-            }
-            _ => {}
         }
         if changed {
             form.clear_error();
@@ -1150,5 +1085,224 @@ impl ClientApp {
             DialogState::Help(_) => {}
         }
         self.dirty = true;
+    }
+}
+
+/// Result of feeding one key event to a text input.
+#[derive(Debug, Clone, Copy, Default)]
+struct InputKeyResult {
+    edited: bool,
+    moved: bool,
+}
+
+/// Applies familiar text-editing chords and cursor movement to `input`.
+fn handle_text_input_key(
+    input: &mut TextInput,
+    key: &KeyEvent,
+    read_clipboard: fn() -> Option<String>,
+    write_clipboard: fn(&str) -> bool,
+) -> InputKeyResult {
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let sup = key.modifiers.contains(KeyModifiers::SUPER);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !alt && !sup;
+    let mut result = InputKeyResult::default();
+    match key.code {
+        KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
+            'a' => {
+                input.select_all();
+                result.moved = true;
+            }
+            'c' => {
+                if let Some(text) = input.copy_selection() {
+                    let _ = write_clipboard(&text);
+                }
+            }
+            'x' => {
+                if let Some(text) = input.cut_selection() {
+                    let _ = write_clipboard(&text);
+                    result.edited = true;
+                }
+            }
+            'v' => {
+                if let Some(text) = read_clipboard() {
+                    let before = input.value.clone();
+                    input.insert_str(&text);
+                    if input.value != before {
+                        result.edited = true;
+                    }
+                }
+            }
+            'u' => {
+                let before = input.value.clone();
+                input.clear();
+                if input.value != before {
+                    result.edited = true;
+                }
+            }
+            'z' if shift => {
+                result.edited = input.redo();
+            }
+            'z' => {
+                result.edited = input.undo();
+            }
+            'y' => {
+                result.edited = input.redo();
+            }
+            _ => {}
+        },
+        KeyCode::Char(c) if !alt && !sup => {
+            if !c.is_control() {
+                input.insert_char(c);
+                result.edited = true;
+            }
+        }
+        KeyCode::Backspace => {
+            if ctrl {
+                input.delete_word_left();
+            } else {
+                input.backspace();
+            }
+            result.edited = true;
+        }
+        KeyCode::Delete => {
+            if ctrl {
+                input.delete_word_right();
+            } else {
+                input.delete();
+            }
+            result.edited = true;
+        }
+        KeyCode::Left => {
+            match (ctrl, shift) {
+                (true, true) => input.word_left_extend(),
+                (true, false) => input.word_left(),
+                (false, true) => input.left_extend(),
+                (false, false) => input.left(),
+            }
+            result.moved = true;
+        }
+        KeyCode::Right => {
+            match (ctrl, shift) {
+                (true, true) => input.word_right_extend(),
+                (true, false) => input.word_right(),
+                (false, true) => input.right_extend(),
+                (false, false) => input.right(),
+            }
+            result.moved = true;
+        }
+        KeyCode::Home => {
+            if shift {
+                input.home_extend();
+            } else {
+                input.home();
+            }
+            result.moved = true;
+        }
+        KeyCode::End => {
+            if shift {
+                input.end_extend();
+            } else {
+                input.end();
+            }
+            result.moved = true;
+        }
+        _ => {}
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static TEST_CLIPBOARD: Mutex<Option<String>> = Mutex::new(None);
+
+    fn test_read_clipboard() -> Option<String> {
+        TEST_CLIPBOARD.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn test_write_clipboard(text: &str) -> bool {
+        let Ok(mut guard) = TEST_CLIPBOARD.lock() else {
+            return false;
+        };
+        *guard = Some(text.to_string());
+        true
+    }
+
+    fn press(input: &mut TextInput, code: KeyCode, modifiers: KeyModifiers) -> InputKeyResult {
+        handle_text_input_key(
+            input,
+            &KeyEvent::new(code, modifiers),
+            test_read_clipboard,
+            test_write_clipboard,
+        )
+    }
+
+    #[test]
+    fn input_key_handler_handles_selection_clipboard_undo_and_word_keys() {
+        if let Ok(mut guard) = TEST_CLIPBOARD.lock() {
+            *guard = None;
+        }
+        let mut input = TextInput::new("hello world");
+        let selected = press(&mut input, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert!(selected.moved);
+        assert_eq!(input.selected_text(), Some("hello world"));
+        let copied = press(&mut input, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!copied.edited && !copied.moved);
+        assert_eq!(test_read_clipboard().as_deref(), Some("hello world"));
+        let cut = press(&mut input, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        assert!(cut.edited);
+        assert_eq!(input.value, "");
+        assert_eq!(test_read_clipboard().as_deref(), Some("hello world"));
+        let undone = press(&mut input, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert!(undone.edited);
+        assert_eq!(input.value, "hello world");
+        let redone = press(&mut input, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert!(redone.edited);
+        assert_eq!(input.value, "");
+        let undone = press(&mut input, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert!(undone.edited);
+        press(&mut input, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        let cleared = press(&mut input, KeyCode::Backspace, KeyModifiers::NONE);
+        assert!(cleared.edited);
+        assert_eq!(input.value, "");
+        let pasted = press(&mut input, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert!(pasted.edited);
+        assert_eq!(input.value, "hello world");
+
+        // Shift+Left selects one character; Ctrl+X cuts it, undo/redo and Ctrl+Shift+Z work.
+        press(&mut input, KeyCode::End, KeyModifiers::NONE);
+        let moved = press(&mut input, KeyCode::Left, KeyModifiers::SHIFT);
+        assert!(moved.moved);
+        assert_eq!(input.selected_text(), Some("d"));
+        press(&mut input, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        assert_eq!(input.value, "hello worl");
+        assert_eq!(test_read_clipboard().as_deref(), Some("d"));
+        press(&mut input, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(input.value, "hello world");
+        press(
+            &mut input,
+            KeyCode::Char('z'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert_eq!(input.value, "hello worl");
+
+        // Ctrl+Backspace deletes the previous word and Ctrl+Z restores it.
+        let deleted = press(&mut input, KeyCode::Backspace, KeyModifiers::CONTROL);
+        assert!(deleted.edited);
+        assert_eq!(input.value, "hello ");
+        press(&mut input, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(input.value, "hello worl");
+
+        // Ctrl+Left moves by word, Ctrl+Right moves forward by word.
+        press(&mut input, KeyCode::Home, KeyModifiers::NONE);
+        press(&mut input, KeyCode::Right, KeyModifiers::CONTROL);
+        assert_eq!(input.cursor, 5);
+        press(&mut input, KeyCode::Right, KeyModifiers::CONTROL);
+        assert_eq!(input.cursor, 10);
+        press(&mut input, KeyCode::Left, KeyModifiers::CONTROL);
+        assert_eq!(input.cursor, 6);
     }
 }

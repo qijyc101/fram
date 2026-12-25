@@ -112,7 +112,7 @@ pub static EN: &[(&str, &str)] = &[
     ("error.workspace_not_found", "Workspace not found"),
     (
         "help.guide.dialogs",
-        "Enter saves a dialog, Esc cancels, and clicking the dimmed area outside a dialog closes it. Use Tab or the arrow keys to move between fields; Space or Alt+Down opens a list, Enter or Space picks an option and Esc closes it. The settings screen shows the description of the active field above its footer; saving applies the changes immediately.",
+        "Enter saves a dialog, Esc cancels, and clicking the dimmed area outside a dialog closes it. Use Tab or the arrow keys to move between fields; Space or Alt+Down opens a list, Enter or Space picks an option and Esc closes it. Text fields support selection with Shift+arrows, Ctrl+A, copy/cut/paste with Ctrl+C/X/V, undo/redo with Ctrl+Z/Ctrl+Y and word movement with Ctrl+arrows. The settings screen shows the description of the active field above its footer; saving applies the changes immediately.",
     ),
     (
         "help.guide.floating",
@@ -518,7 +518,7 @@ pub static RU: &[(&str, &str)] = &[
     ("error.workspace_not_found", "Воркспейс не найден"),
     (
         "help.guide.dialogs",
-        "Enter сохраняет диалог, Esc отменяет его, а клик по затемнённой области за пределами диалога закрывает его. Tab или стрелки переключают поля; Space или Alt+Down открывает список, Enter или Space выбирает пункт, Esc закрывает список. В настройках над футером показано описание активного параметра; сохранение сразу применяет изменения.",
+        "Enter сохраняет диалог, Esc отменяет его, а клик по затемнённой области за пределами диалога закрывает его. Tab или стрелки переключают поля; Space или Alt+Down открывает список, Enter или Space выбирает пункт, Esc закрывает список. В настройках над футером показано описание активного параметра; сохранение сразу применяет изменения. Текстовые поля поддерживают выделение Shift+стрелки, Ctrl+A, копирование/вырезание/вставку Ctrl+C/X/V, отмену/повтор Ctrl+Z/Ctrl+Y и перемещение по словам Ctrl+стрелки.",
     ),
     (
         "help.guide.floating",

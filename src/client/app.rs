@@ -4268,6 +4268,120 @@ mod tests {
     }
 
     #[test]
+    fn dialog_text_inputs_support_selection_undo_redo_and_paste() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.open_dialog(DialogKind::RenamePane(3));
+        type_text(&mut app, "hello");
+
+        // Shift+Left selects text; pasted text replaces the selection as one undo step.
+        press_key(&mut app, KeyCode::Left, KeyModifiers::SHIFT);
+        press_key(&mut app, KeyCode::Left, KeyModifiers::SHIFT);
+        match app.dialog.as_ref() {
+            Some(DialogState::Rename(rename)) => {
+                assert_eq!(rename.input.selected_text(), Some("lo"));
+            }
+            other => panic!("expected rename dialog, got {other:?}"),
+        }
+        app.handle_term(Event::Paste("p".to_string()));
+        match app.dialog.as_ref() {
+            Some(DialogState::Rename(rename)) => assert_eq!(rename.input.value, "help"),
+            other => panic!("expected rename dialog, got {other:?}"),
+        }
+        press_key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        match app.dialog.as_ref() {
+            Some(DialogState::Rename(rename)) => {
+                assert_eq!(rename.input.value, "hello");
+                assert_eq!(rename.input.selected_range(), None);
+            }
+            other => panic!("expected rename dialog, got {other:?}"),
+        }
+        press_key(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        match app.dialog.as_ref() {
+            Some(DialogState::Rename(rename)) => assert_eq!(rename.input.value, "help"),
+            other => panic!("expected rename dialog, got {other:?}"),
+        }
+
+        // Ctrl+A selects everything, Backspace clears it and undo/redo walk history.
+        press_key(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        match app.dialog.as_ref() {
+            Some(DialogState::Rename(rename)) => {
+                assert_eq!(rename.input.selected_text(), Some("help"));
+            }
+            other => panic!("expected rename dialog, got {other:?}"),
+        }
+        press_key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        match app.dialog.as_ref() {
+            Some(DialogState::Rename(rename)) => assert_eq!(rename.input.value, ""),
+            other => panic!("expected rename dialog, got {other:?}"),
+        }
+        press_key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        press_key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        match app.dialog.as_ref() {
+            Some(DialogState::Rename(rename)) => assert_eq!(rename.input.value, "hello"),
+            other => panic!("expected rename dialog, got {other:?}"),
+        }
+
+        // Word shortcuts select and delete whole words; Home/End with Shift select to edges.
+        press_key(&mut app, KeyCode::End, KeyModifiers::NONE);
+        press_key(
+            &mut app,
+            KeyCode::Left,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        match app.dialog.as_ref() {
+            Some(DialogState::Rename(rename)) => {
+                assert_eq!(rename.input.selected_text(), Some("hello"));
+            }
+            other => panic!("expected rename dialog, got {other:?}"),
+        }
+        press_key(&mut app, KeyCode::Delete, KeyModifiers::CONTROL);
+        match app.dialog.as_ref() {
+            Some(DialogState::Rename(rename)) => assert_eq!(rename.input.value, ""),
+            other => panic!("expected rename dialog, got {other:?}"),
+        }
+        assert!(
+            transport.sent.borrow().is_empty(),
+            "rename stays client-side"
+        );
+    }
+
+    #[test]
+    fn settings_text_fields_support_selection_undo_and_paste() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.open_settings();
+        let field = settings::FIELD_MIN_PANE_WIDTH;
+        if let Some(DialogState::Settings(form)) = app.dialog.as_mut() {
+            form.active_field = field;
+        }
+        let original = settings_form(&app)
+            .text(field)
+            .expect("text field")
+            .value
+            .clone();
+
+        press_key(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_eq!(
+            settings_form(&app)
+                .text(field)
+                .expect("text")
+                .selected_text(),
+            Some(original.as_str())
+        );
+        app.handle_term(Event::Paste("120".to_string()));
+        assert_eq!(settings_form(&app).text(field).expect("text").value, "120");
+        press_key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(
+            settings_form(&app).text(field).expect("text").value,
+            original
+        );
+        press_key(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(settings_form(&app).text(field).expect("text").value, "120");
+        assert!(transport.sent.borrow().is_empty());
+    }
+
+    #[test]
     fn pane_menu_startup_command_opens_prefilled_dialog_and_restart_shell_sends_command() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);

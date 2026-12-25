@@ -185,9 +185,14 @@ impl ClientApp {
         key
     }
 
-    /// Forwards pasted clipboard text to the focused pane.
+    /// Inserts pasted text into an open dialog input or forwards it to the focused pane.
     fn handle_paste(&mut self, text: String) {
-        if self.dialog.is_some() || self.menu.is_some() {
+        if self.dialog.is_some() {
+            self.reset_blink();
+            self.handle_dialog_paste(&text);
+            return;
+        }
+        if self.menu.is_some() {
             return;
         }
         if self.view.focused.is_none() {

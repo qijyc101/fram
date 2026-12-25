@@ -248,10 +248,49 @@ pub fn secure_dir(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(CONFIG_DIR_MODE))
 }
 
+/// Reads non-empty text from the macOS clipboard via `pbpaste`.
+#[cfg(target_os = "macos")]
+pub fn clipboard_get_text() -> Option<String> {
+    let output = Command::new("pbpaste").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// Writes text to the macOS clipboard via `pbcopy`.
+#[cfg(target_os = "macos")]
+pub fn clipboard_set_text(text: &str) -> bool {
+    use std::io::Write;
+    let Ok(mut child) = Command::new("pbcopy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let wrote = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+    if !wrote {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+    child.wait().is_ok_and(|status| status.success())
+}
+
+/// Clipboard access is unavailable on non-macOS Unix targets.
+#[cfg(not(target_os = "macos"))]
 pub fn clipboard_get_text() -> Option<String> {
     None
 }
 
+/// Clipboard writes are unavailable on non-macOS Unix targets.
+#[cfg(not(target_os = "macos"))]
 pub fn clipboard_set_text(_text: &str) -> bool {
     false
 }

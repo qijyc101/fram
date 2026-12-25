@@ -1343,6 +1343,8 @@ fn draw_input(
             .bg(field_bg)
     };
     fill_rect(buf, rect, base);
+    let selection = if active { input.selected_range() } else { None };
+    let selection_style = base.add_modifier(Modifier::REVERSED);
     let pad_x = rect.x.saturating_add(1);
     let pad_w = rect.width.saturating_sub(2);
     if pad_w == 0 {
@@ -1419,13 +1421,16 @@ fn draw_input(
         let Ok(width) = u16::try_from(glyph.width) else {
             continue;
         };
+        let selected = selection
+            .is_some_and(|(sel_start, sel_end)| glyph.start < sel_end && glyph.end > sel_start);
+        let glyph_style = if selected { selection_style } else { base };
         if x.saturating_add(width) > end_x {
-            put_cell(buf, x, rect.y, " ", base);
+            put_cell(buf, x, rect.y, " ", glyph_style);
             x = x.saturating_add(1);
             continue;
         }
         let symbol = value.get(glyph.start..glyph.end).unwrap_or("");
-        draw_text(buf, x, rect.y, symbol, usize::from(width), base);
+        draw_text(buf, x, rect.y, symbol, usize::from(width), glyph_style);
         x = x.saturating_add(width);
     }
 
@@ -2561,6 +2566,60 @@ mod tests {
             buf[(5, 0)]
                 .modifier
                 .contains(ratatui::style::Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn draw_input_highlights_selected_text_only_while_active() {
+        let theme = theme();
+        let mut input = TextInput::new("hello");
+        input.home();
+        input.right_extend();
+        input.right_extend();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 12, 1));
+        draw_input(
+            &mut buf,
+            Rect::new(0, 0, 12, 1),
+            &input,
+            true,
+            false,
+            &theme,
+            "",
+            block_cursor(),
+        );
+        assert_eq!(buf[(1, 0)].symbol(), "h");
+        assert_eq!(buf[(2, 0)].symbol(), "e");
+        assert!(
+            buf[(1, 0)]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
+        assert!(
+            buf[(2, 0)]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
+        assert!(
+            !buf[(4, 0)]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        );
+        let mut inactive = Buffer::empty(Rect::new(0, 0, 12, 1));
+        draw_input(
+            &mut inactive,
+            Rect::new(0, 0, 12, 1),
+            &input,
+            false,
+            false,
+            &theme,
+            "",
+            block_cursor(),
+        );
+        assert!(
+            !inactive[(1, 0)]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED),
+            "inactive text fields hide the selection highlight"
         );
     }
 
