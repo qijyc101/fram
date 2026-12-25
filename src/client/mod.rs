@@ -152,9 +152,6 @@ fn run_attach_inner(paths: &Paths) -> Result<(), String> {
         }
 
         let mut timeout = TICK;
-        if let Some(deadline) = app.tooltip_deadline() {
-            timeout = timeout.min(deadline.saturating_duration_since(Instant::now()));
-        }
         if polled_control.is_some() && app.wants_fast_control_poll() {
             timeout = timeout.min(MODIFIER_POLL_INTERVAL);
         }

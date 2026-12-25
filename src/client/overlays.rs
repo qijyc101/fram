@@ -16,17 +16,18 @@ use super::app::{MAX_TOASTS, ToastEntry};
 use super::borders::glyphs;
 use super::cursor::{CursorRender, paint_cursor, paint_cursor_preview};
 use super::dialogs::{
-    ConfirmChoice, DialogLayout, DialogState, HelpDialog, SETTINGS_LABEL_WIDTH, SelectPopupLayout,
-    TOOLTIP_PADDING_X, TextInput, TooltipLayout, dialog_layout, select_popup_layout,
-    settings_tooltip_layout, wrap_text, wrap_words,
+    ConfirmChoice, DialogLayout, DialogState, HELP_TAB_HPAD, HelpDialog, SETTINGS_LABEL_WIDTH,
+    SelectPopupLayout, TextInput, dialog_layout, select_popup_layout, wrap_text, wrap_words,
 };
 use super::hints::{
-    HelpRow, Hint, HintContext, help_rows, help_sections, hint_page_span, hint_pages, hints_for,
+    HelpRow, Hint, HintContext, help_rows_for_tab, help_tab_titles, help_wrap_width,
+    hint_page_span, hint_pages, hints_for,
 };
 use super::menu::{LABEL_HINT_GAP, MenuEntry, MenuState};
 use super::scrollbar::{draw_vertical_scrollbar, scrollbar_styles};
 use super::settings::{
-    FIELD_FLOATING_HEIGHT, FIELD_FLOATING_WIDTH, SettingsForm, SettingsValue, label_key,
+    FIELD_FLOATING_HEIGHT, FIELD_FLOATING_WIDTH, SettingsForm, SettingsValue, description_key,
+    label_key,
 };
 
 /// Returns `true` if `(col, row)` lies inside `rect`.
@@ -272,11 +273,20 @@ pub fn draw_toasts(buf: &mut Buffer, area: Rect, toasts: &[ToastEntry], theme: &
 // Menus
 // ---------------------------------------------------------------------------------------------
 
-/// Shared prominent highlight for the hovered/selected context-menu row and hovered settings
-/// row: brighter accent text and bold on a transparent row.
+/// Shared prominent highlight for the hovered/selected context-menu row: brighter accent text
+/// and bold on a transparent row.
 fn row_hover_style(theme: &Theme) -> Style {
     Style::default()
         .fg(theme.menu_selected_fg)
+        .bg(theme.menu_selected_bg)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// Hover highlight for a settings row: the row text becomes the base text color (white by
+/// default) and bold on a transparent row, while the active row keeps its accent style.
+fn settings_hover_style(theme: &Theme) -> Style {
+    Style::default()
+        .fg(theme.dialog_fg)
         .bg(theme.menu_selected_bg)
         .add_modifier(Modifier::BOLD)
 }
@@ -588,7 +598,7 @@ pub fn draw_dialog_with_hint_page(
         }
         DialogState::Help(help) => {
             if let Some(body) = layout.help {
-                draw_help(buf, body, help, lang, theme);
+                draw_help(buf, body, help, lang, &layout, pointer, theme);
             }
         }
     }
@@ -606,6 +616,35 @@ pub fn draw_dialog_with_hint_page(
             usize::from(error_rect.width),
             style,
         );
+    }
+
+    if let Some(description_rect) = layout.description
+        && let DialogState::Settings(form) = dialog
+        && description_rect.width > 0
+        && description_rect.height > 0
+    {
+        let width = usize::from(description_rect.width);
+        let lines = wrap_text(i18n::t(lang, description_key(form.active_field)), width);
+        for (index, line) in lines
+            .iter()
+            .take(usize::from(description_rect.height))
+            .enumerate()
+        {
+            let Ok(offset) = u16::try_from(index) else {
+                break;
+            };
+            let y = description_rect.y.saturating_add(offset);
+            let clipped = truncate_to_width(line, width);
+            let description_style = Style::default().fg(theme.dialog_dim).bg(theme.background);
+            draw_text(
+                buf,
+                description_rect.x,
+                y,
+                &clipped,
+                width,
+                description_style,
+            );
+        }
     }
 
     // Footer separator (`├───┤`) between the content and the plain-text buttons.
@@ -702,70 +741,97 @@ pub fn draw_dialog_with_hint_page(
     {
         draw_select_popup(buf, form, &popup, lang, theme, cursor.blink_on);
     }
-
-    // The settings description tooltip is always drawn last so it stays on top of the dialog,
-    // its controls and any open dropdown popup.
-    draw_dialog_tooltip(buf, dialog, lang, screen, theme);
 }
 
-/// Draws the settings field description tooltip over everything else (including toasts).
-pub fn draw_dialog_tooltip(
+/// Left indent of help shortcut rows inside the body.
+const HELP_ITEM_INDENT: usize = 2;
+
+/// Draws the horizontal tab bar, its underline rule and the scrollable help body.
+fn draw_help(
     buf: &mut Buffer,
-    dialog: &DialogState,
+    body: Rect,
+    help: &HelpDialog,
     lang: Lang,
-    screen: (u16, u16),
+    layout: &DialogLayout,
+    pointer: Option<(u16, u16)>,
     theme: &Theme,
 ) {
-    let DialogState::Settings(form) = dialog else {
-        return;
-    };
-    if form.tooltip_field().is_none() {
-        return;
-    }
-    let layout = dialog_layout(dialog, lang, screen);
-    if let Some(tooltip) = settings_tooltip_layout(form, &layout, lang, screen) {
-        draw_tooltip(buf, &tooltip, theme);
-    }
-}
-
-/// Draws the scrollable keyboard shortcuts list inside `body`.
-fn draw_help(buf: &mut Buffer, body: Rect, help: &HelpDialog, lang: Lang, theme: &Theme) {
     if body.width == 0 || body.height == 0 {
         return;
     }
-    let rows = help_rows(&help_sections(lang, &help.prefix_display));
+    let titles = help_tab_titles(lang);
+    let active = help.tab.min(titles.len().saturating_sub(1));
+    let active_tab_style = Style::default()
+        .fg(theme.help_tab_active_fg)
+        .bg(theme.help_tab_active_bg)
+        .add_modifier(Modifier::BOLD);
+    let inactive_tab_style = Style::default().fg(theme.help_tab_fg).bg(theme.background);
+    let hovered_tab_style = Style::default()
+        .fg(theme.help_tab_active_fg)
+        .bg(theme.help_tab_hover_bg)
+        .add_modifier(Modifier::BOLD);
+    let tab_pad = usize::from(HELP_TAB_HPAD);
+    for (index, (rect, title)) in layout.help_tabs.iter().zip(titles.iter()).enumerate() {
+        if rect.width == 0 || rect.height == 0 {
+            continue;
+        }
+        let hovered =
+            index != active && pointer.is_some_and(|(col, row)| rect_contains(*rect, col, row));
+        let style = if index == active {
+            active_tab_style
+        } else if hovered {
+            hovered_tab_style
+        } else {
+            inactive_tab_style
+        };
+        if index == active || hovered {
+            fill_rect(buf, *rect, style);
+        }
+        let width = usize::from(rect.width).saturating_sub(tab_pad.saturating_mul(2));
+        if width == 0 {
+            continue;
+        }
+        let label = truncate_to_width(title, width);
+        let label_x = rect.x.saturating_add(HELP_TAB_HPAD);
+        draw_text(buf, label_x, rect.y, &label, width, style);
+    }
+
+    let rows = help_rows_for_tab(
+        lang,
+        &help.prefix_display,
+        help.tab,
+        usize::from(body.width),
+    );
     let visible = usize::from(body.height);
     let max_scroll = rows.len().saturating_sub(visible);
     let scroll = help.scroll.min(max_scroll);
     let scrollable = rows.len() > visible && body.width > 1;
-    let content_width = if scrollable {
-        usize::from(body.width.saturating_sub(2))
-    } else {
-        usize::from(body.width)
-    };
+    let content_width = help_wrap_width(usize::from(body.width));
     if content_width == 0 {
         return;
     }
     let key_style = Style::default()
-        .fg(theme.hint_bar_key_fg)
+        .fg(theme.dialog_fg)
         .bg(theme.background)
         .add_modifier(Modifier::BOLD);
-    let label_style = Style::default().fg(theme.dialog_fg).bg(theme.background);
+    let label_style = Style::default().fg(theme.dialog_dim).bg(theme.background);
+    let text_style = Style::default().fg(theme.dialog_fg).bg(theme.background);
     let section_style = Style::default()
         .fg(theme.text_accent)
         .bg(theme.background)
         .add_modifier(Modifier::BOLD);
+    let item_area_width = content_width.saturating_sub(HELP_ITEM_INDENT);
     let key_col = rows
         .iter()
         .filter_map(|row| match row {
             HelpRow::Item(item) => Some(display_width(&item.keys)),
-            HelpRow::Section(_) | HelpRow::Spacer => None,
+            HelpRow::Section(_) | HelpRow::Text(_) | HelpRow::Spacer => None,
         })
         .max()
         .unwrap_or(0);
-    let max_key_col = content_width.saturating_sub(8).max(1);
+    let max_key_col = item_area_width.saturating_sub(8).max(1);
     let key_col = key_col.min(max_key_col);
-    let label_offset = key_col.saturating_add(2);
+    let label_offset = HELP_ITEM_INDENT.saturating_add(key_col).saturating_add(2);
     for (index, row) in rows.iter().skip(scroll).take(visible).enumerate() {
         let Ok(offset) = u16::try_from(index) else {
             break;
@@ -777,9 +843,17 @@ fn draw_help(buf: &mut Buffer, body: Rect, help: &HelpDialog, lang: Lang, theme:
                 let clipped = truncate_to_width(title, content_width);
                 draw_text(buf, body.x, y, &clipped, content_width, section_style);
             }
+            HelpRow::Text(line) => {
+                let clipped = truncate_to_width(line, content_width);
+                draw_text(buf, body.x, y, &clipped, content_width, text_style);
+            }
             HelpRow::Item(item) => {
+                if item_area_width == 0 {
+                    continue;
+                }
+                let item_x = body.x.saturating_add(HELP_ITEM_INDENT as u16);
                 let keys = truncate_to_width(&item.keys, key_col);
-                draw_text(buf, body.x, y, &keys, key_col, key_style);
+                draw_text(buf, item_x, y, &keys, key_col, key_style);
                 let label_width = content_width.saturating_sub(label_offset);
                 if label_width > 0 {
                     let label = truncate_to_width(&item.text, label_width);
@@ -802,37 +876,6 @@ fn draw_help(buf: &mut Buffer, body: Rect, help: &HelpDialog, lang: Lang, theme:
             track_style,
             thumb_style,
         );
-    }
-}
-
-/// Draws the settings field tooltip popover.
-fn draw_tooltip(buf: &mut Buffer, tooltip: &TooltipLayout, theme: &Theme) {
-    let rect = tooltip.rect;
-    if rect.width == 0 || rect.height == 0 {
-        return;
-    }
-    let base = Style::default().fg(theme.dialog_fg).bg(theme.background);
-    let border = Style::default()
-        .fg(theme.select_border)
-        .bg(theme.background);
-    fill_rect(buf, rect, base);
-    draw_box(buf, rect, border, theme.border_style);
-    let text_x = rect.x.saturating_add(1 + TOOLTIP_PADDING_X);
-    let max_width = usize::from(rect.width.saturating_sub(2 + 2 * TOOLTIP_PADDING_X));
-    if max_width == 0 || rect.height < 3 {
-        return;
-    }
-    let last_y = rect.y.saturating_add(rect.height.saturating_sub(1));
-    for (index, line) in tooltip.lines.iter().enumerate() {
-        let Ok(offset) = u16::try_from(index) else {
-            break;
-        };
-        let y = rect.y.saturating_add(1).saturating_add(offset);
-        if y >= last_y {
-            break;
-        }
-        let clipped = truncate_to_width(line, max_width);
-        draw_text(buf, text_x, y, &clipped, max_width, base);
     }
 }
 
@@ -933,9 +976,9 @@ fn draw_settings(
             continue;
         };
         let active = index == form.active_field;
-        let hovered = form.open_select.is_none() && form.hovered_field == Some(index);
+        let hovered = form.open_select.is_none() && form.hovered_field == Some(index) && !active;
         if hovered {
-            fill_rect(buf, *row, row_hover_style(theme));
+            fill_rect(buf, *row, settings_hover_style(theme));
         }
         let label_style = if error_field == Some(index) {
             Style::default()
@@ -943,7 +986,7 @@ fn draw_settings(
                 .bg(theme.background)
                 .add_modifier(Modifier::BOLD)
         } else if hovered {
-            row_hover_style(theme)
+            settings_hover_style(theme)
         } else if active {
             active_label
         } else {
@@ -1031,7 +1074,7 @@ fn draw_select_closed(
         theme.dialog_field_bg
     };
     let base = if hovered {
-        row_hover_style(theme).bg(field_bg)
+        settings_hover_style(theme).bg(field_bg)
     } else {
         Style::default().fg(theme.dialog_field_fg).bg(field_bg)
     };
@@ -1043,7 +1086,7 @@ fn draw_select_closed(
     let label = value.display_label(lang).unwrap_or_default();
     let indicator = if open { "▴" } else { "▾" };
     let style = if hovered {
-        row_hover_style(theme).bg(field_bg)
+        settings_hover_style(theme).bg(field_bg)
     } else if active {
         Style::default()
             .fg(theme.text_accent)
@@ -1289,7 +1332,7 @@ fn draw_input(
         theme.dialog_field_bg
     };
     let base = if hovered {
-        row_hover_style(theme).bg(field_bg)
+        settings_hover_style(theme).bg(field_bg)
     } else {
         Style::default()
             .fg(if active {
@@ -1309,7 +1352,7 @@ fn draw_input(
     if placeholder_shown {
         let clipped = truncate_to_width(placeholder, usize::from(pad_w));
         let placeholder_style = if hovered {
-            row_hover_style(theme).bg(field_bg)
+            settings_hover_style(theme).bg(field_bg)
         } else {
             Style::default().fg(theme.text_dim).bg(field_bg)
         };
@@ -2581,12 +2624,13 @@ mod tests {
         assert_eq!(layout.hint.x, layout.rect.x + 1);
         assert_eq!(layout.hint.width, layout.rect.width - 2);
         let hint_row = row_text(&buf, layout.hint.y, 80);
+        assert!(hint_row.contains("Field"), "hint: {hint_row:?}");
         assert!(hint_row.contains("List"), "hint: {hint_row:?}");
         assert!(hint_row.contains("Save"), "hint: {hint_row:?}");
-        assert!(hint_row.contains("…"), "overflow ellipsis: {hint_row:?}");
+        assert!(hint_row.contains("Cancel"), "hint: {hint_row:?}");
         assert!(
-            !hint_row.contains("Shift+? Hint"),
-            "description hint is on the next page: {hint_row:?}"
+            !hint_row.contains('…'),
+            "settings hints fit on one page: {hint_row:?}"
         );
         // Settings hints are centered horizontally, not left-aligned.
         let leading = hint_row.chars().take_while(|c| *c == ' ').count();
@@ -2602,24 +2646,23 @@ mod tests {
         let key_cell = &buf[(key_x, layout.hint.y)];
         assert_eq!(key_cell.fg, theme.hint_bar_key_fg);
         assert!(key_cell.modifier.contains(Modifier::BOLD));
-        assert!(hint_row.contains("Field"), "hint label: {hint_row:?}");
 
-        // The next page shows the remaining description hint with a leading back ellipsis.
-        let mut page_buf = Buffer::empty(Rect::new(0, 0, 80, 30));
-        draw_dialog_with_hint_page(
-            &mut page_buf,
-            &dialog,
-            Lang::En,
-            screen,
-            &theme,
-            None,
-            block_cursor(),
-            1,
-        );
-        let page_row = row_text(&page_buf, layout.hint.y, 80);
+        // The active field's description is rendered at the bottom above the footer.
+        let description = layout.description.expect("description block");
+        let description_text: String = (0..description.height)
+            .map(|offset| row_text(&buf, description.y + offset, 80))
+            .collect();
         assert!(
-            page_row.contains("… Shift+? Hint"),
-            "second hint page: {page_row:?}"
+            description_text.contains("Interface language"),
+            "description: {description_text:?}"
+        );
+        assert!(
+            description_text.contains("applied after saving"),
+            "description: {description_text:?}"
+        );
+        assert!(
+            layout.separator.expect("separator").y >= description.y + description.height,
+            "description sits above the footer separator"
         );
     }
 
@@ -2650,35 +2693,53 @@ mod tests {
         );
         let row = rows[FIELD_ON_CLOSE];
         let label_cell = &buf[(row.x, row.y)];
-        assert_eq!(label_cell.fg, theme.menu_selected_fg);
+        assert_eq!(label_cell.fg, theme.dialog_fg);
         assert_eq!(label_cell.bg, theme.menu_selected_bg);
         assert!(label_cell.modifier.contains(Modifier::BOLD));
         assert!(!label_cell.modifier.contains(Modifier::UNDERLINED));
         let value_padding = &buf[(row.x + SETTINGS_LABEL_WIDTH, row.y)];
         assert_eq!(value_padding.symbol(), " ");
-        assert_eq!(value_padding.fg, theme.menu_selected_fg);
+        assert_eq!(value_padding.fg, theme.dialog_fg);
         assert_eq!(value_padding.bg, theme.dialog_field_bg);
         assert!(value_padding.modifier.contains(Modifier::BOLD));
         assert!(!value_padding.modifier.contains(Modifier::UNDERLINED));
         let value_cell = &buf[(row.x + SETTINGS_LABEL_WIDTH + 1, row.y)];
         assert_eq!(value_cell.symbol(), "[");
-        assert_eq!(value_cell.fg, theme.menu_selected_fg);
+        assert_eq!(value_cell.fg, theme.dialog_fg);
         assert_eq!(value_cell.bg, theme.dialog_field_bg);
         assert!(value_cell.modifier.contains(Modifier::BOLD));
         assert!(!value_cell.modifier.contains(Modifier::UNDERLINED));
         // The hover style spans the whole row, including blank padding after the label.
         let padding = &buf[(row.x + SETTINGS_LABEL_WIDTH - 1, row.y)];
         assert_eq!(padding.symbol(), " ");
-        assert_eq!(padding.fg, theme.menu_selected_fg);
+        assert_eq!(padding.fg, theme.dialog_fg);
         assert_eq!(padding.bg, theme.menu_selected_bg);
         assert!(padding.modifier.contains(Modifier::BOLD));
         assert!(!padding.modifier.contains(Modifier::UNDERLINED));
-        // The active row keeps its regular active style rather than the hover style.
+        // The active row keeps its accent style, even while hovered.
         let active = rows[FIELD_DEFAULT_SHELL];
         let active_label = &buf[(active.x, active.y)];
         assert_eq!(active_label.fg, theme.text_accent);
-        assert_ne!(active_label.fg, theme.menu_selected_fg);
+        assert_ne!(active_label.fg, theme.dialog_fg);
         assert!(!active_label.modifier.contains(Modifier::UNDERLINED));
+        let mut active_hover = SettingsForm::from_config(&Config::default());
+        active_hover.active_field = FIELD_DEFAULT_SHELL;
+        active_hover.hovered_field = Some(FIELD_DEFAULT_SHELL);
+        let dialog = DialogState::Settings(active_hover);
+        let layout = dialog_layout(&dialog, Lang::En, screen);
+        let rows = layout.settings.as_ref().expect("settings").rows.clone();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 30));
+        draw_dialog(
+            &mut buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        let active_row = rows[FIELD_DEFAULT_SHELL];
+        assert_eq!(buf[(active_row.x, active_row.y)].fg, theme.text_accent);
 
         // Hovering an empty text field highlights its label and placeholder too.
         let mut text_form = SettingsForm::from_config(&Config::default());
@@ -2699,12 +2760,12 @@ mod tests {
         );
         let row = rows[FIELD_FLOATING_WIDTH];
         let label_cell = &buf[(row.x, row.y)];
-        assert_eq!(label_cell.fg, theme.menu_selected_fg);
+        assert_eq!(label_cell.fg, theme.dialog_fg);
         assert!(label_cell.modifier.contains(Modifier::BOLD));
         assert!(!label_cell.modifier.contains(Modifier::UNDERLINED));
         let placeholder = &buf[(row.x + SETTINGS_LABEL_WIDTH + 1, row.y)];
         assert_eq!(placeholder.symbol(), "o");
-        assert_eq!(placeholder.fg, theme.menu_selected_fg);
+        assert_eq!(placeholder.fg, theme.dialog_fg);
         assert_eq!(placeholder.bg, theme.dialog_field_bg);
         assert!(placeholder.modifier.contains(Modifier::BOLD));
         assert!(!placeholder.modifier.contains(Modifier::UNDERLINED));
@@ -2852,7 +2913,7 @@ mod tests {
         };
         let popup =
             select_popup_layout(form, &layout, Lang::En, screen).expect("open select popup");
-        assert_eq!(popup.rect, Rect::new(40, 3, 13, 4));
+        assert_eq!(popup.rect, Rect::new(40, 2, 13, 4));
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         let theme = theme();
         draw_dialog(
@@ -2926,9 +2987,9 @@ mod tests {
         };
         let popup = select_popup_layout(form, &layout, Lang::En, screen).expect("open color popup");
         // Width includes the 2 extra cells reserved for each option's color swatch + space.
-        assert_eq!(popup.rect, Rect::new(40, 0, 21, 14));
-        assert_eq!(popup.first_visible, 4);
-        assert_eq!(popup.visible, 12);
+        assert_eq!(popup.rect, Rect::new(40, 0, 21, 13));
+        assert_eq!(popup.first_visible, 5);
+        assert_eq!(popup.visible, 11);
         assert_eq!(popup.option_count, 16);
         assert_eq!(popup.highlighted, 15);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
@@ -2947,8 +3008,12 @@ mod tests {
         assert_eq!(buf[(popup.rect.x, 0)].symbol(), "╭");
         let first = popup.option_rect(0);
         let first_row = row_text(&buf, first.y, popup.rect.x + popup.rect.width);
-        assert!(first_row.contains("Blue"), "first visible: {first_row:?}");
+        assert!(
+            first_row.contains("Magenta"),
+            "first visible: {first_row:?}"
+        );
         assert!(!first_row.contains("Black"), "scrolled out: {first_row:?}");
+        assert!(!first_row.contains("Blue"), "scrolled out: {first_row:?}");
 
         // The scrollable list draws a continuous half-block scrollbar inside the right border.
         let thumb_glyph = crate::client::scrollbar::SCROLLBAR_THUMB_GLYPH;
@@ -2986,14 +3051,14 @@ mod tests {
         );
 
         // Option 14 (current "lightcyan") is visible and checked; option 15 is highlighted.
-        let current = popup.option_rect(10);
+        let current = popup.option_rect(9);
         let current_row = row_text(&buf, current.y, popup.rect.x + popup.rect.width);
         assert!(
             current_row.contains("Light cyan"),
             "current: {current_row:?}"
         );
         assert_eq!(buf[(current.x + 1, current.y)].symbol(), "✓");
-        let highlighted = popup.option_rect(11);
+        let highlighted = popup.option_rect(10);
         let highlighted_row = row_text(&buf, highlighted.y, popup.rect.x + popup.rect.width);
         assert!(
             highlighted_row.contains("White"),
@@ -3026,7 +3091,7 @@ mod tests {
         };
         let popup =
             select_popup_layout(form, &layout, Lang::En, screen).expect("open border popup");
-        assert_eq!(popup.rect, Rect::new(40, 19, 13, 4));
+        assert_eq!(popup.rect, Rect::new(40, 18, 13, 4));
         assert_eq!(
             popup.rect.y,
             layout.settings.as_ref().expect("settings").rows[FIELD_BORDER_STYLE].y + 1
@@ -3043,9 +3108,9 @@ mod tests {
             block_cursor(),
         );
 
-        // Popup spans the dialog footer and bottoms out on the dialog's bottom border row.
+        // Popup spans the dialog footer and buttons, stopping one row above the bottom border.
         let bottom = popup.rect.y + popup.rect.height - 1;
-        assert_eq!(bottom, layout.rect.bottom() - 1);
+        assert_eq!(bottom, layout.rect.bottom() - 2);
         assert!(layout.save.y >= popup.rect.y && layout.save.y <= bottom);
         assert_eq!(buf[(popup.rect.x, bottom)].symbol(), "╰");
         assert_eq!(buf[(popup.rect.x, bottom)].fg, theme.select_border);
@@ -3170,19 +3235,35 @@ mod tests {
                 block_cursor(),
             );
             // Body vertical padding: one blank row after the top border and one blank row after
-            // the last body content, immediately above the footer separator.
-            let body_pad_rows = [rect.y + 1, sep.y - 1];
-            assert_eq!(body_pad_rows[1], rect.bottom() - 4);
-            for y in body_pad_rows {
-                let inside: String = (rect.x + 1..rect.right() - 1)
-                    .map(|x| buf[(x, y)].symbol().to_string())
+            // the last body content, immediately above the footer separator. The settings dialog
+            // collapses that padding on 80x24 to keep the active-field description visible.
+            if matches!(dialog, DialogState::Settings(_)) {
+                let description = layout.description.expect("settings description");
+                let row_count = layout.settings.as_ref().expect("settings").rows.len() as u16;
+                assert_eq!(description.y, rect.y + 2 + row_count);
+                let gap_row: String = (rect.x + 1..rect.right() - 1)
+                    .map(|x| buf[(x, description.y - 1)].symbol().to_string())
                     .collect();
                 assert!(
-                    inside.trim().is_empty(),
-                    "body padding row {y} must be blank: {inside:?}"
+                    gap_row.trim().is_empty(),
+                    "description top gap: {gap_row:?}"
                 );
-                assert_eq!(buf[(rect.x + 1, y)].bg, Color::Reset);
-                assert!(!buf[(rect.x + 1, y)].modifier.contains(Modifier::DIM));
+                assert_eq!(description.bottom(), sep.y);
+                assert!(layout.save.y > sep.y);
+            } else {
+                let body_pad_rows = [rect.y + 1, sep.y - 1];
+                assert_eq!(body_pad_rows[1], rect.bottom() - 4);
+                for y in body_pad_rows {
+                    let inside: String = (rect.x + 1..rect.right() - 1)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect();
+                    assert!(
+                        inside.trim().is_empty(),
+                        "body padding row {y} must be blank: {inside:?}"
+                    );
+                    assert_eq!(buf[(rect.x + 1, y)].bg, Color::Reset);
+                    assert!(!buf[(rect.x + 1, y)].modifier.contains(Modifier::DIM));
+                }
             }
             // Footer is exactly separator + buttons + bottom border: the separator sits between
             // the body bottom padding and the buttons, and the buttons sit directly above the
@@ -3937,7 +4018,7 @@ mod tests {
         let popup =
             select_popup_layout(form_ref, &layout, Lang::En, screen).expect("open color popup");
         assert_eq!(popup.rect.width, 21);
-        assert_eq!(popup.first_visible, 5);
+        assert_eq!(popup.first_visible, 6);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         draw_dialog(
             &mut buf,
@@ -3966,11 +4047,11 @@ mod tests {
             assert_eq!(swatch.bg, theme.select_bg);
             assert!(!swatch.modifier.contains(Modifier::BOLD));
         }
-        // First visible option is palette magenta; its label starts after the swatch + space.
+        // First visible option is palette cyan; its label starts after the swatch + space.
         let first = popup.option_rect(0);
         assert_eq!(buf[(first.x + 1, first.y)].symbol(), " ");
-        assert_eq!(buf[(first.x + 5, first.y)].symbol(), "M");
-        assert!(row_text(&buf, first.y, 80).contains("Magenta"));
+        assert_eq!(buf[(first.x + 5, first.y)].symbol(), "C");
+        assert!(row_text(&buf, first.y, 80).contains("Cyan"));
         assert_eq!(buf[(first.x + 5, first.y)].fg, theme.select_fg);
         // The custom option is current (checkmark) and highlighted; label/marker styling still
         // applies while the swatch shows the custom RGB color.
@@ -3993,7 +4074,7 @@ mod tests {
     }
 
     #[test]
-    fn help_dialog_renders_shortcuts_scrolls_and_closes() {
+    fn help_dialog_renders_tabs_guide_rows_and_scrolls_per_tab() {
         let mut help = HelpDialog::new("Ctrl+b");
         let dialog = DialogState::Help(help.clone());
         let screen = (80, 24);
@@ -4010,18 +4091,175 @@ mod tests {
             block_cursor(),
         );
         let title_row = row_text(&buf, layout.rect.y, 80);
-        assert!(title_row.contains("Keyboard shortcuts"), "{title_row:?}");
+        assert!(title_row.contains("Help"), "{title_row:?}");
+        // Tabs are filled blocks with left/right padding inside the fill, no separator lines,
+        // no text underline and no rule line below the bar.
+        assert!(layout.help_tabs.len() >= 7);
+        let tab_y = layout.help_tabs[0].y;
+        let tab_row = row_text(&buf, tab_y, 80);
+        let tab_interior: String = (layout.help_tabs[0].x
+            ..layout.help_tabs.last().map_or(0, |rect| rect.right()))
+            .map(|x| buf[(x, tab_y)].symbol().to_string())
+            .collect();
+        assert!(
+            !tab_interior.contains('│'),
+            "tab bar lines: {tab_interior:?}"
+        );
+        assert_eq!(
+            layout.help_tabs[0].x + layout.help_tabs[0].width + 1,
+            layout.help_tabs[1].x
+        );
+        for title in [
+            "General",
+            "Workspaces",
+            "Tabs",
+            "Panes",
+            "Mouse",
+            "Dialogs",
+            "Menus",
+        ] {
+            assert!(tab_row.contains(title), "tab bar: {tab_row:?}");
+        }
+        let active_tab = layout.help_tabs[0];
+        // Padding cell inside the fill and the label cell share the active fill and contrast fg.
+        let active_pad = &buf[(active_tab.x, active_tab.y)];
+        assert_eq!(active_pad.symbol(), " ");
+        assert_eq!(active_pad.bg, theme.help_tab_active_bg);
+        assert_eq!(active_pad.fg, theme.help_tab_active_fg);
+        let active_cell = &buf[(active_tab.x + 1, active_tab.y)];
+        assert_eq!(active_cell.fg, theme.help_tab_active_fg);
+        assert_eq!(active_cell.bg, theme.help_tab_active_bg);
+        assert!(active_cell.modifier.contains(Modifier::BOLD));
+        assert!(!active_cell.modifier.contains(Modifier::UNDERLINED));
+        let active_end_pad = &buf[(active_tab.right() - 1, active_tab.y)];
+        assert_eq!(active_end_pad.symbol(), " ");
+        assert_eq!(active_end_pad.bg, theme.help_tab_active_bg);
+        let inactive_tab = layout.help_tabs[1];
+        let inactive_cell = &buf[(inactive_tab.x + 1, inactive_tab.y)];
+        assert_eq!(inactive_cell.fg, theme.help_tab_fg);
+        assert_eq!(inactive_cell.bg, Color::Reset);
+        assert!(!inactive_cell.modifier.contains(Modifier::UNDERLINED));
+        assert!(!inactive_cell.modifier.contains(Modifier::BOLD));
+        let gap_cell = &buf[(inactive_tab.x - 1, tab_y)];
+        assert_eq!(gap_cell.symbol(), " ");
+        assert_eq!(gap_cell.bg, Color::Reset);
+        // A blank row sits above the tabs, and the row between the tabs and the body stays
+        // blank (no horizontal rule).
+        for blank_y in [tab_y - 1, tab_y + 1] {
+            let blank_row = row_text(&buf, blank_y, 80);
+            let blank_interior: String = blank_row
+                .chars()
+                .skip(usize::from(layout.rect.x + 1))
+                .take(usize::from(layout.rect.width.saturating_sub(2)))
+                .collect();
+            assert!(
+                blank_interior.trim().is_empty(),
+                "blank tab gap row {blank_y}: {blank_row:?}"
+            );
+        }
+
+        // Hovering an inactive tab fills it with a dimmer accent background and keeps the
+        // left/right padding inside the fill.
+        let hover_point = Some((inactive_tab.x + 1, inactive_tab.y));
+        let mut hover_buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut hover_buf,
+            &dialog,
+            Lang::En,
+            screen,
+            &theme,
+            hover_point,
+            block_cursor(),
+        );
+        let hover_cell = &hover_buf[(inactive_tab.x + 1, inactive_tab.y)];
+        assert_eq!(hover_cell.fg, theme.help_tab_active_fg);
+        assert_eq!(hover_cell.bg, theme.help_tab_hover_bg);
+        assert_ne!(theme.help_tab_hover_bg, theme.help_tab_active_bg);
+        let hover_pad = &hover_buf[(inactive_tab.x, inactive_tab.y)];
+        assert_eq!(hover_pad.symbol(), " ");
+        assert_eq!(hover_pad.bg, theme.help_tab_hover_bg);
+        let hover_end_pad = &hover_buf[(inactive_tab.right() - 1, inactive_tab.y)];
+        assert_eq!(hover_end_pad.symbol(), " ");
+        assert_eq!(hover_end_pad.bg, theme.help_tab_hover_bg);
+        assert!(!hover_cell.modifier.contains(Modifier::UNDERLINED));
+
         let body = layout.help.expect("help body");
         let first = row_text(&buf, body.y, 80);
-        assert!(first.contains("General"), "first help row: {first:?}");
-        let second = row_text(&buf, body.y + 1, 80);
-        assert!(second.contains("Ctrl+b"), "second help row: {second:?}");
-        assert!(second.contains("Prefix key"), "second help row: {second:?}");
-        // The scrollable shortcut list shows a continuous half-block scrollbar track in its
-        // rightmost body column with a border-colored thumb.
+        assert!(
+            first.contains("Getting started"),
+            "first help row: {first:?}"
+        );
+        let section_cell = &buf[(body.x, body.y)];
+        assert_eq!(section_cell.fg, theme.text_accent);
+        assert!(section_cell.modifier.contains(Modifier::BOLD));
+        let spacer = row_text(&buf, body.y + 1, 80);
+        let interior: String = spacer[usize::from(body.x)..usize::from(body.x + body.width - 1)]
+            .trim()
+            .to_string();
+        assert!(interior.is_empty(), "blank row after heading: {spacer:?}");
+        let paragraph = row_text(&buf, body.y + 2, 80);
+        assert!(
+            paragraph.contains("terminal multiplexer"),
+            "overview paragraph: {paragraph:?}"
+        );
+        // Main guide text starts at the left edge with no indentation and uses the text color.
+        assert_ne!(buf[(body.x, body.y + 2)].symbol(), " ");
+        assert_eq!(buf[(body.x, body.y + 2)].fg, theme.dialog_fg);
+        let body_start: String = (0..body.height)
+            .map(|offset| row_text(&buf, body.y + offset, 80))
+            .collect();
+        assert!(
+            body_start.contains("Ctrl+b"),
+            "help shortcuts: {body_start:?}"
+        );
+        assert!(
+            body_start.contains("Prefix key"),
+            "help shortcuts: {body_start:?}"
+        );
+        // Shortcut rows are indented; the key chord is white while its description is dimmer.
+        let item_x = body.x + HELP_ITEM_INDENT as u16;
+        let shortcut_y = (body.y..body.y + body.height)
+            .find(|&y| buf[(item_x, y)].symbol() == "C" && row_text(&buf, y, 80).contains("Ctrl+b"))
+            .expect("shortcut row");
+        assert_eq!(buf[(body.x, shortcut_y)].symbol(), " ");
+        assert_eq!(buf[(body.x + 1, shortcut_y)].symbol(), " ");
+        assert_eq!(buf[(item_x, shortcut_y)].fg, theme.dialog_fg);
+        assert!(buf[(item_x, shortcut_y)].modifier.contains(Modifier::BOLD));
+        assert!(
+            (item_x..body.x + body.width).any(|x| buf[(x, shortcut_y)].fg == theme.dialog_dim),
+            "shortcut description uses the dimmer text tone"
+        );
+        let close = layout.close.expect("close button");
+        let close_row = row_text(&buf, close.y, 80);
+        assert!(close_row.contains("Close"), "close row: {close_row:?}");
+        let hint_row = row_text(&buf, layout.hint.y, 80);
+        assert!(hint_row.contains("Scroll"), "help hint: {hint_row:?}");
+        assert!(hint_row.contains("Switch tab"), "help hint: {hint_row:?}");
+        assert!(hint_row.contains("Close"), "help hint: {hint_row:?}");
+
+        // The General tab fits on 80x24 without scrolling; the Panes tab overflows and draws
+        // the scrollbar in its rightmost body column with a border-colored thumb.
+        let (_, general_max) = help_scroll_limits(Lang::En, &layout, 0);
+        assert_eq!(general_max, 0, "the first tab fits on 80x24");
+        help.tab = 3;
+        let panes_dialog = DialogState::Help(help.clone());
+        let panes_layout = dialog_layout(&panes_dialog, Lang::En, screen);
+        let (_, max_scroll) = help_scroll_limits(Lang::En, &panes_layout, 3);
+        assert!(max_scroll > 0);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        draw_dialog(
+            &mut buf,
+            &panes_dialog,
+            Lang::En,
+            screen,
+            &theme,
+            None,
+            block_cursor(),
+        );
+        let panes_body = panes_layout.help.expect("help body");
         let track_glyph = crate::client::scrollbar::SCROLLBAR_TRACK_GLYPH;
-        let track_x = body.x + body.width - 1;
-        let scrollbar_rows = body.y..body.y + body.height;
+        let track_x = panes_body.x + panes_body.width - 1;
+        let scrollbar_rows = panes_body.y..panes_body.y + panes_body.height;
         assert!(
             scrollbar_rows
                 .clone()
@@ -4040,15 +4278,8 @@ mod tests {
                 .any(|y| buf[(track_x, y)].fg == crate::theme::dim_color(theme.dialog_border)),
             "help scrollbar track must be dimmed"
         );
-        let close = layout.close.expect("close button");
-        let close_row = row_text(&buf, close.y, 80);
-        assert!(close_row.contains("Close"), "close row: {close_row:?}");
-        let hint_row = row_text(&buf, layout.hint.y, 80);
-        assert!(hint_row.contains("Scroll"), "help hint: {hint_row:?}");
-        assert!(hint_row.contains("Close"), "help hint: {hint_row:?}");
 
-        // Scrolling to the end reaches the menus section and the closing shortcut.
-        let (_, max_scroll) = help_scroll_limits(Lang::En, &layout);
+        // Scrolling to the end reaches the second section of the Panes tab.
         help.scroll = max_scroll;
         let scrolled = DialogState::Help(help);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
@@ -4061,18 +4292,20 @@ mod tests {
             None,
             block_cursor(),
         );
-        let last_y = body.y + body.height - 1;
-        let last_row = row_text(&buf, last_y, 80);
+        let last_row = row_text(&buf, panes_body.y + panes_body.height - 1, 80);
         assert!(
-            last_row.contains("Esc") && last_row.contains("Close"),
-            "{last_row:?}"
+            last_row.contains("Minimize floating"),
+            "last Panes row: {last_row:?}"
         );
-        let all_body: String = (0..body.height)
-            .map(|offset| row_text(&buf, body.y + offset, 80))
+        let all_body: String = (0..panes_body.height)
+            .map(|offset| row_text(&buf, panes_body.y + offset, 80))
             .collect();
-        assert!(all_body.contains("Menus"), "scrolled help: {all_body:?}");
+        assert!(
+            all_body.contains("Floating panes"),
+            "scrolled help: {all_body:?}"
+        );
 
-        // Russian help localizes the title, section names and hints.
+        // Russian help localizes the title, tabs, section heading and close button.
         let ru_dialog = DialogState::Help(HelpDialog::new("Ctrl+b"));
         let ru_layout = dialog_layout(&ru_dialog, Lang::Ru, screen);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
@@ -4086,111 +4319,100 @@ mod tests {
             block_cursor(),
         );
         let title_row = row_text(&buf, ru_layout.rect.y, 80);
-        assert!(title_row.contains("Сочетания клавиш"), "{title_row:?}");
+        assert!(
+            title_row.contains(i18n::t(Lang::Ru, "help.title")),
+            "{title_row:?}"
+        );
+        let tab_row = row_text(&buf, ru_layout.help_tabs[0].y, 80);
+        assert!(
+            tab_row.contains(i18n::t(Lang::Ru, "help.tab.general")),
+            "RU tab bar: {tab_row:?}"
+        );
         let first_body = row_text(&buf, ru_layout.help.expect("body").y, 80);
-        assert!(first_body.contains("Основное"), "{first_body:?}");
+        assert!(
+            first_body.contains(i18n::t(Lang::Ru, "help.section.general")),
+            "{first_body:?}"
+        );
         let close = ru_layout.close.expect("close");
-        assert!(row_text(&buf, close.y, 80).contains("Закрыть"));
+        assert!(row_text(&buf, close.y, 80).contains(i18n::t(Lang::Ru, "dialog.button.close")));
     }
 
     #[test]
-    fn settings_tooltip_renders_after_delay_for_hover_and_on_keyboard_and_stays_on_top() {
-        use crate::client::settings::TOOLTIP_HOVER_DELAY;
-        use std::time::Instant;
+    fn settings_description_renders_above_footer_for_active_field_and_language() {
+        use crate::client::settings::{FIELD_COUNT, FIELD_ON_CLOSE};
 
         let screen = (90, 24);
         let theme = theme();
         let mut form = SettingsForm::from_config(&Config::default());
-        let now = Instant::now();
-        form.set_hovered_field(
-            Some(crate::client::settings::FIELD_ON_CLOSE),
-            crate::client::settings::FIELD_COUNT,
-            now,
-        );
+        let render_texts = |form: &SettingsForm, lang: Lang| {
+            let dialog = DialogState::Settings(form.clone());
+            let layout = dialog_layout(&dialog, lang, screen);
+            let description = layout.description.expect("description block");
+            let separator = layout.separator.expect("footer separator");
+            assert_eq!(
+                separators_to_description_gap(description, separator),
+                0,
+                "description sits directly above the footer separator"
+            );
+            let mut buf = Buffer::empty(Rect::new(0, 0, 90, 24));
+            draw_dialog(
+                &mut buf,
+                &dialog,
+                lang,
+                screen,
+                &theme,
+                None,
+                block_cursor(),
+            );
+            let rendered: String = (0..description.height)
+                .map(|offset| row_text(&buf, description.y + offset, 90))
+                .collect();
+            assert_eq!(
+                buf[(description.x, description.y)].bg,
+                Color::Reset,
+                "description is drawn on a transparent dialog background"
+            );
+            assert_eq!(
+                buf[(description.x, description.y)].fg,
+                theme.dialog_dim,
+                "description uses the dimmer dialog text tone"
+            );
+            (rendered, layout)
+        };
 
-        // Before the hover delay elapses no tooltip is drawn.
-        let dialog = DialogState::Settings(form.clone());
-        let layout = dialog_layout(&dialog, Lang::En, screen);
-        assert!(settings_tooltip_layout(&form, &layout, Lang::En, screen).is_none());
-        assert!(form.tick_tooltip(now + TOOLTIP_HOVER_DELAY));
-
-        let dialog = DialogState::Settings(form.clone());
-        let layout = dialog_layout(&dialog, Lang::En, screen);
-        let tooltip =
-            settings_tooltip_layout(&form, &layout, Lang::En, screen).expect("hover tooltip");
-        let mut buf = Buffer::empty(Rect::new(0, 0, 90, 24));
-        draw_dialog(
-            &mut buf,
-            &dialog,
-            Lang::En,
-            screen,
-            &theme,
-            None,
-            block_cursor(),
-        );
-        let r = tooltip.rect;
-        assert_eq!(buf[(r.x, r.y)].symbol(), "╭");
-        assert_eq!(buf[(r.x, r.y)].fg, theme.select_border);
-        let text_x = r.x + 1 + TOOLTIP_PADDING_X;
-        let mut rendered = String::new();
-        for line in 0..tooltip.lines.len() {
-            rendered.push_str(&row_text(&buf, r.y + 1 + line as u16, 90));
-        }
+        // The active field's description is always visible at the bottom of the dialog.
+        let (rendered, layout) = render_texts(&form, Lang::En);
         assert!(
-            rendered.contains("detach keeps panes running"),
-            "hover tooltip text: {rendered:?}"
+            rendered.contains("Interface language") && rendered.contains("applied after saving"),
+            "default description: {rendered:?}"
         );
-        assert_eq!(buf[(text_x.min(89), r.y + 1)].bg, Color::Reset);
+        assert!(layout.description.expect("description").y > layout.save.y.saturating_sub(8));
 
-        // Clearing hover hides it; `?` reveals the active field's description.
-        assert!(form.clear_hover());
-        assert!(form.toggle_keyboard_tooltip());
-        let dialog = DialogState::Settings(form.clone());
-        let layout = dialog_layout(&dialog, Lang::En, screen);
-        let tooltip =
-            settings_tooltip_layout(&form, &layout, Lang::En, screen).expect("keyboard tooltip");
-        let mut buf = Buffer::empty(Rect::new(0, 0, 90, 24));
-        draw_dialog(
-            &mut buf,
-            &dialog,
-            Lang::En,
-            screen,
-            &theme,
-            None,
-            block_cursor(),
-        );
-        let r = tooltip.rect;
-        let mut rendered = String::new();
-        for line in 0..tooltip.lines.len() {
-            rendered.push_str(&row_text(&buf, r.y + 1 + line as u16, 90));
-        }
+        // Changing the active field (not hover) switches the description text.
+        form.active_field = FIELD_ON_CLOSE;
+        form.set_hovered_field(Some(0), FIELD_COUNT);
+        let (rendered, _) = render_texts(&form, Lang::En);
         assert!(
-            rendered.contains("applied after saving"),
-            "keyboard tooltip text: {rendered:?}"
+            rendered.contains("What happens to the server")
+                && rendered.contains("stops the server"),
+            "active On close description: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("Interface language"),
+            "hover must not replace the active field description: {rendered:?}"
         );
 
-        // The tooltip is drawn last, so it stays visible on top of an open dropdown popup.
-        assert!(form.open_active_select());
-        let dialog = DialogState::Settings(form.clone());
-        let layout = dialog_layout(&dialog, Lang::En, screen);
-        let tooltip = settings_tooltip_layout(&form, &layout, Lang::En, screen)
-            .expect("tooltip over dropdown");
-        let mut buf = Buffer::empty(Rect::new(0, 0, 90, 24));
-        draw_dialog(
-            &mut buf,
-            &dialog,
-            Lang::En,
-            screen,
-            &theme,
-            None,
-            block_cursor(),
-        );
-        let all: String = (0..24).map(|y| row_text(&buf, y, 90)).collect();
+        // Russian descriptions wrap and stay above the footer too.
+        let (rendered, _) = render_texts(&form, Lang::Ru);
         assert!(
-            all.contains("applied after saving"),
-            "tooltip must stay on top of the dropdown: {all:?}"
+            rendered.contains("Отсоединить") && rendered.contains("Завершить сервер"),
+            "ru description: {rendered:?}"
         );
-        let r = tooltip.rect;
-        assert_eq!(buf[(r.x, r.y)].symbol(), "╭");
+    }
+
+    fn separators_to_description_gap(description: Rect, separator: Rect) -> u16 {
+        separator
+            .y
+            .saturating_sub(description.y + description.height)
     }
 }

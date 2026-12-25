@@ -92,15 +92,6 @@ pub fn draw(frame: &mut Frame, app: &ClientApp) {
         );
     }
     draw_toasts(buf, area, &app.toasts, &app.theme);
-    if let Some(dialog) = &app.dialog {
-        super::overlays::draw_dialog_tooltip(
-            buf,
-            dialog,
-            app.lang(),
-            (area.width, area.height),
-            &app.theme,
-        );
-    }
 }
 
 /// Uniformly dims every cell in `area` behind a modal dialog.
@@ -2126,10 +2117,9 @@ mod tests {
                 "hint row missing {key}: {hint_row:?}"
             );
         }
-        assert!(hint_row.contains("…"), "overflow ellipsis: {hint_row:?}");
         assert!(
-            !hint_row.contains(i18n::t(Lang::En, "hint.settings.description")),
-            "fifth hint belongs to the next page: {hint_row:?}"
+            !hint_row.contains('…'),
+            "settings hints fit on one page: {hint_row:?}"
         );
         assert!(
             buf[(layout.hint.x, layout.hint.y)].fg != app.theme.hint_bar_key_fg,
@@ -2139,27 +2129,19 @@ mod tests {
             .find(|&x| buf[(x, layout.hint.y)].fg == app.theme.hint_bar_key_fg)
             .expect("hint key cell");
         assert_eq!(buf[(key_x, layout.hint.y)].fg, app.theme.hint_bar_key_fg);
-        // Clicking the trailing ellipsis switches to the hidden description hint.
-        let ellipsis_x = (layout.hint.x..layout.hint.x + layout.hint.width)
-            .find(|&x| buf[(x, layout.hint.y)].symbol() == "…")
-            .expect("ellipsis cell");
-        app.handle_term(crossterm::event::Event::Mouse(
-            crossterm::event::MouseEvent {
-                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-                column: ellipsis_x,
-                row: layout.hint.y,
-                modifiers: crossterm::event::KeyModifiers::NONE,
-            },
-        ));
-        let buf = render(&app, size);
-        let hint_row = row_string(&buf, layout.hint.y, size.0);
-        assert!(hint_row.contains("…"), "back ellipsis: {hint_row:?}");
+        // The active field description is shown inside the dialog above the footer.
+        let description = layout.description.expect("description block");
+        let description_text: String = (0..description.height)
+            .map(|offset| row_string(&buf, description.y + offset, size.0))
+            .collect();
         assert!(
-            hint_row.contains(&format!(
-                "Shift+? {}",
-                i18n::t(Lang::En, "hint.settings.description")
-            )),
-            "second hint page: {hint_row:?}"
+            description_text.contains("Interface language"),
+            "description: {description_text:?}"
+        );
+        assert_eq!(
+            layout.separator.expect("separator").y,
+            description.y + description.height,
+            "description sits directly above the footer separator"
         );
         let buttons = row_string(&buf, layout.save.y, size.0);
         assert!(buttons.contains("Save"), "buttons: {buttons:?}");
@@ -2209,28 +2191,17 @@ mod tests {
         }
         let hint_row = row_string(&buf, layout.hint.y, size.0);
         assert!(hint_row.contains(i18n::t(Lang::Ru, "hint.settings.save")));
-        assert!(hint_row.contains("…"), "RU overflow ellipsis: {hint_row:?}");
         assert!(
-            !hint_row.contains(i18n::t(Lang::Ru, "hint.settings.description")),
-            "RU description hint is on the next page: {hint_row:?}"
+            !hint_row.contains('…'),
+            "RU settings hints fit on one page: {hint_row:?}"
         );
-        let ellipsis_x = (layout.hint.x..layout.hint.x + layout.hint.width)
-            .find(|&x| buf[(x, layout.hint.y)].symbol() == "…")
-            .expect("RU ellipsis cell");
-        app.handle_term(crossterm::event::Event::Mouse(
-            crossterm::event::MouseEvent {
-                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-                column: ellipsis_x,
-                row: layout.hint.y,
-                modifiers: crossterm::event::KeyModifiers::NONE,
-            },
-        ));
-        let buf = render(&app, size);
-        let hint_row = row_string(&buf, layout.hint.y, size.0);
-        assert!(hint_row.contains("…"), "RU back ellipsis: {hint_row:?}");
+        let description = layout.description.expect("RU description block");
+        let description_text: String = (0..description.height)
+            .map(|offset| row_string(&buf, description.y + offset, size.0))
+            .collect();
         assert!(
-            hint_row.contains(i18n::t(Lang::Ru, "hint.settings.description")),
-            "RU second hint page: {hint_row:?}"
+            description_text.contains("Язык интерфейса"),
+            "RU description: {description_text:?}"
         );
         let buttons = row_string(&buf, layout.save.y, size.0);
         assert!(buttons.contains("Сохранить"), "buttons: {buttons:?}");
@@ -3370,17 +3341,20 @@ mod tests {
         assert!(row.contains("List"), "dialog hints: {row:?}");
         assert!(row.contains("Save"), "dialog hints: {row:?}");
         assert!(row.contains("Cancel"), "dialog hints: {row:?}");
-        assert!(row.contains("…"), "overflow ellipsis: {row:?}");
         assert!(
-            !row.contains("Shift+? Hint"),
-            "hidden fifth hint is on the next page: {row:?}"
+            !row.contains('…'),
+            "settings hints fit on one page: {row:?}"
         );
-        let leading = row.chars().take_while(|c| *c == ' ').count();
-        let trailing = row.chars().rev().take_while(|c| *c == ' ').count();
-        assert!(leading > 0, "dialog hints are left-aligned: {row:?}");
+        let hint_text: String = (dialog_layout.hint.x
+            ..dialog_layout.hint.x + dialog_layout.hint.width)
+            .map(|x| buf[(x, dialog_layout.hint.y)].symbol().to_string())
+            .collect();
+        let leading = hint_text.chars().take_while(|c| *c == ' ').count();
+        let trailing = hint_text.chars().rev().take_while(|c| *c == ' ').count();
+        assert!(leading > 0, "dialog hints are left-aligned: {hint_text:?}");
         assert!(
             leading.abs_diff(trailing) <= 1,
-            "dialog hints not centered: leading {leading}, trailing {trailing}: {row:?}"
+            "dialog hints not centered: leading {leading}, trailing {trailing}: {hint_text:?}"
         );
         let key_x = (0..size.0)
             .find(|&x| buf[(x, dialog_layout.hint.y)].fg == app.theme.hint_bar_key_fg)
@@ -3390,24 +3364,7 @@ mod tests {
             app.theme.hint_bar_key_fg
         );
 
-        // Clicking the ellipsis navigates to the hint that did not fit.
-        let ellipsis_x = (dialog_layout.hint.x..dialog_layout.hint.x + dialog_layout.hint.width)
-            .find(|&x| buf[(x, dialog_layout.hint.y)].symbol() == "…")
-            .expect("dialog ellipsis cell");
-        app.handle_term(crossterm::event::Event::Mouse(
-            crossterm::event::MouseEvent {
-                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-                column: ellipsis_x,
-                row: dialog_layout.hint.y,
-                modifiers: crossterm::event::KeyModifiers::NONE,
-            },
-        ));
-        let buf = render(&app, size);
-        let row = row_string(&buf, dialog_layout.hint.y, size.0);
-        assert!(row.contains("…"), "back ellipsis: {row:?}");
-        assert!(row.contains("Shift+? Hint"), "dialog hints: {row:?}");
-
-        // Russian hints are localized too (under the dialog) and paginate the same way.
+        // Russian hints are localized too (under the dialog).
         app.view.config.language = Lang::Ru;
         let buf = render(&app, size);
         let dialog = app.dialog.as_ref().expect("dialog").clone();
@@ -3415,27 +3372,10 @@ mod tests {
         let row = row_string(&buf, dialog_layout.hint.y, size.0);
         assert!(row.contains("Сохранить"), "RU dialog hints: {row:?}");
         assert!(row.contains("Отмена"), "RU dialog hints: {row:?}");
-        assert!(row.contains("…"), "RU overflow ellipsis: {row:?}");
         assert!(
-            !row.contains("Подсказка"),
-            "RU description hint is on the next page: {row:?}"
+            !row.contains('…'),
+            "RU settings hints fit on one page: {row:?}"
         );
-        let ellipsis_x = (dialog_layout.hint.x..dialog_layout.hint.x + dialog_layout.hint.width)
-            .find(|&x| buf[(x, dialog_layout.hint.y)].symbol() == "…")
-            .expect("RU dialog ellipsis cell");
-        app.handle_term(crossterm::event::Event::Mouse(
-            crossterm::event::MouseEvent {
-                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-                column: ellipsis_x,
-                row: dialog_layout.hint.y,
-                modifiers: crossterm::event::KeyModifiers::NONE,
-            },
-        ));
-        let buf = render(&app, size);
-        let row = row_string(&buf, dialog_layout.hint.y, size.0);
-        assert!(row.contains("…"), "RU back ellipsis: {row:?}");
-        assert!(row.contains("Подсказка"), "RU dialog hints: {row:?}");
-        assert!(row.contains("Shift+?"), "RU dialog hints: {row:?}");
         app.dialog = None;
         app.focus_area = FocusArea::Sidebar;
         let buf = render(&app, size);

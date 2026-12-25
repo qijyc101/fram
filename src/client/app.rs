@@ -401,11 +401,6 @@ impl ClientApp {
     /// with a blinking configured cursor style, or (with no dialog) the focused pane's visible
     /// app cursor. Static styles and static previews never cause tick redraws.
     pub fn tick(&mut self, now: Instant) {
-        if let Some(DialogState::Settings(form)) = self.dialog.as_mut()
-            && form.tick_tooltip(now)
-        {
-            self.dirty = true;
-        }
         let elapsed = now.saturating_duration_since(self.workspace_pulse_started);
         let pulse_level = workspace_pulse_level_for_elapsed(elapsed);
         if pulse_level != self.workspace_pulse_level {
@@ -421,14 +416,6 @@ impl ClientApp {
         self.blink_last_toggle = now;
         if self.has_blinking_cursor() {
             self.dirty = true;
-        }
-    }
-
-    /// Deadline at which a pending hover tooltip should become visible, if any.
-    pub fn tooltip_deadline(&self) -> Option<Instant> {
-        match self.dialog.as_ref() {
-            Some(DialogState::Settings(form)) => form.tooltip_deadline(),
-            _ => None,
         }
     }
 
@@ -2275,10 +2262,15 @@ mod tests {
                 .value,
             "24"
         );
-        // Clicking outside the dialog is ignored.
+        // Clicking the dialog's hint row does not close it.
         send_mouse(
             &mut app,
-            mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 0, 0),
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                layout.hint.x,
+                layout.hint.y,
+            ),
         );
         assert!(matches!(app.dialog, Some(DialogState::Settings(_))));
 
@@ -4942,6 +4934,60 @@ mod tests {
     }
 
     #[test]
+    fn dialog_backdrop_clicks_cancel_every_dialog_like_the_cancel_button() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.size = (80, 24);
+        let openers: [fn(&mut ClientApp); 6] = [
+            |app| app.open_dialog(DialogKind::NewWorkspace),
+            |app| app.open_dialog(DialogKind::RenamePane(3)),
+            |app| app.open_dialog(DialogKind::StartupCommand(3)),
+            |app| app.open_confirm(ConfirmAction::ClosePane(3)),
+            |app| app.open_settings(),
+            |app| app.open_help(),
+        ];
+        for open in openers {
+            open(&mut app);
+            assert!(app.dialog.is_some());
+            let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+            // The hint row belongs to the dialog chrome and does not close it.
+            send_mouse(
+                &mut app,
+                mouse(
+                    MouseKindDto::Down,
+                    Some(MouseButtonDto::Left),
+                    layout.hint.x,
+                    layout.hint.y,
+                ),
+            );
+            assert!(
+                app.dialog.is_some(),
+                "clicking the hint row keeps the dialog"
+            );
+            // A click on the dimmed backdrop outside the dialog cancels it.
+            send_mouse(
+                &mut app,
+                mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 0, 0),
+            );
+            assert!(app.dialog.is_none(), "backdrop click closes the dialog");
+            assert!(transport.sent.borrow().is_empty());
+        }
+
+        // With a settings dropdown open, a backdrop click closes the whole dialog; a click
+        // inside the dialog outside the list only closes the list.
+        app.open_settings();
+        if let Some(DialogState::Settings(form)) = app.dialog.as_mut() {
+            form.active_field = crate::client::settings::FIELD_LANGUAGE;
+            assert!(form.open_active_select());
+        }
+        send_mouse(
+            &mut app,
+            mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 0, 0),
+        );
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
     fn dialog_swallows_keys_and_other_events() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
@@ -6778,7 +6824,7 @@ mod tests {
         assert!(matches!(app.dialog, Some(DialogState::Help(_))));
         assert!(transport.sent.borrow().is_empty(), "help is client-side");
         let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
-        let (visible, max_scroll) = help_scroll_limits(app.lang(), &layout);
+        let (visible, max_scroll) = help_scroll_limits(app.lang(), &layout, help_tab(&app));
         assert!(visible > 0 && max_scroll > 0);
         assert_eq!(scroll_of(&app), 0);
 
@@ -6790,7 +6836,7 @@ mod tests {
         assert_eq!(scroll_of(&app), HELP_WHEEL_SCROLL_ROWS.min(max_scroll));
         send_mouse(&mut app, mouse(MouseKindDto::WheelUp, None, help.x, help.y));
         assert_eq!(scroll_of(&app), 0);
-        for _ in 0..20 {
+        for _ in 0..100 {
             send_mouse(
                 &mut app,
                 mouse(MouseKindDto::WheelDown, None, help.x, help.y),
@@ -6858,14 +6904,68 @@ mod tests {
         }
     }
 
+    fn help_tab(app: &ClientApp) -> usize {
+        match app.dialog.as_ref() {
+            Some(DialogState::Help(help)) => help.tab,
+            other => panic!("expected help dialog, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn help_tabs_switch_with_mouse_and_keyboard_and_reset_scroll() {
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        app.size = (80, 24);
+        app.open_help();
+        let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        assert!(layout.help_tabs.len() >= 7);
+        assert!(layout.help_tabs.iter().all(|rect| rect.width > 0));
+
+        // Clicking a tab switches to it.
+        let tab_rect = layout.help_tabs[3];
+        send_mouse(
+            &mut app,
+            mouse(
+                MouseKindDto::Down,
+                Some(MouseButtonDto::Left),
+                tab_rect.x + 1,
+                tab_rect.y,
+            ),
+        );
+        assert_eq!(help_tab(&app), 3);
+        assert_eq!(scroll_of(&app), 0);
+
+        // Scrolling is per-tab and resets when switching tabs.
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(scroll_of(&app), 2);
+        press_key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(help_tab(&app), 4);
+        assert_eq!(scroll_of(&app), 0);
+        press_key(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(help_tab(&app), 5);
+        press_key(&mut app, KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(help_tab(&app), 4);
+        press_key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(help_tab(&app), 3);
+        // Right/Left wrap around all tabs.
+        for _ in 0..4 {
+            press_key(&mut app, KeyCode::Right, KeyModifiers::NONE);
+        }
+        assert_eq!(help_tab(&app), 0);
+        press_key(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(help_tab(&app), crate::client::hints::HELP_TAB_COUNT - 1);
+        assert!(transport.sent.borrow().is_empty());
+    }
+
     #[test]
     fn help_scrollbar_is_clickable_and_draggable_with_the_mouse() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
         app.open_help();
         let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
-        let track = help_scrollbar_track(app.lang(), &layout).expect("help scrollbar track");
-        let (_, max_scroll) = help_scroll_limits(app.lang(), &layout);
+        let track = help_scrollbar_track(app.lang(), &layout, 0).expect("help scrollbar track");
+        let (_, max_scroll) = help_scroll_limits(app.lang(), &layout, 0);
         assert!(max_scroll > 0);
         assert_eq!(scroll_of(&app), 0);
 
@@ -7058,31 +7158,13 @@ mod tests {
         app.focus_area = FocusArea::Sidebar;
         assert_eq!(app.hint_page_for(HintContext::Sidebar, width), 0);
 
-        // Settings dialog hints are paged to the dialog width; click and wheel navigate them.
+        // Settings dialog hints fit on one page; opening a dropdown switches hint context.
         app.open_settings();
         let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
         let dialog_width = layout.hint.width;
         let hints = hints_for(HintContext::Settings, app.lang(), &prefix);
         let pages = hint_pages(&hints, usize::from(dialog_width));
-        assert!(pages.len() > 1);
-        let span = crate::client::hints::hint_page_span(&hints, &pages[0]);
-        let shift = (usize::from(dialog_width) - span) / 2;
-        let ellipsis_col = layout.hint.x + u16::try_from(shift + span - 1).expect("col");
-        assert_eq!(app.hint_page_for(HintContext::Settings, dialog_width), 0);
-        send_mouse(
-            &mut app,
-            mouse(
-                MouseKindDto::Down,
-                Some(MouseButtonDto::Left),
-                ellipsis_col,
-                layout.hint.y,
-            ),
-        );
-        assert_eq!(app.hint_page_for(HintContext::Settings, dialog_width), 1);
-        send_mouse(
-            &mut app,
-            mouse(MouseKindDto::WheelUp, None, ellipsis_col, layout.hint.y),
-        );
+        assert_eq!(pages.len(), 1);
         assert_eq!(app.hint_page_for(HintContext::Settings, dialog_width), 0);
 
         // Opening a dropdown switches to the dropdown hint context starting at page 0.
@@ -7102,18 +7184,18 @@ mod tests {
     }
 
     #[test]
-    fn settings_tooltip_requires_hover_delay_or_question_key() {
+    fn settings_description_follows_active_field_and_hover_keeps_highlight_only() {
         use crate::client::settings::{FIELD_DEFAULT_SHELL, FIELD_LANGUAGE, FIELD_ON_CLOSE};
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
+        app.size = (80, 24);
         app.open_settings();
-        // Opening the screen no longer shows the tooltip automatically on focus.
-        assert_eq!(settings_form(&app).tooltip_field(), None);
-
         let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
-        let rows = layout.settings.as_ref().expect("settings").rows.clone();
+        let language_description = layout.description.expect("language description");
+        assert_eq!(settings_form(&app).active_field, FIELD_LANGUAGE);
+        let rows = layout.settings.expect("settings").rows;
 
-        // Hovering a row arms a 250 ms delay; the tooltip is still hidden before it elapses.
+        // Hovering a row only highlights it; the active field's description stays visible.
         send_mouse(
             &mut app,
             mouse(
@@ -7124,124 +7206,46 @@ mod tests {
             ),
         );
         assert_eq!(settings_form(&app).hovered_field, Some(FIELD_ON_CLOSE));
-        assert_eq!(settings_form(&app).tooltip_field(), None);
-        let deadline = settings_form(&app)
-            .tooltip_deadline()
-            .expect("pending hover");
-        app.tick(deadline - Duration::from_millis(1));
-        assert_eq!(settings_form(&app).tooltip_field(), None);
-        app.dirty = false;
-        app.tick(deadline);
-        assert_eq!(settings_form(&app).tooltip_field(), Some(FIELD_ON_CLOSE));
-        assert!(app.dirty);
-
-        // Moving off the rows hides and cancels a pending delay.
-        send_mouse(&mut app, mouse(MouseKindDto::Move, None, 0, 0));
-        assert_eq!(settings_form(&app).hovered_field, None);
-        assert_eq!(settings_form(&app).tooltip_field(), None);
-        send_mouse(
-            &mut app,
-            mouse(
-                MouseKindDto::Move,
-                None,
-                rows[FIELD_ON_CLOSE].x + 1,
-                rows[FIELD_ON_CLOSE].y,
-            ),
-        );
-        let cancelled = settings_form(&app)
-            .tooltip_deadline()
-            .expect("pending hover");
-        send_mouse(&mut app, mouse(MouseKindDto::Move, None, 0, 0));
-        app.tick(cancelled);
-        assert_eq!(settings_form(&app).tooltip_field(), None);
-
-        // Switching rows directly hides the old tooltip and restarts the delay.
-        send_mouse(
-            &mut app,
-            mouse(
-                MouseKindDto::Move,
-                None,
-                rows[FIELD_ON_CLOSE].x + 1,
-                rows[FIELD_ON_CLOSE].y,
-            ),
-        );
-        let first = settings_form(&app)
-            .tooltip_deadline()
-            .expect("pending hover");
-        send_mouse(
-            &mut app,
-            mouse(
-                MouseKindDto::Move,
-                None,
-                rows[FIELD_DEFAULT_SHELL].x + 1,
-                rows[FIELD_DEFAULT_SHELL].y,
-            ),
-        );
-        let second = settings_form(&app)
-            .tooltip_deadline()
-            .expect("pending hover");
-        app.tick(first);
-        assert_eq!(settings_form(&app).tooltip_field(), None);
-        app.tick(second);
-        assert_eq!(
-            settings_form(&app).tooltip_field(),
-            Some(FIELD_DEFAULT_SHELL)
-        );
-
-        // Keyboard navigation hides hover state and shows nothing until `?` is pressed.
-        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
-        assert_eq!(settings_form(&app).hovered_field, None);
-        assert_eq!(settings_form(&app).active_field, FIELD_DEFAULT_SHELL);
-        assert_eq!(settings_form(&app).tooltip_field(), None);
-        press_key(&mut app, KeyCode::Char('?'), KeyModifiers::SHIFT);
-        assert_eq!(
-            settings_form(&app).tooltip_field(),
-            Some(FIELD_DEFAULT_SHELL)
-        );
-        // Pressing `?` again hides it; navigating to another field also hides it.
-        press_key(&mut app, KeyCode::Char('?'), KeyModifiers::SHIFT);
-        assert_eq!(settings_form(&app).tooltip_field(), None);
-        press_key(&mut app, KeyCode::Char('?'), KeyModifiers::SHIFT);
-        assert_eq!(
-            settings_form(&app).tooltip_field(),
-            Some(FIELD_DEFAULT_SHELL)
-        );
-        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
-        assert_ne!(settings_form(&app).active_field, FIELD_DEFAULT_SHELL);
-        assert_eq!(settings_form(&app).tooltip_field(), None);
-        // `?` does not insert text into an active field and works on any focused field.
-        press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
-        press_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(settings_form(&app).active_field, FIELD_LANGUAGE);
-        press_key(&mut app, KeyCode::Char('?'), KeyModifiers::SHIFT);
-        assert_eq!(settings_form(&app).tooltip_field(), Some(FIELD_LANGUAGE));
-        // Shift+/ produces the same `?` chord when the backend reports the shifted key code.
-        press_key(&mut app, KeyCode::Char('/'), KeyModifiers::SHIFT);
-        assert_eq!(settings_form(&app).tooltip_field(), None);
-        press_key(&mut app, KeyCode::Char('/'), KeyModifiers::SHIFT);
-        assert_eq!(settings_form(&app).tooltip_field(), Some(FIELD_LANGUAGE));
-
-        // Hovering a different row discards the keyboard tooltip immediately; once the hover
-        // tooltip is shown, leaving the row hides it without bringing the old tooltip back.
-        send_mouse(
-            &mut app,
-            mouse(
-                MouseKindDto::Move,
-                None,
-                rows[FIELD_ON_CLOSE].x + 1,
-                rows[FIELD_ON_CLOSE].y,
-            ),
+        let hovered_layout =
+            dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        assert_eq!(
+            hovered_layout.description,
+            Some(language_description),
+            "hover does not change the description block"
         );
-        assert_eq!(settings_form(&app).tooltip_field(), None);
-        let hover_deadline = settings_form(&app)
-            .tooltip_deadline()
-            .expect("pending hover");
-        app.tick(hover_deadline);
-        assert_eq!(settings_form(&app).tooltip_field(), Some(FIELD_ON_CLOSE));
+
+        // Moving away clears the hover highlight and leaves the description unchanged.
         send_mouse(&mut app, mouse(MouseKindDto::Move, None, 0, 0));
-        assert_eq!(settings_form(&app).tooltip_field(), None);
-        app.tick(hover_deadline + Duration::from_secs(1));
-        assert_eq!(settings_form(&app).tooltip_field(), None);
+        assert_eq!(settings_form(&app).hovered_field, None);
+
+        // Keyboard navigation changes the active field and its description.
+        press_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(settings_form(&app).active_field, FIELD_DEFAULT_SHELL);
+        let shell_description =
+            dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size)
+                .description
+                .expect("shell description");
+        assert!(shell_description.height >= 1);
+
+        // `?` is ordinary text in a text field (it no longer toggles a tooltip).
+        press_key(&mut app, KeyCode::Char('?'), KeyModifiers::SHIFT);
+        assert_eq!(
+            settings_form(&app)
+                .text(FIELD_DEFAULT_SHELL)
+                .expect("shell input")
+                .value,
+            "?"
+        );
+
+        // A long description still fits on 80x24 above the settings footer.
+        if let Some(DialogState::Settings(form)) = app.dialog.as_mut() {
+            form.active_field = FIELD_ON_CLOSE;
+        }
+        let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
+        assert!(layout.description.is_some());
+        assert!(layout.rect.bottom() <= app.size.1);
+        assert!(layout.hint.y < app.size.1);
     }
 
     #[test]
@@ -7351,14 +7355,16 @@ mod tests {
             Some(&ClientMsg::Command(Command::ClosePane { pane: 3 }))
         );
 
-        // Mouse: outside click keeps the dialog open, No cancels, Yes accepts.
+        // Mouse: a backdrop click cancels like No, No cancels, Yes accepts.
         let sent_before = transport.sent.borrow().len();
         open(&mut app);
         send_mouse(
             &mut app,
             mouse(MouseKindDto::Down, Some(MouseButtonDto::Left), 0, 0),
         );
-        assert!(matches!(app.dialog, Some(DialogState::Confirm(_))));
+        assert!(app.dialog.is_none());
+        assert_eq!(transport.sent.borrow().len(), sent_before);
+        open(&mut app);
         let layout = dialog_layout(app.dialog.as_ref().expect("dialog"), app.lang(), app.size);
         send_mouse(
             &mut app,

@@ -9,7 +9,6 @@
 //!   style
 
 use std::num::{IntErrorKind, ParseIntError};
-use std::time::{Duration, Instant};
 
 use crate::config::{
     BorderStyle, Config, CursorStyle, FLOATING_SIZE_RANGE, Lang, MIN_PANE_HEIGHT_RANGE,
@@ -82,7 +81,7 @@ pub const FIELD_LABEL_KEYS: [&str; FIELD_COUNT] = [
     "settings.border_style",
 ];
 
-/// Localization key of the tooltip description for a settings field.
+/// Localization key of the description shown for the active settings field.
 pub fn description_key(field: usize) -> &'static str {
     match field {
         FIELD_LANGUAGE => "settings.desc.language",
@@ -466,9 +465,6 @@ pub fn error_message(lang: Lang, error: &SettingsError) -> String {
     text.to_string()
 }
 
-/// Delay before a hovered settings row shows its description tooltip.
-pub const TOOLTIP_HOVER_DELAY: Duration = Duration::from_millis(250);
-
 /// Editable settings screen state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SettingsForm {
@@ -482,12 +478,6 @@ pub struct SettingsForm {
     pub highlighted_option: usize,
     /// Settings row currently under the mouse pointer.
     pub hovered_field: Option<usize>,
-    /// Deadline at which the currently hovered row's tooltip becomes visible.
-    hover_ready_at: Option<Instant>,
-    /// Whether the delayed mouse-hover tooltip is currently visible.
-    hover_tooltip: bool,
-    /// Whether the keyboard-invoked (`?`) tooltip is visible for the active field.
-    keyboard_tooltip: bool,
 }
 
 impl SettingsForm {
@@ -519,99 +509,26 @@ impl SettingsForm {
         }
     }
 
-    /// Updates the row under the mouse pointer, starting the hover delay for a newly hovered
-    /// row and hiding any currently shown hover tooltip. Returns whether the pointer moved to a
-    /// different row (highlight/tooltip state changed).
-    pub fn set_hovered_field(
-        &mut self,
-        field: Option<usize>,
-        field_count: usize,
-        now: Instant,
-    ) -> bool {
+    /// Updates the row under the mouse pointer. Returns whether the pointer moved to a different
+    /// row (highlight state changed).
+    pub fn set_hovered_field(&mut self, field: Option<usize>, field_count: usize) -> bool {
         let field = field.filter(|index| *index < field_count);
         if field == self.hovered_field {
             return false;
         }
         self.hovered_field = field;
-        self.hover_ready_at = field.map(|_| now + TOOLTIP_HOVER_DELAY);
-        self.hover_tooltip = false;
-        // Hovering a different row takes over from a keyboard-invoked tooltip: discard the old
-        // tooltip immediately so it neither lingers nor returns after the hover ends.
-        if field.is_some() && self.keyboard_tooltip && field != Some(self.active_field) {
-            self.keyboard_tooltip = false;
-        }
         true
     }
 
-    /// Promotes the pending hover tooltip once its delay elapsed. Returns whether the tooltip
-    /// became visible.
-    pub fn tick_tooltip(&mut self, now: Instant) -> bool {
-        if self.hover_tooltip {
-            return false;
-        }
-        let Some(ready_at) = self.hover_ready_at else {
-            return false;
-        };
-        if self.hovered_field.is_none() || now < ready_at {
-            return false;
-        }
-        self.hover_ready_at = None;
-        self.hover_tooltip = true;
-        self.keyboard_tooltip = false;
-        true
-    }
-
-    /// Deadline at which a pending hover tooltip should be shown, if any.
-    pub fn tooltip_deadline(&self) -> Option<Instant> {
-        if self.hover_tooltip {
-            None
-        } else {
-            self.hover_ready_at
-        }
-    }
-
-    /// Toggles the keyboard-invoked tooltip for the active field. Returns whether it changed.
-    pub fn toggle_keyboard_tooltip(&mut self) -> bool {
-        self.keyboard_tooltip = !self.keyboard_tooltip;
-        true
-    }
-
-    /// Hides the keyboard-invoked tooltip. Returns whether it changed.
-    pub fn hide_keyboard_tooltip(&mut self) -> bool {
-        let changed = self.keyboard_tooltip;
-        self.keyboard_tooltip = false;
-        changed
-    }
-
-    /// Field whose description tooltip should be shown: the shown mouse-hover row when present,
-    /// else the active field while the keyboard-invoked tooltip is enabled.
-    pub fn tooltip_field(&self) -> Option<usize> {
-        if self.hover_tooltip
-            && let Some(field) = self
-                .hovered_field
-                .filter(|field| *field < self.fields.len())
-        {
-            return Some(field);
-        }
-        if self.keyboard_tooltip && self.active_field < self.fields.len() {
-            return Some(self.active_field);
-        }
-        None
-    }
-
-    /// Clears any mouse hover state, hiding the hover tooltip and cancelling its pending delay.
+    /// Clears any mouse hover state. Returns whether there was hover state to clear.
     pub fn clear_hover(&mut self) -> bool {
-        let had_hover =
-            self.hovered_field.is_some() || self.hover_ready_at.is_some() || self.hover_tooltip;
+        let had_hover = self.hovered_field.is_some();
         self.hovered_field = None;
-        self.hover_ready_at = None;
-        self.hover_tooltip = false;
         had_hover
     }
 
     /// Moves the active field by `delta`, wrapping around the field count and closing any dropdown.
     pub fn move_field(&mut self, delta: isize) {
-        self.keyboard_tooltip = false;
         let count = self.fields.len().max(1) as isize;
         let current = (self.active_field as isize).rem_euclid(count);
         self.active_field = (current + delta).rem_euclid(count) as usize;

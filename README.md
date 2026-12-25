@@ -67,9 +67,9 @@ on every OS.
   the client. Shortcut key chords use the base **text** color, not accent, in the bottom hint
   bar, dialog hint line and dropdown hints; right-aligned menu shortcut hints use a slightly
   dimmer derived color (three-quarters of the text base), while menu item labels use the base
-  text color. Highlighted context-menu rows and hovered settings rows share the same clearly
-  visible style: brighter accent text (mixed toward the text base) and bold on a transparent
-  row. Focused panes and active tabs use the
+  text color. Highlighted context-menu rows use brighter accent text (mixed toward the text
+  base) and bold on a transparent row; hovered settings rows become bold base text (white by
+  default), while the active setting row uses the accent color. Focused panes and active tabs use the
   accent border, while inactive pane borders use the configured base **border** color. Hovering
   an interactive boundary lightens its own color: a focused pane uses `border_focused_hover` (a
   slightly brighter accent) and an inactive pane uses `border_hover` (the configured border
@@ -348,8 +348,9 @@ on every OS.
   server's error guard. The same confirmation applies from the prefix shortcut, pane/tab
   context menus, clicking a tab's close button, middle-clicking a tab and **Close** in the
   floating pane context menu. `←`/`→`, `Tab`/`Shift+Tab` and `↑`/`↓` switch the choice, `Enter`
-  activates it, `Esc` cancels, and clicking **Yes** / **No** accepts / cancels; clicks outside
-  are ignored. The raw protocol commands remain immediate; confirmation is client-side.
+  activates it, `Esc` cancels, and clicking **Yes** / **No** accepts / cancels; clicking the
+  dimmed backdrop outside the dialog also cancels it (like **No** / `Esc`). The raw protocol
+  commands remain immediate; confirmation is client-side.
   `cwd` updated from OSC 7 and pane identity are not treated as configuration. The same
   confirmation guards **Stop all sessions** in the workspace item menu with the message **Are
   you sure you want to stop all sessions in this workspace?** / **Вы действительно хотите
@@ -360,12 +361,11 @@ on every OS.
   prefix key, close behavior), Layout (minimum pane size, sidebar width, optional floating pane
   width and height, path visibility, auto-focus on hover, shortcut translation) and Appearance (text, border and accent base colors, six
   cursor styles, border corner style rounded/square): hovering a row immediately highlights its
-  full width with the same brighter-accent bold style as a highlighted context-menu row, and a
-  per-field description tooltip is shown only after hovering a row for 250 ms or
-  pressing `Shift+?` on the keyboard-focused row (drawn
-  on top of the dialog and any open dropdown; the dialog's hint line advertises
-  `Shift+? Hint` / `Shift+? Подсказка`, and hovering another row discards a keyboard-invoked
-  tooltip for good). Single-choice fields use a closed select box (`[ value ▾ ]`, `[ ■ value ▾ ]`
+  full width in bold base text (white by default), while the active row uses the accent color,
+  and the description of the currently active setting is always shown inside the dialog at the
+  bottom, directly above the footer separator, in the dimmer dialog text tone with a blank row
+  above it when the screen height allows (wrapping to fit and updating as the active row changes;
+  there are no hover/keyboard tooltips). Single-choice fields use a closed select box (`[ value ▾ ]`, `[ ■ value ▾ ]`
   with a true-color square swatch for the three color fields, or a one-cell cursor preview
   `[ ▮ value ▾ ]` for the cursor style) that opens a dropdown list with a `✓` marker,
   per-option color swatches or per-option cursor shape previews, scrolling for long color lists
@@ -398,15 +398,23 @@ on every OS.
   prefix. Floating toasts are drawn in the top-right corner of the screen. While a dialog is
   open the bottom bar stays empty and the dialog's hints (including dropdown controls when a
   list is open) are drawn under the dialog border with the same text-colored key chords.
-* **Help button & shortcuts dialog** — a `?` button at the right end of the tab bar opens a
-  scrollable modal dialog listing every keyboard shortcut (prefix commands and dialog/menu keys,
-  localized with the configured prefix, with a scrollbar on the right when the list overflows
-  and a right-aligned **Close** button in its footer).
-  The settings screen shows a per-field description tooltip after a 250 ms mouse hover or when
-  `Shift+?` is pressed on the keyboard-focused field; tooltips are always painted last (on top of
-  the dialog, controls, any open dropdown and toasts), and starting a mouse hover discards an
-  older keyboard-invoked tooltip so it never returns. Scrollable dropdown lists and the help
-  list draw fram-interface scrollbars (never on terminal panes): a continuous half-block `▐`
+* **Help button & full help dialog** — a `?` button at the right end of the tab bar opens a
+  large scrollable modal **Help** / **Справка** guide (up to 96×27 cells, filling 80×24 when
+  available) describing how to use the application. Its information is split across horizontal
+  tabs - General, Workspaces, Tabs, Panes, Mouse, Dialogs, Menus - rendered as padded text
+  blocks without separator lines or underlines and switched by clicking a tab or with
+  `Tab`/`Shift+Tab` and `←`/`→`. The active tab is filled with the accent color and contrasting
+  bold text; hovering another tab fills it with a dimmer accent shade, while inactive tabs are
+  plain dim text with one cell of padding on each side inside their fill. Each tab is
+  independently scrollable (wheel, `↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End` and its
+  scrollbar) and resets scroll on switch. The layout separates sections with blank rows, styles tab/section headings
+  in accent bold, wraps paragraphs in the base text color (white by default) with no left
+  indent, and indents shortcut rows where the bold key chord is white and its description uses
+  the dimmer text tone. Every prefix command and dialog/menu key is localized with the configured
+  prefix, and the footer has a right-aligned **Close** button. The settings screen shows the
+  dimmed description of the active setting inside the dialog above the footer with a blank row
+  above it; there are no tooltips, and hovering only highlights the row. Scrollable dropdown
+  lists and the help list draw fram-interface scrollbars (never on terminal panes): a continuous half-block `▐`
   track in the dimmed border color with a brighter border-colored `▐` thumb. The scrollbar is
   mouse-usable: click the track to jump, drag the thumb to scroll, and use the wheel over the
   list. Dialog hint lines fit the dialog's inner width, are centered for settings, and show a
@@ -608,7 +616,7 @@ keeps OSC 52 fully disabled. Clipboard text is never logged.
 | active border/divider drag highlight | the dragged side/corner or all full incident shared divider bands stay highlighted for the whole drag (updating with geometry, even when the pointer leaves the border) in the bright accent `border_drag_hover` token, and clear on release, cancel or reset |
 | hover a pane with `auto_focus = true` | moving the pointer into a different pane focuses it (when disabled, the default, hover never changes focus) |
 | hover an enabled context-menu item | highlights the full row with brighter accent bold text on a transparent background; right-aligned shortcut hints use a slightly dimmer derived color |
-| hover a settings row | immediately highlights the full row with the same brighter-accent bold style as a highlighted context-menu item; the field description tooltip still appears only after the 250 ms hover delay |
+| hover a settings row | immediately highlights the full row in bold base text (white by default), while the active row keeps its accent style; the description at the bottom of the dialog still describes the active field, not the hovered row |
 | choose **Close** in the floating context menu | close the floating pane (the tab keeps its tiled pane); asks for confirmation when the pane is configured (default **No**; closes directly when default); tile back from the floating menu, `Ctrl+b f` or `Ctrl`-dragging the rendered floating title text to a dock target |
 | `Ctrl+b m` (focused floating pane) or choose **Minimize** in a floating pane's context menu | minimize the floating pane to a compact `[title]` chip at the right side of the bottom bar; its shell keeps running; toggling `Ctrl+b m` restores an already-minimized focused floating pane (clamping offscreen geometry inside the current workspace near its nearest edge; silent no-op for a tiled pane or no focus) |
 | double-click a tiled or floating pane title (or choose **Zoom pane** / **Unzoom pane** in its context menu) | toggle a transient zoom: the pane fills the workspace with a localized ` ZOOM ` / ` ЗУМ ` badge (at the top-right of a tiled border, or anchored at the right end of the floating top border); all other panes/dividers/minimized chips are hidden; toggling again or any tab/workspace switch or structural layout change restores the prior layout; single-pane tabs and minimized floating chips cannot zoom |
@@ -626,7 +634,7 @@ keeps OSC 52 fully disabled. Clipboard text is never logged.
 | middle click tab | close that tab (asks for confirmation when the tab has a custom title, more than one pane or configured pane metadata; closing the last tab of a workspace shows an error toast) |
 | left click a tab's close button `✕` | close that tab with the same confirmation rules as middle click (the press is handled locally and not forwarded) |
 | left click `+` on the tab bar | menu: new tab, new floating pane |
-| left click `?` at the right of the tab bar | open the keyboard-shortcuts help dialog (all prefix commands, dialog/menu keys; `↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End`, the wheel and its scrollbar—click the track or drag the thumb—scroll the list; a scrollbar appears on the right while it overflows; `Esc`/`Enter`, **Close** at the bottom right, or clicking it closes it) |
+| left click `?` at the right of the tab bar | open the full help dialog with horizontal tabs (General, Workspaces, Tabs, Panes, Mouse, Dialogs, Menus) and all prefix commands, dialog/menu keys; click a tab or press `Tab`/`Shift+Tab`/`←`/`→` to switch tabs; `↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End`, the wheel and its scrollbar—click the track or drag the thumb—scroll the active tab; a scrollbar appears on the right while it overflows; `Esc`/`Enter`, **Close** at the bottom right, or clicking the backdrop outside the dialog closes it |
 | right click tiled pane border (including a lower pane's title text in a vertical split) | pane menu: split right, split down / make floating / zoom pane (or unzoom pane while zoomed) / rename…, set startup command…, restart shell, close pane (asks for confirmation when configured) / settings, exit |
 | right click floating title text, border or minimized chip | floating pane menu: tile back / minimize (or restore when minimized) / zoom pane (or unzoom pane while zoomed) / rename…, set startup command…, restart shell, close pane (asks for confirmation when configured) / settings, exit |
 | right click tab | tab menu: rename tab…, move left, move right, restart all, close tab (asks for confirmation when needed) / settings, exit (move left/right are disabled on the first/last tab respectively and never move a tab to another workspace) |
@@ -635,7 +643,7 @@ keeps OSC 52 fully disabled. Clipboard text is never logged.
 | right click focused pane content | forwarded to the application inside the pane when mouse reporting is enabled and Alt is not held; otherwise nothing happens (no fram menu, not forwarded) |
 | right click inactive pane content | opens that pane's context menu (pane or floating pane) without focusing it and without forwarding |
 | click a toast (top-right box) | dismiss it |
-| left click a settings row / dialog button | focus the row, open its dropdown (clicking an option commits it) or activate the button (confirmation dialogs: **Yes** accepts, **No** cancels); any click outside an open list closes it and is consumed |
+| left click a settings row / dialog button | focus the row, open its dropdown (clicking an option commits it) or activate the button (confirmation dialogs: **Yes** accepts, **No** cancels); any click outside an open list while still inside the dialog closes the list and is consumed, while clicking the dimmed backdrop outside the dialog closes every dialog like **Cancel** / **No** / **Close** |
 
 Context menus open with their **top-left corner at the click point**; near the right or bottom
 screen edge the menu flips left/up and is always clamped fully inside the screen. Menus may
@@ -804,7 +812,10 @@ inside the dialog width.
 Workspace, tab and pane rename dialogs, the new-workspace dialog and the pane startup-command
 dialog have text fields with typing, cursor movement, `Tab` to switch fields, `Enter` to submit
 and `Esc` to cancel; invalid input shows a localized message next to the field and keeps the
-dialog open. Every active text input draws the configured cursor style (block, underline or beam,
+dialog open. In every modal dialog (text dialogs, confirmation, settings and help), a left click
+on the dimmed backdrop outside the dialog rectangle closes it exactly like the Cancel / No /
+Close button (canceling without sending anything); the dialog's own hint row below the border
+is part of its chrome and does not close it. Every active text input draws the configured cursor style (block, underline or beam,
 static or blinking) via the same shared cursor renderer as terminal panes; placeholder text shows
 the cursor on its first cell (block/underline over the placeholder glyph, beam replacing it with
 `▏`), and a select field
@@ -820,12 +831,34 @@ buttons directly below it (no brackets; click areas cover just the label text) a
 border directly below the buttons — no blank row inside the footer. The rename dialogs have no
 label row, their input starts empty with the previous displayed title/name rendered dimmed as a
 placeholder, and saving empty input is a no-op that keeps the existing title and sends nothing.
-The settings dialog fits 80×24 (22 rows including borders, 23 with an inline error, plus the
-1-row hint below; on short screens group gaps and body padding collapse adaptively) and clamps
-cleanly on smaller screens;
-the settings hint line is centered and drawn outside the dialog, directly below its bottom
-border (the bottom hint bar stays empty while a dialog is open).
+The settings dialog fits 80×24 (23 rows including borders for a one-line active-field
+description with its blank top gap and the 1-row hint below; a two-line description such as
+Russian **On close** collapses the top gap to keep the full text and stay at 23 rows; with an
+inline error the top gap and body padding collapse to keep all fields, the error row,
+description, footer and hint on screen, and on short screens group gaps, body padding,
+description gap and description lines collapse adaptively); it clamps cleanly on smaller
+screens. Descriptions use greedy wrapping so the longest localized texts fit in at most two
+rows at the dialog's inner width and are rendered in the dimmer `dialog_dim` tone. The settings
+hint line is centered and drawn outside the dialog, directly below its bottom border (the
+bottom hint bar stays empty while a dialog is open).
 Clipboard paste is not available in dialogs or while a context menu is open.
+
+The `?` button at the right end of the tab bar opens the full **Help** / **Справка** dialog: a
+larger modal (up to 96×27 cells, 78×23 plus its hint row on 80×24) with a horizontal tab bar
+(General, Workspaces, Tabs, Panes, Mouse, Dialogs, Menus) rendered as padded fills with no
+separator lines, no text underline and no rule below the bar: the active tab has an accent
+fill with contrasting bold text, a hovered tab gets a dimmer accent fill, and inactive tabs
+are plain dim text, each fill reserving one cell of padding left and right. One blank row
+separates the top border from the tab bar and another blank row separates the bar from the
+scrollable body for the selected tab. Localized paragraphs are in the base text color (white by
+default) with no left indent, section headings use the accent bold style, shortcut rows are
+indented with bold white key chords and dimmer descriptions, and two blank rows separate
+multiple sections in one tab (Panes contains Panes & splits
+and Floating panes). Clicking a tab or using `Tab`/`Shift+Tab`/`←`/`→` switches tabs and resets
+scrolling; `↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End`, the wheel and the per-tab scrollbar
+scroll the active tab. The hint line shows `↑/↓ Scroll · Tab Switch tab · Esc Close`, the footer
+has a right-aligned **Close** button, and `Esc`, `Enter`, **Close**, or a backdrop click closes
+the dialog.
 
 A confirmation dialog titled **Confirmation** / **Подтверждение** guards the irreversible
 actions: closing a pane with configured metadata (non-empty startup command, non-zero startup
@@ -844,7 +877,7 @@ remove this workspace?** / **Are you sure you want to stop all sessions in this 
 **Вы действительно хотите остановить все сессии в этом воркспейсе?**).
 `←`/`→`, `Tab`/`Shift+Tab` and `↑`/`↓` switch the selection, `Enter` activates it (the default
 **No** cancels without sending), `Esc` cancels, clicking **Yes** accepts and clicking **No**
-cancels; clicks outside the dialog are ignored. The hint line under the dialog shows
+or the backdrop outside the dialog cancels. The hint line under the dialog shows
 `←/→ Choose · Enter Confirm · Esc Cancel` (localized; **Choose**/**Confirm** use
 `hint.confirm.choose`/`hint.confirm.confirm`). A default single unconfigured pane or a
 single-pane tab with the default title closes directly, and closing the last tiled pane of a
@@ -880,18 +913,16 @@ history through the shell-aware startup plan (see
 
 The settings screen (`prefix s`, for example `Ctrl+b s`, or the **Settings** context-menu item)
 edits fields grouped into three sections (separated by a blank row on tall screens). Moving the
-mouse onto a setting row immediately highlights the full row with the same brighter-accent bold
-style used by highlighted context-menu rows and starts a 250 ms hover delay; once it
-elapses a tooltip popover describes that field. Leaving the row (or moving to another row, which
-starts a new delay) hides the tooltip and moves the row highlight.
-Keyboard navigation never opens the tooltip by itself: press `Shift+?` on the focused field to
-toggle its description (`Shift+?` works in text fields and select rows too). Hovering a
-different row discards the keyboard tooltip immediately; once the delayed hover tooltip appears,
-leaving the row hides it without restoring the old tooltip. Tooltips are always drawn last,
-above the dialog, its buttons, any open dropdown list and toasts. The hint line under the
-settings dialog fits the dialog's inner width, is horizontally centered, and includes
-`Shift+? Hint` / `Shift+? Подсказка`; when it does not fit, a clickable `…` at the edge advances
-to the hidden hint and back.
+mouse onto a setting row immediately highlights the full row in bold base text (white by
+default), while the active row uses the accent color; there are no tooltips. Instead, the description of
+the currently active setting is always displayed inside the dialog at the bottom, directly
+above the footer separator in the dimmer `dialog_dim` tone, with one blank row above it when
+room allows (wrapped to the dialog's inner width; the gap collapses before the text on short
+screens). Keyboard navigation and clicking a row change the active field and therefore its
+description; hovering another row only moves the highlight and never changes the description. The hint line under the settings
+dialog fits the dialog's inner width, is horizontally centered, and lists field navigation,
+list, save and cancel (`Tab/↑↓ Field · Space List · Enter Save · Esc Cancel`), without the old
+`Shift+? Hint` entry.
 
 | Group | Field | Default | Range / values |
 | --- | --- | --- | --- |
@@ -935,21 +966,22 @@ Non-preview select lists have no swatches or previews; popup width reserves the 
 for both color and cursor lists.
 
 Settings keys: `↑`/`↓` or `Tab`/`Shift+Tab` move between fields (wrapping) and close any open
-list without committing; `Shift+?` toggles the focused field's description tooltip (even while a
-dropdown is open; navigating away or hovering another row discards it); on a closed select, `Space`/`Alt+Down` opens the
-list; inside an open
-list, `↑`/`↓` move the highlight (wrapping), `Enter` or `Space` confirms and closes it, and `Esc`
-closes only the list; typed characters are ignored while a list is open. In text fields,
-`←`/`→` move the cursor (they do not change select values), typing inserts text, and
-`Backspace`/`Delete`, `Home`/`End` and `Ctrl+U` edit the value. `Enter` or **Save** on a closed
-field validates and sends the configuration, `Esc` or **Cancel** closes the dialog without
+list without committing, updating the active-field description above the footer; on a closed
+select, `Space`/`Alt+Down` opens the list; inside an open list, `↑`/`↓` move the highlight
+(wrapping), `Enter` or `Space` confirms and closes it, and `Esc` closes only the list; typed
+characters are ignored while a list is open. In text fields, `←`/`→` move the cursor (they do
+not change select values), typing inserts text (including `?`), and `Backspace`/`Delete`,
+`Home`/`End` and `Ctrl+U` edit the value. `Enter` or **Save** on a closed field validates and
+sends the configuration, `Esc`, **Cancel**, or a backdrop click closes the dialog without
 changes. After the server confirms the save, the dialog closes and language, colors, minimum
-sizes, sidebar width, floating pane sizes, auto-focus, cursor style, border style and prefix switch live. A server-side save failure shows an
-error toast and keeps the dialog open. With the mouse, clicking a select row opens its list,
-clicking an option commits it, hovering highlights it, and any click outside an open list closes
-the popup and is consumed. Dialog buttons, menu items, settings rows and dropdown options
-highlight under the pointer (hover is client-local and never changes server state); menu items
-and settings rows share the brighter-accent bold row highlight.
+sizes, sidebar width, floating pane sizes, auto-focus, cursor style, border style and prefix
+switch live. A server-side save failure shows an error toast and keeps the dialog open. With
+the mouse, clicking a select row opens its list, clicking an option commits it, hovering
+highlights it, and a click inside the dialog outside an open list closes the popup and is
+consumed; a click on the dimmed backdrop outside the dialog closes the whole dialog. Dialog
+buttons, menu items, settings rows and dropdown options highlight under the pointer (hover is
+client-local and never changes server state); menu items and settings rows share the
+brighter-accent bold row highlight.
 
 ### Workspaces, tabs, panes and floating panes
 

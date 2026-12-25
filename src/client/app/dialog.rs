@@ -269,14 +269,39 @@ impl ClientApp {
                 self.close_dialog();
                 return;
             }
+            KeyCode::Tab | KeyCode::Right => {
+                let Some(DialogState::Help(help)) = self.dialog.as_mut() else {
+                    return;
+                };
+                let next = (help.tab + 1) % crate::client::hints::HELP_TAB_COUNT.max(1);
+                if help.select_tab(next) {
+                    self.dirty = true;
+                }
+                return;
+            }
+            KeyCode::BackTab | KeyCode::Left => {
+                let Some(DialogState::Help(help)) = self.dialog.as_mut() else {
+                    return;
+                };
+                let count = crate::client::hints::HELP_TAB_COUNT.max(1);
+                let prev = (help.tab + count - 1) % count;
+                if help.select_tab(prev) {
+                    self.dirty = true;
+                }
+                return;
+            }
             _ => {}
         }
         let lang = self.lang();
         let Some(dialog) = self.dialog.as_ref() else {
             return;
         };
+        let Some(DialogState::Help(help_state)) = self.dialog.as_ref() else {
+            return;
+        };
+        let tab = help_state.tab;
         let layout = dialog_layout(dialog, lang, self.size);
-        let (visible, max_scroll) = help_scroll_limits(lang, &layout);
+        let (visible, max_scroll) = help_scroll_limits(lang, &layout, tab);
         let Some(DialogState::Help(help)) = self.dialog.as_mut() else {
             return;
         };
@@ -301,24 +326,11 @@ impl ClientApp {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let sup = key.modifiers.contains(KeyModifiers::SUPER);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        let help_key = (key.code == KeyCode::Char('?')
-            || (key.code == KeyCode::Char('/') && shift))
-            && !ctrl
-            && !alt
-            && !sup;
 
-        if let Some(DialogState::Settings(form)) = self.dialog.as_mut() {
-            let mut changed = form.clear_hover();
-            if help_key {
-                changed |= form.toggle_keyboard_tooltip();
-            }
-            if changed {
-                self.dirty = true;
-            }
-        }
-        if help_key {
-            return;
+        if let Some(DialogState::Settings(form)) = self.dialog.as_mut()
+            && form.clear_hover()
+        {
+            self.dirty = true;
         }
 
         let dropdown_open = matches!(
@@ -375,9 +387,6 @@ impl ClientApp {
                 let Some(DialogState::Settings(form)) = self.dialog.as_mut() else {
                     return;
                 };
-                if form.active_is_select() {
-                    form.hide_keyboard_tooltip();
-                }
                 if form.open_active_select() {
                     form.clear_error();
                     self.dirty = true;
@@ -416,7 +425,6 @@ impl ClientApp {
             }
             KeyCode::Char(' ') if !ctrl && !alt && !sup => {
                 if form.active_is_select() {
-                    form.hide_keyboard_tooltip();
                     form.open_active_select();
                     navigated = true;
                 } else if let Some(input) = form.active_text_mut() {
@@ -622,10 +630,11 @@ impl ClientApp {
         }
 
         if let Some(DialogState::Help(help)) = self.dialog.as_ref()
-            && let Some(track) = help_scrollbar_track(self.lang(), layout)
+            && let Some(track) = help_scrollbar_track(self.lang(), layout, help.tab)
             && rect_contains(track, m.col, m.row)
         {
-            let (visible, max_scroll) = help_scroll_limits(self.lang(), layout);
+            let tab = help.tab;
+            let (visible, max_scroll) = help_scroll_limits(self.lang(), layout, tab);
             let total = visible.saturating_add(max_scroll);
             let offset = help.scroll.min(max_scroll);
             let row = m.row.saturating_sub(track.y);
@@ -685,11 +694,16 @@ impl ClientApp {
     ) {
         match drag.target {
             ScrollbarTarget::Help => {
-                let Some(track) = help_scrollbar_track(self.lang(), layout) else {
+                let Some(DialogState::Help(help)) = self.dialog.as_ref() else {
                     self.scroll_drag = None;
                     return;
                 };
-                let (visible, max_scroll) = help_scroll_limits(self.lang(), layout);
+                let tab = help.tab;
+                let Some(track) = help_scrollbar_track(self.lang(), layout, tab) else {
+                    self.scroll_drag = None;
+                    return;
+                };
+                let (visible, max_scroll) = help_scroll_limits(self.lang(), layout, tab);
                 let total = visible.saturating_add(max_scroll);
                 let row = m.row.saturating_sub(track.y);
                 let Some(new_offset) = scrollbar_drag_update(
@@ -763,17 +777,17 @@ impl ClientApp {
             return;
         }
 
-        // The help dialog handles wheel scrolling, its scrollbar thumb, hint navigation and its
-        // single Close button locally.
-        let help_scroll = match self.dialog.as_ref() {
-            Some(DialogState::Help(help)) => Some(help.scroll),
+        // The help dialog handles wheel scrolling, tabs, its scrollbar thumb, hint navigation
+        // and its single Close button locally.
+        let help_state = match self.dialog.as_ref() {
+            Some(DialogState::Help(help)) => Some((help.scroll, help.tab)),
             _ => None,
         };
-        if let Some(scroll) = help_scroll {
+        if let Some((scroll, tab)) = help_state {
             if self.handle_dialog_hint_mouse(&m, &layout) {
                 return;
             }
-            let (_, max_scroll) = help_scroll_limits(self.lang(), &layout);
+            let (_, max_scroll) = help_scroll_limits(self.lang(), &layout, tab);
             match m.kind {
                 MouseKindDto::WheelUp => {
                     if let Some(DialogState::Help(help)) = self.dialog.as_mut() {
@@ -797,12 +811,32 @@ impl ClientApp {
                 {
                     self.close_dialog();
                 }
+                MouseKindDto::Down if m.button == Some(MouseButtonDto::Left) => {
+                    if let Some(index) = layout
+                        .help_tabs
+                        .iter()
+                        .position(|rect| rect_contains(*rect, m.col, m.row))
+                    {
+                        let changed = match self.dialog.as_mut() {
+                            Some(DialogState::Help(help)) => help.select_tab(index),
+                            _ => false,
+                        };
+                        if changed {
+                            self.dirty = true;
+                        }
+                        return;
+                    }
+                    let in_hint = rect_contains(layout.hint, m.col, m.row);
+                    if !rect_contains(layout.rect, m.col, m.row) && !in_hint {
+                        self.close_dialog();
+                    }
+                }
                 _ => {}
             }
             return;
         }
 
-        // Pointer movement tracks the hovered settings row for its delayed tooltip, and while a
+        // Pointer movement tracks the hovered settings row for its highlight, and while a
         // dropdown is open highlights the option under the cursor.
         if m.kind == MouseKindDto::Move {
             let popup = match self.dialog.as_ref() {
@@ -831,9 +865,8 @@ impl ClientApp {
                 })
                 .unwrap_or(0);
             let mut changed = false;
-            let now = Instant::now();
             if let Some(DialogState::Settings(form)) = self.dialog.as_mut() {
-                if form.set_hovered_field(hovered_row, field_count, now) {
+                if form.set_hovered_field(hovered_row, field_count) {
                     changed = true;
                 }
                 if let Some(option) = hovered_option
@@ -907,14 +940,28 @@ impl ClientApp {
                 self.dirty = true;
                 return;
             }
+            let on_backdrop = !rect_contains(layout.rect, m.col, m.row)
+                && !rect_contains(layout.hint, m.col, m.row)
+                && !rect_contains(popup.rect, m.col, m.row);
             if let Some(DialogState::Settings(form)) = self.dialog.as_mut() {
                 form.close_select();
+            }
+            if on_backdrop {
+                self.close_dialog();
+                return;
             }
             self.dirty = true;
             return;
         }
 
         if self.handle_dialog_hint_mouse(&m, &layout) {
+            return;
+        }
+
+        // A left click on the dimmed backdrop outside the dialog (and its hint line) cancels it,
+        // matching the Cancel/No/Close button.
+        if !rect_contains(layout.rect, m.col, m.row) && !rect_contains(layout.hint, m.col, m.row) {
+            self.close_dialog();
             return;
         }
 
@@ -942,14 +989,13 @@ impl ClientApp {
                 && let Some(DialogState::Settings(form)) = self.dialog.as_mut()
             {
                 form.active_field = index;
-                form.hide_keyboard_tooltip();
                 form.clear_error();
                 if form.fields.get(index).is_some_and(SettingsValue::is_select) {
                     form.clear_hover();
                     form.open_active_select();
                 } else {
                     form.close_select();
-                    form.set_hovered_field(Some(index), form.fields.len(), Instant::now());
+                    form.set_hovered_field(Some(index), form.fields.len());
                 }
                 self.dirty = true;
             }

@@ -190,6 +190,12 @@ const INDICATOR_PULSE_STEP_NUM: i32 = 3;
 const INDICATOR_PULSE_STEP_DEN: i32 = 32;
 /// Target mixed into bright accents to build darker indicator pulse steps.
 const INDICATOR_DARKEN_TARGET: RgbColor = RgbColor { r: 0, g: 0, b: 0 };
+/// Brightness fraction of the hovered help tab fill relative to the accent base (`3 / 4`).
+const HELP_TAB_HOVER_NUM: u32 = 3;
+const HELP_TAB_HOVER_DEN: u32 = 4;
+/// Dark foreground used on a bright accent help tab fill.
+const HELP_TAB_DARK_FG_RGB: RgbColor = RgbColor { r: 0, g: 0, b: 0 };
+
 /// Numerator of the inactive running indicator brightness factor (`7 / 10` = 70%).
 const INDICATOR_INACTIVE_BRIGHTNESS_NUM: u32 = 7;
 /// Denominator of the inactive running indicator brightness factor.
@@ -496,6 +502,15 @@ pub struct Theme {
     /// Dropdown popup background (transparent).
     pub select_bg: Color,
 
+    /// Active help tab fill (accent base).
+    pub help_tab_active_bg: Color,
+    /// Text on a filled active or hovered help tab (contrasting with the fill).
+    pub help_tab_active_fg: Color,
+    /// Hovered help tab fill (the accent dimmed below the active fill).
+    pub help_tab_hover_bg: Color,
+    /// Inactive help tab text.
+    pub help_tab_fg: Color,
+
     /// Dashed outline of the docking preview frame (accent mixed toward the text base).
     pub dock_preview_border: Color,
 
@@ -533,6 +548,16 @@ impl Theme {
         // Accent steps: one brighter tint toward text and one softer tint.
         let accent_bright = rgb_color(accent_rgb.mix(text_rgb, 1, 4));
         let accent_soft = rgb_color(accent_rgb.mix(text_rgb, 1, 2));
+        // Help tabs: an accent-filled active tab with a contrasting label, a dimmer accent fill
+        // on hover, and plain dim text on inactive tabs.
+        let help_tab_active_bg = accent;
+        let help_tab_active_fg = if rgb_channel_sum(accent_rgb) > INDICATOR_DARK_ACCENT_MAX_SUM {
+            rgb_color(HELP_TAB_DARK_FG_RGB)
+        } else {
+            text
+        };
+        let help_tab_hover_bg = rgb_color(accent_rgb.scale(HELP_TAB_HOVER_NUM, HELP_TAB_HOVER_DEN));
+        let help_tab_fg = text_dim;
         // Border group: active borders are accent, inactive pane borders use the configured base
         // border color, and hovering a border lightens that same color by a small brightness step
         // (focused: accent -> border_focused_hover, inactive: border -> border_hover). UI chrome
@@ -610,6 +635,10 @@ impl Theme {
             select_hover_fg: accent_soft,
             select_border: border,
             select_bg: transparent,
+            help_tab_active_bg,
+            help_tab_active_fg,
+            help_tab_hover_bg,
+            help_tab_fg,
             dock_preview_border: accent_soft,
             hint_bar_fg: text_dim,
             hint_bar_key_fg: text,

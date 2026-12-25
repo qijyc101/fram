@@ -32,7 +32,7 @@ pub enum HintContext {
     Settings,
     /// Settings screen with a select dropdown open.
     SettingsDropdown,
-    /// Keyboard shortcuts help dialog.
+    /// Full help dialog.
     Help,
     Menu,
     Pane,
@@ -48,92 +48,182 @@ pub struct Hint {
     pub text: String,
 }
 
-/// One group of shortcuts shown in the keyboard shortcuts help dialog.
+/// Cells reserved at the right edge of the help body for its scrollbar gutter.
+pub const HELP_SCROLLBAR_GUTTER: usize = 1;
+/// Number of horizontal tabs in the help dialog.
+pub const HELP_TAB_COUNT: usize = 7;
+/// Localization keys of the horizontal help tabs in display order.
+pub const HELP_TAB_KEYS: [&str; HELP_TAB_COUNT] = [
+    "help.tab.general",
+    "help.tab.workspaces",
+    "help.tab.tabs",
+    "help.tab.panes",
+    "help.tab.mouse",
+    "help.tab.dialogs",
+    "help.tab.menus",
+];
+
+/// One group of the full help dialog: an explanatory paragraph plus shortcuts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelpSection {
     pub title: String,
+    pub paragraphs: Vec<String>,
     pub hints: Vec<Hint>,
+}
+
+/// One horizontal tab of the help dialog with its own sections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelpTab {
+    pub title: String,
+    pub sections: Vec<HelpSection>,
 }
 
 /// One rendered row of the help dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HelpRow {
     Section(String),
+    Text(String),
     Item(Hint),
     Spacer,
 }
 
-/// All keyboard shortcuts grouped into sections for the help dialog.
-pub fn help_sections(lang: Lang, prefix_display: &str) -> Vec<HelpSection> {
-    let p = prefix_display;
-    let section = |key: &'static str, hints: Vec<Hint>| HelpSection {
-        title: i18n::t(lang, key).to_string(),
-        hints,
-    };
-    vec![
-        section(
-            "help.section.general",
-            vec![
-                hint(p, "settings.prefix", lang),
-                hint(format!("{p} {p}"), "hint.help.prefix_literal", lang),
-                hint(format!("{p} Esc"), "hint.help.prefix_cancel", lang),
-                hint(format!("{p} s"), "hint.pane.settings", lang),
-                hint(format!("{p} d"), "hint.pane.detach", lang),
-            ],
-        ),
-        section(
-            "help.section.panes",
-            vec![
-                hint(format!("{p} %"), "hint.pane.split_right", lang),
-                hint(format!("{p} \""), "hint.pane.split_down", lang),
-                hint(format!("{p} ←↑↓→"), "hint.pane.focus", lang),
-                hint(format!("{p} f"), "hint.pane.float", lang),
-                hint(format!("{p} m"), "hint.pane.minimize", lang),
-                hint(format!("{p} z"), "hint.pane.zoom", lang),
-                hint(format!("{p} x"), "hint.pane.close", lang),
-            ],
-        ),
-        section(
-            "help.section.tabs",
-            vec![
-                hint(format!("{p} c"), "hint.tabbar.new_tab", lang),
-                hint(format!("{p} [ ]"), "hint.tabbar.switch", lang),
-                hint(format!("{p} 1–9"), "hint.tabbar.select", lang),
-            ],
-        ),
-        section(
-            "help.section.workspaces",
-            vec![hint(format!("{p} w"), "hint.workspace.new_workspace", lang)],
-        ),
-        section(
-            "help.section.dialogs",
-            vec![
-                hint("Tab/↑↓", "hint.dialog.field", lang),
-                hint("Space", "hint.dialog.open_list", lang),
-                hint("Shift+?", "hint.dialog.description", lang),
-                hint("Enter", "hint.dialog.save", lang),
-                hint("Esc", "hint.dialog.cancel", lang),
-            ],
-        ),
-        section(
-            "help.section.menus",
-            vec![
-                hint("↑↓", "hint.menu.select", lang),
-                hint("Enter", "hint.menu.run", lang),
-                hint("Esc", "hint.menu.close", lang),
-            ],
-        ),
-    ]
+/// Localized titles of the horizontal help tabs.
+pub fn help_tab_titles(lang: Lang) -> Vec<String> {
+    HELP_TAB_KEYS
+        .iter()
+        .map(|key| i18n::t(lang, key).to_string())
+        .collect()
 }
 
-/// Flattens `sections` into help dialog rows with section headings and spacer rows.
-pub fn help_rows(sections: &[HelpSection]) -> Vec<HelpRow> {
+/// Full help content grouped into horizontal tabs.
+pub fn help_tabs(lang: Lang, prefix_display: &str) -> Vec<HelpTab> {
+    let p = prefix_display;
+    let section =
+        |key: &'static str, paragraph_keys: &[&'static str], hints: Vec<Hint>| HelpSection {
+            title: i18n::t(lang, key).to_string(),
+            paragraphs: paragraph_keys
+                .iter()
+                .map(|paragraph| i18n::t(lang, paragraph).to_string())
+                .collect(),
+            hints,
+        };
+    let general = section(
+        "help.section.general",
+        &["help.guide.general"],
+        vec![
+            hint(p, "settings.prefix", lang),
+            hint(format!("{p} {p}"), "hint.help.prefix_literal", lang),
+            hint(format!("{p} Esc"), "hint.help.prefix_cancel", lang),
+            hint(format!("{p} s"), "hint.pane.settings", lang),
+            hint(format!("{p} d"), "hint.pane.detach", lang),
+        ],
+    );
+    let workspaces = section(
+        "help.section.workspaces",
+        &["help.guide.workspaces"],
+        vec![hint(format!("{p} w"), "hint.workspace.new_workspace", lang)],
+    );
+    let tabs = section(
+        "help.section.tabs",
+        &["help.guide.tabs"],
+        vec![
+            hint(format!("{p} c"), "hint.tabbar.new_tab", lang),
+            hint(format!("{p} [ ]"), "hint.tabbar.switch", lang),
+            hint(format!("{p} 1–9"), "hint.tabbar.select", lang),
+        ],
+    );
+    let panes = section(
+        "help.section.panes",
+        &["help.guide.panes"],
+        vec![
+            hint(format!("{p} %"), "hint.pane.split_right", lang),
+            hint(format!("{p} \""), "hint.pane.split_down", lang),
+            hint(format!("{p} ←↑↓→"), "hint.pane.focus", lang),
+            hint(format!("{p} f"), "hint.pane.float", lang),
+            hint(format!("{p} m"), "hint.pane.minimize", lang),
+            hint(format!("{p} z"), "hint.pane.zoom", lang),
+            hint(format!("{p} x"), "hint.pane.close", lang),
+        ],
+    );
+    let floating = section(
+        "help.section.floating",
+        &["help.guide.floating"],
+        vec![
+            hint(format!("{p} f"), "hint.pane.float", lang),
+            hint(format!("{p} m"), "hint.pane.minimize", lang),
+        ],
+    );
+    let mouse = section("help.section.mouse", &["help.guide.mouse"], Vec::new());
+    let dialogs = section(
+        "help.section.dialogs",
+        &["help.guide.dialogs"],
+        vec![
+            hint("Tab/↑↓", "hint.dialog.field", lang),
+            hint("Space", "hint.dialog.open_list", lang),
+            hint("Enter", "hint.dialog.save", lang),
+            hint("Esc", "hint.dialog.cancel", lang),
+        ],
+    );
+    let menus = section(
+        "help.section.menus",
+        &["help.guide.menus"],
+        vec![
+            hint("↑↓", "hint.menu.select", lang),
+            hint("Enter", "hint.menu.run", lang),
+            hint("Esc", "hint.menu.close", lang),
+        ],
+    );
+    let sections = [
+        vec![general],
+        vec![workspaces],
+        vec![tabs],
+        vec![panes, floating],
+        vec![mouse],
+        vec![dialogs],
+        vec![menus],
+    ];
+    help_tab_titles(lang)
+        .into_iter()
+        .zip(sections)
+        .map(|(title, sections)| HelpTab { title, sections })
+        .collect()
+}
+
+/// Flattens all sections of the help dialog (used by tests and for localized checks).
+pub fn help_sections(lang: Lang, prefix_display: &str) -> Vec<HelpSection> {
+    help_tabs(lang, prefix_display)
+        .into_iter()
+        .flat_map(|tab| tab.sections)
+        .collect()
+}
+
+/// Flattens `sections` into help dialog rows wrapped to `width` display cells.
+///
+/// Paragraphs start at the left edge (no indentation); section headings get a blank line below
+/// them and two blank rows separate multiple sections inside one tab. Shortcut rows are
+/// indented by the renderer.
+pub fn help_rows(sections: &[HelpSection], width: usize) -> Vec<HelpRow> {
+    use super::dialogs::wrap_words;
+
+    let width = width.max(1);
     let mut rows = Vec::new();
     for (index, section) in sections.iter().enumerate() {
         if index > 0 {
             rows.push(HelpRow::Spacer);
+            rows.push(HelpRow::Spacer);
         }
         rows.push(HelpRow::Section(section.title.clone()));
+        if !section.paragraphs.is_empty() {
+            rows.push(HelpRow::Spacer);
+        }
+        for paragraph in &section.paragraphs {
+            for line in wrap_words(paragraph, width) {
+                rows.push(HelpRow::Text(line));
+            }
+        }
+        if !section.paragraphs.is_empty() && !section.hints.is_empty() {
+            rows.push(HelpRow::Spacer);
+        }
         for item in &section.hints {
             rows.push(HelpRow::Item(item.clone()));
         }
@@ -141,9 +231,33 @@ pub fn help_rows(sections: &[HelpSection]) -> Vec<HelpRow> {
     rows
 }
 
-/// Number of rows the help dialog content always occupies in `lang`.
-pub fn help_row_count(lang: Lang) -> usize {
-    help_rows(&help_sections(lang, "")).len()
+/// Width used to wrap help text inside a body of `body_width` cells, reserving the scrollbar
+/// gutter on the right when there is room.
+pub fn help_wrap_width(body_width: usize) -> usize {
+    if body_width > HELP_SCROLLBAR_GUTTER {
+        body_width - HELP_SCROLLBAR_GUTTER
+    } else {
+        body_width.max(1)
+    }
+}
+
+/// Complete help rows for one help tab in a body of `body_width` cells.
+pub fn help_rows_for_tab(
+    lang: Lang,
+    prefix_display: &str,
+    tab: usize,
+    body_width: usize,
+) -> Vec<HelpRow> {
+    let tabs = help_tabs(lang, prefix_display);
+    let Some(tab) = tabs.get(tab) else {
+        return Vec::new();
+    };
+    help_rows(&tab.sections, help_wrap_width(body_width))
+}
+
+/// Number of rows one help tab occupies at `body_width` cells.
+pub fn help_row_count(lang: Lang, tab: usize, body_width: usize) -> usize {
+    help_rows_for_tab(lang, "", tab, body_width).len()
 }
 
 fn hint(keys: impl Into<String>, key: &'static str, lang: Lang) -> Hint {
@@ -202,7 +316,6 @@ pub fn hints_for(ctx: HintContext, lang: Lang, prefix_display: &str) -> Vec<Hint
             hint("Space", "hint.settings.list", lang),
             hint("Enter", "hint.settings.save", lang),
             hint("Esc", "hint.dialog.cancel", lang),
-            hint("Shift+?", "hint.settings.description", lang),
         ],
         HintContext::SettingsDropdown => vec![
             hint("↑↓", "hint.dropdown.choose", lang),
@@ -211,6 +324,7 @@ pub fn hints_for(ctx: HintContext, lang: Lang, prefix_display: &str) -> Vec<Hint
         ],
         HintContext::Help => vec![
             hint("↑/↓", "hint.help.scroll", lang),
+            hint("Tab", "hint.help.tabs", lang),
             hint("Esc", "hint.help.close", lang),
         ],
         HintContext::Menu => vec![
@@ -451,12 +565,9 @@ mod tests {
     #[test]
     fn settings_and_dropdown_hints_list_their_keys() {
         let settings = hints_for(HintContext::Settings, Lang::En, "Ctrl+b");
-        assert_eq!(
-            keys(&settings),
-            vec!["Tab/↑↓", "Space", "Enter", "Esc", "Shift+?"]
-        );
+        assert_eq!(keys(&settings), vec!["Tab/↑↓", "Space", "Enter", "Esc"]);
         let labels: Vec<&str> = settings.iter().map(|hint| hint.text.as_str()).collect();
-        assert_eq!(labels, vec!["Field", "List", "Save", "Cancel", "Hint"]);
+        assert_eq!(labels, vec!["Field", "List", "Save", "Cancel"]);
 
         let dropdown = hints_for(HintContext::SettingsDropdown, Lang::En, "Ctrl+b");
         assert_eq!(keys(&dropdown), vec!["↑↓", "Enter", "Esc"]);
@@ -513,23 +624,32 @@ mod tests {
 
     #[test]
     fn help_sections_cover_all_shortcuts_and_localize_in_both_languages() {
-        for (lang, title) in [
-            (Lang::En, "Keyboard shortcuts"),
-            (Lang::Ru, "Сочетания клавиш"),
-        ] {
+        for (lang, title) in [(Lang::En, "Help"), (Lang::Ru, "Справка")] {
             assert_eq!(i18n::t(lang, "help.title"), title);
             let sections = help_sections(lang, "Alt+Space");
             let titles: Vec<&str> = sections
                 .iter()
                 .map(|section| section.title.as_str())
                 .collect();
-            assert_eq!(titles.len(), 6);
+            assert_eq!(titles.len(), 8);
             for title in &titles {
                 assert!(!title.trim().is_empty());
                 assert_ne!(*title, "help.section.general");
             }
-            let rows = help_rows(&sections);
-            assert_eq!(rows.len(), help_row_count(lang));
+            for section in &sections {
+                assert_eq!(section.paragraphs.len(), 1, "{:?}", section.title);
+                assert!(!section.paragraphs[0].trim().is_empty());
+            }
+            let rows = help_rows(&sections, 60);
+            assert!(!rows.is_empty());
+            for tab in 0..HELP_TAB_COUNT {
+                assert_eq!(
+                    help_rows_for_tab(lang, "Alt+Space", tab, 61).len(),
+                    help_row_count(lang, tab, 61),
+                    "tab {tab} row count"
+                );
+            }
+            assert!(rows.iter().any(|row| matches!(row, HelpRow::Text(_))));
             let keys: Vec<String> = sections
                 .iter()
                 .flat_map(|section| section.hints.iter())
@@ -565,24 +685,48 @@ mod tests {
             assert!(rows.iter().any(|row| matches!(row, HelpRow::Section(_))));
             assert!(rows.iter().any(|row| matches!(row, HelpRow::Spacer)));
             assert!(rows.iter().any(|row| matches!(row, HelpRow::Item(_))));
+
+            // Horizontal tabs split the guide into localized, non-empty pages.
+            let tabs = help_tabs(lang, "Alt+Space");
+            assert_eq!(tabs.len(), HELP_TAB_COUNT);
+            assert_eq!(help_tab_titles(lang).len(), HELP_TAB_COUNT);
+            for tab in &tabs {
+                assert!(!tab.title.trim().is_empty());
+                assert!(!tab.sections.is_empty(), "tab {:?}", tab.title);
+            }
+            // Paragraph lines start at the left edge and are separated from headings/shortcuts.
+            let first_rows = help_rows_for_tab(lang, "Alt+Space", 0, 72);
+            assert!(matches!(first_rows.first(), Some(HelpRow::Section(_))));
+            assert!(matches!(first_rows.get(1), Some(HelpRow::Spacer)));
+            assert!(first_rows.iter().any(|row| matches!(row, HelpRow::Text(_))));
+            assert!(first_rows.iter().all(|row| match row {
+                HelpRow::Text(line) => !line.starts_with(' '),
+                _ => true,
+            }));
+        }
+        let en = help_tab_titles(Lang::En);
+        let ru = help_tab_titles(Lang::Ru);
+        assert_eq!(en.len(), ru.len());
+        for (en_title, ru_title) in en.iter().zip(ru.iter()) {
+            assert_ne!(en_title, ru_title, "tab titles must be localized");
         }
     }
 
     #[test]
     fn hint_pages_fit_the_width_and_cover_every_hint() {
         let settings = hints_for(HintContext::Settings, Lang::En, "Ctrl+b");
-        let pages = hint_pages(&settings, 62);
-        assert_eq!(pages.len(), 2, "{pages:?}");
+        let pages = hint_pages(&settings, 30);
+        assert!(pages.len() > 1, "{pages:?}");
         assert_eq!(pages[0].start, 0);
         assert!(pages[0].trailing_more && !pages[0].leading_more);
-        assert!(pages[1].leading_more && !pages[1].trailing_more);
+        assert!(pages.last().expect("last").leading_more);
         assert_eq!(pages.last().expect("last page").end, settings.len());
         for pair in pages.windows(2) {
             assert_eq!(pair[0].end, pair[1].start, "pages must be contiguous");
         }
         for page in &pages {
             assert!(
-                hint_page_span(&settings, page) <= 62,
+                hint_page_span(&settings, page) <= 30,
                 "page overflows: {page:?}"
             );
         }
@@ -610,35 +754,36 @@ mod tests {
     #[test]
     fn hint_nav_at_hits_only_the_edge_ellipsis_indicators() {
         let hints = hints_for(HintContext::Settings, Lang::En, "Ctrl+b");
-        // Page 0 centered in 62 cells has its trailing ellipsis at the right end of its span.
-        let pages = hint_pages(&hints, 62);
+        // Page 0 centered in 30 cells has its trailing ellipsis at the right end of its span.
+        let pages = hint_pages(&hints, 30);
+        assert_eq!(pages.len(), 2, "{pages:?}");
         let first = pages[0];
         let span = hint_page_span(&hints, &first);
-        let shift = (62 - span) / 2;
+        let shift = (30 - span) / 2;
         let trailing_start = shift + span - 2;
         assert_eq!(
-            hint_nav_at(&hints, 62, 0, trailing_start, true),
+            hint_nav_at(&hints, 30, 0, trailing_start, true),
             Some(HintNav::Next)
         );
         assert_eq!(
-            hint_nav_at(&hints, 62, 0, trailing_start + 1, true),
+            hint_nav_at(&hints, 30, 0, trailing_start + 1, true),
             Some(HintNav::Next)
         );
-        assert_eq!(hint_nav_at(&hints, 62, 0, shift + 1, true), None);
+        assert_eq!(hint_nav_at(&hints, 30, 0, shift + 1, true), None);
 
         // Page 1 has a leading ellipsis returning to the previous page.
         let second = pages[1];
         let second_span = hint_page_span(&hints, &second);
-        let second_shift = (62 - second_span) / 2;
+        let second_shift = (30 - second_span) / 2;
         assert_eq!(
-            hint_nav_at(&hints, 62, 1, second_shift, true),
+            hint_nav_at(&hints, 30, 1, second_shift, true),
             Some(HintNav::Prev)
         );
-        assert_eq!(hint_nav_at(&hints, 62, 1, second_shift + 2, true), None);
+        assert_eq!(hint_nav_at(&hints, 30, 1, second_shift + 2, true), None);
         // Left-aligned bottom-bar pages have their trailing ellipsis at the span end.
         let left_span = hint_page_span(&hints, &first);
         assert_eq!(
-            hint_nav_at(&hints, 62, 0, left_span - 1, false),
+            hint_nav_at(&hints, 30, 0, left_span - 1, false),
             Some(HintNav::Next)
         );
     }
