@@ -51,6 +51,17 @@ pub fn tab_custom_title(tab: &Tab) -> Option<&str> {
         .filter(|title| !title.is_empty())
 }
 
+/// Keep tab sizing and rendering in agreement without allocating during layout.
+pub fn tab_display_title(tab: &Tab, lang: Lang) -> &str {
+    tab_custom_title(tab)
+        .or_else(|| {
+            tab.active_pane
+                .and_then(|id| tab.panes.get(&id))
+                .and_then(pane_title_custom)
+        })
+        .unwrap_or_else(|| i18n::t(lang, "tab.default_title"))
+}
+
 /// Resolves the displayed title label of a pane shared by rendering and hit-testing.
 ///
 /// Priority: custom title, then the runtime OSC title, then the localized default pane title.

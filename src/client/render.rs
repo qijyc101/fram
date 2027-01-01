@@ -9,7 +9,7 @@ use ratatui::style::{Modifier, Style};
 use crate::config::{BorderStyle, Lang};
 use crate::i18n;
 use crate::layout::{self, Hit};
-use crate::model::view::{pane_title_custom, tab_custom_title};
+use crate::model::view::pane_title_custom;
 use crate::model::{Edge, PaneId};
 use crate::model::{Tab, Workspace};
 use crate::protocol::SessionView;
@@ -1211,17 +1211,7 @@ pub fn pane_display_title_for(
 /// Display title of a tab: its custom title, else the active pane's custom title, else the
 /// localized default tab title (the same effective title the layout uses to size tabs).
 pub fn tab_display_title(_view: &SessionView, tab: &Tab, lang: Lang) -> String {
-    if let Some(custom) = tab_custom_title(tab) {
-        return custom.to_string();
-    }
-    if let Some(custom) = tab
-        .active_pane
-        .and_then(|pane| tab.panes.get(&pane))
-        .and_then(pane_title_custom)
-    {
-        return custom.to_string();
-    }
-    i18n::t(lang, "tab.default_title").to_string()
+    crate::model::view::tab_display_title(tab, lang).to_owned()
 }
 
 /// Workspace display name (kept here for symmetry with the renderer).

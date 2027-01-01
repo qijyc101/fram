@@ -17,10 +17,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, SIDEBAR_WIDTH_RANGE};
-use crate::i18n;
 use crate::model::ops::tiled_panes;
 use crate::model::state::Axis;
-use crate::model::view::{pane_display_title, pane_title_custom, tab_custom_title};
+use crate::model::view::{pane_display_title, pane_title_custom, tab_display_title};
 use crate::model::{
     Edge, FloatingPane, PaneId, PersistedState, SplitNode, Tab, TabId, WorkspaceId,
 };
@@ -547,24 +546,8 @@ fn compute_sidebar_items(
     items
 }
 
-/// Effective title used to size a tab: custom tab title, else the active pane's custom title,
-/// else the localized default title.
-fn layout_tab_title(tab: &Tab, config: &Config) -> String {
-    if let Some(custom) = tab_custom_title(tab) {
-        return custom.to_string();
-    }
-    if let Some(custom) = tab
-        .active_pane
-        .and_then(|pane| tab.panes.get(&pane))
-        .and_then(pane_title_custom)
-    {
-        return custom.to_string();
-    }
-    i18n::t(config.language, "tab.default_title").to_string()
-}
-
 fn tab_title_slot(tab: &Tab, config: &Config) -> u16 {
-    let width = display_width(&layout_tab_title(tab, config));
+    let width = display_width(tab_display_title(tab, config.language));
     width.clamp(TAB_MIN_TITLE_COLS as usize, TAB_MAX_TITLE_COLS as usize) as u16
 }
 
