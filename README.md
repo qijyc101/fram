@@ -380,7 +380,8 @@ bar is empty and the dialog's own hints appear directly under its border.
 
 `config.toml` is optional; every key is optional and missing keys use defaults. The settings
 screen writes the file atomically while preserving comments, key order and unknown keys, and
-appends missing keys. Invalid TOML or non-UTF-8 files are backed up to `config.toml.bak` before
+appends missing keys. Invalid TOML, non-UTF-8 files and valid TOML that Fram cannot load
+(for example, a table where a number is required) are backed up to `config.toml.bak` before
 replacement; read/backup errors abort the save. Invalid values are sanitized (numbers clamped,
 invalid colors/chords/prefix reset to defaults, shells with control characters reset to the
 platform default) with warnings shown once as a toast. Configuration is read at server start;
@@ -477,7 +478,7 @@ All user files live in the same relative layout on both platforms:
 | Path | Purpose |
 | --- | --- |
 | `~/.config/fram/config.toml` | Configuration (optional; comment-preserving atomic saves; mode `0600` on Unix). |
-| `~/.config/fram/config.toml.bak` | Backup of invalid TOML or non-UTF-8 data before replacement. |
+| `~/.config/fram/config.toml.bak` | Backup of configuration data Fram could not load before replacement. |
 | `~/.config/fram/state.json` | Persisted layout, panes (including optional startup commands and delays), floating geometry/z-order, minimized flags, sidebar state and active selections; schema version `1`. |
 | `~/.config/fram/state.json.bak` | Backup of corrupt or older-schema state before replacement. |
 | `~/.config/fram/logs/fram-server.log` | Server log. |

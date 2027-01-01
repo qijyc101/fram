@@ -340,15 +340,19 @@ impl Config {
         };
         let mut document = match fs::read(path) {
             Ok(bytes) => {
-                if let Some(document) = std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|text| parse_document_preserving(text).ok())
+                let text = std::str::from_utf8(&bytes).ok();
+                let document = text.and_then(|text| parse_document_preserving(text).ok());
+                // Valid TOML can still be unreadable by Fram (e.g. a table instead
+                // of a scalar). Preserve the original before replacing known keys.
+                if document.is_none()
+                    || text.is_some_and(|text| toml::from_str::<Config>(text).is_err())
                 {
-                    document
-                } else {
                     backup_unusable(path, &bytes)?;
                     tracing::warn!(path = %path.display(), "backed up invalid config");
-                    template()?
+                }
+                match document {
+                    Some(document) => document,
+                    None => template()?,
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => template()?,
@@ -364,112 +368,33 @@ impl Config {
             (!original_trailing.is_empty()).then(|| leading_prefix(&original_trailing));
         document.set_trailing("");
 
-        set_document_value(
-            &mut document,
-            "language",
-            toml_edit::Value::from(self.language.as_str()),
-            &mut deferred_prefix,
-        );
-        set_document_value(
-            &mut document,
-            "default_shell",
-            toml_edit::Value::from(self.default_shell.as_str()),
-            &mut deferred_prefix,
-        );
-        set_document_value(
-            &mut document,
-            "prefix",
-            toml_edit::Value::from(self.prefix.as_str()),
-            &mut deferred_prefix,
-        );
-        set_document_value(
-            &mut document,
-            "min_pane_width",
-            toml_edit::Value::from(i64::from(self.min_pane_width)),
-            &mut deferred_prefix,
-        );
-        set_document_value(
-            &mut document,
-            "min_pane_height",
-            toml_edit::Value::from(i64::from(self.min_pane_height)),
-            &mut deferred_prefix,
-        );
-        set_document_value(
-            &mut document,
-            "sidebar_width",
-            toml_edit::Value::from(i64::from(self.sidebar_width)),
-            &mut deferred_prefix,
-        );
-        set_document_value(
-            &mut document,
-            "floating_width",
-            toml_edit::Value::from(i64::from(self.floating_width.unwrap_or(0))),
-            &mut deferred_prefix,
-        );
-        set_document_value(
-            &mut document,
-            "floating_height",
-            toml_edit::Value::from(i64::from(self.floating_height.unwrap_or(0))),
-            &mut deferred_prefix,
-        );
-        set_document_value(
-            &mut document,
-            "show_paths",
-            toml_edit::Value::from(self.show_paths),
-            &mut deferred_prefix,
-        );
-        set_document_value(
-            &mut document,
-            "auto_focus",
-            toml_edit::Value::from(self.auto_focus),
-            &mut deferred_prefix,
-        );
-        set_document_value(
-            &mut document,
-            "translate_hotkeys",
-            toml_edit::Value::from(self.translate_hotkeys),
-            &mut deferred_prefix,
-        );
-        set_document_value(
-            &mut document,
-            "text_color",
-            toml_edit::Value::from(self.text_color.as_str()),
-            &mut deferred_prefix,
-        );
-        set_document_value(
-            &mut document,
-            "border_color",
-            toml_edit::Value::from(self.border_color.as_str()),
-            &mut deferred_prefix,
-        );
-        set_document_value(
-            &mut document,
-            "accent_color",
-            toml_edit::Value::from(self.accent_color.as_str()),
-            &mut deferred_prefix,
-        );
+        use toml_edit::Value;
         let on_close = match self.on_close {
             OnClose::Detach => "detach",
             OnClose::Quit => "quit",
         };
-        set_document_value(
-            &mut document,
-            "on_close",
-            toml_edit::Value::from(on_close),
-            &mut deferred_prefix,
-        );
-        set_document_value(
-            &mut document,
-            "cursor_style",
-            toml_edit::Value::from(self.cursor_style.as_str()),
-            &mut deferred_prefix,
-        );
-        set_document_value(
-            &mut document,
-            "border_style",
-            toml_edit::Value::from(self.border_style.as_str()),
-            &mut deferred_prefix,
-        );
+        let size = |value: u16| Value::from(i64::from(value));
+        for (key, value) in [
+            ("language", Value::from(self.language.as_str())),
+            ("default_shell", Value::from(self.default_shell.as_str())),
+            ("prefix", Value::from(self.prefix.as_str())),
+            ("min_pane_width", size(self.min_pane_width)),
+            ("min_pane_height", size(self.min_pane_height)),
+            ("sidebar_width", size(self.sidebar_width)),
+            ("floating_width", size(self.floating_width.unwrap_or(0))),
+            ("floating_height", size(self.floating_height.unwrap_or(0))),
+            ("show_paths", Value::from(self.show_paths)),
+            ("auto_focus", Value::from(self.auto_focus)),
+            ("translate_hotkeys", Value::from(self.translate_hotkeys)),
+            ("text_color", Value::from(self.text_color.as_str())),
+            ("border_color", Value::from(self.border_color.as_str())),
+            ("accent_color", Value::from(self.accent_color.as_str())),
+            ("on_close", Value::from(on_close)),
+            ("cursor_style", Value::from(self.cursor_style.as_str())),
+            ("border_style", Value::from(self.border_style.as_str())),
+        ] {
+            set_document_value(&mut document, key, value, &mut deferred_prefix);
+        }
 
         if deferred_prefix.is_some() {
             // No key was appended: keep the original trailing comments untouched.
@@ -1007,11 +932,35 @@ language = \"en\" # language note
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
         fs::create_dir(dir.path().join("config.toml.bak")).unwrap();
-        for bytes in [b"language = [".as_slice(), &[0xff]] {
+        for bytes in [
+            b"language = [".as_slice(),
+            &[0xff],
+            b"sidebar_width = 'wide'",
+        ] {
             fs::write(&path, bytes).unwrap();
             assert!(sample_config().save_preserving(&path).is_err());
             assert_eq!(fs::read(&path).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn save_backs_up_wrong_types_and_preserves_unrelated_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "custom = 42 # keep me\n[sidebar_width]\ninvalid = true\n";
+        fs::write(&path, original).unwrap();
+        let config = sample_config();
+        config.save_preserving(&path).unwrap();
+        assert_eq!(Config::load(&path), (config, None));
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("custom = 42 # keep me")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("config.toml.bak")).unwrap(),
+            original
+        );
     }
 
     #[test]
