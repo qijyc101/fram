@@ -103,7 +103,7 @@ fn run_attach_inner(paths: &Paths) -> Result<(), String> {
 
     let mut first_frame = true;
     let mut last_title: Option<String> = None;
-    let exit_reason: Option<ExitReason> = loop {
+    let exit_reason = loop {
         // Raw VT input on Windows does not deliver console resize records, so poll the terminal
         // size each iteration and route changes through the normal resize handler.
         #[cfg(windows)]
@@ -146,13 +146,13 @@ fn run_attach_inner(paths: &Paths) -> Result<(), String> {
             }
         }
 
+        if let Some(reason) = app.should_quit.take() {
+            break reason;
+        }
+
         let now = Instant::now();
         app.expire_toasts(now);
         app.tick(now);
-
-        if let Some(reason) = app.should_quit.take() {
-            break Some(reason);
-        }
     };
 
     // Restore the terminal before anything is printed. The input thread is still blocked reading
@@ -162,13 +162,13 @@ fn run_attach_inner(paths: &Paths) -> Result<(), String> {
     drop(net_thread);
 
     match exit_reason {
-        Some(ExitReason::Detached) | None => Ok(()),
-        Some(ExitReason::ConnLost(detail)) => Err(format!(
+        ExitReason::Detached => Ok(()),
+        ExitReason::ConnLost(detail) => Err(format!(
             "{}: {detail} (see logs in {})",
             i18n::t(lang, "client.conn_lost"),
             paths.logs_dir().display()
         )),
-        Some(other) => match other.message(lang) {
+        other => match other.message(lang) {
             Some(message) => Err(message),
             None => Ok(()),
         },
@@ -244,21 +244,18 @@ fn poll_terminal_resize(app: &mut ClientApp) {
 }
 
 fn apply_event(app: &mut ClientApp, event: ClientEvent) {
+    // A single batch can contain a detach, more keystrokes and then EOF.
+    // Preserve the first exit reason and never forward input after it.
+    if app.should_quit.is_some() {
+        return;
+    }
     match event {
         ClientEvent::Term(event) => app.handle_term(event),
         #[cfg(windows)]
         ClientEvent::PasteTooLarge => app.input_too_large(),
         ClientEvent::Server(message) => app.handle_server(message),
-        ClientEvent::ConnLost(detail) => {
-            if app.should_quit.is_none() {
-                app.should_quit = Some(ExitReason::ConnLost(detail));
-            }
-        }
-        ClientEvent::InputFailed(detail) => {
-            if app.should_quit.is_none() {
-                app.should_quit = Some(ExitReason::InputFailed(detail));
-            }
-        }
+        ClientEvent::ConnLost(detail) => app.should_quit = Some(ExitReason::ConnLost(detail)),
+        ClientEvent::InputFailed(detail) => app.should_quit = Some(ExitReason::InputFailed(detail)),
     }
 }
 

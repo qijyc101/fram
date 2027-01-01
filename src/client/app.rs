@@ -3293,6 +3293,29 @@ mod tests {
     }
 
     #[test]
+    fn queued_events_after_detach_do_not_send_input_or_replace_exit_reason() {
+        use crate::client::{ClientEvent, apply_event};
+        let transport = RecordingTransport::default();
+        let mut app = app_with(&transport);
+        for event in [
+            ClientEvent::Server(ServerMsg::Detached {
+                reason: crate::protocol::DetachReason::Shutdown,
+            }),
+            ClientEvent::Term(Event::Resize(120, 40)),
+            ClientEvent::Server(ServerMsg::Fatal {
+                code: ErrorCode::BadRequest,
+                message: "late error".into(),
+            }),
+            ClientEvent::ConnLost("eof".into()),
+        ] {
+            apply_event(&mut app, event);
+        }
+        assert_eq!(app.should_quit, Some(ExitReason::Detached));
+        assert_eq!(app.size, TEST_SIZE);
+        assert!(transport.sent.borrow().is_empty());
+    }
+
+    #[test]
     fn detached_and_fatal_messages_stop_the_app() {
         let transport = RecordingTransport::default();
         let mut app = app_with(&transport);
