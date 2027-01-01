@@ -342,8 +342,9 @@ cursor previews where applicable.
 A `?` button at the right end of the tab bar opens the scrollable **Help** dialog with tabs
 **General**, **Workspaces**, **Tabs**, **Panes**, **Mouse**, **Dialogs** and **Menus**. Switch
 tabs by clicking or `Tab`/`Shift+Tab`/`←`/`→`; scroll with `↑`/`↓`, `PageUp`/`PageDown`,
-`Home`/`End`, the wheel or the scrollbar. `Esc`, `Enter`, **Close** or a backdrop click closes
-it.
+`Home`/`End`, the wheel or the scrollbar. When space permits, a blank row separates the
+scrollable content and scrollbar from the footer. `Esc`, `Enter`, **Close** or a backdrop
+click closes it.
 
 The bottom row of the screen is a contextual hint bar showing localized keyboard shortcuts for
 the current focus context (pane, sidebar, tab bar, workspace or menu). When hints overflow, an

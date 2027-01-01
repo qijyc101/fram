@@ -886,10 +886,12 @@ fn help_dialog_layout(lang: Lang, size: (u16, u16)) -> DialogLayout {
             let tab_y = content_top.saturating_add(1);
             layout.help_tabs = help_tab_rects(lang, content_x, tab_y, content_w);
             let body_y = tab_y.saturating_add(2);
-            let body_h = content_bottom.saturating_sub(body_y);
-            if body_h > 0 {
-                layout.help = Some(Rect::new(content_x, body_y, content_w, body_h));
-            }
+            // Mirror the gap below the tabs above the footer, keeping at least one row.
+            let body_h = content_bottom
+                .saturating_sub(body_y)
+                .saturating_sub(1)
+                .max(1);
+            layout.help = Some(Rect::new(content_x, body_y, content_w, body_h));
         } else {
             let body_h = content_bottom.saturating_sub(content_top);
             if body_h > 0 {
@@ -2523,7 +2525,7 @@ mod tests {
         // The larger help dialog uses the full 80x24 height and nearly the full width.
         assert_eq!(layout.rect, Rect::new(1, 0, 78, 23));
         let body = layout.help.expect("help body");
-        assert_eq!(body, Rect::new(4, 4, 72, 16));
+        assert_eq!(body, Rect::new(4, 4, 72, 15));
         assert_eq!(layout.help_tabs.len(), HELP_TAB_COUNT);
         assert!(layout.help_tabs.iter().all(|rect| rect.width > 0));
         // Tabs sit one blank row below the top border.
@@ -2537,6 +2539,7 @@ mod tests {
         );
         let separator = layout.separator.expect("footer separator");
         assert_eq!(separator.y, 20);
+        assert_eq!(body.bottom() + 1, separator.y);
         let close = layout.close.expect("close button");
         assert_eq!(close.y, 21);
         assert_eq!(close.x + close.width, body.x + body.width);
@@ -2544,7 +2547,7 @@ mod tests {
         assert_eq!(layout.hint.y, 23);
         assert!(layout.hint.y < screen.1);
         let (visible, max_scroll) = help_scroll_limits(Lang::En, &layout, 0);
-        assert_eq!(visible, 16);
+        assert_eq!(visible, 15);
         assert_eq!(max_scroll, 0, "the General tab fits on 80x24");
         // Every tab has the same visible height; the long Panes tab overflows in both languages.
         for tab in 0..HELP_TAB_COUNT {
@@ -2552,7 +2555,7 @@ mod tests {
             assert_eq!(visible, usize::from(body.height));
         }
         let (_, panes_max) = help_scroll_limits(Lang::En, &layout, 3);
-        assert_eq!(panes_max, help_row_count(Lang::En, 3, 72) - 16);
+        assert_eq!(panes_max, help_row_count(Lang::En, 3, 72) - visible);
         assert!(panes_max > 0);
         let (ru_visible, ru_max) = help_scroll_limits(Lang::Ru, &layout, 3);
         assert_eq!(ru_visible, visible);

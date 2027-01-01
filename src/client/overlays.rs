@@ -4316,6 +4316,11 @@ mod tests {
             block_cursor(),
         );
         let panes_body = panes_layout.help.expect("help body");
+        let gap_y = panes_layout.separator.expect("footer separator").y - 1;
+        let gap_is_blank = |buf: &Buffer| {
+            (panes_body.x..panes_body.right()).all(|x| buf[(x, gap_y)].symbol() == " ")
+        };
+        assert!(gap_is_blank(&buf));
         let track_glyph = crate::client::scrollbar::SCROLLBAR_TRACK_GLYPH;
         let track_x = panes_body.x + panes_body.width - 1;
         let scrollbar_rows = panes_body.y..panes_body.y + panes_body.height;
@@ -4352,6 +4357,7 @@ mod tests {
             block_cursor(),
         );
         let last_row = row_text(&buf, panes_body.y + panes_body.height - 1, 80);
+        assert!(gap_is_blank(&buf));
         assert!(
             last_row.contains("Minimize floating"),
             "last Panes row: {last_row:?}"
