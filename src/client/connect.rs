@@ -183,14 +183,15 @@ pub fn attach(paths: &Paths, cols: u16, rows: u16) -> Result<Attached, String> {
             tracing::info!(server_version = %version, session, "attached to fram server");
         }
         ServerMsg::Fatal { message, .. } => return Err(message),
-        other => return Err(format!("unexpected handshake reply: {other:?}")),
+        other => return Err(unexpected_reply("handshake", &other)),
     }
 
     let second: ServerMsg =
         read_frame_sync(&mut reader).map_err(|e| format!("failed to read snapshot: {e}"))?;
     let snapshot = match second {
         ServerMsg::Snapshot(snapshot) => snapshot,
-        other => return Err(format!("unexpected reply instead of snapshot: {other:?}")),
+        ServerMsg::Fatal { message, .. } => return Err(message),
+        other => return Err(unexpected_reply("snapshot", &other)),
     };
     conn.set_recv_timeout(None);
 
@@ -201,6 +202,22 @@ pub fn attach(paths: &Paths, cols: u16, rows: u16) -> Result<Attached, String> {
         view: snapshot.view,
         panes: snapshot.panes,
     })
+}
+
+// A snapshot can include terminal contents and startup commands. Never dump a
+// response into a diagnostic, even when it arrives out of sequence.
+fn unexpected_reply(stage: &str, message: &ServerMsg) -> String {
+    let kind = match message {
+        ServerMsg::Welcome { .. } => "welcome",
+        ServerMsg::Snapshot(_) => "snapshot",
+        ServerMsg::View(_) => "view",
+        ServerMsg::Pane(_) => "pane",
+        ServerMsg::Toast(_) => "toast",
+        ServerMsg::Status(_) => "status",
+        ServerMsg::Detached { .. } => "detached",
+        ServerMsg::Fatal { .. } => "fatal",
+    };
+    format!("unexpected {stage} reply: {kind}")
 }
 
 fn describe_frame_error(error: FrameError) -> String {
@@ -217,41 +234,73 @@ fn describe_frame_error(error: FrameError) -> String {
     }
 }
 
-/// Requests status information (`fram ls`).
-pub fn request_status(paths: &Paths) -> Result<StatusInfo, ConnectError> {
+fn control_request(paths: &Paths, kind: ClientKind) -> Result<Option<ServerMsg>, ConnectError> {
     let conn = connect_existing(paths)?;
     conn.set_recv_timeout(Some(CONTROL_TIMEOUT));
     let mut reader = conn.reader();
-    conn.send(&ClientMsg::Hello(make_hello(ClientKind::Status)))
+    conn.send(&ClientMsg::Hello(make_hello(kind)))
         .map_err(ConnectError::Other)?;
-    match read_frame_sync::<_, ServerMsg>(&mut reader) {
-        Ok(ServerMsg::Status(info)) => Ok(*info),
+    read_control_reply(&mut reader)
+}
+
+fn read_control_reply(reader: &mut impl io::BufRead) -> Result<Option<ServerMsg>, ConnectError> {
+    match read_frame_sync(reader) {
         Ok(ServerMsg::Fatal { message, .. }) => Err(ConnectError::Other(message)),
-        Ok(other) => Err(ConnectError::Other(format!(
-            "unexpected status reply: {other:?}"
-        ))),
-        Err(FrameError::Eof) => Err(ConnectError::Other(
+        Ok(message) => Ok(Some(message)),
+        Err(FrameError::Eof) => Ok(None),
+        Err(error) => Err(ConnectError::Other(describe_frame_error(error))),
+    }
+}
+
+/// Requests status information (`fram ls`).
+pub fn request_status(paths: &Paths) -> Result<StatusInfo, ConnectError> {
+    match control_request(paths, ClientKind::Status)? {
+        Some(ServerMsg::Status(info)) => Ok(*info),
+        Some(other) => Err(ConnectError::Other(unexpected_reply("status", &other))),
+        None => Err(ConnectError::Other(
             "server closed the connection".to_string(),
         )),
-        Err(error) => Err(ConnectError::Other(describe_frame_error(error))),
     }
 }
 
 /// Asks the server to shut down (`fram kill`).
 pub fn request_kill(paths: &Paths) -> Result<(), ConnectError> {
-    let conn = connect_existing(paths)?;
-    conn.set_recv_timeout(Some(CONTROL_TIMEOUT));
-    let mut reader = conn.reader();
-    conn.send(&ClientMsg::Hello(make_hello(ClientKind::Kill)))
-        .map_err(ConnectError::Other)?;
-    match read_frame_sync::<_, ServerMsg>(&mut reader) {
-        Ok(ServerMsg::Detached { .. }) => Ok(()),
-        Ok(ServerMsg::Fatal { message, .. }) => Err(ConnectError::Other(message)),
-        Ok(other) => Err(ConnectError::Other(format!(
-            "unexpected kill reply: {other:?}"
-        ))),
+    match control_request(paths, ClientKind::Kill)? {
         // The server may close the connection right after shutting down.
-        Err(FrameError::Eof) => Ok(()),
-        Err(error) => Err(ConnectError::Other(describe_frame_error(error))),
+        Some(ServerMsg::Detached { .. }) | None => Ok(()),
+        Some(other) => Err(ConnectError::Other(unexpected_reply("kill", &other))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unexpected_reply_omits_payload() {
+        let reply = ServerMsg::Welcome {
+            protocol: PROTOCOL_VERSION,
+            version: "private data".repeat(1000),
+            session: 42,
+        };
+        assert_eq!(
+            unexpected_reply("status", &reply),
+            "unexpected status reply: welcome"
+        );
+    }
+
+    #[test]
+    fn control_eof_is_distinct_from_truncated_and_fatal_replies() {
+        assert_eq!(read_control_reply(&mut io::empty()), Ok(None));
+        assert!(read_control_reply(&mut &b"{\"t\":"[..]).is_err());
+        let fatal = ServerMsg::Fatal {
+            code: crate::protocol::ErrorCode::BadRequest,
+            message: "request rejected".into(),
+        };
+        let bytes = crate::protocol::encode_frame(&fatal).unwrap();
+        assert_eq!(
+            read_control_reply(&mut bytes.as_slice()),
+            Err(ConnectError::Other("request rejected".into()))
+        );
     }
 }
