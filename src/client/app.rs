@@ -59,13 +59,23 @@ pub const TOAST_TTL: Duration = Duration::from_secs(4);
 pub const TOAST_ERROR_TTL: Duration = Duration::from_secs(8);
 /// Cursor blink half-period (visible and hidden phases).
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
-/// Duration of each brightness step of the sidebar running-workspace indicator pulse.
-pub const WORKSPACE_PULSE_STEP: Duration = Duration::from_millis(200);
+const PULSE_CYCLE_MS: u128 = 3200;
+#[cfg(test)]
+const WORKSPACE_PULSE_STEP: Duration =
+    Duration::from_millis(PULSE_CYCLE_MS.div_ceil(WORKSPACE_PULSE_CYCLE_STEPS as u128) as u64);
+const PULSE_HALF: usize = crate::theme::WORKSPACE_INDICATOR_PULSE_LEVELS - 1;
 /// Number of brightness steps in one full sidebar indicator pulse cycle.
-pub const WORKSPACE_PULSE_CYCLE_STEPS: usize = 16;
+pub const WORKSPACE_PULSE_CYCLE_STEPS: usize = 2 * PULSE_HALF;
 /// Brightness levels (indices into the theme pulse ramp) for each step of the pulse cycle.
-pub const WORKSPACE_PULSE_LEVELS: [u8; WORKSPACE_PULSE_CYCLE_STEPS] =
-    [8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6, 7];
+pub const WORKSPACE_PULSE_LEVELS: [u8; WORKSPACE_PULSE_CYCLE_STEPS] = {
+    let mut levels = [0; WORKSPACE_PULSE_CYCLE_STEPS];
+    let mut frame = 0;
+    while frame < levels.len() {
+        levels[frame] = frame.abs_diff(PULSE_HALF) as u8;
+        frame += 1;
+    }
+    levels
+};
 /// Number of help rows scrolled by one mouse wheel notch.
 pub const HELP_WHEEL_SCROLL_ROWS: usize = 3;
 /// Number of dropdown options moved by one mouse wheel notch.
@@ -108,17 +118,9 @@ pub fn toast_ttl(level: ToastLevel) -> Duration {
 
 /// Maps elapsed time since the pulse start to the current brightness level in the cycle.
 pub fn workspace_pulse_level_for_elapsed(elapsed: Duration) -> u8 {
-    let step_millis = WORKSPACE_PULSE_STEP.as_millis();
-    if step_millis == 0 {
-        return WORKSPACE_PULSE_LEVELS[0];
-    }
-    let cycle_steps = u128::try_from(WORKSPACE_PULSE_CYCLE_STEPS).unwrap_or(1);
-    let step = (elapsed.as_millis() / step_millis) % cycle_steps;
-    let index = usize::try_from(step).unwrap_or(0);
-    WORKSPACE_PULSE_LEVELS
-        .get(index)
-        .copied()
-        .unwrap_or(WORKSPACE_PULSE_LEVELS[0])
+    let frame = (elapsed.as_millis() % PULSE_CYCLE_MS) * WORKSPACE_PULSE_CYCLE_STEPS as u128
+        / PULSE_CYCLE_MS;
+    WORKSPACE_PULSE_LEVELS[frame as usize]
 }
 
 /// Client-side mirror of one pane's screen.
@@ -395,7 +397,7 @@ impl ClientApp {
     /// The pulse phase always advances so it stays continuous across workspace switches, but the
     /// app is marked dirty only on a brightness step while at least one visible running
     /// workspace indicator is shown (active workspaces use the full-brightness ramp, inactive
-    /// running workspaces the 70%-brightness ramp). The cursor blink marks the app dirty only
+    /// running workspaces its lower half). The cursor blink marks the app dirty only
     /// when the phase toggles and a blinking cursor or cursor preview is actually present: a
     /// blinking cursor-style setting preview in an open settings dialog, an active text input
     /// with a blinking configured cursor style, or (with no dialog) the focused pane's visible
@@ -419,9 +421,21 @@ impl ClientApp {
         }
     }
 
-    /// Whether any running workspace currently shows a visible sidebar indicator. Every visible
-    /// running workspace pulses (active at full brightness, inactive at 70% brightness), so any
-    /// one of them makes pulse step redraws meaningful.
+    /// Align idle wakeups to frame boundaries even when drawing takes part of a frame.
+    pub(super) fn pulse_timeout(&self, now: Instant, idle: Duration) -> Duration {
+        if !self.has_visible_pulsing_indicator() {
+            return idle;
+        }
+        let elapsed = now.saturating_duration_since(self.workspace_pulse_started);
+        if workspace_pulse_level_for_elapsed(elapsed) != self.workspace_pulse_level {
+            return Duration::ZERO;
+        }
+        let frames = WORKSPACE_PULSE_CYCLE_STEPS as u128;
+        let offset = (elapsed.as_millis() * frames) % PULSE_CYCLE_MS;
+        let remaining = (PULSE_CYCLE_MS - offset).div_ceil(frames);
+        idle.min(Duration::from_millis(remaining as u64))
+    }
+
     fn has_visible_pulsing_indicator(&self) -> bool {
         if self.view.state.sidebar_collapsed
             || self.view.layout.sidebar.is_empty()
@@ -3021,20 +3035,20 @@ mod tests {
     }
 
     #[test]
-    fn workspace_pulse_maps_elapsed_to_sixteen_step_breathing_cycle() {
+    fn workspace_pulse_maps_elapsed_to_smooth_breathing_cycle() {
         let cases = [
-            (0u64, 8u8),
-            (199, 8),
-            (200, 7),
-            (399, 7),
-            (400, 6),
+            (0u64, 15u8),
+            (106, 15),
+            (107, 14),
+            (800, 8),
+            (1599, 1),
             (1600, 0),
-            (1799, 0),
-            (1800, 1),
-            (3000, 7),
-            (3199, 7),
-            (3200, 8),
-            (3400, 7),
+            (1706, 0),
+            (1707, 1),
+            (2400, 7),
+            (3199, 14),
+            (3200, 15),
+            (3307, 14),
         ];
         for (millis, level) in cases {
             assert_eq!(
@@ -3043,12 +3057,7 @@ mod tests {
                 "{millis} ms"
             );
         }
-        let cycle_steps = u32::try_from(WORKSPACE_PULSE_CYCLE_STEPS).expect("cycle steps");
-        assert_eq!(WORKSPACE_PULSE_LEVELS.len(), WORKSPACE_PULSE_CYCLE_STEPS);
-        assert_eq!(
-            WORKSPACE_PULSE_STEP * cycle_steps,
-            Duration::from_millis(3200)
-        );
+        assert_eq!(WORKSPACE_PULSE_LEVELS.len(), 30);
         let long = Duration::from_secs(3600) + WORKSPACE_PULSE_STEP;
         assert_eq!(
             workspace_pulse_level_for_elapsed(long),
@@ -3081,6 +3090,21 @@ mod tests {
     }
 
     #[test]
+    fn pulse_timeout_tracks_frame_deadlines_only_for_visible_dots() {
+        let transport = RecordingTransport::default();
+        let (mut app, start) = pulse_test_app(&transport);
+        let idle = Duration::from_millis(100);
+        let drawn = start + Duration::from_millis(12);
+        assert_eq!(app.pulse_timeout(drawn, idle), Duration::from_millis(95));
+        assert_eq!(
+            app.pulse_timeout(start + WORKSPACE_PULSE_STEP, idle),
+            Duration::ZERO
+        );
+        app.view.state.sidebar_collapsed = true;
+        assert_eq!(app.pulse_timeout(drawn, idle), idle);
+    }
+
+    #[test]
     fn workspace_pulse_tick_dirties_only_on_visible_running_steps() {
         let transport = RecordingTransport::default();
         let (mut app, start) = pulse_test_app(&transport);
@@ -3096,7 +3120,7 @@ mod tests {
         assert!(app.dirty, "visible brightness step requests a redraw");
 
         app.dirty = false;
-        app.tick(start + WORKSPACE_PULSE_STEP + Duration::from_millis(99));
+        app.tick(start + WORKSPACE_PULSE_STEP + Duration::from_millis(49));
         assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[1]);
         assert!(!app.dirty, "same brightness step does not redraw");
 
@@ -3254,40 +3278,40 @@ mod tests {
         assert!(app.blink_visible);
         assert!(app.dirty);
 
-        // A blink toggle inside the same pulse step dirties without advancing the pulse.
+        // Blink still toggles at 500 ms, independently of intervening pulse frames.
         app.dirty = false;
         app.tick(start + CURSOR_BLINK_INTERVAL);
-        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[2]);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[4]);
         assert!(!app.blink_visible);
         assert!(app.dirty);
 
         app.dirty = false;
-        app.tick(start + WORKSPACE_PULSE_STEP * 4);
-        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[4]);
+        app.tick(start + WORKSPACE_PULSE_STEP * 5);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[5]);
         assert!(!app.blink_visible, "pulse step must not reset blink");
         assert!(app.dirty);
 
         app.dirty = false;
-        app.tick(start + WORKSPACE_PULSE_STEP * 4 + Duration::from_millis(99));
-        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[4]);
+        app.tick(start + WORKSPACE_PULSE_STEP * 5 + Duration::from_millis(49));
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[5]);
         assert!(!app.blink_visible);
         assert!(!app.dirty, "between pulse steps and before blink deadline");
 
         app.dirty = false;
         app.tick(start + CURSOR_BLINK_INTERVAL * 2);
-        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[5]);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[9]);
         assert!(app.blink_visible, "blink keeps its own 500 ms schedule");
         assert!(app.dirty);
 
         app.dirty = false;
-        app.tick(start + WORKSPACE_PULSE_STEP * 6);
-        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[6]);
+        app.tick(start + WORKSPACE_PULSE_STEP * 10);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[10]);
         assert!(app.blink_visible);
         assert!(app.dirty);
 
         app.dirty = false;
         app.tick(start + CURSOR_BLINK_INTERVAL * 3);
-        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[7]);
+        assert_eq!(app.workspace_pulse_level, WORKSPACE_PULSE_LEVELS[14]);
         assert!(!app.blink_visible);
         assert!(app.dirty);
     }

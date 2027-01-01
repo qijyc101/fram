@@ -179,15 +179,15 @@ const HOVER_FALLBACK_MIX_NUM: i32 = 1;
 const HOVER_FALLBACK_MIX_DEN: i32 = 4;
 
 /// Number of brightness steps in the running-workspace sidebar indicator pulse.
-pub const WORKSPACE_INDICATOR_PULSE_LEVELS: usize = 9;
+pub const WORKSPACE_INDICATOR_PULSE_LEVELS: usize = 16;
+const INDICATOR_PALETTE_LEN: usize = 2 * (WORKSPACE_INDICATOR_PULSE_LEVELS - 1) + 1;
 /// Highest zero-based index in the indicator pulse brightness ramp.
-const INDICATOR_PULSE_MAX_INDEX: i32 = WORKSPACE_INDICATOR_PULSE_LEVELS as i32 - 1;
+const INDICATOR_PULSE_MAX_INDEX: i32 = INDICATOR_PALETTE_LEN as i32 - 1;
 /// Channel-sum threshold at or below which an accent counts as dark and is lightened toward white.
 const INDICATOR_DARK_ACCENT_MAX_SUM: u32 = (0xFF + 0xFF + 0xFF) / 2;
-/// Numerator added per pulse ramp step (`3 / 32` of the accent-to-target span).
+/// Keep the full ramp at three quarters of the accent-to-target span.
 const INDICATOR_PULSE_STEP_NUM: i32 = 3;
-/// Denominator of the pulse brightness fractions (`i * 3 / 32`, up to `24 / 32` = 3/4).
-const INDICATOR_PULSE_STEP_DEN: i32 = 32;
+const INDICATOR_PULSE_STEP_DEN: i32 = 4 * INDICATOR_PULSE_MAX_INDEX;
 /// Target mixed into bright accents to build darker indicator pulse steps.
 const INDICATOR_DARKEN_TARGET: RgbColor = RgbColor { r: 0, g: 0, b: 0 };
 /// Brightness fraction of the hovered help tab fill relative to the accent base (`3 / 4`).
@@ -196,26 +196,21 @@ const HELP_TAB_HOVER_DEN: u32 = 4;
 /// Dark foreground used on a bright accent help tab fill.
 const HELP_TAB_DARK_FG_RGB: RgbColor = RgbColor { r: 0, g: 0, b: 0 };
 
-/// Numerator of the inactive running indicator brightness factor (`7 / 10` = 70%).
-const INDICATOR_INACTIVE_BRIGHTNESS_NUM: u32 = 7;
-/// Denominator of the inactive running indicator brightness factor.
-const INDICATOR_INACTIVE_BRIGHTNESS_DEN: u32 = 10;
-
 const fn rgb_channel_sum(color: RgbColor) -> u32 {
     color.r as u32 + color.g as u32 + color.b as u32
 }
 
-/// Builds the indicator pulse steps from the accent base, strictly increasing in brightness.
-///
-/// Dark accents are mixed toward white (`i * 3 / 32`) and bright accents toward black
-/// (`(8 - i) * 3 / 32`) so the ramp stays monotonic for every base color.
-const fn indicator_pulse_steps(accent: RgbColor) -> [RgbColor; WORKSPACE_INDICATOR_PULSE_LEVELS] {
+/// Sample one palette at every second color for active workspaces and every color for inactive ones.
+const fn indicator_pulse_colors(
+    accent: RgbColor,
+    stride: i32,
+) -> [Color; WORKSPACE_INDICATOR_PULSE_LEVELS] {
     let dark = rgb_channel_sum(accent) <= INDICATOR_DARK_ACCENT_MAX_SUM;
-    let mut steps = [accent; WORKSPACE_INDICATOR_PULSE_LEVELS];
+    let mut colors = [Color::Reset; WORKSPACE_INDICATOR_PULSE_LEVELS];
     let mut index = 0;
     while index < WORKSPACE_INDICATOR_PULSE_LEVELS {
-        let level = index as i32;
-        steps[index] = if dark {
+        let level = index as i32 * stride;
+        colors[index] = rgb_color(if dark {
             accent.mix(
                 LIGHTEN_TARGET_RGB,
                 level * INDICATOR_PULSE_STEP_NUM,
@@ -227,35 +222,7 @@ const fn indicator_pulse_steps(accent: RgbColor) -> [RgbColor; WORKSPACE_INDICAT
                 (INDICATOR_PULSE_MAX_INDEX - level) * INDICATOR_PULSE_STEP_NUM,
                 INDICATOR_PULSE_STEP_DEN,
             )
-        };
-        index += 1;
-    }
-    steps
-}
-
-const fn indicator_pulse_colors(
-    steps: [RgbColor; WORKSPACE_INDICATOR_PULSE_LEVELS],
-) -> [Color; WORKSPACE_INDICATOR_PULSE_LEVELS] {
-    let mut colors = [Color::Reset; WORKSPACE_INDICATOR_PULSE_LEVELS];
-    let mut index = 0;
-    while index < WORKSPACE_INDICATOR_PULSE_LEVELS {
-        colors[index] = rgb_color(steps[index]);
-        index += 1;
-    }
-    colors
-}
-
-/// Builds the 70%-brightness inactive running ramp from the active pulse steps.
-const fn indicator_inactive_pulse_colors(
-    steps: [RgbColor; WORKSPACE_INDICATOR_PULSE_LEVELS],
-) -> [Color; WORKSPACE_INDICATOR_PULSE_LEVELS] {
-    let mut colors = [Color::Reset; WORKSPACE_INDICATOR_PULSE_LEVELS];
-    let mut index = 0;
-    while index < WORKSPACE_INDICATOR_PULSE_LEVELS {
-        colors[index] = rgb_color(steps[index].scale(
-            INDICATOR_INACTIVE_BRIGHTNESS_NUM,
-            INDICATOR_INACTIVE_BRIGHTNESS_DEN,
-        ));
+        });
         index += 1;
     }
     colors
@@ -416,10 +383,9 @@ pub struct Theme {
     pub sidebar_toggle_hover_fg: Color,
     /// Static dim gray dot for a workspace with no live sessions.
     pub sidebar_indicator_idle: Color,
-    /// Nine brightness steps for the active running workspace; index 0 dimmest, 8 brightest.
+    /// Full brightness range for the active running workspace.
     pub sidebar_indicator_pulse: [Color; WORKSPACE_INDICATOR_PULSE_LEVELS],
-    /// Nine brightness steps for an inactive running workspace (70% of the active pulse);
-    /// index 0 dimmest, 8 brightest.
+    /// Lower half of the same range for inactive running workspaces.
     pub sidebar_indicator_inactive_pulse: [Color; WORKSPACE_INDICATOR_PULSE_LEVELS],
 
     /// Active tab title.
@@ -565,11 +531,8 @@ impl Theme {
         let border_focused_hover = rgb_color(lighten_for_hover(accent_rgb));
         let border_hover = rgb_color(lighten_for_hover(border_rgb));
         let border_subtle = rgb_color(border_rgb.mix(accent_rgb, 1, 2));
-        // Sidebar workspace indicator: neutral dim idle dot and accent brightness ramps for
-        // running workspaces (active full brightness, inactive at 70% brightness).
-        let pulse_steps = indicator_pulse_steps(accent_rgb);
-        let sidebar_indicator_pulse = indicator_pulse_colors(pulse_steps);
-        let sidebar_indicator_inactive_pulse = indicator_inactive_pulse_colors(pulse_steps);
+        let sidebar_indicator_pulse = indicator_pulse_colors(accent_rgb, 2);
+        let sidebar_indicator_inactive_pulse = indicator_pulse_colors(accent_rgb, 1);
         let transparent = Color::Reset;
         Theme {
             background: transparent,
@@ -655,7 +618,7 @@ impl Theme {
     /// Non-running workspaces use the static dim gray dot. Running workspaces use the pulse
     /// brightness step with `pulse_level` clamped into `0..=WORKSPACE_INDICATOR_PULSE_LEVELS - 1`:
     /// the active workspace uses the full-brightness ramp, inactive running workspaces use the
-    /// 70%-brightness ramp.
+    /// lower half of that ramp.
     pub fn workspace_indicator(&self, active: bool, running: bool, pulse_level: u8) -> Color {
         if !running {
             return self.sidebar_indicator_idle;
@@ -982,14 +945,7 @@ mod tests {
             "idle dot is a neutral gray derived from the text base"
         );
 
-        // Nine pulse steps for both ramps, strictly increasing in brightness for the default
-        // accent and for arbitrary custom accents (including extremes).
-        assert_eq!(WORKSPACE_INDICATOR_PULSE_LEVELS, 9);
-        assert_eq!(
-            INDICATOR_INACTIVE_BRIGHTNESS_NUM * 10,
-            INDICATOR_INACTIVE_BRIGHTNESS_DEN * 7,
-            "inactive running indicators use 70% brightness"
-        );
+        // Check the shared minimum and half-range peak for light and dark accents.
         for accent in [
             "#00cdcd", "#ff8800", "#00ff00", "#112233", "#ffffff", "#000000",
         ] {
@@ -1010,41 +966,15 @@ mod tests {
                     "inactive pulse steps for {accent} must strictly increase: {inactive:?}"
                 );
             }
-            // Inactive steps are the active steps scaled by 7/10 per channel from the accent.
-            let accent_rgb = parse_color(accent).expect("accent");
-            let steps = indicator_pulse_steps(accent_rgb);
-            for index in 0..WORKSPACE_INDICATOR_PULSE_LEVELS {
-                let scaled = steps[index].scale(
-                    INDICATOR_INACTIVE_BRIGHTNESS_NUM,
-                    INDICATOR_INACTIVE_BRIGHTNESS_DEN,
-                );
-                assert_eq!(
-                    inactive[index],
-                    rgb_color(scaled),
-                    "inactive step {index} for {accent}"
-                );
-                assert_eq!(
-                    pulse[index],
-                    rgb_color(steps[index]),
-                    "active step {index} for {accent}"
-                );
+            for (index, color) in inactive.iter().step_by(2).enumerate() {
+                assert_eq!(*color, pulse[index], "shared step {index} for {accent}");
             }
-        }
-
-        // Default accent: every inactive step is dimmer than the active step at the same level.
-        for index in 0..WORKSPACE_INDICATOR_PULSE_LEVELS {
-            let active_step = default_theme.sidebar_indicator_pulse[index];
-            let inactive_step = default_theme.sidebar_indicator_inactive_pulse[index];
-            assert_ne!(inactive_step, active_step);
-            assert!(brightness(inactive_step) < brightness(active_step));
-            let expected = match active_step {
-                Color::Rgb(r, g, b) => rgb_color(RgbColor { r, g, b }.scale(
-                    INDICATOR_INACTIVE_BRIGHTNESS_NUM,
-                    INDICATOR_INACTIVE_BRIGHTNESS_DEN,
-                )),
-                _ => active_step,
-            };
-            assert_eq!(inactive_step, expected);
+            let midpoint = pulse.len() / 2;
+            let peak = brightness(inactive[inactive.len() - 1]);
+            assert!(brightness(pulse[midpoint - 1]) < peak && peak < brightness(pulse[midpoint]));
+            for index in 1..pulse.len() {
+                assert!(brightness(inactive[index]) < brightness(pulse[index]));
+            }
         }
 
         // Changing the accent changes both pulse ramps but not the neutral idle dot.
@@ -1082,8 +1012,7 @@ mod tests {
         );
 
         // Runtime selection matrix: non-running workspaces are idle regardless of active state;
-        // running workspaces use the active ramp when active and the 70%-brightness inactive
-        // ramp otherwise, with `pulse_level` clamped to the last index.
+        // running workspaces clamp `pulse_level` to the last index.
         let max_level = WORKSPACE_INDICATOR_PULSE_LEVELS - 1;
         for level in [0u8, 4, 8, WORKSPACE_INDICATOR_PULSE_LEVELS as u8, u8::MAX] {
             assert_eq!(
@@ -1102,10 +1031,6 @@ mod tests {
             assert_eq!(
                 default_theme.workspace_indicator(true, true, level),
                 default_theme.sidebar_indicator_pulse[index]
-            );
-            assert_ne!(
-                default_theme.workspace_indicator(false, true, level),
-                default_theme.workspace_indicator(true, true, level)
             );
         }
         for (level, expected) in default_theme.sidebar_indicator_pulse.iter().enumerate() {

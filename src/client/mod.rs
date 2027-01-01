@@ -128,7 +128,7 @@ fn run_attach_inner(paths: &Paths) -> Result<(), String> {
             draw_frame(&mut guard, &app)?;
         }
 
-        let mut timeout = TICK;
+        let mut timeout = app.pulse_timeout(Instant::now(), TICK);
         if polled_control.is_some() && app.wants_fast_control_poll() {
             timeout = timeout.min(MODIFIER_POLL_INTERVAL);
         }

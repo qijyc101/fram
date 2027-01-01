@@ -235,7 +235,9 @@ application owns pane content, but only when the pane is focused.
 
 * **Workspaces** represent project folders. Add one from the sidebar empty-area menu or
   `Ctrl+b w`; rename, remove, reorder or **Stop all sessions** from its item menu. Dragging
-  workspaces reorders them. A pulsing dot marks workspaces with running shells; non-running
+  workspaces reorders them. Dots for running shells pulse in sync over 30 frames (3.2 seconds).
+  They share the same minimum brightness; only the active workspace uses the full range.
+  Other running workspaces use the lower half of that range. Non-running
   workspaces show a static dim dot. Removing the last workspace creates a default workspace in
   the home directory. **Stop all sessions** asks for confirmation, terminates every shell in all
   tabs/panes of that workspace, and leaves the workspace dormant; its saved layout restores

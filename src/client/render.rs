@@ -2442,7 +2442,7 @@ mod tests {
         assert_eq!(dot_level8, app.theme.workspace_indicator(true, true, 8));
         assert_ne!(dot_level8, dot_level0);
 
-        // An inactive running workspace animates through the 70%-brightness ramp while the
+        // An inactive running workspace animates through the lower half of the ramp while the
         // active non-running workspace stays idle.
         app.view.running_workspaces = vec![ws1];
         app.workspace_pulse_level = 0;
@@ -2481,32 +2481,25 @@ mod tests {
             inactive_level8, inactive_level0,
             "inactive running dot animates across pulse steps"
         );
-        assert_ne!(
-            inactive_level0, app.theme.sidebar_indicator_pulse[0],
-            "inactive running dot differs from the active ramp at the same level"
-        );
-        assert_ne!(
-            inactive_level8, app.theme.sidebar_indicator_pulse[8],
-            "inactive running dot differs from the active ramp at the brightest step"
-        );
+        assert_eq!(inactive_level0, dot_level0);
+        assert_eq!(inactive_level8, app.theme.sidebar_indicator_pulse[4]);
         assert_eq!(
             buf[(item0.x + 1, item0.y)].fg,
             app.theme.sidebar_indicator_idle
         );
 
-        // With both workspaces running, the active dot uses the full-brightness ramp and the
-        // inactive dot the 70% ramp at the same pulse level.
+        // Both running dots peak simultaneously at different points on the same ramp.
         app.view.running_workspaces = vec![ws0, ws1];
-        app.workspace_pulse_level = 3;
+        app.workspace_pulse_level = 15;
         let buf = render(&app, size);
-        let active_level3 = buf[(item0.x + 1, item0.y)].fg;
-        let inactive_level3 = buf[(item1.x + 1, item1.y)].fg;
-        assert_eq!(active_level3, app.theme.sidebar_indicator_pulse[3]);
         assert_eq!(
-            inactive_level3,
-            app.theme.sidebar_indicator_inactive_pulse[3]
+            buf[(item0.x + 1, item0.y)].fg,
+            app.theme.sidebar_indicator_pulse[15]
         );
-        assert_ne!(active_level3, inactive_level3);
+        assert_eq!(
+            buf[(item1.x + 1, item1.y)].fg,
+            app.theme.sidebar_indicator_inactive_pulse[15]
+        );
     }
 
     #[test]
