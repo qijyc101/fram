@@ -507,6 +507,8 @@ The server serializes state to `state.json` (schema version `1`) using debounced
 2 seconds). Failed writes keep state dirty and retry after at least 5 seconds. Detach and
 shutdown flush immediately. If a save is already in progress at detach, a failure triggers
 one immediate retry with the latest layout.
+If the final state write fails, the daemon still cleans up the panes and exits with a
+nonzero status. `fram kill` acknowledges the shutdown request before that final write.
 
 The server closes a connection if writing a single frame takes longer than 5 seconds.
 Idle connections have no write deadline until a frame is ready. A stalled client follows

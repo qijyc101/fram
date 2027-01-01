@@ -416,8 +416,7 @@ pub async fn run(
         }
     }
 
-    shutdown_cleanup(&mut state, &mut rx).await;
-    Ok(())
+    shutdown_cleanup(&mut state, &mut rx).await
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3699,8 +3698,12 @@ async fn close_attached(state: &mut ServerState, reason: DetachReason) {
     tracing::info!(conn, reason = ?reason, "client detached");
 }
 
-async fn shutdown_cleanup(state: &mut ServerState, rx: &mut mpsc::Receiver<ServerEvent>) {
+async fn shutdown_cleanup(
+    state: &mut ServerState,
+    rx: &mut mpsc::Receiver<ServerEvent>,
+) -> Result<(), String> {
     state.shutdown = true;
+    let mut final_save = Ok(());
     if !state.state_read_only {
         state.persist.mark(Instant::now());
         flush_state_now(state);
@@ -3709,13 +3712,23 @@ async fn shutdown_cleanup(state: &mut ServerState, rx: &mut mpsc::Receiver<Serve
     while state.saves.active.is_some() {
         match rx.recv().await {
             Some(ServerEvent::SaveFinished { revision, result }) => {
+                // A failed in-flight write can still be superseded by the shutdown
+                // snapshot. Keep the last state result through config and PTY cleanup.
+                if revision == state.saves.revision
+                    && matches!(state.saves.active, Some(Save::State(_)))
+                {
+                    final_save = result.clone();
+                }
                 finish_save(state, revision, result)
             }
             Some(ServerEvent::Pane(event @ PaneEvent::Exited { .. })) => {
                 handle_pane_event(state, event)
             }
             Some(_) => (),
-            None => break,
+            None => {
+                final_save = Err("server inbox closed before save completion".into());
+                break;
+            }
         }
     }
     close_attached(state, DetachReason::Shutdown).await;
@@ -3773,6 +3786,7 @@ async fn shutdown_cleanup(state: &mut ServerState, rx: &mut mpsc::Receiver<Serve
     }
     state.runtime.clear();
     tracing::info!("fram server stopped");
+    final_save
 }
 
 #[cfg(test)]
@@ -3981,7 +3995,7 @@ mod tests {
             flush_state_now(&mut state);
             let (tx, mut rx) = mpsc::channel(1);
             state.core_tx = tx;
-            shutdown_cleanup(&mut state, &mut rx).await;
+            shutdown_cleanup(&mut state, &mut rx).await.unwrap();
             assert_eq!(std::fs::read_to_string(path).unwrap(), original);
         }
     }
@@ -4034,6 +4048,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_reports_final_write_failure_and_preserves_previous_layout() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = test_state(temp.path());
+        let path = state.paths.state_file();
+        state_persist::save_atomic(&path, &state.state).unwrap();
+        let previous = std::fs::read(&path).unwrap();
+        std::fs::create_dir(state.paths.state_tmp_file()).unwrap();
+        state.state.sidebar_collapsed = !state.state.sidebar_collapsed;
+        let (tx, rx) = mpsc::channel(1);
+        state.core_tx = tx;
+        state.core_tx.try_send(ServerEvent::Shutdown).unwrap();
+        let error = run(state, rx).await.unwrap_err();
+        assert!(error.contains("state.json"));
+        assert_eq!(std::fs::read(path).unwrap(), previous);
+    }
+
+    #[tokio::test]
+    async fn shutdown_success_supersedes_failed_background_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = test_state(temp.path());
+        let (tx, mut rx) = mpsc::channel(1);
+        state.core_tx = tx;
+        let mut saving = PersistScheduler::default();
+        saving.mark(Instant::now());
+        launch_save(&mut state, Save::State(saving), || Err("disk busy".into()));
+        shutdown_cleanup(&mut state, &mut rx).await.unwrap();
+        assert!(state.paths.state_file().exists());
+    }
+
+    #[tokio::test]
     async fn shutdown_drains_full_inbox_and_waits_for_config_and_latest_state() {
         let temp = tempfile::tempdir().unwrap();
         let mut state = test_state(temp.path());
@@ -4054,6 +4098,7 @@ mod tests {
             shutdown_cleanup(&mut state, &mut rx),
         )
         .await
+        .unwrap()
         .unwrap();
         assert_eq!(state.config, config);
         assert_eq!(Config::load(&state.paths.config_file()).0, config);
