@@ -42,7 +42,14 @@ pub(super) fn flush_state_now(state: &mut ServerState) {
 }
 
 pub(super) fn request_state_save(state: &mut ServerState, reason: SaveReason) {
-    if state.state_read_only || !state.persist.is_dirty() {
+    if state.state_read_only {
+        return;
+    }
+    // The dirty scheduler moves into the worker's revision during a write.
+    // Remember a detach even if there have been no subsequent edits.
+    let flushing_active =
+        reason == SaveReason::Flush && matches!(state.saves.active, Some(Save::State(_)));
+    if !state.persist.is_dirty() && !flushing_active {
         return;
     }
     state.persist_generation = state.persist_generation.wrapping_add(1);
@@ -120,6 +127,10 @@ pub(super) fn finish_save(state: &mut ServerState, revision: u64, result: Result
         return;
     };
     let was_state = matches!(save, Save::State(_));
+    if was_state && result.is_ok() && !state.persist.is_dirty() {
+        // The in-flight snapshot already satisfied the pending flush.
+        state.saves.state_due = None;
+    }
     match (save, result) {
         (Save::State(mut saving), Err(error)) => {
             tracing::error!(%error, "failed to save state file");
@@ -130,7 +141,9 @@ pub(super) fn finish_save(state: &mut ServerState, revision: u64, result: Result
             enqueue_toast(state, ToastLevel::Error, message);
             // A detach or shutdown requested during the failed write still gets
             // its own attempt. Only background saves must observe the backoff.
-            if !state.shutdown && state.saves.state_due != Some(SaveReason::Flush) {
+            if state.saves.state_due == Some(SaveReason::Flush) {
+                state.persist = saving;
+            } else if !state.shutdown {
                 state.saves.state_due = None;
                 saving.defer(Instant::now(), PERSIST_RETRY_DELAY);
                 state.persist = saving;

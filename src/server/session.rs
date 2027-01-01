@@ -12,14 +12,15 @@ use std::time::Duration;
 
 use interprocess::local_socket::tokio::{Listener as TokioListener, Stream as TokioStream};
 use interprocess::local_socket::traits::tokio::Listener as _;
-use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::time::timeout;
 
 use crate::config::Lang;
 use crate::i18n;
 use crate::protocol::{
     ClientKind, ClientMsg, DetachReason, ErrorCode, FrameError, MAX_CLIENT_FRAME_BYTES,
-    MAX_HANDSHAKE_FRAME_BYTES, PROTOCOL_VERSION, ServerMsg, StatusInfo, read_frame_async_limited,
+    MAX_HANDSHAKE_FRAME_BYTES, PROTOCOL_VERSION, ServerMsg, read_frame_async_limited,
     write_frame_async,
 };
 
@@ -32,6 +33,7 @@ static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 /// Upper bound on concurrent connections; excess connections are dropped after accept.
 const MAX_CONNECTIONS: usize = 64;
@@ -68,12 +70,75 @@ pub async fn accept_loop(listener: TokioListener, core_tx: mpsc::Sender<ServerEv
     }
 }
 
+async fn control_reply<T>(
+    conn: ConnId,
+    core_tx: &mpsc::Sender<ServerEvent>,
+    request: impl FnOnce(oneshot::Sender<T>) -> ServerEvent,
+    response: impl FnOnce(T) -> ServerMsg,
+) -> Option<ServerMsg> {
+    let (reply, result) = oneshot::channel();
+    let exchange = async {
+        core_tx.send(request(reply)).await.ok()?;
+        result.await.ok().map(response)
+    };
+    match timeout(CONTROL_TIMEOUT, exchange).await {
+        Ok(Some(message)) => Some(message),
+        Ok(None) => {
+            tracing::debug!(conn, "control request cancelled");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(conn, "control request timed out");
+            None
+        }
+    }
+}
+
+async fn send_final(conn: ConnId, writer: &mut (impl AsyncWrite + Unpin), message: ServerMsg) {
+    let send = async {
+        write_frame_async(writer, &message).await?;
+        writer.shutdown().await
+    };
+    match timeout(WRITE_TIMEOUT, send).await {
+        Ok(Ok(())) => (),
+        Ok(Err(error)) => tracing::debug!(conn, %error, "final reply failed"),
+        Err(_) => tracing::warn!(conn, "final reply timed out"),
+    }
+}
+
+async fn drain_outbox(
+    conn: ConnId,
+    mut writer: impl AsyncWrite + Unpin,
+    mut rx: mpsc::Receiver<ServerMsg>,
+    write_timeout: Duration,
+) {
+    // Idle sessions are unlimited. A partial frame cannot be retried on this stream.
+    while let Some(message) = rx.recv().await {
+        match timeout(write_timeout, write_frame_async(&mut writer, &message)).await {
+            Ok(Ok(())) => (),
+            Ok(Err(error)) => {
+                tracing::debug!(conn, %error, "frame write failed");
+                return;
+            }
+            Err(_) => {
+                tracing::warn!(conn, "frame write timed out");
+                return;
+            }
+        }
+    }
+    match timeout(write_timeout, writer.shutdown()).await {
+        Ok(Ok(())) => (),
+        Ok(Err(error)) => tracing::debug!(conn, %error, "socket shutdown failed"),
+        Err(_) => tracing::warn!(conn, "socket shutdown timed out"),
+    }
+}
+
 async fn handle_connection(stream: TokioStream, core_tx: mpsc::Sender<ServerEvent>) {
     let conn = next_conn_id();
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
-    let first = match tokio::time::timeout(
+    let first = match timeout(
         HELLO_TIMEOUT,
         read_frame_async_limited::<_, ClientMsg>(&mut reader, MAX_HANDSHAKE_FRAME_BYTES),
     )
@@ -98,10 +163,7 @@ async fn handle_connection(stream: TokioStream, core_tx: mpsc::Sender<ServerEven
                 code: ErrorCode::BadRequest,
                 message: "expected hello".to_string(),
             };
-            if let Err(e) = write_frame_async(&mut write_half, &fatal).await {
-                tracing::debug!(conn, error = %e, "failed to write fatal frame");
-            }
-            let _ = write_half.shutdown().await;
+            send_final(conn, &mut write_half, fatal).await;
             return;
         }
     };
@@ -117,69 +179,38 @@ async fn handle_connection(stream: TokioStream, core_tx: mpsc::Sender<ServerEven
             code: ErrorCode::ProtocolMismatch,
             message,
         };
-        if let Err(e) = write_frame_async(&mut write_half, &fatal).await {
-            tracing::debug!(conn, error = %e, "failed to write protocol mismatch");
-        }
-        let _ = write_half.shutdown().await;
+        send_final(conn, &mut write_half, fatal).await;
         return;
     }
 
     tracing::debug!(conn, pid = hello.pid, version = %hello.version, kind = ?hello.kind, "handshake received");
 
-    match hello.kind {
+    let reply = match hello.kind {
         ClientKind::Status => {
-            let (reply_tx, reply_rx) = oneshot::channel::<StatusInfo>();
-            if core_tx
-                .send(ServerEvent::StatusRequest { reply: reply_tx })
-                .await
-                .is_err()
-            {
-                return;
-            }
-            match tokio::time::timeout(CONTROL_TIMEOUT, reply_rx).await {
-                Ok(Ok(info)) => {
-                    if let Err(e) =
-                        write_frame_async(&mut write_half, &ServerMsg::Status(Box::new(info))).await
-                    {
-                        tracing::debug!(conn, error = %e, "failed to write status reply");
-                    }
-                }
-                Ok(Err(_)) => tracing::warn!(conn, "status request was cancelled"),
-                Err(_) => tracing::warn!(conn, "status request timed out"),
-            }
-            let _ = write_half.shutdown().await;
+            control_reply(
+                conn,
+                &core_tx,
+                |reply| ServerEvent::StatusRequest { reply },
+                |info| ServerMsg::Status(Box::new(info)),
+            )
+            .await
         }
         ClientKind::Kill => {
-            let (reply_tx, reply_rx) = oneshot::channel::<()>();
-            if core_tx
-                .send(ServerEvent::KillRequest { reply: reply_tx })
-                .await
-                .is_err()
-            {
-                return;
-            }
-            match tokio::time::timeout(CONTROL_TIMEOUT, reply_rx).await {
-                Ok(Ok(())) => {
-                    let reply = ServerMsg::Detached {
-                        reason: DetachReason::Killed,
-                    };
-                    if let Err(e) = write_frame_async(&mut write_half, &reply).await {
-                        tracing::debug!(conn, error = %e, "failed to write kill acknowledgement");
-                    }
-                }
-                Ok(Err(_)) => tracing::debug!(conn, "kill request was cancelled"),
-                Err(_) => tracing::warn!(conn, "kill request timed out"),
-            }
-            let _ = write_half.shutdown().await;
+            control_reply(
+                conn,
+                &core_tx,
+                |reply| ServerEvent::KillRequest { reply },
+                |()| ServerMsg::Detached {
+                    reason: DetachReason::Killed,
+                },
+            )
+            .await
         }
         ClientKind::Attach { .. } => {
-            let (tx, mut rx) = mpsc::channel::<ServerMsg>(OUTBOX_CAPACITY);
+            let (tx, rx) = mpsc::channel::<ServerMsg>(OUTBOX_CAPACITY);
             // `closed_tx` is fired by the writer task; the core awaits `closed_rx` when it
             // needs to make sure a final frame (for example `Detached`) was flushed.
             let (closed_tx, closed_rx) = oneshot::channel::<()>();
-            // `writer_done` wakes the reader loop as soon as the writer task finishes (write
-            // error or outbox closed) so a half-open connection is torn down promptly.
-            let (writer_done_tx, mut writer_done_rx) = watch::channel(false);
             let connect = ServerEvent::Connect {
                 conn,
                 hello,
@@ -190,49 +221,53 @@ async fn handle_connection(stream: TokioStream, core_tx: mpsc::Sender<ServerEven
                 return;
             }
 
-            // Writer task: drains the core outbox into the socket. Signals `writer_done` and
-            // `closed_tx` once all queued frames were flushed (or the connection broke).
-            let writer = tokio::spawn(async move {
-                while let Some(message) = rx.recv().await {
-                    if let Err(e) = write_frame_async(&mut write_half, &message).await {
-                        tracing::debug!(conn, error = %e, "frame write failed; closing connection");
-                        break;
-                    }
-                }
-                drop(rx);
-                let _ = write_half.shutdown().await;
-                let _ = writer_done_tx.send(true);
+            let mut writer = tokio::spawn(async move {
+                drain_outbox(conn, write_half, rx, WRITE_TIMEOUT).await;
                 let _ = closed_tx.send(());
             });
 
-            loop {
+            let finished = loop {
                 let message = tokio::select! {
-                    _ = writer_done_rx.changed() => {
-                        tracing::debug!(conn, "attach writer ended; closing connection");
-                        break;
-                    }
+                    result = &mut writer => break Some(result),
                     result = read_frame_async_limited::<_, ClientMsg>(
                         &mut reader,
                         MAX_CLIENT_FRAME_BYTES,
                     ) => match result {
                         Ok(message) => message,
-                        Err(FrameError::Eof) => break,
+                        Err(FrameError::Eof) => break None,
                         Err(error) => {
                             tracing::debug!(conn, error = %error, "connection read ended");
-                            break;
+                            break None;
                         }
                     },
                 };
                 if !forward_to_core(conn, message, &core_tx).await {
-                    break;
+                    break None;
                 }
-            }
+            };
 
             let _ = core_tx.send(ServerEvent::Disconnected { conn }).await;
-            // The writer task finishes on its own once the core drops the outbox sender. Do not
-            // abort it: the final `Detached` frame must still be flushed.
-            drop(writer);
+            // Hold the connection permit through the final Detached frame, even after EOF.
+            let result = match finished {
+                Some(result) => result,
+                None => match timeout(WRITE_TIMEOUT, &mut writer).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        tracing::warn!(conn, "client outbox did not drain");
+                        writer.abort();
+                        let _ = writer.await;
+                        return;
+                    }
+                },
+            };
+            if let Err(error) = result {
+                tracing::warn!(conn, %error, "client writer failed");
+            }
+            return;
         }
+    };
+    if let Some(message) = reply {
+        send_final(conn, &mut write_half, message).await;
     }
 }
 
@@ -249,13 +284,7 @@ async fn forward_to_core(
         ClientMsg::ResyncPane { pane } => ServerEvent::ResyncPane { conn, pane },
         ClientMsg::SetConfig(config) => ServerEvent::SetConfig { conn, config },
         ClientMsg::Detach => {
-            if core_tx
-                .send(ServerEvent::DetachRequest { conn })
-                .await
-                .is_err()
-            {
-                return false;
-            }
+            let _ = core_tx.send(ServerEvent::DetachRequest { conn }).await;
             return false;
         }
         ClientMsg::Hello(_) => {
@@ -264,4 +293,54 @@ async fn forward_to_core(
         }
     };
     core_tx.send(event).await.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::read_frame_async;
+
+    #[tokio::test]
+    async fn stalled_peer_releases_outbox_after_partial_frame() {
+        let (writer, _unread) = tokio::io::duplex(1);
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(ServerMsg::Detached {
+            reason: DetachReason::Killed,
+        })
+        .await
+        .unwrap();
+        timeout(
+            Duration::from_secs(2),
+            drain_outbox(1, writer, rx, Duration::from_millis(10)),
+        )
+        .await
+        .expect("blocked writer must exit");
+        assert!(tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn closing_outbox_delivers_final_frame_before_eof() {
+        let (writer, peer) = tokio::io::duplex(1);
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(ServerMsg::Detached {
+            reason: DetachReason::Killed,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        let read = async {
+            let mut reader = BufReader::new(peer);
+            assert!(matches!(
+                read_frame_async::<_, ServerMsg>(&mut reader).await,
+                Ok(ServerMsg::Detached {
+                    reason: DetachReason::Killed
+                })
+            ));
+            assert!(matches!(
+                read_frame_async::<_, ServerMsg>(&mut reader).await,
+                Err(FrameError::Eof)
+            ));
+        };
+        tokio::join!(drain_outbox(1, writer, rx, WRITE_TIMEOUT), read);
+    }
 }

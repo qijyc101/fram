@@ -3303,16 +3303,23 @@ fn cmd_make_floating(state: &mut ServerState, pane: PaneId, at: Option<Pos>) {
     mark_state_dirty(state);
 }
 
-fn cmd_tile_back(state: &mut ServerState, pane: PaneId, zone: Option<Edge>) {
+fn can_tile_back(state: &mut ServerState, pane: PaneId, target: Option<PaneId>) -> bool {
     let Some(tab) = state.state.active_tab() else {
         toast_key(state, ToastLevel::Error, "error.pane_not_found");
-        return;
+        return false;
     };
     if !tab.is_floating(pane) {
         // Tiled panes are ignored; unknown panes report an error.
         if !tab.panes.contains_key(&pane) && !ops::tiled_panes(&tab.root).contains(&pane) {
             toast_key(state, ToastLevel::Error, "error.pane_not_found");
         }
+        return false;
+    }
+    target.is_none_or(|id| ops::tiled_panes(&tab.root).contains(&id))
+}
+
+fn cmd_tile_back(state: &mut ServerState, pane: PaneId, zone: Option<Edge>) {
+    if !can_tile_back(state, pane, None) {
         return;
     }
     clear_zoom(state);
@@ -3359,18 +3366,7 @@ fn finish_tile_back(state: &mut ServerState, pane: PaneId) {
 
 /// Tiles the floating `pane` back by splitting the tiled `target` at `edge`.
 fn cmd_tile_back_at_pane(state: &mut ServerState, pane: PaneId, target: PaneId, edge: Edge) {
-    let Some(tab) = state.state.active_tab() else {
-        toast_key(state, ToastLevel::Error, "error.pane_not_found");
-        return;
-    };
-    if !tab.is_floating(pane) {
-        // Tiled panes are ignored; unknown panes report an error.
-        if !tab.panes.contains_key(&pane) && !ops::tiled_panes(&tab.root).contains(&pane) {
-            toast_key(state, ToastLevel::Error, "error.pane_not_found");
-        }
-        return;
-    }
-    if !ops::tiled_panes(&tab.root).contains(&target) {
+    if !can_tile_back(state, pane, Some(target)) {
         return;
     }
     clear_zoom(state);
@@ -4066,6 +4062,38 @@ mod tests {
             state_persist::load_or_default(&state.paths.state_file(), temp.path().into());
         assert!(warnings.is_empty());
         assert!(saved.sidebar_collapsed);
+    }
+
+    #[tokio::test]
+    async fn detach_during_save_retries_only_a_failed_snapshot() {
+        for failed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut state = test_state(temp.path());
+            let (tx, mut rx) = mpsc::channel(1);
+            state.core_tx = tx;
+            let mut saving = PersistScheduler::default();
+            saving.mark(Instant::now());
+            launch_save(&mut state, Save::State(saving), move || {
+                if failed {
+                    Err("disk busy".into())
+                } else {
+                    Ok(())
+                }
+            });
+            let revision = state.saves.revision;
+            flush_state_now(&mut state);
+            receive_save(&mut state, &mut rx).await;
+            if failed {
+                assert_eq!(state.saves.revision, revision + 1);
+                receive_save(&mut state, &mut rx).await;
+                assert!(state.paths.state_file().exists());
+            } else {
+                assert_eq!(state.saves.revision, revision);
+            }
+            assert!(state.saves.active.is_none());
+            assert!(state.saves.state_due.is_none());
+            assert!(!state.persist.is_dirty());
+        }
     }
 
     #[tokio::test]

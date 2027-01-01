@@ -496,12 +496,20 @@ Environment variables:
 * `FRAM_CONFIG_DIR` — overrides the config directory.
 * `FRAM_LOG` — tracing filter for both logs (e.g. `FRAM_LOG=debug`), default `info`.
 
+If a log file cannot be opened, the client or server warns on stderr and continues without
+file logging. The configuration and logs directories must still be accessible.
+
 ## Persistence and recovery
 
 The server serializes state to `state.json` (schema version `1`) using debounced atomic writes
 (temp file plus sync and rename, about 0.5 s of quiet time; continuous edits defer for at most
 2 seconds). Failed writes keep state dirty and retry after at least 5 seconds. Detach and
-shutdown flush immediately.
+shutdown flush immediately. If a save is already in progress at detach, a failure triggers
+one immediate retry with the latest layout.
+
+The server closes a connection if writing a single frame takes longer than 5 seconds.
+Idle connections have no write deadline until a frame is ready. A stalled client follows
+the same `on_close` policy as any other lost connection.
 
 Saved state includes workspaces, tabs, split trees and ratios, pane titles, saved working
 directories, optional explicit `argv`, optional startup commands and delays, floating pane

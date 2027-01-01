@@ -100,23 +100,11 @@ pub(super) async fn handle_event(state: &mut ServerState, event: ServerEvent) {
                 state.force_full.remove(&pane);
             }
         }
-        ServerEvent::DetachRequest { conn } => {
+        ServerEvent::DetachRequest { conn } | ServerEvent::Disconnected { conn } => {
             if !is_attached_conn(state, conn) {
                 return;
             }
-            tracing::info!(conn, "client requested detach");
-            close_attached(state, DetachReason::ClientRequest).await;
-            if state.config.on_close == OnClose::Quit {
-                begin_shutdown(state).await;
-            } else {
-                flush_state_now(state);
-            }
-        }
-        ServerEvent::Disconnected { conn } => {
-            if !is_attached_conn(state, conn) {
-                return;
-            }
-            tracing::info!(conn, "client disconnected");
+            tracing::info!(conn, "closing client session");
             close_attached(state, DetachReason::ClientRequest).await;
             if state.config.on_close == OnClose::Quit {
                 begin_shutdown(state).await;
