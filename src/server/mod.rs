@@ -14,9 +14,9 @@ pub mod status;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+pub use crate::logging::{DEFAULT_LOG_FILTER, LOG_ENV_VAR};
 use tokio::sync::mpsc;
 use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
 use crate::i18n;
@@ -30,10 +30,6 @@ pub use crate::terminal::{DEFAULT_COLS, DEFAULT_ROWS};
 
 /// Log file written next to the other fram files.
 pub const SERVER_LOG_FILE: &str = "fram-server.log";
-/// Environment variable with the tracing filter for the server log.
-pub const LOG_ENV_VAR: &str = "FRAM_LOG";
-/// Default tracing filter.
-pub const DEFAULT_LOG_FILTER: &str = "info";
 /// Capacity of the core event queue.
 pub const EVENT_QUEUE_CAPACITY: usize = 4096;
 /// Generation number of the initial pane runtime.
@@ -44,17 +40,7 @@ pub const FIRST_GENERATION: u64 = 1;
 /// The returned guard must be kept alive for as long as the process runs so buffered log lines
 /// are flushed.
 pub fn init_logging(paths: &Paths) -> Result<WorkerGuard, String> {
-    let appender = tracing_appender::rolling::never(paths.logs_dir(), SERVER_LOG_FILE);
-    let (writer, guard) = tracing_appender::non_blocking(appender);
-    let filter =
-        EnvFilter::try_from_env(LOG_ENV_VAR).unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(false)
-        .with_writer(writer)
-        .try_init()
-        .map_err(|e| format!("failed to initialize server logging: {e}"))?;
-    Ok(guard)
+    crate::logging::init(paths, SERVER_LOG_FILE)
 }
 
 /// Runs the server until it is shut down (`fram kill`, `Command::Quit`, a signal, or `on_close =
@@ -65,7 +51,7 @@ pub async fn run_server(paths: Paths) -> Result<(), String> {
     paths
         .ensure_dirs()
         .map_err(|e| format!("failed to create {}: {e}", paths.config_dir().display()))?;
-    let _log_guard = init_logging(&paths)?;
+    let _log_guard = crate::logging::optional(init_logging(&paths));
 
     let (config, config_warning) = Config::load(&paths.config_file());
     if let Some(warning) = &config_warning {

@@ -4,7 +4,7 @@
 
 use clap::{Parser, Subcommand};
 
-use crate::client::connect::{self, ConnectError};
+use crate::client::connect;
 use crate::paths::Paths;
 use crate::protocol::StatusInfo;
 
@@ -33,35 +33,7 @@ pub enum Commands {
 /// Parses the process arguments, runs the selected command and returns the exit code.
 pub fn run() -> i32 {
     let cli = Cli::parse();
-    match cli.command.unwrap_or(Commands::Attach) {
-        Commands::Attach => cmd_attach(),
-        Commands::Ls => cmd_ls(),
-        Commands::Kill => cmd_kill(),
-        Commands::Server => cmd_server(),
-    }
-}
-
-fn resolve_paths() -> Result<Paths, i32> {
-    Paths::resolve().map_err(|error| {
-        eprintln!("fram: {error}");
-        1
-    })
-}
-
-fn cmd_attach() -> i32 {
-    let paths = match resolve_paths() {
-        Ok(paths) => paths,
-        Err(code) => return code,
-    };
-    if let Err(error) = paths.ensure_dirs() {
-        eprintln!(
-            "fram: failed to create {}: {error}",
-            paths.config_dir().display()
-        );
-        return 1;
-    }
-
-    match crate::client::run_attach(paths) {
+    match execute(cli.command.unwrap_or(Commands::Attach)) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("fram: {error}");
@@ -70,83 +42,31 @@ fn cmd_attach() -> i32 {
     }
 }
 
-fn cmd_ls() -> i32 {
-    let paths = match resolve_paths() {
-        Ok(paths) => paths,
-        Err(code) => return code,
-    };
-
-    match connect::request_status(&paths) {
-        Ok(info) => {
+fn execute(command: Commands) -> Result<(), String> {
+    let paths = Paths::resolve()?;
+    match command {
+        Commands::Attach => crate::client::run_attach(paths),
+        Commands::Ls => {
+            let info = connect::request_status(&paths).map_err(|error| error.to_string())?;
             print_status(&info);
-            0
+            Ok(())
         }
-        Err(ConnectError::NotRunning) => {
-            eprintln!("fram: no server running");
-            1
-        }
-        Err(ConnectError::Other(message)) => {
-            eprintln!("fram: {message}");
-            1
-        }
-    }
-}
-
-fn cmd_kill() -> i32 {
-    let paths = match resolve_paths() {
-        Ok(paths) => paths,
-        Err(code) => return code,
-    };
-
-    match connect::request_kill(&paths) {
-        Ok(()) => {
+        Commands::Kill => {
+            connect::request_kill(&paths).map_err(|error| error.to_string())?;
             println!("fram: server stopped");
-            0
+            Ok(())
         }
-        Err(ConnectError::NotRunning) => {
-            eprintln!("fram: no server running");
-            1
-        }
-        Err(ConnectError::Other(message)) => {
-            eprintln!("fram: {message}");
-            1
-        }
+        Commands::Server => cmd_server(paths),
     }
 }
 
-fn cmd_server() -> i32 {
-    let paths = match resolve_paths() {
-        Ok(paths) => paths,
-        Err(code) => return code,
-    };
-    if let Err(error) = paths.ensure_dirs() {
-        eprintln!(
-            "fram: failed to create {}: {error}",
-            paths.config_dir().display()
-        );
-        return 1;
-    }
-
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
+fn cmd_server(paths: Paths) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("fram-server")
         .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("fram: failed to start async runtime: {error}");
-            return 1;
-        }
-    };
-
-    match runtime.block_on(crate::server::run_server(paths)) {
-        Ok(()) => 0,
-        Err(error) => {
-            tracing::error!(error = %error, "server exited with an error");
-            eprintln!("fram: {error}");
-            1
-        }
-    }
+        .map_err(|error| format!("failed to start async runtime: {error}"))?;
+    runtime.block_on(crate::server::run_server(paths))
 }
 
 /// Prints the `fram ls` listing.

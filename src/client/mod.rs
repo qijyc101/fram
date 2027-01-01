@@ -27,10 +27,10 @@ pub mod win_input;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+pub use crate::logging::{DEFAULT_LOG_FILTER, LOG_ENV_VAR};
 #[cfg(windows)]
 use crossterm::event::Event;
 use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::EnvFilter;
 
 use crate::i18n;
 use crate::paths::Paths;
@@ -42,10 +42,6 @@ use tui::TerminalGuard;
 
 /// Log file written next to the other fram files.
 pub const CLIENT_LOG_FILE: &str = "fram-client.log";
-/// Environment variable with the tracing filter for the client log.
-pub const LOG_ENV_VAR: &str = "FRAM_LOG";
-/// Default tracing filter.
-pub const DEFAULT_LOG_FILTER: &str = "info";
 const TICK: Duration = Duration::from_millis(100);
 /// Maximum event-loop wait while a context menu tracks a polled modifier or an active pane title
 /// drag updates its docking preview on Windows.
@@ -62,17 +58,7 @@ const MAX_TERMINAL_TITLE_CHARS: usize = 120;
 
 /// Initializes client file logging into `<config>/logs/fram-client.log`.
 pub fn init_logging(paths: &Paths) -> Result<WorkerGuard, String> {
-    let appender = tracing_appender::rolling::never(paths.logs_dir(), CLIENT_LOG_FILE);
-    let (writer, guard) = tracing_appender::non_blocking(appender);
-    let filter =
-        EnvFilter::try_from_env(LOG_ENV_VAR).unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(false)
-        .with_writer(writer)
-        .try_init()
-        .map_err(|e| format!("failed to initialize client logging: {e}"))?;
-    Ok(guard)
+    crate::logging::init(paths, CLIENT_LOG_FILE)
 }
 
 /// Connects (spawning the server if needed) and runs the interactive TUI until detach, quit or a
@@ -84,17 +70,8 @@ pub fn run_attach(paths: Paths) -> Result<(), String> {
             paths.config_dir().display()
         ));
     }
-    let _log_guard = match init_logging(&paths) {
-        Ok(guard) => Some(guard),
-        Err(error) => {
-            eprintln!("fram: warning: {error}");
-            None
-        }
-    };
-
-    let result = run_attach_inner(&paths);
-    drop(_log_guard);
-    result
+    let _log_guard = crate::logging::optional(init_logging(&paths));
+    run_attach_inner(&paths)
 }
 
 fn run_attach_inner(paths: &Paths) -> Result<(), String> {

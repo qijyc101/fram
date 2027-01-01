@@ -15,6 +15,7 @@ pub mod config;
 pub mod i18n;
 pub mod input;
 pub mod layout;
+mod logging;
 pub mod model;
 pub mod paths;
 pub mod platform;
